@@ -23,7 +23,9 @@ from backend.services.consumption.contracts import (
     source_file_hash,
 )
 
-PARSER_VERSION = "ccb-credit-card-eml-v3"
+PARSER_VERSION = "ccb-credit-card-eml-v4"
+# ISO 4217 amendment 161. Keep unknown codes unresolved.
+_NUMERIC_CURRENCY_CODES = {"933": "BYN"}
 
 
 def _html_tables(html: str) -> list[list[list[str]]]:
@@ -96,6 +98,13 @@ def _fallback_transaction_cells(cells: list[str]) -> tuple[str, Decimal, str, De
     """
     if len(cells) < 6 or not parse_full_date(cells[0]) or not parse_full_date(cells[1]):
         return None
+    if len(cells) == 8 and re.fullmatch(r"[A-Za-z]{3}", cells[6]):
+        original, settlement = map(_money_from_cell, (cells[5], cells[7]))
+        if cells[3] and original is not None and settlement is not None:
+            currency = _NUMERIC_CURRENCY_CODES.get(cells[4], cells[4].upper())
+            # XXX preserves an unknown original currency. A proven settlement
+            # column stays independent even when the original code is absent.
+            return cells[3], original, currency if re.fullmatch(r"[A-Z]{3}", currency) else "XXX", settlement, cells[6].upper()
     tail = cells[2:]
     currency_cells = [value.upper() for value in tail if re.fullmatch(r"[A-Za-z]{3}", value.strip())]
     amount_cells = [
@@ -159,7 +168,10 @@ def _table_transactions(
             amount=amount, currency=currency, raw_description=description,
             account_masked=identity, instrument_masked=instrument,
             settlement_amount=settlement_amount, settlement_currency=settlement_currency,
-            parser_provenance={"adapter": "ccb_credit_card_eml", "source_row": row_identity},
+            parser_provenance={
+                "adapter": "ccb_credit_card_eml", "source_row": row_identity,
+                **({"source_currency_code": cells[4]} if len(cells) == 8 and cells[4] in _NUMERIC_CURRENCY_CODES else {}),
+            },
             field_availability={
                 **unavailable_fields("balance", "counterparty", "mcc"),
                 "settlement_amount": FieldAvailability.AVAILABLE if settlement_amount is not None else FieldAvailability.SOURCE_UNAVAILABLE,
@@ -193,7 +205,26 @@ def parse_ccb_credit_card_eml(
     del source_metadata
     html = _message_html(source_bytes)
     visible_text = normalized_text(re.sub(r"<[^>]+>", " ", html))
-    period_start, period_end, period_status = extract_period(visible_text)
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(html, "html.parser")
+    period_values = set()
+    statement_dates = set()
+    for node in soup.find_all(string=re.compile(r"账单周期|本期账单日")):
+        label = normalized_text(str(node))
+        cell = node.find_parent(["td", "th"])
+        sibling = cell.find_next_sibling(["td", "th"]) if cell else None
+        value = label + (" " + sibling.get_text(" ", strip=True) if sibling else "")
+        if "账单周期" in label:
+            start, end, _ = extract_period(value.split("账单周期", 1)[1])
+            if start and end and start <= end:
+                period_values.add((start, end))
+        if "本期账单日" in label:
+            statement_date, _, _ = extract_period(value.split("本期账单日", 1)[1])
+            if statement_date:
+                statement_dates.add(statement_date)
+    period_start, period_end = next(iter(period_values)) if len(period_values) == 1 else (None, None)
+    period_status = FieldAvailability.AVAILABLE if period_end else FieldAvailability.SOURCE_UNAVAILABLE
     candidates = re.findall(r"(?:卡号|尾号)[：:\s]*([0-9*Xx\- ]{4,})", visible_text)
     if not candidates:
         # CCB's nested HTML table can render the label and masked card value in
@@ -202,6 +233,7 @@ def parse_ccb_credit_card_eml(
     identity = next((masked for value in candidates if (masked := mask_identity(value))), None)
     metadata = StatementMetadata(
         institution="CCB", statement_type="CREDIT_CARD", source_format="EML", parser_version=PARSER_VERSION,
+        statement_date=next(iter(statement_dates)) if len(statement_dates) == 1 else None,
         statement_period_start=period_start, statement_period_end=period_end,
         account_masked=identity, instrument_masked=identity, source_file_hash=source_file_hash(source_bytes),
         field_availability={

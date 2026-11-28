@@ -129,15 +129,28 @@ class ConsumptionImportService:
         session.add(batch)
         session.flush()
 
-        persisted_rows = [
-            self._raw_transaction(
+        instruments = {payment_instrument.masked_identifier: payment_instrument} if payment_instrument else {}
+        persisted_rows = []
+        for transaction in parsed_statement.transactions:
+            instrument = payment_instrument
+            tail = transaction.instrument_masked
+            if account.account_type == "CREDIT_CARD" and tail:
+                if tail not in instruments:
+                    item = session.query(PaymentInstrument).filter_by(
+                        account_id=account.id, masked_identifier=tail,
+                    ).one_or_none()
+                    if item is None:
+                        item = PaymentInstrument(account_id=account.id, masked_identifier=tail, instrument_type="PHYSICAL_CARD")
+                        session.add(item)
+                        session.flush()
+                    instruments[tail] = item
+                instrument = instruments[tail]
+            persisted_rows.append(self._raw_transaction(
                 batch=batch,
                 account=account,
-                payment_instrument=payment_instrument,
+                payment_instrument=instrument,
                 transaction=transaction,
-            )
-            for transaction in parsed_statement.transactions
-        ]
+            ))
         session.add_all(persisted_rows)
         session.flush()
         self._refresh_match_statuses(session, (row.match_fingerprint for row in persisted_rows))

@@ -1,0 +1,228 @@
+"""Read-only Gmail acquisition and original-file staging for consumption."""
+
+import base64
+from collections import Counter
+from email import policy
+from email.parser import BytesParser
+from email.utils import parseaddr
+import fcntl
+import json
+import logging
+import os
+from pathlib import Path
+import re
+
+from backend.services.consumption.contracts import canonical_json, source_file_hash
+from backend.services.consumption.gmail_auth import private_directory, write_private
+from backend.services.consumption.import_runner import BootstrapSource, SourceKind, prepare_sources
+
+CMB = SourceKind.CMB_CREDIT
+CCB = SourceKind.CCB_CREDIT
+CMB_SENDER = "ccsvc@message.cmbchina.com"
+CCB_SENDER = "service@vip.ccb.com"
+QUERIES = {
+    CMB: f'from:{CMB_SENDER} subject:"招商银行信用卡电子账单" filename:pdf',
+    CCB: f'from:{CCB_SENDER} subject:账单',
+}
+EXTENSIONS = {CMB: ".pdf", CCB: ".eml"}
+
+
+class GmailRequestError(RuntimeError):
+    def __init__(self, status_code: int):
+        self.status_code = status_code
+
+
+def is_statement(kind, sender: str, subject: str) -> bool:
+    address = parseaddr(sender)[1].casefold()
+    subject = "".join(subject.split())
+    if kind == CMB:
+        return address == CMB_SENDER and "招商银行信用卡电子账单" in subject
+    return (
+        address == CCB_SENDER
+        and "账单" in subject and ("信用卡" in subject or "龙卡" in subject)
+    )
+
+
+class Gmail:
+    def __init__(self, session):
+        self.session = session
+
+    def get(self, path, **params):
+        response = self.session.get(
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages" + path,
+            params=params, timeout=40, allow_redirects=False,
+        )
+        if response.status_code != 200:
+            raise GmailRequestError(response.status_code)
+        return response.json()
+
+    def message_ids(self, kind):
+        seen = set()
+        page_tokens = set()
+        # Keep the list envelope intact. An empty live search returned a
+        # bodyless 204 with a partial-response mask and 200 without it.
+        params = {"q": QUERIES[kind], "maxResults": 100}
+        while True:
+            page = self.get("", **params)
+            for item in page.get("messages", []):
+                message_id = item["id"]
+                if not re.fullmatch(r"[A-Za-z0-9_-]+", message_id):
+                    raise ValueError("Invalid Gmail message ID")
+                if message_id not in seen:
+                    seen.add(message_id)
+                    yield message_id
+            token = page.get("nextPageToken")
+            if not token:
+                break
+            if token in page_tokens:
+                raise RuntimeError("Gmail returned a repeated pagination token")
+            page_tokens.add(token)
+            params["pageToken"] = token
+
+    def statement_payloads(self, kind, message_id):
+        path = "/" + message_id
+        result = self.get(path, format="metadata", metadataHeaders=["From", "Subject"],
+                          fields="payload(headers)")
+        headers = {item["name"].lower(): item["value"] for item in result["payload"]["headers"]}
+        if not is_statement(kind, headers.get("from", ""), headers.get("subject", "")):
+            return None
+        encoded = self.get(path, format="raw", fields="raw")["raw"]
+        raw = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+        message = BytesParser(policy=policy.default).parsebytes(raw)
+        if not is_statement(kind, str(message.get("From", "")), str(message.get("Subject", ""))):
+            return None
+        if kind == CCB:
+            return [raw]
+        return [
+            part.get_payload(decode=True) for part in message.walk()
+            if not part.is_multipart()
+            and (part.get_content_type() == "application/pdf"
+                 or (part.get_filename() or "").lower().endswith(".pdf"))
+        ]
+
+
+def statement_facts(kind, content):
+    # Import preparation validates the adapter's normal contract (including
+    # SHA-256 and nonempty rows) without constructing an import service.
+    parsed = prepare_sources([BootstrapSource(kind, content, "gmail-source")])[0].parsed_statement
+    return parsed_statement_facts(kind, parsed)
+
+
+def parsed_statement_facts(kind, parsed):
+    meta = parsed.metadata
+    cycle = meta.statement_date or meta.statement_period_end
+    identity = None
+    if cycle and (meta.account_masked or meta.instrument_masked):
+        identity = (kind, meta.account_masked or meta.instrument_masked, cycle)
+    # Ignore container/header and row positions. Retain multiset cardinality,
+    # signed amounts, and the rest of the normalized source facts.
+    rows = []
+    for row in parsed.transactions:
+        facts = row.to_dict()
+        for field in ("source_row_index", "source_row_identity", "parser_provenance"):
+            facts.pop(field, None)
+        if section := row.parser_provenance.get("statement_section"):
+            facts["statement_section"] = section
+        rows.append(canonical_json(facts))
+    return identity, tuple(sorted(rows)), cycle
+
+
+def collect(gmail: Gmail, state: Path, kinds, manual_files=(), *, incremental=False):
+    """Archive untouched bytes with separate duplicate and review staging."""
+    # A single collector indexes/stages originals at a time, even if invoked
+    # concurrently. The protected directory also contains the lock file.
+    fd = os.open(state / "archive.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _collect_locked(gmail, state, kinds, manual_files, incremental)
+
+
+def _collect_locked(gmail, state, kinds, manual_files, incremental):
+    logging.getLogger("pypdf").setLevel(logging.CRITICAL + 1)
+    reports = {}
+    for kind in kinds:
+        extension = EXTENSIONS[kind]
+        root = private_directory(state / kind.value)
+        originals = private_directory(root / "originals")
+        duplicates = private_directory(root / "duplicates")
+        review = private_directory(root / "review")
+        index = {}
+        manual_hashes = set()
+        hashes = {p.stem for directory in (originals, duplicates, review) for p in directory.glob("*" + extension)}
+
+        def index_source(identity, rows):
+            if identity:
+                index.setdefault(identity, set()).add(rows)
+
+        for path in (*originals.glob("*" + extension), *review.glob("*" + extension)):
+            try:
+                identity, rows, _ = statement_facts(kind, path.read_bytes())
+                index_source(identity, rows)
+            except Exception:
+                if path.parent == originals:
+                    raise RuntimeError("Existing original failed adapter validation") from None
+        for manual_kind, path in manual_files:
+            if manual_kind == kind:
+                content = path.read_bytes()
+                identity, rows, _ = statement_facts(kind, content)
+                index_source(identity, rows)
+                manual_hashes.add(source_file_hash(content))
+
+        stats = Counter(messages=0, accepted_messages=0, acquired=0, parsed=0, parse_failed=0,
+                        missing_payload=0, new=0, exact_duplicate=0, manual_exact_duplicate=0, same_statement=0,
+                        cycle_conflict=0, identity_unavailable=0)
+        months = Counter()
+        latest = None
+        seen_path = root / "gmail-discovery.json"
+        discovered = set(json.loads(seen_path.read_bytes())) if incremental and seen_path.exists() else set()
+        for message_id in gmail.message_ids(kind):
+            if incremental and source_file_hash(message_id.encode()) in discovered:
+                continue
+            stats["messages"] += 1
+            payloads = gmail.statement_payloads(kind, message_id)
+            if payloads is None:
+                continue
+            stats["accepted_messages"] += 1
+            if not payloads:
+                stats["missing_payload"] += 1
+            errors_before = stats["missing_payload"] + stats["parse_failed"]
+            for content in payloads:
+                if not content or (kind == CMB and not content.startswith(b"%PDF-")):
+                    stats["missing_payload"] += 1
+                    continue
+                stats["acquired"] += 1
+                digest = source_file_hash(content)
+                try:
+                    identity, rows, cycle = statement_facts(kind, content)
+                except Exception:
+                    stats["parse_failed"] += 1
+                    if digest not in hashes:
+                        write_private(review / (digest + extension), content)
+                        hashes.add(digest)
+                    continue
+                stats["parsed"] += 1
+                if cycle:
+                    months[cycle.strftime("%Y-%m")] += 1
+                    latest = max(latest or cycle, cycle)
+                if digest in hashes:
+                    stats["exact_duplicate"] += 1
+                    continue
+                if digest in manual_hashes:
+                    destination, status = duplicates, "manual_exact_duplicate"
+                elif not identity:
+                    destination, status = review, "identity_unavailable"
+                elif rows in index.get(identity, ()):
+                    destination, status = duplicates, "same_statement"
+                elif identity in index:
+                    destination, status = review, "cycle_conflict"
+                else:
+                    destination, status = originals, "new"
+                write_private(destination / (digest + extension), content)
+                hashes.add(digest)
+                index_source(identity, rows)
+                stats[status] += 1
+            if incremental and payloads and errors_before == stats["missing_payload"] + stats["parse_failed"]:
+                discovered.add(source_file_hash(message_id.encode()))
+                write_private(seen_path, json.dumps(sorted(discovered)).encode())
+        reports[kind.value] = {**stats, "statement_months": dict(sorted(months.items())), "latest_statement_date": latest.isoformat() if latest else None}
+    return reports

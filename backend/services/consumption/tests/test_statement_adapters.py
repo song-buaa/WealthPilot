@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -196,6 +197,32 @@ Content-Type: text/html; charset=utf-8
         "html-table-1-row-1", "html-table-1-row-2",
     ]
     assert [row.instrument_masked for row in parsed.transactions] == ["****1234", "****5678"]
+
+
+def test_ccb_preserves_numeric_iso_currency_and_labeled_long_period():
+    from email.message import EmailMessage
+
+    message = EmailMessage()
+    message.set_content("""
+        <p>Forwarded 2026-11-28; original message date 2026-11-13</p>
+        <table><tr><td>本期账单日</td><td>2027-01-05</td></tr>
+               <tr><td>账单周期</td><td>2026-11-13 - 2027-01-05</td></tr></table>
+        <table><tr><td>明细</td></tr>
+          <tr><td>2026-12-02</td><td>2026-12-03</td><td>1234</td><td>测试交易</td>
+              <td>933</td><td>100.00</td><td>CNY</td><td>220.00</td></tr>
+        </table>
+    """, subtype="html")
+    result = parse_ccb_credit_card_eml(message.as_bytes())
+    assert result.metadata.statement_date == date(2027, 1, 5)
+    assert (result.metadata.statement_period_start, result.metadata.statement_period_end) == (
+        date(2026, 11, 13), date(2027, 1, 5),
+    )
+    row, = result.transactions
+    assert (str(row.amount), row.currency, str(row.settlement_amount), row.settlement_currency) == (
+        "100.00", "BYN", "220.00", "CNY",
+    )
+    assert row.instrument_masked == "****1234"
+    assert row.parser_provenance["source_currency_code"] == "933"
 
 
 def test_committed_consumption_fixtures_do_not_contain_sensitive_source_extensions():

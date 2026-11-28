@@ -126,6 +126,49 @@ def test_real_endpoint_preserves_seven_tools_and_adds_readonly_trade_sync_query(
     asyncio.run(run())
 
 
+def test_consumption_tools_are_opt_in_and_reuse_private_bridge(monkeypatch):
+    from types import SimpleNamespace
+    from pocs.chatgpt_skills import consumption
+    from pocs.chatgpt_skills.server import create_server
+
+    requests = []
+
+    def call(path, body=None, *, base=None):
+        requests.append((base, path, body))
+        return {"state": "TEST"}
+
+    monkeypatch.setenv("WEALTHPILOT_CONSUMPTION_MCP_BRIDGE_FILE", "synthetic")
+    monkeypatch.setattr(consumption, "PrepareClient", lambda _: SimpleNamespace(
+        base="http://127.0.0.1:8000/api/asset-analysis", _call=call,
+    ))
+
+    async def run():
+        server = create_server(SimpleNamespace(real_config="not-opened", web_base_url="https://mini.example.ts.net"))
+        async with Client(server, mode="legacy") as client:
+            tools = {tool.name: tool.annotations.read_only_hint for tool in (await client.list_tools()).tools
+                     if "consumption" in tool.name}
+            assert tools == {
+                "start_consumption_sync": False, "get_consumption_status": True,
+                "get_consumption_statistics": True, "list_consumption_details": True,
+            }
+            invalid = await client.call_tool("start_consumption_sync", {
+                "request": {"request_id": "sample-request-00001", "confirmed": False},
+            })
+            assert invalid.is_error and requests == []
+            for name, args in (
+                ("get_consumption_status", {}),
+                ("get_consumption_statistics", {"query": {}}),
+                ("list_consumption_details", {"query": {"view": "candidates"}}),
+                ("start_consumption_sync", {"request": {"request_id": "sample-request-00001", "confirmed": True}}),
+                ("get_consumption_status", {"run_id": "sample-request-00001"}),
+            ):
+                assert not (await client.call_tool(name, args)).is_error
+            assert {base for base, _, _ in requests} == {"http://127.0.0.1:8000/api/internal/consumption"}
+            assert [path for _, path, _ in requests] == ["/quality", "/statistics", "/details", "/sync", "/runs/sample-request-00001"]
+
+    asyncio.run(run())
+
+
 def test_analysis_discovery_and_calls_keep_nonblank_validation_without_regex(monkeypatch):
     """Live tools/list + call over the MCP runtime, no business/provider I/O."""
     from types import SimpleNamespace

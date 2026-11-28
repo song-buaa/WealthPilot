@@ -14,6 +14,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.database import Base
 from backend.api import consumption as consumption_api
+from backend.services.consumption import analytics as consumption_analytics
 from backend.services.consumption.analytics import ConsumptionAnalyticsService, ConsumptionAnalyticsQueryAdapter
 from backend.services.consumption.candidate_review import ConsumptionCandidateReviewService
 from backend.services.consumption.classification import ClassificationResolver
@@ -78,8 +79,17 @@ def test_scope_coverage_partial_and_bounded_months(db_session):
 
 
 def test_default_summary_window_anchors_to_latest_actual_consumption_month(db_session, monkeypatch):
+    class FixedDate(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 11, 28)
+
+    monkeypatch.setattr(consumption_analytics, "date", FixedDate)
     card = _account(db_session, "latest-card")
+    card_id = card.id
     _event(db_session, "august-consumption", account=card, when=date(2026, 8, 20), amount="100", net="100")
+    # The endpoint closes its session. Commit fixtures before issuing a request.
+    db_session.commit()
     monkeypatch.setattr(consumption_api, "get_session", lambda: db_session)
     from fastapi import FastAPI
     app = FastAPI(); app.include_router(consumption_api.router, prefix="/api/consumption")
@@ -92,6 +102,7 @@ def test_default_summary_window_anchors_to_latest_actual_consumption_month(db_se
         for year, month in ((2025, 9), (2025, 10), (2025, 11), (2025, 12), (2026, 1), (2026, 2), (2026, 3), (2026, 4), (2026, 5), (2026, 6), (2026, 7), (2026, 8))
     ]
 
+    card = db_session.get(Account, card_id)
     _event(db_session, "september-consumption", account=card, when=date(2026, 9, 1), amount="80", net="80")
     db_session.commit()
     september_window = client.get("/api/consumption/analytics?months=12")

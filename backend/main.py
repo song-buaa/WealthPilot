@@ -36,6 +36,7 @@ from backend.api import philosophy as philosophy_api
 from backend.api import execution_plan as execution_plan_api
 from backend.api import execution_batch as execution_batch_api
 from backend.api import consumption as consumption_api
+from backend.api import consumption_mcp as consumption_mcp_api
 from backend.api import wealth as wealth_api
 
 
@@ -107,6 +108,12 @@ async def lifespan(app: FastAPI):
     import pytz
 
     scheduler = AsyncIOScheduler(timezone=pytz.timezone("Asia/Shanghai"))
+    if _os.environ.get("WEALTHPILOT_CONSUMPTION_SYNC_CONFIG"):
+        from backend.services.consumption.gmail_sync import SyncRuntime, register_scheduler
+        try:
+            register_scheduler(scheduler, SyncRuntime.configured())
+        except (ValueError, OSError, KeyError):
+            print("[scheduler] consumption Gmail sync configuration unavailable", flush=True)
     if _os.environ.get("WEALTHPILOT_ANALYSIS_PREPARE_TOKEN_FILE"):
         # Reuse the existing lifecycle/scheduler for private task-input expiry.
         # No broker I/O, no new worker/queue and no cleanup of unrelated files.
@@ -222,6 +229,7 @@ app.include_router(
     tags=["execution-batches"],
 )
 app.include_router(consumption_api.router, prefix="/api/consumption", tags=["consumption"])
+app.include_router(consumption_mcp_api.router, prefix="/api/internal/consumption", include_in_schema=False)
 app.include_router(wealth_api.router, prefix="/api/wealth", tags=["wealth"])
 
 # Demo API

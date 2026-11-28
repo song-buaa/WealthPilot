@@ -79,6 +79,9 @@ class ConsumptionCandidateReviewService:
 
     def list_candidates(
         self, *, month: date | None = None, limit: int = 100, offset: int = 0,
+        start: date | None = None, end: date | None = None,
+        account_ids: tuple[str, ...] = (),
+        min_amount_cny: Decimal | None = None, max_amount_cny: Decimal | None = None,
     ) -> ConsumptionCandidatePage:
         if not 1 <= limit <= 200:
             raise ValueError("limit must be between 1 and 200")
@@ -111,6 +114,16 @@ class ConsumptionCandidateReviewService:
                 EconomicEvent.analytics_effective_date >= month,
                 EconomicEvent.analytics_effective_date < next_month,
             )
+        if start is not None:
+            query = query.filter(EconomicEvent.analytics_effective_date >= start)
+        if end is not None:
+            query = query.filter(EconomicEvent.analytics_effective_date <= end)
+        if account_ids:
+            query = query.filter(Account.id.in_(account_ids))
+        if min_amount_cny is not None:
+            query = query.filter(EconomicEvent.base_amount >= min_amount_cny)
+        if max_amount_cny is not None:
+            query = query.filter(EconomicEvent.base_amount <= max_amount_cny)
         rows = query.order_by(
             EconomicEvent.base_amount.desc().nullslast(),
             EconomicEvent.amount.desc(),

@@ -239,6 +239,9 @@ def create_server(settings):
     overview.settings = settings
     security_meta = {"securitySchemes": [{"type": "noauth"}]}  # Private Tunnel supplies access control.
     read = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
+    if consumption_config := os.environ.get("WEALTHPILOT_CONSUMPTION_MCP_BRIDGE_FILE"):
+        from pocs.chatgpt_skills.consumption import register as register_consumption
+        register_consumption(server, consumption_config, security_meta)
     if os.environ.get('WEALTHPILOT_POLICY_DB_PATH'):
         @server.tool(meta=security_meta,annotations=ToolAnnotations(read_only_hint=True,destructive_hint=False,open_world_hint=False),
             description='Read the same verified active Policy Bundle as original Web/PEER/Allocation. No policy writes, broker sync or orders. NOT_ACTIVE is not activation. Scope is a projection only; portfolio and private path are server-controlled. For scope=risk, an explicit snapshot_id adds a readonly concentration projection; no snapshot is generated. ETF observation amounts are research estimates with unknown tails. Use only formal policy_hits for risk decisions. Explain structured thresholds, never redefine them.')

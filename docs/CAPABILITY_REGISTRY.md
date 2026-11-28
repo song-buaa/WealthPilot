@@ -51,6 +51,12 @@ S3 P2本地研究候选沿[原Financial Research](../backend/services/market_dat
 
 新增能力前须填写“候选 owner → 已检索入口/测试 → 缺口 → 最小扩展 → 权限/验收”。本索引未列出某项能力不等于仓库没有实现，应继续检索。消费、技术形态等专属设计保持原 owner，不能因本索引不是完整目录而另建体系。
 
+消费账单 Gmail 采集 P1 复用现有消费 Source Adapter 和文件 SHA-256，增加[只读本地采集 CLI](../backend/scripts/collect_gmail_statements.py)。操作入口、隔离边界和真实验收见 [P1 报告](CONSUMPTION_GMAIL_COLLECTOR_P1.md)。
+
+消费账单 Gmail 入库 P2 复用原 ImportBatch、Raw、EconomicEvent、退款匹配、分类与 Analytics owner。新增 [沙箱同步 CLI](../backend/scripts/ingest_gmail_statements.py) 与 [P2 验收报告](CONSUMPTION_GMAIL_INGEST_P2.md)，建行仍等待直发验收及摘要差异确认。
+
+消费账单 P3/P4 复用原后端 APScheduler 与现有私有 ChatGPT Skills MCP，通过同一 [同步服务](../backend/services/consumption/gmail_sync.py) 调度和显式触发。读工具沿用消费 Analytics 和候选队列。[P3/P4 验收与运行边界](CONSUMPTION_GMAIL_P3_P4.md)。
+
 ### B0 已合入的复用更新
 
 交易提交、状态与同步的权威入口沿用上表。B0 在 [OrderManager](../backend/services/action/order_manager.py) 增加 `create_order_review` / durable `place_order` / `apply_broker_observation`；在原 [Batch service](../backend/services/execution_batch/service.py) 增加 `review_remaining`，保留已提交腿。原 [IBKR adapter](../backend/services/action/brokers/ibkr.py) 的 `recover_order` / `find_order_by_ref` 使用新鲜账户过滤证据。原 sync Repository/Upsert 和现有两个 MCP reader 统一 Portfolio/run/账户作用域；LSE 身份沿用既有 trusted instruments。

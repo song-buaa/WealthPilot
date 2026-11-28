@@ -50,6 +50,8 @@ jobs:
         run: python scripts/check_engineering_docs.py
       - name: Run backend tests
         run: python -m pytest
+      - name: Run consumption pipeline and synchronization regressions
+        run: python -m pytest backend/services/consumption/tests
       - name: Test native input fail-closed with isolated PowerShell fakes
         shell: pwsh
         run: |

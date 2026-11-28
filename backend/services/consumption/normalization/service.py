@@ -92,7 +92,7 @@ def _fx(raw: RawTransaction) -> tuple[Decimal | None, Decimal | None, FxSource]:
     amount = _magnitude(raw.amount)
     if raw.settlement_currency == BASE_CURRENCY and raw.settlement_amount is not None:
         base = _magnitude(raw.settlement_amount)
-        return base, (base / amount if amount else None), FxSource.BANK_SETTLEMENT
+        return base, (base / amount if amount and raw.currency != "XXX" else None), FxSource.BANK_SETTLEMENT
     if raw.currency == BASE_CURRENCY:
         return amount, Decimal("1"), FxSource.NATIVE_CNY
     return None, None, FxSource.FX_REQUIRED
@@ -384,14 +384,16 @@ class EconomicEventNormalizer:
         ).all()
         refund_amount = min(gross, sum((Decimal(item.amount) for item in refunds), Decimal("0")))
         net = gross - refund_amount
-        current = session.query(EconomicEventProjectionRevision).filter_by(event_id=event.id, is_active=True).one_or_none()
-        if current and (Decimal(current.gross_amount), Decimal(current.refund_amount), Decimal(current.net_amount)) == (gross, refund_amount, net):
-            return 0
-        if current:
-            current.is_active = False
         base_net = None
         if event.base_amount is not None and gross:
             base_net = (Decimal(event.base_amount) * net / gross).quantize(Decimal("0.00000001"))
+        current = session.query(EconomicEventProjectionRevision).filter_by(event_id=event.id, is_active=True).one_or_none()
+        if current and (
+            current.gross_amount, current.refund_amount, current.net_amount, current.base_net_amount
+        ) == (gross, refund_amount, net, base_net):
+            return 0
+        if current:
+            current.is_active = False
         revision = EconomicEventProjectionRevision(
             event_id=event.id, revision_number=(current.revision_number + 1 if current else 1),
             gross_amount=gross, refund_amount=refund_amount, net_amount=net,

@@ -2,7 +2,7 @@
   "institution": "CCB",
   "statement_type": "CREDIT_CARD",
   "source_format": "EML",
-  "parser_version": "ccb-credit-card-eml-v3",
+  "parser_version": "ccb-credit-card-eml-v4",
   "statement_date": null,
   "payment_due_date": null,
   "statement_period_start": "2026-07-01",

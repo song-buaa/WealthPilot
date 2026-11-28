@@ -143,6 +143,8 @@ class ConsumptionAnalyticsQueryAdapter:
         classification_status: ClassificationStatus | None = None,
         primary_category: PrimaryCategory | None = None,
         secondary_category: str | None = None,
+        min_amount_cny: Decimal | None = None,
+        max_amount_cny: Decimal | None = None,
     ) -> MonthlySpendingDetailPage:
         """Read a closed-start, open-end month range from active projections."""
         if start >= end:
@@ -220,6 +222,10 @@ class ConsumptionAnalyticsQueryAdapter:
             )
         )
         def apply_detail_filters(query):
+            if min_amount_cny is not None:
+                query = query.filter(EconomicEventProjectionRevision.base_net_amount >= min_amount_cny)
+            if max_amount_cny is not None:
+                query = query.filter(EconomicEventProjectionRevision.base_net_amount <= max_amount_cny)
             if classification_status is not None:
                 query = query.filter(ConsumptionInterpretation.classification_status == classification_status.value)
             if primary_category is not None:

@@ -37,6 +37,7 @@ from backend.services.consumption.models import (
     RawTransaction,
 )
 from backend.services.consumption.normalization import EconomicEventNormalizer
+from backend.services.consumption.refund_matching import RefundMatcher
 from backend.services.consumption.source_reconciliation import (
     retire_cross_batch_source_duplicates,
 )
@@ -216,6 +217,7 @@ def bootstrap_prepared_sources(
     *,
     as_of: date | None = None,
     dry_run: bool = False,
+    match_refunds: bool = False,
 ) -> BootstrapResult:
     """Persist prepared sources atomically through the production pipeline."""
     if dry_run:
@@ -267,13 +269,17 @@ def bootstrap_prepared_sources(
                     .all()
                 )
                 ClassificationResolver().replay(session, event_ids)
+                if match_refunds:
+                    matched = RefundMatcher().replay(session)
+                    if matched.matched_refund_event_ids:
+                        ClassificationResolver().replay(session, matched.matched_refund_event_ids)
 
             active_event_count = session.query(EconomicEvent).filter_by(is_active=True).count()
             interpretations = session.query(ConsumptionInterpretation).filter_by(is_active=True).all()
             eligibility_counts = dict(Counter(item.eligibility_status for item in interpretations))
             classification_counts = dict(Counter(item.classification_status for item in interpretations))
             summary = ConsumptionAnalyticsService(session).summary(
-                as_of=as_of or date.today(), months=12
+                as_of=as_of if match_refunds else as_of or date.today(), months=12
             )
             invariant_passed = all(
                 point.daily_cny + point.travel_cny + point.housing_cny

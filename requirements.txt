@@ -8,6 +8,7 @@ openai==2.29.0  # Matches the existing hashed ARM business lock
 cryptography==46.0.3    # Existing Mini locks; verify detached Policy approvals
 pydantic>=2.0.0          # 数据契约（FastAPI / Agents contracts）
 httpx[socks]>=0.24.0
+google-auth-oauthlib==1.2.4
 plotly>=5.20.0
 PyYAML>=6.0              # 评测用例解析（m0/cases/*.yaml）
 
