@@ -74,8 +74,11 @@ def _finish(symbol, status, reasons, **fields):
 def frozen(symbol, source_path):
     if symbol not in ANCHORS:
         raise ValueError("COMPLEX_ISSUER_REQUIRED")
-    receipt = research.price_receipt(source_path)
-    research.checked_marks(receipt)
+    try:
+        receipt = research.price_receipt(source_path)
+        research.checked_marks(receipt)
+    except (OSError, KeyError, TypeError, ValueError):
+        return _finish(symbol, INVALID, ["SIGNED_FROZEN_PRICE_RECEIPT_UNQUALIFIED"])
     return _finish(symbol, FROZEN, [], price_receipt=receipt["artifact_id"])
 
 

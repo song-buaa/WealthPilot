@@ -336,3 +336,9 @@ def test_materiality_requires_price_clock_basis_and_exact_boundary():
         )["status"]
         == price.REVIEW
     )
+
+
+def test_unqualified_frozen_receipt_is_denied(tmp_path):
+    result = price.frozen("GOOG", tmp_path / "missing.json")
+    assert result["status"] == price.INVALID
+    assert not result["reprice_allowed"]
