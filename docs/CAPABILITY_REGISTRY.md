@@ -238,3 +238,5 @@ S3 4.5 Phase 1 policy-scoped relative valuation and fixed-endpoint price revalua
 ### 4.2：SEC 月度交付候选
 
 复用 [SEC 原件解析](../research_v2/sec_disclosures.py)、[Evidence](../backend/services/market_data/evidence.py)和原 L1 v2 Context Pack。LI/XPEV 申报的独立月度总交付保留期间、车辆单位、来源及原件哈希；[冻结验证与 #92 去留](V42_PR92_CLOSEOUT.md)。
+
+S3 v1.1 独立 Research Only 候选沿原 [S3 内部 CLI](../scripts/s3_quality_valuation.py) 和原内容寻址归档提供签发八股的 M/E 双渠道、冻结同基准 A/B 和固定终点重估。[方法入口](../backend/services/s3_v11/research.py)只消费签发 A 工件和原价格收据，现有生产方法及严格 PIT 入口保持原版本。验收与放行边界见 [S3 v1.1 实施合同](v4.3/S3_V11_SIGNED_RESEARCH.md)。

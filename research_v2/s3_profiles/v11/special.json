@@ -1,0 +1,452 @@
+{
+  "as_of": "2026-11-28T01:53:01.323224Z",
+  "endpoint": "2031-11-28T01:53:01.323224Z",
+  "ANT": {
+    "price": 91.88,
+    "reported": {
+      "pro_forma_liquidity_bn": "244.6",
+      "a_shares_bn": "7.730103996",
+      "n_shares_bn": "4.789697318",
+      "options_bn": "1.774342693",
+      "option_strike": "2.91",
+      "rsus_bn": "1.073701297",
+      "remaining_note_conversion_bn": "1.547676309",
+      "remaining_note_carry_bn": "109.742",
+      "remaining_note_nominal_bn": "5.5903",
+      "quarter_revenue_bn": "17.0",
+      "cash_due_in_12m_bn": "70.7",
+      "terminable_near_term_bn": "4.2",
+      "nine_month_cfo_bn": "6.569",
+      "nine_month_revenue_bn": "33.242",
+      "subsidiary_public_benefit_shares_bn": ".846840960",
+      "september_cash_bn": "131.845",
+      "no_shoe_pro_forma_liquidity_bn": "232.351",
+      "closing_issuer_shares_bn": "1.103351354",
+      "closing_selling_holder_shares_bn": ".023648646",
+      "closing_private_shares_bn": ".313253007",
+      "exercise_shares_bn": ".147",
+      "ipo_price": "83",
+      "total_contract_inventory_bn": "900.9",
+      "pre_2031_contract_inventory_bn": "451.6"
+    },
+    "cases": {
+      "cautious": {
+        "growth": [
+          "0.45",
+          ".31",
+          ".24",
+          ".18",
+          ".12"
+        ],
+        "compute_cost_share": [
+          ".72",
+          ".64",
+          ".58",
+          ".53",
+          ".48"
+        ],
+        "non_compute_cost_share": [
+          ".23",
+          ".24",
+          ".25",
+          ".25",
+          ".25"
+        ],
+        "contract_cash_floor_bn": [
+          "0",
+          "103",
+          "102",
+          "98",
+          "55"
+        ],
+        "convert_remaining_notes": false,
+        "option_exercise_fraction": ".70",
+        "rsu_settlement_fraction": ".7",
+        "tax_rate": ".24",
+        "incremental_capex_share": ".085",
+        "minimum_liquidity_bn": "70",
+        "equity_issue_per_share": "32",
+        "annual_new_share_drift": ".045",
+        "terminal_cash_multiple": "15",
+        "note_claim_factor": "1.25",
+        "foundation_release_fraction": "1",
+        "post_september_cash_change_bn": "-20",
+        "contract_cash_before_start_bn": "8",
+        "near_term_contingent_performance_fraction": "1",
+        "legacy_note_conversion_fraction": "0",
+        "terminal_tail_performance": ".60",
+        "legacy_residual_exercise_weight": ".70",
+        "included_2031_contract_bn": "55",
+        "terminal_tail_overlap": ".8",
+        "contract_overlap": [
+          ".68",
+          ".72",
+          ".76",
+          ".78",
+          ".8"
+        ],
+        "claim_discount_rate": ".10",
+        "legacy_principal_maturity_years": "3.5"
+      },
+      "base": {
+        "growth": [
+          ".69",
+          ".45",
+          ".34",
+          ".27",
+          ".20"
+        ],
+        "compute_cost_share": [
+          ".64",
+          ".55",
+          ".48",
+          ".44",
+          ".40"
+        ],
+        "non_compute_cost_share": [
+          ".22",
+          ".23",
+          ".24",
+          ".24",
+          ".24"
+        ],
+        "contract_cash_floor_bn": [
+          "0",
+          "97",
+          "96",
+          "94",
+          "54"
+        ],
+        "convert_remaining_notes": true,
+        "option_exercise_fraction": ".90",
+        "rsu_settlement_fraction": ".85",
+        "tax_rate": ".23",
+        "incremental_capex_share": ".07",
+        "minimum_liquidity_bn": "55",
+        "equity_issue_per_share": "45",
+        "annual_new_share_drift": ".03",
+        "terminal_cash_multiple": "21",
+        "note_claim_factor": "1",
+        "foundation_release_fraction": ".5",
+        "post_september_cash_change_bn": "-8",
+        "contract_cash_before_start_bn": "10",
+        "near_term_contingent_performance_fraction": ".5",
+        "legacy_note_conversion_fraction": ".5",
+        "terminal_tail_performance": ".80",
+        "legacy_residual_exercise_weight": ".5",
+        "included_2031_contract_bn": "54",
+        "terminal_tail_overlap": ".87",
+        "contract_overlap": [
+          ".82",
+          ".83",
+          ".85",
+          ".86",
+          ".87"
+        ],
+        "claim_discount_rate": ".10",
+        "legacy_principal_maturity_years": "3.5"
+      },
+      "optimistic": {
+        "growth": [
+          ".88",
+          ".57",
+          ".44",
+          ".32",
+          ".24"
+        ],
+        "compute_cost_share": [
+          ".56",
+          ".47",
+          ".41",
+          ".37",
+          ".34"
+        ],
+        "non_compute_cost_share": [
+          ".21",
+          ".22",
+          ".23",
+          ".23",
+          ".23"
+        ],
+        "contract_cash_floor_bn": [
+          "0",
+          "88",
+          "87",
+          "86",
+          "48"
+        ],
+        "convert_remaining_notes": true,
+        "option_exercise_fraction": "1",
+        "rsu_settlement_fraction": ".95",
+        "tax_rate": ".22",
+        "incremental_capex_share": ".06",
+        "minimum_liquidity_bn": "45",
+        "equity_issue_per_share": "70",
+        "annual_new_share_drift": ".02",
+        "terminal_cash_multiple": "27",
+        "note_claim_factor": "1",
+        "foundation_release_fraction": ".25",
+        "post_september_cash_change_bn": "0",
+        "contract_cash_before_start_bn": "13",
+        "near_term_contingent_performance_fraction": "0",
+        "legacy_note_conversion_fraction": "1",
+        "terminal_tail_performance": ".93",
+        "legacy_residual_exercise_weight": ".35",
+        "included_2031_contract_bn": "48",
+        "terminal_tail_overlap": ".94",
+        "contract_overlap": [
+          ".92",
+          ".93",
+          ".93",
+          ".94",
+          ".94"
+        ],
+        "claim_discount_rate": ".10",
+        "legacy_principal_maturity_years": "3.5"
+      }
+    },
+    "expected": {
+      "base": {
+        "terminal": 92.42662473,
+        "annualized": 0.00118705
+      },
+      "cautious": {
+        "terminal": 23.43254458,
+        "annualized": -0.23911383
+      },
+      "optimistic": {
+        "terminal": 214.07291141,
+        "annualized": 0.1843175
+      }
+    }
+  },
+  "TSLA": {
+    "price": 400,
+    "core": {
+      "base": {
+        "terminal_wealth": "45.93261556",
+        "years": [
+          {
+            "revenue_index": "1.06000000",
+            "relative_shares": "1.01500000"
+          },
+          {
+            "revenue_index": "1.14480000",
+            "relative_shares": "1.03022500"
+          },
+          {
+            "revenue_index": "1.23638400",
+            "relative_shares": "1.04567838"
+          },
+          {
+            "revenue_index": "1.32911280",
+            "relative_shares": "1.06136355"
+          },
+          {
+            "revenue_index": "1.42215070",
+            "relative_shares": "1.07728400"
+          }
+        ]
+      },
+      "cautious": {
+        "terminal_wealth": "10.94251163",
+        "years": [
+          {
+            "revenue_index": "1.00000000",
+            "relative_shares": "1.02500000"
+          },
+          {
+            "revenue_index": "1.02000000",
+            "relative_shares": "1.05062500"
+          },
+          {
+            "revenue_index": "1.05060000",
+            "relative_shares": "1.07689062"
+          },
+          {
+            "revenue_index": "1.09262400",
+            "relative_shares": "1.10381289"
+          },
+          {
+            "revenue_index": "1.13632896",
+            "relative_shares": "1.13140821"
+          }
+        ]
+      },
+      "optimistic": {
+        "terminal_wealth": "141.68378492",
+        "years": [
+          {
+            "revenue_index": "1.11000000",
+            "relative_shares": "1.00800000"
+          },
+          {
+            "revenue_index": "1.27650000",
+            "relative_shares": "1.01606400"
+          },
+          {
+            "revenue_index": "1.45521000",
+            "relative_shares": "1.02419251"
+          },
+          {
+            "revenue_index": "1.62983520",
+            "relative_shares": "1.03238605"
+          },
+          {
+            "revenue_index": "1.79281872",
+            "relative_shares": "1.04064514"
+          }
+        ]
+      }
+    },
+    "optional": {
+      "base": {
+        "active_fsd_m": [
+          "2.1",
+          "2.5",
+          "3.0",
+          "3.5",
+          "4.0"
+        ],
+        "average_fleet": [
+          4000,
+          10000,
+          23000,
+          45000,
+          80000
+        ],
+        "cash_cost_per_paid_mile": ".70",
+        "collected_fare_per_mile": "1.30",
+        "extra_r_and_d_m": [
+          "130",
+          "160",
+          "190",
+          "220",
+          "250"
+        ],
+        "funding_cost": ".07",
+        "monthly_net_price": "90",
+        "paid_miles": "26000",
+        "permitted_metros": [
+          7,
+          9,
+          12,
+          15,
+          18
+        ],
+        "recurring_paid_fraction": ".70",
+        "spacex_net_recovery": ".75",
+        "tax_rate": ".23",
+        "terminal_after_tax_multiple": "16",
+        "vehicle_and_launch_cost": "36000"
+      },
+      "cautious": {
+        "active_fsd_m": [
+          "1.8",
+          "2.0",
+          "2.2",
+          "2.4",
+          "2.6"
+        ],
+        "average_fleet": [
+          1500,
+          3000,
+          6000,
+          11000,
+          18000
+        ],
+        "cash_cost_per_paid_mile": ".90",
+        "collected_fare_per_mile": "1.00",
+        "extra_r_and_d_m": [
+          "65",
+          "75",
+          "85",
+          "95",
+          "105"
+        ],
+        "funding_cost": ".09",
+        "monthly_net_price": "75",
+        "paid_miles": "12000",
+        "permitted_metros": [
+          7,
+          7,
+          8,
+          8,
+          8
+        ],
+        "recurring_paid_fraction": ".45",
+        "spacex_net_recovery": ".50",
+        "tax_rate": ".25",
+        "terminal_after_tax_multiple": "12",
+        "vehicle_and_launch_cost": "48000"
+      },
+      "optimistic": {
+        "active_fsd_m": [
+          "2.4",
+          "3.3",
+          "4.25",
+          "5.35",
+          "6.5"
+        ],
+        "average_fleet": [
+          8000,
+          22000,
+          55000,
+          115000,
+          230000
+        ],
+        "cash_cost_per_paid_mile": ".59",
+        "collected_fare_per_mile": "1.65",
+        "extra_r_and_d_m": [
+          "240",
+          "310",
+          "380",
+          "440",
+          "510"
+        ],
+        "funding_cost": ".06",
+        "monthly_net_price": "99",
+        "paid_miles": "38000",
+        "permitted_metros": [
+          7,
+          11,
+          18,
+          25,
+          35
+        ],
+        "recurring_paid_fraction": ".85",
+        "spacex_net_recovery": ".90",
+        "tax_rate": ".22",
+        "terminal_after_tax_multiple": "20",
+        "vehicle_and_launch_cost": "30000"
+      }
+    },
+    "expected": {
+      "base": {
+        "terminal": 47.4646208,
+        "annualized": -0.34707694
+      },
+      "cautious": {
+        "terminal": 10.89232928,
+        "annualized": -0.51357918
+      },
+      "optimistic": {
+        "terminal": 180.19030659,
+        "annualized": -0.14742168
+      }
+    },
+    "assets": {
+      "outstanding_common_shares": "3952757946",
+      "spacex_carrying_usd": "2865000000"
+    },
+    "observed": {
+      "active_fsd_accounts_m": "1.74"
+    },
+    "schedule": {
+      "core_robotaxi_paid_miles_annual_floor_assumption": "10000000",
+      "fsd_variable_cash_cost_fraction": ".32",
+      "modeled_us_fsd_price_anchor_usd_monthly": "99",
+      "robotaxi_asset_life_years": 6
+    }
+  }
+}
