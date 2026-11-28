@@ -42,7 +42,10 @@ def test_complete_grid_matches_independent_reference(evaluated):
             values,
             strict=True,
         ):
-            assert value == pytest.approx(expected_metric, abs=1e-9, rel=0)
+            if expected_metric is None:
+                assert value is None, identifier
+            else:
+                assert value == pytest.approx(expected_metric, abs=1e-9, rel=0), identifier
     for group in evaluated["groups"]:
         assert len(group["rows"]) == 81
         assert group["rows"][40]["path"] == model.route(
