@@ -56,3 +56,32 @@ PYTHONPATH=. python scripts/s3_quality_valuation.py v11-replay /path/to/v1.1/chi
 | D10 | T3 网格和 T5 共同压力有签发参数；全八股逐股联合敏感性没有完整签发轴及幅度。真实权益、变价适用性和固定终点 MCP 生产放行仍待。 |
 
 专业裁决所需的最小输入为逐公司联合扰动轴、幅度、组合和资格语义，以及变价触发复杂交易工具重审的口径。取得适用的真实股息原件后，应核对宣告、除息、登记、支付及是否在价格中含权。任何一项未获定界时维持冻结或限定。现有价格重估实例为正式 Owner 的历史冻结收据，不代表新行情或生产 MCP。
+
+## D10 独立产品回审增量
+
+4.4 Chat 专业裁决允许 `S3_V11_JOINT_SENSITIVITY_V1` 和 GOOG/META 权益价格适用性检查，完整产品验收维持 PARTIAL。原 98 条路径和工件保留；本节替代原台账中 D10 联合参数待裁决的状态。
+
+- [四轴调度](../../backend/services/s3_v11_joint/grid.py)复用 T1–T5 的签发经营、融资和经济结算。八股基准各 81 条，加 META 两独立替代各 81 条，共 **810**。A 为经营增长／利润率，B 为现金转化／资本需求，C 为融资／经济索偿，D 独立变动 M 经营终值倍数与 E 资本成本。三阶水平均为研究压力。无抽样、无概率、无跨公司同序号比较。
+- 该计算在各组合重新执行逐年账本，保留首次融资失败和空结算。经济范围保持原方法。META 常规中性路径仍 N/F，TSLA E 缺失，ANT 备考独列，NVDA 原冻结警示和 MSFT／TSLA BOUNDED 维持。原 72 条共同宏观路径继续承担跨公司同条件比较。全部正式排名为空。
+- 云厂商 B 轴只缩放经营资产 WC 存量，负债继续按原经营口径变动。META A 轴调整 FoA 并保持 RL 独立损失假设。BRK.B BHE 项目债和回购不嵌入新网格。ANT 前置规则保留合同库存，期内重叠与终点后其他合同 80% 分列。D 轴对经营终值及资本成本的方向同时施压，资产、负债、独立索偿在各渠道均保留原口径。
+- [权益价格合同](../../backend/services/s3_v11_joint/price_scope.py)只提供诊断。累积偏离对最近一次完整权益资格的 A 工件计量，含等于 5%。GOOG 边界 258.818 / 286.062 USD；META 边界 597.512 / 660.408 USD。经过资格核验的转换、发行/远期/优先股支付、类别权益变化、回购/SBC 变化及新披露等事件，或属于同证券类别与合同窗口的价格上下限跨越，可独立触发重审。
+- 同决策时钟、固定终点、相同新的上市股价和权益单位下，经济权益总额、初始持有人经济股数、每股终端财富任一变化至少 1%，年化回报变化至少 0.5pp，或资格／研究门槛变动，均须重审。市场收盘不会作为 VWAP。当前仅确切冻结收据返回 `FROZEN_RECEIPT_REPRICE`。所有变价持续拒绝，诊断状态分别为 `ECONOMIC_SCOPE_REVIEW_REQUIRED`、`ENTITLEMENT_EVIDENCE_INSUFFICIENT` 或 `PRICE_QUALIFICATION_INVALID`。`CONDITIONAL_PRICE_ONLY_REPRICE` 保留给 A07/A10/D09 和产品专项验收通过后的单独发布。
+- 原 #167 的两个确切冻结工件可在本版重算。仅这两个内容地址有历史兼容入口，并重新校验完整结果、内容哈希与原始来源。其他方法漂移继续拒绝。
+
+| 合同 | 本轮增量结果 |
+|---|---|
+| A01/A02 | D10 绑定原签发父工件及固定预测终点，新归档有独立方法指纹。原父子内容地址保留。 |
+| A03/A04/A05 | 全组合融资、现金、股数、合同守恒与失败即停按已签发条件执行。原件和实际税务资格边界仍适用。 |
+| A06/A07/A09、D09 | 维持原产品台账。适用财务与权益原件由 4.1 Owner 原合同协调。 |
+| A08/D10 | 810 条及原 10 个中性路径接受独立参考核对，执行相同输入零 Provider、零估值 LLM、零完整 L1。 |
+| A10 | 权益价格适用性诊断和实际 Level 0 冻结收据校验。真实分派与生产 MCP 重估另验。 |
+| A11/A12 | 810 条逆序并发、独立参考和精确 HEAD 正式 CI。补充包保存完整工件及复算指令。 |
+
+```sh
+PYTHONPATH=. python scripts/s3_quality_valuation.py v11-joint /path/to/original-parent/bundle.json /path/to/archive
+PYTHONPATH=. python scripts/s3_quality_valuation.py v11-joint-replay /path/to/d10/bundle.json
+PYTHONPATH=. python scripts/s3_quality_valuation.py v11-price-scope GOOG --frozen-receipt /path/to/v1.0/price/bundle.json
+PYTHONPATH=. python scripts/s3_quality_valuation.py v11-price-scope META --proposed-input /path/to/owner-price-scope-receipt.json
+```
+
+D10 正式报告位于新工件的 `sources/s3-v11-d10-sensitivity.md`，每个公司的 M/E 有效数、参考现值和最明显条件单轴影响均可追溯至完整结构化路径。价格诊断不提起新研究或改写原工件。

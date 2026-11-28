@@ -15,6 +15,15 @@ PRICE_RECEIPT_ID = "a1a0681e0daf8fb3e56e9070fc6d5bf972df5089fbe8ee48965c8b13d883
 ORIGIN = datetime.fromisoformat("2026-11-28T01:53:01.323224+00:00")
 END = ORIGIN.replace(year=2031)
 SIGNED_PRICE_DATE = "2026-11-27"
+# Only the exact immutable Draft #167 artifacts previously delivered qualify for
+# transitional replay. The replay still recomputes and verifies the entire result.
+ORIGINAL_PARENT_ID = "ceae106c453123a65f28ea709be042ccbabed43293cfa0c22d7bf010f6b84e2a"
+ORIGINAL_ARTIFACTS = frozenset(
+    {
+        ORIGINAL_PARENT_ID,
+        "0285bc3a4fec2619c02d30979fe4da9713b30af3dc1aa9f347fe307f4822179a",
+    }
+)
 REPORT_NAME = "s3-v11-research.md"
 BASIS_FIELDS = (
     "annualized_return",
@@ -289,9 +298,9 @@ def freeze(destination, *, baseline_path=None, parent_path=None, receipt_path=No
 def _checked(path):
     bundle = archive.read_bundle(path)
     payload = bundle["payload"]
-    if (
-        payload["result"]["method_version"] != VERSION
-        or payload["method_files"] != method_hashes()
+    if payload["result"]["method_version"] != VERSION or (
+        payload["method_files"] != method_hashes()
+        and bundle["artifact_id"] not in ORIGINAL_ARTIFACTS
     ):
         raise ValueError("METHOD_DRIFT_REPLAY_REQUIRES_ORIGINAL_VERSION")
     return bundle

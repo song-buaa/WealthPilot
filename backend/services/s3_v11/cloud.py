@@ -168,7 +168,7 @@ def debt_open(s, n, post, shock):
     return tuple(ds)
 
 
-def run_path(s, n, stress="NORMAL", market=True, common=ZERO):
+def run_path(s, n, stress="NORMAL", market=True, common=ZERO, *, asset_only_wc=False):
     ix = CASES.index(n)
     tax = TAX[s][ix]
     cap = list(CAP[s][n])
@@ -345,6 +345,9 @@ def run_path(s, n, stress="NORMAL", market=True, common=ZERO):
         cumulative *= (1 + original_growth + common.growth[i]) / (1 + original_growth)
         rev *= cumulative
         ebit = ebit * cumulative + rev * common.margin[i]
+        if asset_only_wc and s == "META":
+            # Apply the operating axis to FoA. Keep the original RL forecast.
+            ebit += p["rl"][i] * (cumulative - 1)
         if stress == "ELASTIC_RESPONSE" and y >= 3:
             rev *= 0.98 ** (y - 2)
             ebit = ebit * 0.98 ** (y - 2) - rev * 0.01
@@ -367,11 +370,21 @@ def run_path(s, n, stress="NORMAL", market=True, common=ZERO):
         )
         # smooth adjustment over first two years, stock levels not total revenue extraction.
         adj = 1 + (mult - 1) * min(y / 2, 1)
+        liability_adj = adj
+        if asset_only_wc:
+            # The new WC axis scales asset stocks only. The source liability
+            # assumptions remain unchanged; only their business scale moves.
+            liability_adj = 1 + (
+                wc_stress
+                * (1.10 if n == "cautious" else 0.95 if n == "optimistic" else 1.0)
+                - 1
+            ) * min(y / 2, 1)
+            adj = liability_adj * common.wc[i]
         wc = WC(
             anchor.ar * rv * adj,
             anchor.inventory * cost * adj,
             anchor.other_assets * rv * adj,
-            anchor.ap * cost / adj,
+            anchor.ap * cost / liability_adj,
             anchor.other_liabilities * rv,
         )
         sbc = rev * sbc_rate

@@ -212,8 +212,11 @@ def scope(s):
     )
 
 
-def route(s, n="base", sc="BASE", alternative=None):
-    h = shock(s, sc)
+def route(
+    s, n="base", sc="BASE", alternative=None, *, joint_shock=None, issuer_options=None
+):
+    h = shock(s, sc) if joint_shock is None else joint_shock
+    options = issuer_options or {}
     i = N.index(n)
     a = None
     ec = None
@@ -225,7 +228,13 @@ def route(s, n="base", sc="BASE", alternative=None):
         z = (
             apple.apple(n, common=h)
             if s == "AAPL"
-            else cloud.run_path(s, n, stress=alternative or "NORMAL", common=h)
+            else cloud.run_path(
+                s,
+                n,
+                stress=alternative or "NORMAL",
+                common=h,
+                asset_only_wc=joint_shock is not None,
+            )
         )
         ledger = z["status"]
         failure = z.get("failure")
@@ -283,7 +292,7 @@ def route(s, n="base", sc="BASE", alternative=None):
                 multiple=mult,
                 rate_path=h.rate,
                 facility_cap=80 * min(h.capacity) if sc.startswith("RATE") else None,
-                **kw
+                **(kw | options),
             )
             if z.get("terminal") is not None:
                 r = RISK[s]
@@ -315,14 +324,17 @@ def route(s, n="base", sc="BASE", alternative=None):
                 key: tuple(x * coef for x in h.growth)
                 for key, coef in zip(special.r1.E, (0.5, 1.0, 0.5, 1.0))
             }
-            z = special.brk(
-                n,
-                yearly_growth=yearly,
-                multiple_scale=h.multiple,
+            brk_options = dict(
                 market_scale=(
                     0.85 if sc in ("RATE_CREDIT", "STAGFLATION_TRADE") else 1.0
                 ),
                 rate_shift=sum(h.rate) / 5 * 0.79,
+            )
+            z = special.brk(
+                n,
+                yearly_growth=yearly,
+                multiple_scale=h.multiple,
+                **(brk_options | options),
             )
             if z.get("terminal") is not None:
                 r = RISK[s]
@@ -383,7 +395,7 @@ def route(s, n="base", sc="BASE", alternative=None):
                     if sc.startswith("RATE") or sc.startswith("STAG")
                     else 0.0
                 ),
-                **kw
+                **(kw | options),
             )
             if z.get("terminal") is not None:
                 r = RISK[s]
@@ -410,9 +422,14 @@ def route(s, n="base", sc="BASE", alternative=None):
                 growth_path=h.growth,
                 margin_shift=h.margin[-1],
                 multiple_scale=h.multiple,
-                fsd_scale=0.85 if sc.startswith("AI") else 1.0,
-                fleet_scale=0.8 if sc.startswith("AI") else 1.0,
                 funding_cost_path=h.rate,
+                **(
+                    dict(
+                        fsd_scale=0.85 if sc.startswith("AI") else 1.0,
+                        fleet_scale=0.8 if sc.startswith("AI") else 1.0,
+                    )
+                    | options
+                ),
             )
         a = z
         ledger = z["status"]
@@ -497,7 +514,7 @@ def pairs(common, channel):
                 status=status,
                 observed_reversal=rev,
                 observed_sensitive_band=near,
-                **diffs
+                **diffs,
             )
         )
     return out
