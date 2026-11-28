@@ -141,8 +141,17 @@ def test_closed_storage_event_is_private_and_persistent(tmp_path):
     if not hasattr(mcp.server,"MCPServer"):pytest.skip("requires separate MCP 2.3 protocol environment")
     from pocs.poc02_wealth_mcp.server import record_position_storage_event
     events=tmp_path/'events.jsonl'
-    jobs=factory(tmp_path/'store',event=lambda value:record_position_storage_event(SimpleNamespace(events=events),value|{'prompt':'PRIVATE'}))
-    first=jobs.start('id',request());finish(jobs,first.job_id)
+    committed = threading.Event()
+
+    def record(value):
+        record_position_storage_event(SimpleNamespace(events=events), value | {'prompt': 'PRIVATE'})
+        if value['storage_status'] == 'committed':
+            committed.set()
+
+    jobs = factory(tmp_path / 'store', event=record)
+    first = jobs.start('id', request())
+    finish(jobs, first.job_id)
+    assert committed.wait(5), 'commit diagnostic was not persisted'
     rows=[json.loads(s) for s in events.read_text().splitlines()]
     assert {r['storage_status'] for r in rows}=={'serialization_completed','committed'}
     assert all(type(r['result_bytes']) is int and r['job_id']==first.job_id for r in rows)
