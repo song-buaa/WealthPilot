@@ -186,7 +186,9 @@ def test_api_is_get_only_serializes_decimals_and_honors_account_filter(db_sessio
     monkeypatch.setattr(consumption_api,"get_session",lambda: db_session)
     from fastapi import FastAPI
     app=FastAPI(); app.include_router(consumption_api.router,prefix="/api/consumption")
-    response=TestClient(app).get("/api/consumption/analytics?as_of=2026-07-31&months=1&account_ids=card")
+    client = TestClient(app)
+    path = "/api/consumption/analytics"
+    response = client.get(path, params={"as_of": "2026-07-31", "months": 1, "account_ids": "card"})
     assert response.status_code == 200
     body=response.json(); assert Decimal(body["months"][0]["total_spending_cny"]) == Decimal("12.50")
     assert body["months"][0]["secondary_breakdowns"] == [{
@@ -194,7 +196,8 @@ def test_api_is_get_only_serializes_decimals_and_honors_account_filter(db_sessio
         "event_count": 1, "share_of_total": "1", "share_within_primary": "1",
     }]
     assert body["three_month_average"]["months_used"] == 1
-    assert {next(iter(route.methods)) for route in app.routes if getattr(route,"path","") == "/api/consumption/analytics"} == {"GET"}
+    assert set(app.openapi()["paths"][path]) == {"get"}
+    assert client.post(path).status_code == 405
 
 
 def test_monthly_detail_api_is_bounded_sorted_exports_current_fields_and_reads_raw_description(db_session, monkeypatch):
