@@ -169,34 +169,43 @@ def _economic_triggers(symbol, as_of, price, comparison):
                 or _decimal(item["price"]) != price
             ):
                 raise ValueError("BRIDGE_BASIS_MISMATCH")
-        triggered = []
-        for metric in (
-            "terminal_economic_equity",
-            "initial_holder_economic_shares",
-            "terminal_wealth_per_share",
+    except (KeyError, TypeError, ValueError):
+        return [], ["MATCHED_ECONOMIC_BRIDGE_COMPARISON_UNPROVEN"]
+
+    triggered, missing = [], []
+    for field in ("valuation_qualification", "research_hurdle_state"):
+        if not all(
+            isinstance(item.get(field), str) and item[field] for item in (old, new)
         ):
-            a, b = _decimal(old[metric]), _decimal(new[metric])
-            if a <= 0 or b <= 0:
+            missing.append("BRIDGE_" + field.upper() + "_UNPROVEN")
+        elif old[field] != new[field]:
+            triggered.append("CHANGED_" + field.upper())
+    for metric in (
+        "terminal_economic_equity",
+        "initial_holder_economic_shares",
+        "terminal_wealth_per_share",
+    ):
+        try:
+            a, b = (_decimal(item[metric]) for item in (old, new))
+            if a <= 0 or (metric == "initial_holder_economic_shares" and b <= 0):
                 raise ValueError("BRIDGE_VALUES_NOT_COMPARABLE")
-            if abs(b - a) >= a * MATERIAL_FRACTION:
-                triggered.append("MATERIAL_" + metric.upper())
+        except (KeyError, TypeError, ValueError):
+            missing.append("BRIDGE_" + metric.upper() + "_UNPROVEN")
+            continue
+        if abs(b - a) >= a * MATERIAL_FRACTION:
+            triggered.append("MATERIAL_" + metric.upper())
+    try:
         original_return, revised_return = (
             _decimal(item["annualized_return"]) for item in (old, new)
         )
+    except (KeyError, TypeError, ValueError):
+        missing.append("BRIDGE_ANNUALIZED_RETURN_UNPROVEN")
+    else:
         if abs(revised_return - original_return) >= ANNUAL_DELTA:
             triggered.append("MATERIAL_ANNUALIZED_RETURN")
         if (original_return >= Decimal(".10")) != (revised_return >= Decimal(".10")):
             triggered.append("CHANGED_ANNUAL_RETURN_HURDLE")
-        for field in ("valuation_qualification", "research_hurdle_state"):
-            if not all(
-                isinstance(item[field], str) and item[field] for item in (old, new)
-            ):
-                raise ValueError("BRIDGE_QUALIFICATION_INCOMPLETE")
-            if old[field] != new[field]:
-                triggered.append("CHANGED_" + field.upper())
-        return triggered, []
-    except (KeyError, TypeError, ValueError):
-        return [], ["MATCHED_ECONOMIC_BRIDGE_COMPARISON_UNPROVEN"]
+    return triggered, missing
 
 
 def assess(symbol, quote, *, events=(), contract_windows=(), bridge=None):

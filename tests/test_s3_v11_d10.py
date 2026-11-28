@@ -305,6 +305,7 @@ def test_materiality_requires_price_clock_basis_and_exact_boundary():
     )
     for field, boundary in (
         ("terminal_economic_equity", "101"),
+        ("terminal_economic_equity", "0"),
         ("initial_holder_economic_shares", "5.05"),
         ("terminal_wealth_per_share", "9.90"),
         ("annualized_return", ".095"),
@@ -325,6 +326,15 @@ def test_materiality_requires_price_clock_basis_and_exact_boundary():
             | {"after": before | {"price": "629", "terminal_economic_equity": "300"}},
         )["status"]
         == price.INSUFFICIENT
+    )
+    # A newly non-calculable bridge can still prove a qualification change.
+    unqualified = before | {
+        "valuation_qualification": "NO_RETURN",
+        "annualized_return": None,
+    }
+    assert (
+        price.assess("META", sample, bridge=bridge | {"after": unqualified})["status"]
+        == price.REVIEW
     )
     close = before | {"annualized_return": ".099"}
     assert (
