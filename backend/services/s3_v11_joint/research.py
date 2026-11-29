@@ -55,6 +55,8 @@ def render(result):
             a = " / ".join(pct(x["value"]) for x in annual) if annual else "N/F"
             p = " / ".join(f"{x['value']:.2f}" for x in pv) if pv else "N/F"
             axis = info["most_sensitive_axis"] or "N/F"
+            if group["symbol"] == "TSLA" and channel == "E":
+                a, p, axis = "未校准（限定经济范围）", "—", "—"
             lines.append(
                 f"| {path_name} | {channel} | {info['valid']}/{info['total']} | {a} | {p} | {info['hurdle_pass']} | {axis} |"
             )

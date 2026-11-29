@@ -85,3 +85,7 @@ PYTHONPATH=. python scripts/s3_quality_valuation.py v11-price-scope META --propo
 ```
 
 D10 正式报告位于新工件的 `sources/s3-v11-d10-sensitivity.md`，每个公司的 M/E 有效数、参考现值和最明显条件单轴影响均可追溯至完整结构化路径。价格诊断不提起新研究或改写原工件。
+
+### D10 最终定向补验
+
+META A 轴 ±4pp 仅施加在预测 FoA 营收，RL 独立亏损和原 ELASTIC_RESPONSE 变换沿用签发口径。使用直接 FoA 公式核对 243 条 META 路径，并用旧工件比对影响范围与 10% 阈值变动。TSLA E 报告明确标为「未校准（限定经济范围）」。新 D10 工件独立冻结，旧工件按原版本保留。GOOG/META 价格适用性限定验收为 PASS_WITH_SCOPE，Level 1 继续关闭。

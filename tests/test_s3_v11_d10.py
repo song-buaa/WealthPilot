@@ -45,7 +45,9 @@ def test_complete_grid_matches_independent_reference(evaluated):
             if expected_metric is None:
                 assert value is None, identifier
             else:
-                assert value == pytest.approx(expected_metric, abs=1e-9, rel=0), identifier
+                assert value == pytest.approx(
+                    expected_metric, abs=1e-9, rel=0
+                ), identifier
     for group in evaluated["groups"]:
         assert len(group["rows"]) == 81
         assert group["rows"][40]["path"] == model.route(
@@ -355,3 +357,37 @@ def test_unqualified_frozen_receipt_is_denied(tmp_path):
     result = price.frozen("GOOG", tmp_path / "missing.json")
     assert result["status"] == price.INVALID
     assert not result["reprice_allowed"]
+
+
+def test_meta_margin_shock_uses_foa_revenue_with_separate_rl_loss(evaluated):
+    from decimal import Decimal as D
+
+    # Rebuild from the signed FoA/RL anchors and base assumptions, independently
+    # of cloud.run_path's consolidated-minus-RL implementation.
+    foa_open = D("180.436") * 4 / 3
+    rl_open = D("1.276") * 4 / 3
+    base_margins = tuple(map(D, (".34", ".32", ".32", ".33", ".34")))
+    rl_losses = tuple(map(D, ("15", "16", "17", "17.5", "18")))
+    for group in evaluated["groups"]:
+        if group["symbol"] != "META":
+            continue
+        for cell in group["rows"]:
+            level = cell["levels"]["A"]
+            growth = D("1.105") + D(".03") * level
+            for index, row in enumerate(cell["path"]["inputs"]):
+                foa = foa_open * growth ** (index + 1)
+                rl = rl_open * growth ** (index + 1)
+                ebit = foa * (base_margins[index] + D(".04") * level) - rl_losses[index]
+                if group["alternative"] == "ELASTIC_RESPONSE" and index >= 2:
+                    elastic = D(".98") ** (index - 1)
+                    ebit = (ebit - (foa + rl) * D(".01")) * elastic
+                assert row["ebit"] == pytest.approx(float(ebit), abs=1e-9, rel=0)
+
+
+def test_tsla_e_report_labels_uncalibrated_scope(evaluated):
+    from backend.services.s3_v11_joint.research import render
+
+    report = render(dict(evaluated, decision_at="frozen", forecast_endpoint="fixed"))
+    row = next(line for line in report.splitlines() if "| TSLA / NORMAL | E |" in line)
+    assert "0/81 | 未校准（限定经济范围） | — |" in row
+    assert "N/F" not in row

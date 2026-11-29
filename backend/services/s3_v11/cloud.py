@@ -347,7 +347,8 @@ def run_path(s, n, stress="NORMAL", market=True, common=ZERO, *, asset_only_wc=F
         ebit = ebit * cumulative + rev * common.margin[i]
         if asset_only_wc and s == "META":
             # Apply the operating axis to FoA. Keep the original RL forecast.
-            ebit += p["rl"][i] * (cumulative - 1)
+            rl_revenue = f["rlrev"] * (1 + o["growth"]) ** y * cumulative
+            ebit += p["rl"][i] * (cumulative - 1) - rl_revenue * common.margin[i]
         if stress == "ELASTIC_RESPONSE" and y >= 3:
             rev *= 0.98 ** (y - 2)
             ebit = ebit * 0.98 ** (y - 2) - rev * 0.01
