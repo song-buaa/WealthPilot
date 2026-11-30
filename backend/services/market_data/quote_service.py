@@ -146,43 +146,20 @@ def _tiger(symbols, market):
         return {}, "TIGER_NOT_CONFIGURED"
     tickers = {symbol_to_tiger_ticker(symbol): symbol for symbol in symbols}
     us = market == "US"
+    reason = "TIGER_NO_QUALIFIED_PRICE"
     try:
         frame = (client.get_stock_delay_briefs(list(tickers)) if us else
                  client.get_stock_briefs(list(tickers), include_hour_trading=False))
     except Exception as error:
-        if not us and getattr(error, "code", None) == 4:
-            from tigeropen.common.consts import QuoteRight
-
-            _, _, state = _session(market, datetime.now(timezone.utc))
-            if state in {"OPEN", "BREAK"}:
-                from backend.services.execution_plan.kline_provider import KlineResult
-                from backend.services.market_data.public_kline import observed_bars
-
-                try:
-                    bars = client.get_bars(list(tickers), period="5min", limit=3, right=QuoteRight.NR)
-                    result = {}
-                    now = datetime.now(timezone.utc)
-                    for ticker, block in bars.groupby("symbol"):
-                        if ticker not in tickers:
-                            continue
-                        frame = block.rename(columns={"time": "date"})
-                        chart = KlineResult(frame, "tiger", period="5m",
-                            diagnostics={"timestamp_encoding": "epoch_ms", "fetched_at": now.isoformat()})
-                        rows, _, _ = observed_bars(chart, market, at=now)
-                        quote = _bar_reference(tickers[ticker], market, chart, rows, now)
-                        if quote:
-                            result[tickers[ticker]] = quote
-                    if result:
-                        return result, "TIGER_SNAPSHOT_ACCESS_DENIED"
-                except (AttributeError, KeyError, TypeError, ValueError, OSError):
-                    pass
-            frame = client.get_bars(list(tickers), period="day", limit=3, right=QuoteRight.NR)
-            return _tiger_recent_close(frame, tickers, market), "TIGER_SNAPSHOT_ACCESS_DENIED"
-        return {}, "TIGER_SNAPSHOT_ACCESS_DENIED" if getattr(error, "code", None) == 4 else "TIGER_REQUEST_FAILED"
+        reason = "TIGER_SNAPSHOT_ACCESS_DENIED" if getattr(error, "code", None) == 4 else "TIGER_REQUEST_FAILED"
+        frame = None
     now = datetime.now(timezone.utc)
-    result = {}
     if frame is None or "symbol" not in frame:
-        return result, "TIGER_EMPTY_RESPONSE"
+        if us:
+            return {}, reason
+        return _tiger_hk_missing(client, tickers, now), reason
+
+    result = {}
     for row in frame[~frame["symbol"].duplicated(keep=False)].to_dict("records"):
         symbol = tickers.get(row["symbol"])
         if not symbol:
@@ -201,7 +178,48 @@ def _tiger(symbols, market):
         result[symbol] = _pack(quote, market, now, kind="DELAYED" if us else "UNKNOWN",
                                extra=dict(change_basis="PREVIOUS_CLOSE", volume_unit="SHARES",
                                           turnover_currency=quote.currency))
-    return result, "TIGER_NO_QUALIFIED_PRICE"
+    if not us:
+        missing = {ticker: symbol for ticker, symbol in tickers.items() if not result.get(symbol)}
+        if missing:
+            result.update(_tiger_hk_missing(client, missing, now))
+            return result, "TIGER_SNAPSHOT_NO_QUALIFIED_PRICE"
+    return result, reason
+
+
+def _tiger_hk_missing(client, tickers, now):
+    from tigeropen.common.consts import QuoteRight
+    from backend.services.execution_plan.kline_provider import KlineResult
+    from backend.services.market_data.public_kline import observed_bars
+
+    market = "HK"
+    calendar, _, _ = _session(market, now)
+    today = now.astimezone(calendar.tz).date()
+    schedule = calendar.schedule.loc[today:today]
+    result = {}
+    if not schedule.empty and schedule.iloc[0]["open"] <= now:
+        try:
+            bars = client.get_bars(list(tickers), period="5min", limit=3, right=QuoteRight.NR)
+            stamp = datetime.now(timezone.utc)
+            for ticker, block in bars.groupby("symbol"):
+                if ticker not in tickers:
+                    continue
+                frame = block.rename(columns={"time": "date"})
+                chart = KlineResult(frame, "tiger", period="5m",
+                    diagnostics={"timestamp_encoding": "epoch_ms", "fetched_at": stamp.isoformat()})
+                rows, _, _ = observed_bars(chart, market, at=stamp)
+                if quote := _bar_reference(tickers[ticker], market, chart, rows, stamp):
+                    result[tickers[ticker]] = quote
+        except Exception:
+            # The independently qualified close can still serve missing symbols.
+            pass
+    missing = {ticker: symbol for ticker, symbol in tickers.items() if symbol not in result}
+    if missing:
+        try:
+            frame = client.get_bars(list(missing), period="day", limit=3, right=QuoteRight.NR)
+            result.update(_tiger_recent_close(frame, missing, market))
+        except Exception:
+            pass
+    return result
 
 
 def _tiger_recent_close(frame, tickers, market):
@@ -452,7 +470,7 @@ def market_quotes(raw_symbols, *, allow_network):
                     prior = candidates.get(symbol)
                     if not prior or _quality(row) > _quality(prior):
                         candidates[symbol] = row
-                    if reason == "TIGER_SNAPSHOT_ACCESS_DENIED":
+                    if row.get("access") in {"RAW_DAILY_BAR", "BAR_REFERENCE"} and reason:
                         reasons[symbol].append(reason)
                 elif reason:
                     reasons[symbol].append(reason)

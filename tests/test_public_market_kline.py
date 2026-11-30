@@ -94,3 +94,32 @@ def test_av_hourly_uses_native_wall_clock_buckets():
     result, _, _ = bars.observed_bars(chart, "US", at=datetime(2026, 11, 27, 18, 30, tzinfo=timezone.utc))
     assert len(result) == 3 and all(row["complete"] for row in result)
     assert result[-1]["end_at"] == "2026-11-27T13:00:00-05:00"
+
+
+def test_hk_snapshot_outside_regular_session_uses_completed_intraday_reference(monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return cls(2026, 11, 30, 10, 0, tzinfo=tz)
+
+    def epoch(value):
+        return int(pd.Timestamp(value, tz="Asia/Hong_Kong").timestamp()*1000)
+
+    class Client:
+        def get_stock_briefs(self, symbols, *, include_hour_trading):
+            assert symbols == ["03690"] and not include_hour_trading
+            return pd.DataFrame([dict(symbol="03690", latest_price=75,
+                                      latest_time=epoch("2026-11-30 16:10:00"))])
+
+        def get_bars(self, symbols, *, period, limit, right):
+            assert symbols == ["03690"] and period == "5min" and limit == 3
+            return pd.DataFrame([dict(symbol="03690", time=epoch("2026-11-30 15:55:00"),
+                                      open=70, high=72, low=69, close=71, volume=200)])
+
+    monkeypatch.setattr(quotes, "_tiger_client", Client)
+    monkeypatch.setattr(quotes, "datetime", Clock)
+    result, reason = quotes._tiger(["3690:HK"], "HK")
+    assert reason == "TIGER_SNAPSHOT_NO_QUALIFIED_PRICE"
+    row = result["3690:HK"]
+    assert row["price"] == 71 and row["price_basis"] == "COMPLETED_BAR_CLOSE"
+    assert row["quote_time"] == "2026-11-30T16:00:00+08:00"
