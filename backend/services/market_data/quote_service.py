@@ -127,11 +127,15 @@ def _tiger(symbols, market):
     key_path, tiger_id = os.getenv("TIGER_PRIVATE_KEY_PATH"), os.getenv("TIGER_ID")
     if not (key_path and tiger_id):
         return {}, "TIGER_NOT_CONFIGURED"
-    config = TigerOpenClientConfig(sandbox_debug=False)
+    # Use the SDK's official default quote gateway. Avoid separate domain and
+    # license discovery on the latency-sensitive public quote path.
+    config = TigerOpenClientConfig(sandbox_debug=False, enable_dynamic_domain=False)
     config.private_key = read_private_key(str(Path(__file__).resolve().parents[3] / key_path))
     config.tiger_id = tiger_id
     config.language = Language.zh_CN
-    config.timeout = 2
+    config.timeout = 1.5
+    config.retry_max_tries = 1
+    config.retry_max_time = 2
     client = QuoteClient(config, is_grab_permission=False)
     tickers = {symbol_to_tiger_ticker(symbol): symbol for symbol in symbols}
     us = market == "US"
