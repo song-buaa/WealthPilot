@@ -202,7 +202,10 @@ def make_plan(database, contract_path, corrections=()):
             target_digest = schema_digest(clone)
             target_inventory = inventory(clone)
         return {"schema": f"wealthpilot.{MIGRATION_STAGE}-migration.v1", "database_path": str(Path(database).resolve()),
-                "file_identity": contract["file_identity"], "portfolio_id": contract["portfolio_id"],
+                "file_identity": contract["file_identity"],
+                **({"stable_file_identity": contract["stable_file_identity"]}
+                   if "stable_file_identity" in contract else {}),
+                "portfolio_id": contract["portfolio_id"],
                 "old_schema_sha256": contract["schema_sha256"], "target_schema_sha256": target_digest,
                 "old_contract_sha256": hashlib.sha256(Path(contract_path).read_bytes()).hexdigest(),
                 "before_inventory": before, "target_inventory": target_inventory,

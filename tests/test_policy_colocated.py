@@ -64,6 +64,16 @@ def test_actual_store_and_publisher_reuse_without_business_e1_reads(shared,monke
     from backend.services.investment_policy.runtime import resolve
     assert resolve(7)['mode']=='POLICY_ACTIVE'
     assert PolicyService(store).get_active_policy_context('portfolio:8')['status']=='UNAVAILABLE'
+    from app import shared_sqlite
+    original = shared_sqlite.load_contract(receipt)
+    stable = {"volume_uuid": "aaaaaaaa-0000-0000-0000-000000000001",
+              "inode": path.stat().st_ino, "birthtime_ns": 1_800_000_000_000_000_000}
+    monkeypatch.setattr(shared_sqlite, "_stable_identity", lambda _: stable)
+    receipt.write_text(json.dumps({**original, "schema": shared_sqlite.STABLE_SCHEMA,
+                                   "stable_file_identity": stable}))
+    active = resolve(7)
+    assert active["mode"] == "POLICY_ACTIVE"
+    assert active["policy_reference"]["bundle_id"] == b["bundle_id"]
     with closing(sqlite3.connect(path)) as db:
         assert db.execute('SELECT payload FROM orders').fetchone()[0]=='PRIVATE_BUSINESS_SENTINEL'
         assert db.execute('SELECT payload FROM thesis_versions').fetchone()[0]=='PRIVATE_E1_SENTINEL'

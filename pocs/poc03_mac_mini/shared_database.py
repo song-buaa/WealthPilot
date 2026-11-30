@@ -17,7 +17,9 @@ from common import ROOT, digest, host_guard, private_json, require, safe_cli, wr
 import snapshot
 
 sys.path.insert(0, str(ROOT))
-from app.shared_sqlite import load_contract, private_file, schema_digest, verify
+from app.shared_sqlite import (
+    LEGACY_SCHEMA, STABLE_SCHEMA, binding_fields, check_file, load_contract, private_file, schema_digest, verify,
+)
 
 
 def prepare_shared(root, *, services_stopped=False, apply=False, restore_manifest=None):
@@ -85,9 +87,8 @@ def prepare_shared(root, *, services_stopped=False, apply=False, restore_manifes
     with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True)) as conn:
         require(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal", "SHARED_WAL_REQUIRED")
         require(conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "SHARED_INTEGRITY_FAILED")
-    info = database.stat()
-    contract = {"schema": "wealthpilot.shared-sqlite.v1", "mode": "shared_wal",
-                "database_path": str(database), "file_identity": [info.st_dev, info.st_ino],
+    contract = {**binding_fields(database, legacy_identity=prior["file_identity"] if prior else None),
+                "mode": "shared_wal", "database_path": str(database),
                 "portfolio_id": wealth["portfolio_id"], "schema_sha256": schema,
                 "migration_database_sha256": reference["database_sha256"],
                 "created_at": datetime.now(timezone.utc).isoformat(),
@@ -102,18 +103,68 @@ def prepare_shared(root, *, services_stopped=False, apply=False, restore_manifes
             "restore_rebind": prior is not None, "production_activated": False}
 
 
+def upgrade_identity(root, *, services_stopped=False, apply=False, predecessor=None):
+    """Bind a verified live v1 database without changing the database."""
+    root = Path(root).resolve(strict=True)
+    contract_path = root / "config/database-contract.json"
+    database = root / "data/wealthpilot.db"
+    original = private_file(contract_path, 0o600).read_bytes()
+    current = verify(database, contract_path, integrity=True)
+    require(current["schema"] == LEGACY_SCHEMA, "SHARED_LEGACY_CONTRACT_REQUIRED")
+    history = current["file_identity"]
+    if predecessor is not None:
+        # Operators must supply the private original contract saved before an
+        # emergency device-only rebind, never an identity copied from SQL.
+        previous = load_contract(private_file(predecessor, 0o600))
+        previous_identity = previous["file_identity"]
+        require(previous == {**current, "file_identity": previous_identity}
+                and previous_identity[1] == history[1],
+                "SHARED_IDENTITY_PREDECESSOR_MISMATCH")
+        history = previous_identity
+    target = {**current, **binding_fields(database, legacy_identity=history)}
+    require(target["schema"] == STABLE_SCHEMA, "SHARED_STABLE_IDENTITY_UNAVAILABLE")
+    check_file(database, target)
+    if not apply:
+        return {"apply": False, "identity_upgrade": True, "requires_stopped_services": True}
+    require(services_stopped, "STOP_SERVICES_BEFORE_SHARED_CUTOVER")
+    require(os.geteuid() != 0, "CUTOVER_AS_NONROOT_SERVICE_USER")
+    saved = root / "backups" / ("pre-stable-identity-" + uuid.uuid4().hex)
+    saved.mkdir(mode=0o700)
+    with (saved / "database-contract.json").open("xb") as output:
+        os.fchmod(output.fileno(), 0o600)
+        output.write(original)
+        output.flush()
+        os.fsync(output.fileno())
+    require(contract_path.read_bytes() == original and verify(database, contract_path, integrity=True) == current,
+            "SHARED_CONTRACT_CHANGED")
+    check_file(database, target)
+    write_json(contract_path, target)
+    verify(database, contract_path, integrity=True)
+    return {"apply": True, "identity_upgrade": True, "previous_contract_backup": str(saved),
+            "production_activated": False}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True)
     parser.add_argument("--expected-hostname", required=True)
     parser.add_argument("--services-stopped", action="store_true")
     parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--restore-manifest", help="Explicit rebind after verified, stopped-service restore")
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--restore-manifest", help="Explicit rebind after verified, stopped-service restore")
+    operation.add_argument("--upgrade-identity", action="store_true", help="Verify and upgrade a live v1 contract")
+    parser.add_argument("--identity-predecessor", help="Original private v1 contract saved before a device-only rebind")
     args = parser.parse_args()
+    if args.identity_predecessor and not args.upgrade_identity:
+        parser.error("--identity-predecessor requires --upgrade-identity")
     host_guard(args.expected_hostname)
-    print(json.dumps({"ok": True, **prepare_shared(
-        args.root, services_stopped=args.services_stopped, apply=args.apply,
-        restore_manifest=args.restore_manifest)}))
+    if args.upgrade_identity:
+        result = upgrade_identity(args.root, services_stopped=args.services_stopped,
+                                  apply=args.apply, predecessor=args.identity_predecessor)
+    else:
+        result = prepare_shared(args.root, services_stopped=args.services_stopped, apply=args.apply,
+                                restore_manifest=args.restore_manifest)
+    print(json.dumps({"ok": True, **result}))
 
 
 if __name__ == "__main__":

@@ -86,3 +86,14 @@ PYTHON_DOTENV_DISABLED=1 "$PYTHON" scripts/migrate_b0_safety.py restore-prewrite
 - 不把旧完整后端作为安全代码回滚：旧孤儿扫描可能误撤销，旧同步可能跨 Portfolio 删除；关闭实盘开关不能阻止这些本地写入。
 - 原 `snapshot.restore` 会替换 inode 并设 0400，不能直接当共享 WAL 的 B0 回滚；不得绕开路径/属主/inode/digest 校验。
 - 任一账户多义、索引/Schema 不符、契约变化、备份不一致、UNKNOWN/NOT_FOUND、超出券商历史窗口、SDK/权限未核实或证据冲突：停止相应写入/交易，保留 UNKNOWN/ATTENTION_REQUIRED，人工核实。不得自动补单。
+
+
+## 5. macOS 共享库跨重启身份合同
+
+在使用新校验代码的授权维护窗口内，用 [shared_database.py](../pocs/poc03_mac_mini/shared_database.py) 的 `--upgrade-identity` 先做只读计划。停止共享库的全部旧消费者并完成一致性备份后，再加 `--apply --services-stopped`。该入口先验证 v1 当前绑定和数据库完整性，保存原合同，再原子写入 v2 合同。它不执行 DDL、数据回写、服务切换或系统重启。旧代码不能读取 v2，必须先确认启动入口全部指向兼容代码。
+
+v2 使用 macOS 卷 UUID、inode 和文件创建时间保持同一文件跨重启的身份，继续绑定路径、属主、权限、WAL、Schema 和 Portfolio。非 macOS 保留 v1 的原设备号与 inode 校验。卷 UUID 或创建时间无法取得时拒绝启动。
+
+若曾用单次设备编号修正恢复 v1 服务，升级时用 `--identity-predecessor` 指定当时保存的原私有合同，以保留正式 Policy 和快速发布收据的原始身份。该文件必须与现役 v1 合同除设备编号外一致。合法备份恢复仍走原 `--restore-manifest` 及停写门禁，以恢复后的实际文件生成新物理身份，保留历史 Policy 证明。数据库被替换或迁移来源无法证明时即停止。
+
+依次验收 Backend、私有 Web、MCP、本机 Worker 和真实 ChatGPT MCP，另核对 ACTIVE 政策及原日程。已记录的定时任务无需为恢复而重跑。整机重启验证单独授权，分别记录数据卷解锁和服务恢复。

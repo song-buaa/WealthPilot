@@ -1,6 +1,6 @@
 """Policy-only adapter to the existing shared SQLite owner, no pooled handles.
 
-Reuses the existing private shared-sqlite contract (path/device/inode/schema/
+Reuses the existing private shared-sqlite contract (path/file identity/schema/
 portfolio). This is an SQL capability boundary, not a sandbox against arbitrary
 Python code or a malicious process with the same OS identity.
 """
@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import sqlite3
 
-from app.shared_sqlite import load_contract, check_file, schema_digest
+from app.shared_sqlite import STABLE_SCHEMA, load_contract, check_file, schema_digest
 from .contracts import digest
 from .parser import PolicyError
 from .store import PolicyStore, SCHEMA
@@ -131,6 +131,15 @@ class CoLocatedPolicyStore(PolicyStore):
         self._check()
         return digest({"policy_store":str(self.path), "file_identity":self.contract["file_identity"],
                        "scope":self.scope, "binding":"shared-sqlite-policy.v1"})
+
+    def fast_publisher_identity(self):
+        publisher = self.publisher_identity()
+        if self.contract["schema"] == STABLE_SCHEMA:
+            device, inode = self.contract["file_identity"]
+        else:
+            info = self.path.stat()
+            device, inode = info.st_dev, info.st_ino
+        return digest({"policy_store": publisher, "device": device, "inode": inode})
 
     def _identity(self, scope, request_id):
         PolicyStore._identity(scope, request_id)
