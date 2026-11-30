@@ -141,3 +141,20 @@ def test_futu_snapshot_batch_checks_returned_identity_and_closes_context(monkeyp
     assert quote.currency == "HKD" and quote.update_frequency == "unknown"
     assert quote.turnover == 15500 and quote.previous_close == 49
     assert quote.data_as_of.isoformat() == "2026-11-30T10:12:00+08:00"
+
+
+def test_av_rate_limit_is_sanitized_and_bounded(monkeypatch):
+    from backend.services.market_data import av_fundamentals_service as av
+
+    _cache.clear()
+    monkeypatch.setattr(av, "get_next_av_key", lambda: "private-sentinel")
+    calls = []
+    def provider(*args, **kwargs):
+        calls.append(args[1])
+        return {"Information": "Key private-sentinel has 25 requests per day rate limit"}
+
+    monkeypatch.setattr(av, "_av_get", provider)
+    assert svc._av("AAPL:US") == ({}, "AV_RATE_LIMITED_DAILY")
+    assert svc._av("QQQ:US") == ({}, "AV_RATE_LIMITED_DAILY")
+    assert calls == ["AAPL"]
+    _cache.clear()

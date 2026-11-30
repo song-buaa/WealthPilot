@@ -38,7 +38,10 @@ def fetch_quotes(symbols, *, ttl=QUOTE_TTL):
     for symbol in symbols:
         cached = get_cached(f"futu_quote:{symbol}")
         if cached is None:
-            requested[_to_futu_code(symbol)] = symbol
+            try:
+                requested[_to_futu_code(symbol)] = symbol
+            except ValueError:
+                continue
         else:
             result[symbol] = cached
     if not requested:

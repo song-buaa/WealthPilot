@@ -238,11 +238,19 @@ def _av(symbol):
     key = av.get_next_av_key()
     if key == "demo":
         return {}, "AV_NOT_CONFIGURED"
+    if blocked := get_cached("mcp:market_quote:av_rate_limit"):
+        return {}, blocked
     payload = av._av_get("GLOBAL_QUOTE", ticker, key, timeout=4.2)
     now = datetime.now(timezone.utc)
     row = payload.get("Global Quote") if isinstance(payload, dict) else None
     if not isinstance(row, dict) or row.get("01. symbol") != ticker:
-        return {}, "AV_NO_QUALIFIED_PRICE"
+        status = av._response_status("GLOBAL_QUOTE", payload)
+        if status == "rate_limited":
+            scope = av._rate_limit_scope(payload) or "unknown"
+            reason = "AV_RATE_LIMITED_" + scope.upper()
+            set_cached("mcp:market_quote:av_rate_limit", reason, 60)
+            return {}, reason
+        return {}, "AV_NO_QUALIFIED_PRICE" if status == "missing" else "AV_" + status.upper()
     try:
         day = date.fromisoformat(row["07. latest trading day"])
     except (KeyError, ValueError, TypeError):
