@@ -46,7 +46,7 @@ class NoRedirect(request.HTTPRedirectHandler):
 
 class BinanceReadonlyClient:
     HOST = "https://api.binance.com"
-    PUBLIC = {"/api/v3/time", "/api/v3/ticker/price", "/api/v3/aggTrades", "/api/v3/ticker/24hr"}
+    PUBLIC = {"/api/v3/time", "/api/v3/ticker/price", "/api/v3/aggTrades", "/api/v3/ticker/24hr", "/api/v3/klines"}
     SIGNED = {"/api/v3/account", "/api/v3/myTrades"}
 
     def __init__(self, config, *, transport=None, clock=time.time, sleep=time.sleep, timeout=6, attempts=2):
@@ -119,6 +119,7 @@ class BinanceReadonlyClient:
             "/api/v3/myTrades": {"symbol", "fromId", "limit"},
             "/api/v3/ticker/price": {"symbol"}, "/api/v3/aggTrades": {"symbol", "limit"},
             "/api/v3/ticker/24hr": {"symbol"},
+            "/api/v3/klines": {"symbol", "interval", "limit", "startTime", "endTime"},
         }[path]
         if set(params) - allowed:
             raise ValueError("BINANCE_PARAMETER_REJECTED")
@@ -131,6 +132,12 @@ class BinanceReadonlyClient:
                 raise ValueError("BINANCE_SYMBOL_UNSUPPORTED")
         if path == "/api/v3/ticker/24hr" and params.get("symbol") != "BTCUSDT":
             raise ValueError("BINANCE_SYMBOL_UNSUPPORTED")
+        if path == "/api/v3/klines" and (
+            params.get("symbol") != "BTCUSDT" or params.get("interval") != "1m"
+            or type(params.get("limit")) is not int or not 1 <= params["limit"] <= 500
+            or any(type(params[k]) is not int or params[k] <= 0 for k in ("startTime", "endTime") if k in params)
+        ):
+            raise ValueError("BINANCE_PARAMETER_REJECTED")
         signed = path in self.SIGNED
         if signed and not self.config.api_key:
             raise ValueError("BINANCE_READONLY_ENDPOINT_REQUIRED")

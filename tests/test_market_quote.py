@@ -29,7 +29,7 @@ def test_batch_partial_fallback_cache_and_disabled_isolation(monkeypatch):
         provider_calls.append((symbols, market))
         return {}, "TIGER_EMPTY"
 
-    def av(symbol):
+    def av(symbol, deadline):
         assert symbol == "SPMO:US"
         q = QuoteData(symbol, current_price=124, currency="USD", source="alphavantage",
                       provenance={"fetched_at": now.isoformat()})

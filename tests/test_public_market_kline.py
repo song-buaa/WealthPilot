@@ -1,0 +1,96 @@
+from datetime import datetime, timezone
+
+import pandas as pd
+import pytest
+
+from backend.services.execution_plan.kline_provider import AVKlineProvider, BrokerKlineProvider, KlineResult
+from backend.services.market_data import public_kline as bars
+from backend.services.market_data import quote_service as quotes
+from backend.services.market_data import av_fundamentals_service as av
+from backend.services.market_data.cache import _cache
+
+
+def test_legacy_providers_refuse_to_relabel_daily_data():
+    assert AVKlineProvider().get_kline("AAPL:US", "US", "week") is None
+    assert BrokerKlineProvider().get_kline("3690:HK", "HK", "5m") is None
+
+
+def test_av_delayed_quote_preserves_date_and_separate_entitlement(monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return cls(2026, 11, 30, 14, tzinfo=tz)
+
+    monkeypatch.setattr(quotes, "datetime", Clock)
+    monkeypatch.setattr(av, "get_next_av_key", lambda: "unit-test-key")
+    def fake(fn, ticker, key, **kwargs):
+        assert (fn, ticker, kwargs["options"]) == ("GLOBAL_QUOTE", "AAPL", {"entitlement": "delayed"})
+        return {"Global Quote - DATA DELAYED BY 15 MINUTES": {
+            "01. symbol": "AAPL", "05. price": "358.54", "07. latest trading day": "2026-11-27"}}
+
+    monkeypatch.setattr(av, "_av_get", fake)
+    row = quotes._av("AAPL:US")[0]["AAPL:US"]
+    assert row["price"] == 358.54 and row["freshness"] == "RECENT_CLOSE"
+    assert row["delayed_minutes"] == 15
+    assert row["quote_time"] is None and row["time_precision"] == "DATE"
+
+
+def test_delayed_av_metadata_and_early_close_filter(monkeypatch):
+    _cache.clear()
+    monkeypatch.setattr(av, "get_next_av_key", lambda: "unit-test-key")
+    row = dict(zip(("1. open", "2. high", "3. low", "4. close", "5. volume"), (25, 27, 24, 26, 60)))
+    def fake(fn, ticker, key, **kwargs):
+        assert fn == "TIME_SERIES_INTRADAY"
+        assert kwargs["options"] == dict(interval="5min", adjusted="false", extended_hours="false",
+                                           entitlement="delayed")
+        return {"Meta Data": {"1. Information": "DATA DELAYED BY 15 MINUTES", "2. Symbol": ticker,
+                              "4. Interval": "5min", "6. Time Zone": "US/Eastern"},
+                "Time Series (5min)": {k: row for k in (
+                    "2026-11-27 12:55:00", "2026-11-27 13:00:00", "2026-11-27 15:55:00")}}
+
+    monkeypatch.setattr(av, "_av_get", fake)
+    result = bars.av_rows("AAPL:US", "5m")
+    output, zone, calendar = bars.observed_bars(result, "US", at=datetime(2026, 11, 27, 18, 30, tzinfo=timezone.utc))
+    assert (zone, calendar) == ("America/New_York", "XNYS")
+    assert len(output) == 1 and output[0]["start_at"] == "2026-11-27T12:55:00-05:00"
+    assert output[0]["complete"] is True
+    assert result.delayed_minutes == 15
+    assert bars.av_rows("AAPL:US", "5m") is result
+    _cache.clear()
+
+
+def test_incomplete_intraday_bar_checks_entitlement_cutoff():
+    row = dict(date="2026-11-30 10:00:00", open=24, high=26, low=23, close=25, volume=10)
+    chart = KlineResult(pd.DataFrame([row]), "alphavantage", period="5m", delayed_minutes=15)
+    at = datetime(2026, 11, 30, 15, 18, tzinfo=timezone.utc)
+    result, _, _ = bars.observed_bars(chart, "US", at=at)
+    assert len(result) == 1 and result[0]["complete"] is False
+    assert quotes._bar_reference("AAPL:US", "US", chart, result, at) is None
+
+
+def test_kline_guardrails_and_window_partial(monkeypatch):
+    at = datetime.now(timezone.utc)
+    row = dict(date="2026-11-27", open=24, high=26, low=23, close=25, volume=10)
+    monkeypatch.setattr(bars, "av_rows", lambda *a, **k: KlineResult(
+        pd.DataFrame([row]), "alphavantage", period="1d", diagnostics={"fetched_at": at.isoformat()}))
+    result = bars.get_market_kline("AAPL:US", "1d", 5, "2026-11-25", "2026-11-27", "raw",
+                                    allow_network=True)
+    assert result["status"] == "PARTIAL" and result["period"] == "1d"
+    assert result["bars"][0]["complete"] and result["bars"][0]["trading_date"] == "2026-11-27"
+    closed_range = bars.get_market_kline("AAPL:US", "1d", 5, "2026-11-26", "2026-11-27", "raw",
+                                          allow_network=True)
+    assert closed_range["status"] == "OK" and closed_range["coverage"]["complete_range_verified"]
+    with pytest.raises(ValueError, match="RANGE_INVALID"):
+        bars.get_market_kline("AAPL:US", "1d", 10, "2026-11-27", None, "raw", allow_network=True)
+    result = bars.get_market_kline("AAPL:US", "1d", 5, None, None, "raw", allow_network=False)
+    assert result["reasons"] == ["MARKET_DATA_DISABLED"]
+
+
+def test_av_hourly_uses_native_wall_clock_buckets():
+    base = dict(open=24, high=26, low=23, close=25, volume=10)
+    chart = KlineResult(pd.DataFrame([dict(date=f"2026-11-27 {label}", **base)
+                                     for label in ("10:00:00", "11:00:00", "12:00:00", "13:00:00")]),
+                        "alphavantage", period="60m", delayed_minutes=15)
+    result, _, _ = bars.observed_bars(chart, "US", at=datetime(2026, 11, 27, 18, 30, tzinfo=timezone.utc))
+    assert len(result) == 3 and all(row["complete"] for row in result)
+    assert result[-1]["end_at"] == "2026-11-27T13:00:00-05:00"
