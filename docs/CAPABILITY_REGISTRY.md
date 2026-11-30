@@ -320,3 +320,9 @@ S3 4.5 Phase 1 policy-scoped relative valuation and fixed-endpoint price revalua
 ### 4.2：SEC 月度交付候选
 
 复用 [SEC 原件解析](../research_v2/sec_disclosures.py)、[Evidence](../backend/services/market_data/evidence.py)和原 L1 v2 Context Pack。LI/XPEV 申报的独立月度总交付保留期间、车辆单位、来源及原件哈希；[冻结验证与 #92 去留](V42_PR92_CLOSEOUT.md)。
+
+### MCP 通用市场报价
+
+- `get_market_quote` 复用[市场数据 QuoteData 与缓存](../backend/services/market_data/schema.py)、[Tiger／富途／AV／Binance 只读报价适配](../backend/services/market_data/quote_service.py)及[现有 MCP worker](../pocs/chatgpt_skills/worker.py)，支持 1–20 个明确市场的标的、逐项失败和有界备用来源。普通报价和涨跌幅优先使用该工具。
+- 默认使用证券常规时段，日期级收盘保留日期精度，BTCUSDT 以 USDT 报价并单列滚动 24 小时统计。按证据返回延迟、收盘、陈旧或未知时效，缓存命中保留原时间。没有合格来源时返回不可用，无 Seed 或实际交易资格。
+- 不启动 PEER、资产同步、prepare 或交易，不创建持久资产视图。伦敦 ETF 在线行情、其他会话和独立历史 K 线工具待来源或周期验收。

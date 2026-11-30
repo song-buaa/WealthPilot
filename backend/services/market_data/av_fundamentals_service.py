@@ -74,12 +74,12 @@ def _wp_symbol_to_av_ticker(wp_symbol: str) -> Optional[str]:
     return symbol_to_av_ticker(wp_symbol) if parse_symbol(wp_symbol)[1] == "US" else None
 
 
-def _av_get(function: str, symbol: str, api_key: str) -> Optional[dict]:
+def _av_get(function: str, symbol: str, api_key: str, *, timeout=15) -> Optional[dict]:
     """调 AV REST API，返回 dict 或 None。"""
     params = {"function": function, "symbol": symbol, "apikey": api_key}
     url = AV_BASE + "?" + urllib.parse.urlencode(params)
     try:
-        with urllib.request.urlopen(url, timeout=15) as resp:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
             data = json.loads(resp.read())
         return data
     except (json.JSONDecodeError, UnicodeDecodeError):
