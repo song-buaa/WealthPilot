@@ -92,6 +92,9 @@ class BrokerKlineProvider(KlineProvider):
 
     def get_kline(self, symbol: str, market: str,
                   period: str = "day", count: int = 260) -> Optional[KlineResult]:
+        if period != "day":
+            self._unavailable("LEGACY_KLINE_PERIOD_UNSUPPORTED")
+            return None
         if market not in ("US", "HK"):
             self._unavailable("Tiger 不支持该市场")
             return None
@@ -122,7 +125,7 @@ class BrokerKlineProvider(KlineProvider):
             config.account = os.environ.get("TIGER_ACCOUNT")
             config.private_key = read_private_key(str(pk_path))
             config.language = Language.zh_CN
-            client = QuoteClient(config)
+            client = QuoteClient(config, is_grab_permission=False)
 
             data = client.get_bars([tiger_symbol], period="day", limit=count)
             if data is None or len(data) == 0:
@@ -163,6 +166,7 @@ class BrokerKlineProvider(KlineProvider):
 def decode_av_daily(payload, symbol, *, count=260, diagnostics=None, strict_identity=False, period='day'):
     """Shared raw DAILY decoder; strict frozen-research identity is opt-in."""
     from backend.utils.symbol import symbol_to_av_ticker
+    if period != 'day':raise ValueError('AV_DAILY_PERIOD_MISMATCH')
     if not isinstance(payload, dict):raise ValueError('AV_DAILY_INVALID_PAYLOAD')
     if strict_identity:
         from datetime import date
@@ -212,6 +216,9 @@ class AVKlineProvider(KlineProvider):
 
     def get_kline(self, symbol: str, market: str,
                   period: str = "day", count: int = 260) -> Optional[KlineResult]:
+        if period != "day":
+            self._unavailable("LEGACY_KLINE_PERIOD_UNSUPPORTED")
+            return None
         public_demo_mode, demo_allow_market_data = _get_demo_config()
         if public_demo_mode and not demo_allow_market_data:
             self._unavailable("Demo 已禁用外部行情")

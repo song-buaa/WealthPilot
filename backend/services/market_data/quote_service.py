@@ -118,15 +118,15 @@ def _pack(quote, market, now, *, day=None, kind="UNKNOWN", clock=None, extra=Non
                 missing_fields=[key for key, val in fields.items() if val is None])
 
 
-def _tiger(symbols, market):
-    from tigeropen.common.consts import Language, QuoteRight
+def _tiger_client():
+    key_path, tiger_id = os.getenv("TIGER_PRIVATE_KEY_PATH"), os.getenv("TIGER_ID")
+    if not (key_path and tiger_id):
+        raise ValueError("TIGER_NOT_CONFIGURED")
+
+    from tigeropen.common.consts import Language
     from tigeropen.common.util.signature_utils import read_private_key
     from tigeropen.quote.quote_client import QuoteClient
     from tigeropen.tiger_open_config import TigerOpenClientConfig
-
-    key_path, tiger_id = os.getenv("TIGER_PRIVATE_KEY_PATH"), os.getenv("TIGER_ID")
-    if not (key_path and tiger_id):
-        return {}, "TIGER_NOT_CONFIGURED"
     # Use the SDK's official default quote gateway. Avoid separate domain and
     # license discovery on the latency-sensitive public quote path.
     config = TigerOpenClientConfig(sandbox_debug=False, enable_dynamic_domain=False)
@@ -136,7 +136,14 @@ def _tiger(symbols, market):
     config.timeout = 1.5
     config.retry_max_tries = 1
     config.retry_max_time = 2
-    client = QuoteClient(config, is_grab_permission=False)
+    return QuoteClient(config, is_grab_permission=False)
+
+
+def _tiger(symbols, market):
+    try:
+        client = _tiger_client()
+    except ValueError:
+        return {}, "TIGER_NOT_CONFIGURED"
     tickers = {symbol_to_tiger_ticker(symbol): symbol for symbol in symbols}
     us = market == "US"
     try:
@@ -144,6 +151,31 @@ def _tiger(symbols, market):
                  client.get_stock_briefs(list(tickers), include_hour_trading=False))
     except Exception as error:
         if not us and getattr(error, "code", None) == 4:
+            from tigeropen.common.consts import QuoteRight
+
+            _, _, state = _session(market, datetime.now(timezone.utc))
+            if state in {"OPEN", "BREAK"}:
+                from backend.services.execution_plan.kline_provider import KlineResult
+                from backend.services.market_data.public_kline import observed_bars
+
+                try:
+                    bars = client.get_bars(list(tickers), period="5min", limit=3, right=QuoteRight.NR)
+                    result = {}
+                    now = datetime.now(timezone.utc)
+                    for ticker, block in bars.groupby("symbol"):
+                        if ticker not in tickers:
+                            continue
+                        frame = block.rename(columns={"time": "date"})
+                        chart = KlineResult(frame, "tiger", period="5m",
+                            diagnostics={"timestamp_encoding": "epoch_ms", "fetched_at": now.isoformat()})
+                        rows, _, _ = observed_bars(chart, market, at=now)
+                        quote = _bar_reference(tickers[ticker], market, chart, rows, now)
+                        if quote:
+                            result[tickers[ticker]] = quote
+                    if result:
+                        return result, "TIGER_SNAPSHOT_ACCESS_DENIED"
+                except (AttributeError, KeyError, TypeError, ValueError, OSError):
+                    pass
             frame = client.get_bars(list(tickers), period="day", limit=3, right=QuoteRight.NR)
             return _tiger_recent_close(frame, tickers, market), "TIGER_SNAPSHOT_ACCESS_DENIED"
         return {}, "TIGER_SNAPSHOT_ACCESS_DENIED" if getattr(error, "code", None) == 4 else "TIGER_REQUEST_FAILED"
@@ -231,7 +263,26 @@ def _futu(symbols):
             for key, value in quotes.items()}, "FUTU_NO_QUALIFIED_PRICE"
 
 
-def _av(symbol):
+def _bar_reference(symbol, market, chart, rows, now):
+    calendar, _, _ = _session(market, now)
+    day = now.astimezone(calendar.tz).date().isoformat()
+    same_day = [row for row in rows if row["complete"] and row["trading_date"] == day]
+    if not same_day:
+        return None
+    bar = same_day[-1]
+    stamp = datetime.fromisoformat(bar["end_at"])
+    quote = QuoteData(symbol, current_price=bar["close"], currency=MARKETS[market][0],
+                      source=chart.source, data_as_of=stamp,
+                      provenance={"fetched_at": chart.diagnostics["fetched_at"], "access": "BAR_REFERENCE"})
+    result = _pack(quote, market, now, kind="DELAYED" if chart.delayed_minutes else "UNKNOWN",
+                   extra=dict(price_basis="COMPLETED_BAR_CLOSE", bar_period=chart.period,
+                              delayed_minutes=chart.delayed_minutes, bar_start_at=bar["start_at"]))
+    if result:
+        result["time_precision"] = "MINUTE"
+    return result
+
+
+def _av(symbol, deadline=None):
     from backend.services.market_data import av_fundamentals_service as av
 
     ticker, market = parse_symbol(symbol)
@@ -240,9 +291,13 @@ def _av(symbol):
         return {}, "AV_NOT_CONFIGURED"
     if blocked := get_cached("mcp:market_quote:av_rate_limit"):
         return {}, blocked
-    payload = av._av_get("GLOBAL_QUOTE", ticker, key, timeout=4.2)
+    deadline = deadline or time.monotonic() + 5.6
+    payload = av._av_get("GLOBAL_QUOTE", ticker, key, timeout=4.5,
+                         options={"entitlement": "delayed"}, deadline=deadline)
     now = datetime.now(timezone.utc)
-    row = payload.get("Global Quote") if isinstance(payload, dict) else None
+    calendar, last_close, state = _session(market, now)
+    local_day = now.astimezone(calendar.tz).date()
+    row = payload.get("Global Quote - DATA DELAYED BY 15 MINUTES") if isinstance(payload, dict) else None
     if not isinstance(row, dict) or row.get("01. symbol") != ticker:
         status = av._response_status("GLOBAL_QUOTE", payload)
         if status == "rate_limited":
@@ -250,13 +305,31 @@ def _av(symbol):
             reason = "AV_RATE_LIMITED_" + scope.upper()
             set_cached("mcp:market_quote:av_rate_limit", reason, 60)
             return {}, reason
-        return {}, "AV_NO_QUALIFIED_PRICE" if status == "missing" else "AV_" + status.upper()
-    try:
-        day = date.fromisoformat(row["07. latest trading day"])
-    except (KeyError, ValueError, TypeError):
-        return {}, "AV_TRADING_DATE_UNAVAILABLE"
-    if day > now.date():
-        return {}, "AV_FUTURE_TRADING_DATE"
+        reason = "AV_DELAYED_IDENTITY_OR_ENTITLEMENT_UNVERIFIED" if status == "missing" else "AV_" + status.upper()
+        day = None
+    else:
+        try:
+            day = date.fromisoformat(row["07. latest trading day"])
+            if day > local_day or calendar.schedule.loc[day:day].empty:
+                day = None
+        except (KeyError, ValueError, TypeError):
+            day = None
+        reason = "AV_TRADING_DATE_UNAVAILABLE"
+    if state == "OPEN" and (day != local_day or not _number(row.get("05. price"), positive=True)):
+        from backend.services.market_data.public_kline import av_rows, observed_bars
+        try:
+            chart = av_rows(symbol, "5m", deadline=deadline)
+            now = datetime.now(timezone.utc)
+            bars, _, _ = observed_bars(chart, market, at=now)
+            if reference := _bar_reference(symbol, market, chart, bars, now):
+                return {symbol: reference}, ""
+        except (ValueError, TypeError, KeyError):
+            pass
+    if not day:
+        return {}, reason
+
+    finish = calendar.schedule.loc[day:day].iloc[0]["close"]
+    is_closed_price = last_close is not None and day <= last_close and now >= finish + timedelta(minutes=15)
     quote = QuoteData(symbol, current_price=_number(row.get("05. price"), positive=True),
                       currency="USD", source="alphavantage",
                       previous_close=_number(row.get("08. previous close"), positive=True),
@@ -264,9 +337,10 @@ def _av(symbol):
                       high_price=_number(row.get("03. high"), positive=True),
                       low_price=_number(row.get("04. low"), positive=True),
                       volume=_number(row.get("06. volume")),
-                      provenance={"fetched_at": now.isoformat(), "access": "END_OF_DAY"})
-    return {symbol: _pack(quote, market, now, day=day, kind="EOD",
-                          extra=dict(change_basis="PREVIOUS_CLOSE", volume_unit="SHARES", turnover_currency="USD"))}, ""
+                      provenance={"fetched_at": now.isoformat(), "access": "DELAYED_ENDPOINT"})
+    return {symbol: _pack(quote, market, now, day=day, kind="EOD" if is_closed_price else "DELAYED",
+                          extra=dict(change_basis="PREVIOUS_CLOSE", volume_unit="SHARES", turnover_currency="USD",
+                                     delayed_minutes=15, price_basis="GLOBAL_QUOTE_DATE_ONLY"))}, ""
 
 
 def _binance():
@@ -331,7 +405,8 @@ def _phase(tasks, deadline):
 
 
 def _quality(row):
-    return {"REALTIME": 4, "DELAYED": 3, "UNKNOWN_FRESHNESS": 2 if row["quote_time"] else 0,
+    observed = 2 if row["quote_time"] or row["price_type"] == "DELAYED" else 0
+    return {"REALTIME": 4, "DELAYED": 3, "UNKNOWN_FRESHNESS": observed,
             "RECENT_CLOSE": 1, "STALE": 0}[row["freshness"]]
 
 
@@ -388,12 +463,17 @@ def market_quotes(raw_symbols, *, allow_network):
         if DIGITAL in reasons:
             tasks.append(({DIGITAL}, "BINANCE", _binance, ()))
         collect(_phase(tasks, min(deadline, started + 3.2)))
-        fallback = [symbol for symbol in sorted(pending.get("US", ()))
-                    if symbol not in candidates or candidates[symbol]["freshness"] == "STALE"]
+        us_symbols = pending.get("US", ())
+        has_us_close = any(candidates.get(symbol, {}).get("freshness") == "RECENT_CLOSE"
+                           for symbol in us_symbols)
+        us_open = has_us_close and _session("US", datetime.now(timezone.utc))[2] == "OPEN"
+        fallback = [symbol for symbol in sorted(us_symbols) if symbol not in candidates
+                    or candidates[symbol]["freshness"] == "STALE"
+                    or us_open and candidates[symbol]["freshness"] == "RECENT_CLOSE"]
         hk_fallback = {symbol for symbol in pending.get("HK", ())
                        if symbol not in candidates or candidates[symbol]["freshness"] == "STALE"
-                       or candidates[symbol]["access"] == "RAW_DAILY_BAR"}
-        tasks = [({s}, "AV", _av, (s,)) for s in fallback]
+                       or candidates[symbol]["access"] in {"RAW_DAILY_BAR", "BAR_REFERENCE"}}
+        tasks = [({s}, "AV", _av, (s, deadline)) for s in fallback]
         if hk_fallback:
             tasks.insert(0, (hk_fallback, "FUTU", _futu, (hk_fallback,)))
         collect(_phase(tasks, deadline))

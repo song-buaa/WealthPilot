@@ -35,7 +35,7 @@ def test_existing_tools_plus_policy_read_and_transition_without_writes(active,tm
                 original={t.name for t in (await c.list_tools()).tools}
         async with Client(create_server(settings(e1.path,config)),mode='legacy') as c:
             tools={t.name:t for t in (await c.list_tools()).tools}
-            assert len(original)==23 and len(tools)==25
+            assert len(original)==24 and len(tools)==26
             assert set(tools)-original=={'get_investment_policy_context', 'simulate_portfolio_transition'}
             tool=tools['get_investment_policy_context']
             assert tool.annotations.read_only_hint and not tool.annotations.destructive_hint
