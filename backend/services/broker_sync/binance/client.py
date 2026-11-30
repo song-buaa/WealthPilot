@@ -46,15 +46,20 @@ class NoRedirect(request.HTTPRedirectHandler):
 
 class BinanceReadonlyClient:
     HOST = "https://api.binance.com"
-    PUBLIC = {"/api/v3/time", "/api/v3/ticker/price", "/api/v3/aggTrades"}
+    PUBLIC = {"/api/v3/time", "/api/v3/ticker/price", "/api/v3/aggTrades", "/api/v3/ticker/24hr"}
     SIGNED = {"/api/v3/account", "/api/v3/myTrades"}
 
-    def __init__(self, config, *, transport=None, clock=time.time, sleep=time.sleep):
+    def __init__(self, config, *, transport=None, clock=time.time, sleep=time.sleep, timeout=6, attempts=2):
         self.config = config
         self.transport = transport or self._send
         self.clock, self.sleep = clock, sleep
+        self.timeout, self.attempts = timeout, attempts
         self.offset_ms = None
         self.retry_after = None
+
+    @classmethod
+    def public_market_data(cls, *, timeout=2):
+        return cls(Configuration("", "", ""), timeout=timeout, attempts=1)
 
     def _send(self, path, query, headers):
         if self.config.https_connect_port is not None:
@@ -64,7 +69,7 @@ class BinanceReadonlyClient:
         req = request.Request(self.HOST + path + ("?" + query if query else ""),
                               headers=headers, method="GET")
         try:
-            with opener.open(req, timeout=6) as response:
+            with opener.open(req, timeout=self.timeout) as response:
                 return response.status, dict(response.headers), response.read(4 * 1024 * 1024)
         except error.HTTPError as exc:
             return exc.code, dict(exc.headers), exc.read(65536)
@@ -77,7 +82,7 @@ class BinanceReadonlyClient:
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         tls.load_default_certs()
         conn = http.client.HTTPSConnection(
-            "127.0.0.1", self.config.https_connect_port, timeout=6, context=tls,
+            "127.0.0.1", self.config.https_connect_port, timeout=self.timeout, context=tls,
         )
         conn.set_tunnel(parse.urlsplit(self.HOST).hostname, 443)
         try:
@@ -113,6 +118,7 @@ class BinanceReadonlyClient:
             "/api/v3/time": set(), "/api/v3/account": {"omitZeroBalances"},
             "/api/v3/myTrades": {"symbol", "fromId", "limit"},
             "/api/v3/ticker/price": {"symbol"}, "/api/v3/aggTrades": {"symbol", "limit"},
+            "/api/v3/ticker/24hr": {"symbol"},
         }[path]
         if set(params) - allowed:
             raise ValueError("BINANCE_PARAMETER_REJECTED")
@@ -123,10 +129,14 @@ class BinanceReadonlyClient:
                 else symbol in {"BTCUSDT", "USDCUSDT"})
             if not allowed_symbol or path == "/api/v3/myTrades" and symbol != "BTCUSDT":
                 raise ValueError("BINANCE_SYMBOL_UNSUPPORTED")
+        if path == "/api/v3/ticker/24hr" and params.get("symbol") != "BTCUSDT":
+            raise ValueError("BINANCE_SYMBOL_UNSUPPORTED")
         signed = path in self.SIGNED
+        if signed and not self.config.api_key:
+            raise ValueError("BINANCE_READONLY_ENDPOINT_REQUIRED")
         if signed and self.offset_ms is None:
             self.server_time()
-        for attempt in range(2):
+        for attempt in range(self.attempts):
             values = dict(params)
             headers = {"Accept": "application/json"}
             if signed:
@@ -139,7 +149,7 @@ class BinanceReadonlyClient:
             try:
                 status, response_headers, body = self.transport(path, query, headers)
             except (OSError, ConnectionError):
-                if attempt == 0:
+                if attempt + 1 < self.attempts:
                     self.sleep(.25)
                     continue
                 raise ValueError("BINANCE_CONNECTION_UNAVAILABLE") from None
@@ -154,7 +164,7 @@ class BinanceReadonlyClient:
                         self.retry_after = None
                 # Never spend a lease sleeping through a remote rate-limit window.
                 raise ValueError("BINANCE_RATE_LIMITED")
-            if status >= 500 and attempt == 0:
+            if status >= 500 and attempt + 1 < self.attempts:
                 self.sleep(.25)
                 continue
             try:
@@ -162,7 +172,7 @@ class BinanceReadonlyClient:
             except (ValueError, TypeError):
                 raise ValueError("BINANCE_RESPONSE_INVALID") from None
             code = data.get("code") if isinstance(data, dict) else None
-            if code == -1021 and signed and attempt == 0:
+            if code == -1021 and signed and attempt + 1 < self.attempts:
                 self.server_time()
                 continue
             if code == -1021:
