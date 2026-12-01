@@ -249,7 +249,7 @@ class PositionJobs:
     def start(self,request_id,request:AnalysisRequest):
         if not isinstance(request_id,str) or not re.fullmatch(r'[A-Za-z0-9:_-]{1,128}',request_id):
             return self._response(issue='REQUEST_ID_INVALID')
-        fingerprint=hashlib.sha256(json.dumps(request.model_dump(mode='json'),sort_keys=True,
+        fingerprint=hashlib.sha256(json.dumps(request.wire_payload(),sort_keys=True,
             ensure_ascii=False,separators=(',',':'),allow_nan=False).encode()).hexdigest()
         key=hashlib.sha256(request_id.encode()).hexdigest()
         store=None;admission=None;reserved=False

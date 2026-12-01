@@ -29,7 +29,7 @@ S3 P2本地研究候选沿[原Financial Research](../backend/services/market_dat
 | `analyze_position` | 同步单标研究兼容入口 | L1 / PEER | [分析适配](../pocs/chatgpt_skills/analysis.py)、[原专业服务](../backend/services/position_analysis.py) | 可能调用 Provider 和付费模型，无交易 | 生产兼容 · RETIRE，先核实调用者可迁往异步 start/get，无自动回退 |
 | `review_portfolio` | 分析已有组合，用既有 U1 可读取配置偏差和集中度 | Portfolio / Allocation / PEER | [分析适配](../pocs/chatgpt_skills/analysis.py)、[Allocation](../backend/services/allocation_service.py) | 研究调用可能使用模型及 Provider，无隐式 prepare 或交易 | 生产 · IMPROVE |
 | `analyze_performance` | 当前持仓账面盈亏与贡献 | Portfolio / PEER | [分析适配](../pocs/chatgpt_skills/analysis.py)、[原分析引擎](../decision_engine/llm_engine.py) | 研究调用可能使用模型，无历史 TWR/MWR 或交易 | 生产 · IMPROVE |
-| `get_investment_policy_context` | 已验证 ACTIVE Policy 与已有 U1 的风险投影 | Investment Policy / Allocation | [Policy Runtime](../backend/services/investment_policy/runtime.py)、[Allocation](../backend/services/allocation_service.py) | 私有只读，无签发、启用或新快照 | 生产 · KEEP，需政策库绑定 |
+| `get_investment_policy_context` | 已验证 ACTIVE Policy、既有 U1 风险投影及可选执行时机参考 | Investment Policy / Allocation | [Policy Runtime](../backend/services/investment_policy/runtime.py)、[Allocation](../backend/services/allocation_service.py) | 私有只读，无签发、启用或新快照 | 生产 · KEEP，需政策库绑定 |
 | `simulate_portfolio_transition` | 基于既有 U1 与 ACTIVE Policy 比较多阶段 A/B 情景 | Allocation D | [Allocation](../backend/services/allocation_service.py)、[场景内核](../backend/services/allocation_scenarios.py) | 纯计算及既有数据读取，无模型、同步或执行 | 生产 · KEEP，需政策库绑定 |
 | `get_investment_thesis` | 历史单标 Thesis 与不可变版本 | E1 | [E1 适配](../pocs/chatgpt_skills/investment_thesis.py)、[ThesisStore](../backend/services/investment_thesis/store.py) | 私有只读 | 生产 · KEEP，需 E1 库 |
 | `get_investment_reviews` | 既有单标 Review、原专业结果及限制 | E1 | [E1 适配](../pocs/chatgpt_skills/investment_thesis.py)、[ThesisStore](../backend/services/investment_thesis/store.py) | 私有只读，无自动研究 | 生产 · KEEP，需 E1 库 |
@@ -336,3 +336,12 @@ S3 4.5 Phase 1 policy-scoped relative valuation and fixed-endpoint price revalua
 
 - 原 [公司池 MCP](../pocs/chatgpt_skills/company_pool.py) 增加显式 `request.method=v1.1`。原工具、默认路由及原工件兼容。仅签发八股历史范围，从同一私人归档按精确内容地址核实输入，沿 [签发模型](../backend/services/s3_v11/research.py) 返回 M/E 双轨、资格及限定原因。无 Provider、账户和交易调用。
 - [固定终点价格重估和 D10](v4.3/S3_V11_SIGNED_RESEARCH.md) 仅验收签发冻结价格。GOOG/META Level 1 关闭。真实持有人分派及生产 MCP 待独立验收。
+
+
+### 投资执行与市场情绪辅助分析方法 v1.0
+
+[PO 签发原文](../backend/services/investment_policy/methods/investment_execution_timing.v1.md)由[签发方法校验](../backend/services/investment_policy/execution_timing.py)按原始字节 SHA256 读取。方法属于人工分析参考，独立于 ACTIVE Bundle。已存在的增减仓或再平衡需求、投资资格、正式风险限制和预算优先。
+
+- Chat 在评估新增资金、建仓、加减仓或退出节奏时，可通过 `get_investment_policy_context(execution_timing=true)` 只读取得 `execution_timing_method`。适用的 `review_portfolio` 或 `start_position_analysis` 可在原 request 传 `execution_timing=true`，复用同一版本。组合确定性估算仍保留原资格。新单标报告在原 `scope` 中保留当次方法，历史报告读回不补写。纯行情、纯估值、历史读取和战略目标设计沿原入口。
+- CNN 由 Chat 按需查询其官方来源，同轮共用一次可核验观察。原 `get_market_kline` 复用行情输入，其调整收盘价没有完整公司行动及历史可知时间资格，按参考口径披露。缺合格收盘或同口径对齐窗口时，252 日总回报回撤及相对 SPY 的 20 日总收益差保留未验证。无新 Provider、自动触发、政策写入或交易权限。
+- 服务端现役路径通过 [MCP 协议](../pocs/chatgpt_skills/test_policy_protocol.py)及[离线定向测试](../tests/test_execution_timing_method.py)验证。正式发布后的工具注册、ChatGPT 刷新发现和新 Chat 真实消费按 [#175](https://github.com/song-buaa/WealthPilot/pull/175) 分别验收。

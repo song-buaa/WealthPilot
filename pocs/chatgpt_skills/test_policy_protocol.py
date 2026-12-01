@@ -46,6 +46,13 @@ def test_existing_tools_plus_policy_read_and_transition_without_writes(active,tm
                 value=r.structured_content or json.loads(r.content[0].text)
                 assert value['policy_reference']==context(7)['policy_reference']
                 assert value['synthetic'] is True
+                assert 'execution_timing_method' not in value
+            from backend.services.investment_policy.execution_timing import reference
+            for scope in ('portfolio', 'position'):
+                timing = await c.call_tool('get_investment_policy_context', {'scope': scope, 'execution_timing': True})
+                value = timing.structured_content or json.loads(timing.content[0].text)
+                assert value['execution_timing_method'] == reference()
+                assert value['policy_reference'] == context(7)['policy_reference']
             with monkeypatch.context() as broken:
                 broken.setenv('WEALTHPILOT_POLICY_DB_PATH',str(tmp_path/'PRIVATE_PATH_SENTINEL.sqlite'))
                 missing=await c.call_tool('get_investment_policy_context',{'scope':'full'})
@@ -53,6 +60,11 @@ def test_existing_tools_plus_policy_read_and_transition_without_writes(active,tm
                 text=' '.join(block.text for block in missing.content if hasattr(block,'text'))
                 assert 'POLICY_CONTEXT_UNAVAILABLE' in text
                 assert str(tmp_path) not in text and 'PRIVATE_PATH_SENTINEL' not in text
+                timing = await c.call_tool('get_investment_policy_context', {'scope': 'full', 'execution_timing': True})
+                assert not timing.is_error
+                value = timing.structured_content or json.loads(timing.content[0].text)
+                assert value['mode'] == 'UNAVAILABLE' and value['policy_reference'] is None
+                assert value['execution_timing_method'] == reference()
             invalid=await c.call_tool('get_investment_policy_context',{'scope':'../../any-db'})
             assert invalid.is_error
     asyncio.run(run())

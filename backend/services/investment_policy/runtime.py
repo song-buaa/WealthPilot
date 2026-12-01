@@ -312,15 +312,23 @@ def assert_editable(portfolio_id=None):
 
 def peer_context(portfolio_id, *, position_only=False, loaded=None):
     symbol = getattr(getattr(loaded, "target_position", None), "symbol", None)
-    return context(portfolio_id, consumer="peer", view="portfolio",
-                   btc_position_symbol=(symbol or "") if position_only else None)
+    from .execution_timing import current_reference
+
+    value = context(portfolio_id, consumer="peer", view="portfolio",
+                    btc_position_symbol=(symbol or "") if position_only else None)
+    if (method := current_reference()) is not None:
+        value["execution_timing_method"] = method
+    return value
 
 
 def prompt(portfolio_id, *, position_only=False, loaded=None):
+    from .execution_timing import prompt_text
+
     value = peer_context(portfolio_id, position_only=position_only, loaded=loaded)
+    value.pop("execution_timing_method", None)
     if value["mode"] == "LEGACY":
-        return ""
-    return "\n[唯一生效政策，数值只使用本结构；政策不是交易授权；旧索引和旧数值字段不适用。仓位/分母缺失为UNKNOWN，禁止生成精确交易数量。]\n" + canonical(value)
+        return prompt_text()
+    return "\n[唯一生效政策，数值只使用本结构；政策不是交易授权；旧索引和旧数值字段不适用。仓位/分母缺失为UNKNOWN，禁止生成精确交易数量。]\n" + canonical(value) + prompt_text()
 
 
 class AbsentLegacyThreshold(str):

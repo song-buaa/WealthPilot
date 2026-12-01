@@ -19,7 +19,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
-from pydantic import Field, ValidationError
+from pydantic import StrictBool, Field, ValidationError
 from backend.services.instruments.tradability import TradabilityQuery
 from pocs.chatgpt_skills.contracts import TradabilityResult
 from typing import Annotated
@@ -246,7 +246,7 @@ def create_server(settings):
         return client.call("get_market_quote", {"symbols": symbols})
 
     @server.tool(meta=security_meta, annotations=read,
-        description="Read bounded historical OHLCV for one explicit-market symbol. Supports raw prices by default and an additional adjusted close for eligible US daily series. Returns actual period, source, session and coverage. Use for historical candle requests without starting PEER research. Dates are trading dates (YYYY-MM-DD), both endpoints required when using a range. No portfolio or trading operations.")
+        description="Read bounded historical OHLCV for one explicit-market symbol. Supports raw prices by default and an additional adjusted close for eligible US daily series. Returns actual period, source, session and coverage. Adjusted close alone does not attest total-return or point-in-time qualification. Use for historical candle requests without starting PEER research. Dates are trading dates (YYYY-MM-DD), both endpoints required when using a range. No portfolio or trading operations.")
     def get_market_kline(symbol: Annotated[str, Field(min_length=1, max_length=24)],
                          period: Literal["1m", "5m", "15m", "30m", "60m", "1d", "1w"] = "1d",
                          count: Annotated[int, Field(ge=1, le=500)] = 100,
@@ -261,19 +261,28 @@ def create_server(settings):
         register_consumption(server, consumption_config, security_meta)
     if os.environ.get('WEALTHPILOT_POLICY_DB_PATH'):
         @server.tool(meta=security_meta,annotations=ToolAnnotations(read_only_hint=True,destructive_hint=False,open_world_hint=False),
-            description='Read the same verified active Policy Bundle as original Web/PEER/Allocation. No policy writes, broker sync or orders. NOT_ACTIVE is not activation. Scope is a projection only; portfolio and private path are server-controlled. For scope=risk, an explicit snapshot_id adds a readonly concentration projection; no snapshot is generated. ETF observation amounts are research estimates with unknown tails. Use only formal policy_hits for risk decisions. Explain structured thresholds, never redefine them.')
+            description='Read the same verified active Policy Bundle as original Web/PEER/Allocation. No policy writes, broker sync or orders. NOT_ACTIVE is not activation. Scope is a projection only; portfolio and private path are server-controlled. For scope=risk, an explicit snapshot_id adds a readonly concentration projection; no snapshot is generated. ETF observation amounts are research estimates with unknown tails. Use only formal policy_hits for risk decisions. Explain structured thresholds, never redefine them. For execution timing of new funds, builds, additions, trims, exits or rebalancing, set execution_timing=true to get the same PO-approved analysis method across chats. Apply it after policy, investment eligibility and budget; disclose method version and missing evidence. No CNN or market request is made by this lookup. Do not request it for pure quotes, holdings, historic reports, valuation, or strategic target design.')
         def get_investment_policy_context(scope: Literal['portfolio','position','risk','full']='portfolio', symbol: str | None = None,
-                snapshot_id: Annotated[str, Field(pattern=r'^asset-view:v1:[1-9][0-9]{0,17}$')] | None = None) -> dict:
+                snapshot_id: Annotated[str, Field(pattern=r'^asset-view:v1:[1-9][0-9]{0,17}$')] | None = None,
+                execution_timing: StrictBool = False) -> dict:
             if snapshot_id is not None:
                 if scope != 'risk' or symbol is not None:
                     raise ToolError('POLICY_RISK_SNAPSHOT_SCOPE_REQUIRED')
-                return client.call('get_investment_policy_context', {'scope': scope, 'snapshot_id': snapshot_id})
-            from backend.services.investment_policy.runtime import context
-            from backend.services.investment_policy.parser import PolicyError
-            try:
-                return context(settings.portfolio_id,consumer='mcp',view=scope,symbol=symbol)
-            except PolicyError:
-                raise ToolError('POLICY_CONTEXT_UNAVAILABLE') from None
+                result = client.call('get_investment_policy_context', {'scope': scope, 'snapshot_id': snapshot_id})
+            else:
+                from backend.services.investment_policy.runtime import context
+                from backend.services.investment_policy.parser import PolicyError
+                try:
+                    result = context(settings.portfolio_id,consumer='mcp',view=scope,symbol=symbol)
+                except PolicyError:
+                    if not execution_timing:
+                        raise ToolError('POLICY_CONTEXT_UNAVAILABLE') from None
+                    result = {"mode": "UNAVAILABLE", "status": "UNAVAILABLE", "policy_reference": None,
+                              "reason": "POLICY_CONTEXT_UNAVAILABLE", "execution_authorized": False}
+            if execution_timing:
+                from backend.services.investment_policy.execution_timing import reference
+                return {**result, 'execution_timing_method': reference()}
+            return result
         @server.tool(meta=security_meta,
             annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False),
             description=("Deterministic A/B portfolio simulation against one existing U1 and ACTIVE bundle. "
@@ -396,7 +405,7 @@ def create_server(settings):
         stage = "ipc_receive"
         try:
             try:
-                value = worker_client.call(operation, request.model_dump(mode="json"))
+                value = worker_client.call(operation, request.wire_payload())
                 stage = "pydantic_validation"
                 overview.record_analysis_event(settings, diagnostic(identifier, stage))
                 result = AnalysisResult.model_validate(value)
@@ -474,6 +483,7 @@ def create_server(settings):
         destructive_hint=False, idempotent_hint=True, open_world_hint=True),
         description=("Preferred single-symbol professional research. Quickly start exactly one original PEER/readonly Worker; no sync, prepare or trades. "
             "Generate a unique request_id (for example a UUID; 1-128 letters/digits/:/_/-). No scope prefix or tool refresh is required; legacy scoped IDs are also accepted. "
+            "For actual entry/add/trim/exit timing, set request.execution_timing=true. For pure valuation or company research omit it. "
             "Keep the EXACT ID and identical request parameters when retrying a lost start response; it returns the existing job. "
             "Same ID with changed parameters is rejected across processes. request_scope is informational only. Receipts are durable in the configured private store: across restart the same ID never restarts accepted work. Never automatically re-submit after restart or unknown/expired job; only an explicit new user research request authorizes new work. "
             "Supply the same original AnalysisRequest (question, optional symbol/history/snapshot). No snapshot is required for normal LI research. "
@@ -486,7 +496,7 @@ def create_server(settings):
 
     @server.tool(meta=security_meta, annotations=ToolAnnotations(read_only_hint=True,
         destructive_hint=False, idempotent_hint=True, open_world_hint=False),
-        description="Quickly read the SAME opaque job_id returned by start_position_analysis. No model, Provider, Worker launch or PEER execution on get. Running: wait about 15 seconds between queries; no busy polling or new start ID. Completed: display result.conclusion as the main server-written report, including its limits. Preserve the fiscal period, disclosure and evidence timestamps separately. Keep external supplements separately attributed and preserve stored holding, snapshot qualification, research intent and policy distinctions. Do not dump or paraphrase diagnostic JSON in the main reply. Use view=audit only when asked for citation mapping or technical receipts; it returns the original qualified conclusion and machine evidence in the same report schema; artifact metadata identifies the complete private wealthpilot.analysis.v1 result without exposing paths. Preserve report/full_artifact distinctions and original queried_at; this is NOT refreshed market data or new trading qualification. Respect partial/unavailable and original qualification/trading restrictions. Unknown/expired/restarted: disclose unavailable, never automatically re-run. Reports expire at configured retention; private artifacts and idempotency tombstones remain. Queries never start work. After delivery, query_research_evaluations(job_id) returns the private sample and fixed five-dimension rubric; export the exact report if needed and save an explicitly labelled AI initial evaluation via save_research_evaluation. Evaluate actual content; report absence is N/R. Client draft submission never proves final user-visible delivery.")
+        description="Quickly read the SAME opaque job_id returned by start_position_analysis. No model, Provider, Worker launch or PEER execution on get. Running: wait about 15 seconds between queries; no busy polling or new start ID. Completed: display result.conclusion as the main server-written report, including its limits. If result.scope.execution_timing_method is present, apply it in a separately attributed timing paragraph when relevant; use qualified evidence, disclose missing inputs and the method version. Do not restart research to retrieve the method. Preserve the fiscal period, disclosure and evidence timestamps separately. Keep external supplements separately attributed and preserve stored holding, snapshot qualification, research intent and policy distinctions. Do not dump or paraphrase diagnostic JSON in the main reply. Use view=audit only when asked for citation mapping or technical receipts; it returns the original qualified conclusion and machine evidence in the same report schema; artifact metadata identifies the complete private wealthpilot.analysis.v1 result without exposing paths. Preserve report/full_artifact distinctions and original queried_at; this is NOT refreshed market data or new trading qualification. Respect partial/unavailable and original qualification/trading restrictions. Unknown/expired/restarted: disclose unavailable, never automatically re-run. Reports expire at configured retention; private artifacts and idempotency tombstones remain. Queries never start work. After delivery, query_research_evaluations(job_id) returns the private sample and fixed five-dimension rubric; export the exact report if needed and save an explicitly labelled AI initial evaluation via save_research_evaluation. Evaluate actual content; report absence is N/R. Client draft submission never proves final user-visible delivery.")
     def get_position_analysis_result(job_id: Annotated[str, Field(min_length=32, max_length=64,
             pattern=r"^[A-Za-z0-9_-]+$")], view: Literal['reader', 'audit'] = 'reader') -> PositionAnalysisJob:
         return position_jobs.get(job_id, view=view)
@@ -495,7 +505,7 @@ def create_server(settings):
     def analyze_position(request: AnalysisRequest) -> AnalysisResult:
         return analysis_call("analyze_position", request)
 
-    @server.tool(meta=security_meta, annotations=read, description="Review investment portfolio/allocation via original PortfolioReview/AssetAllocation PEER and AllocationService snapshot/default targets/deviation. Pass target_versions and scenario_legs in request with one snapshot_id; client claimed target confirmation alone is unverified. Weights refer to investment holdings, NOT full personal wealth. No sector inference without evidence. Preserve partial/failed sources. No trades.")
+    @server.tool(meta=security_meta, annotations=read, description="Review investment portfolio/allocation via original PortfolioReview/AssetAllocation PEER and AllocationService snapshot/default targets/deviation. Pass target_versions and scenario_legs in request with one snapshot_id; client claimed target confirmation alone is unverified. Weights refer to investment holdings, NOT full personal wealth. No sector inference without evidence. Preserve partial/failed sources. For existing new-funds or rebalance execution timing, set request.execution_timing=true and apply the returned method after establishing policy need and budget. Omit it for strategic targets or an ordinary review. No trades.")
     def review_portfolio(request: AnalysisRequest) -> AnalysisResult:
         return analysis_call("review_portfolio", request)
 

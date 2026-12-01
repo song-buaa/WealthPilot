@@ -228,7 +228,7 @@ def project(assessment):
     return groups, diagnostics
 
 
-def messages(assessment, question, *, policy, holding, history=(), research_run=None):
+def messages(assessment, question, *, policy, holding, history=(), research_run=None, analysis_guidance=""):
     from backend.services.market_data.output_policy import explanation_prompt
     groups, diagnostics = project(assessment)
     if research_run is not None:
@@ -277,6 +277,8 @@ def messages(assessment, question, *, policy, holding, history=(), research_run=
         t.get('role')=='user' and isinstance(t.get('content'),str) and t['content']!=question))
     groups['request_policy_holding'] = dict(question=question,policy=policy,holding=holding,
         unverified_user_research_context=user_history)
+    base_system = system
+    system += analysis_guidance
     payload = [{'role':'system','content':system},{'role':'user','content':dumps(groups)}]
     before = measure(dumps(payload))
     diagnostics['projection_stages']=[dict(stage='topic_projection', **before)]
@@ -291,6 +293,13 @@ def messages(assessment, question, *, policy, holding, history=(), research_run=
             groups, payload = compact, candidate
             diagnostics['record_encoding']='columns_rows_v1'
             diagnostics['projection_stages'].append(dict(stage='lossless_record_tables', **after))
+    if analysis_guidance:
+        diagnostics['analysis_guidance'] = 'included'
+        if measure(dumps(payload))['tokens'] + FRAME_RESERVE > HARD_TOKENS:
+            # Preserve the original professional evidence and model budget.
+            diagnostics['analysis_guidance'] = 'omitted_for_context_budget'
+            system = base_system
+            payload[0] = {'role': 'system', 'content': system}
     diagnostics['sections']={key:measure(dumps(value)) for key,value in groups.items()}
     diagnostics['sections']['system_contract']=measure(system)
     diagnostics['request']=measure(dumps(payload))

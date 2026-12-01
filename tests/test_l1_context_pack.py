@@ -75,6 +75,21 @@ def test_context_budget_refuses_required_evidence_instead_of_cutting_topic(monke
     assert a['records'][0]['values']['text'].endswith('counterevidence ')
 
 
+def test_timing_guidance_reaches_existing_l1_and_cannot_displace_required_evidence(monkeypatch):
+    from backend.services.investment_policy.execution_timing import bind_reference, prompt_text
+
+    a = qualitative()
+    baseline, baseline_diag = ctx.messages(a, 'isolated trim timing', policy={}, holding={})
+    with bind_reference(True):
+        guided, diag = ctx.messages(a, 'isolated trim timing', policy={}, holding={}, analysis_guidance=prompt_text())
+        assert diag['analysis_guidance'] == 'included'
+        assert 'investment_execution_timing.v1' in guided[0]['content']
+        assert guided[1] == baseline[1]
+        monkeypatch.setattr(ctx, 'HARD_TOKENS', baseline_diag['estimated_with_frame_reserve'])
+        retained, diag = ctx.messages(a, 'isolated trim timing', policy={}, holding={}, analysis_guidance=prompt_text())
+        assert diag['analysis_guidance'] == 'omitted_for_context_budget' and retained == baseline
+
+
 def test_missing_tokenizer_uses_safe_byte_upper_bound(monkeypatch):
     monkeypatch.setattr(ctx,'_encoder',lambda:None)
     assert ctx.measure('中文')['tokens']==6

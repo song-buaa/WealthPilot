@@ -11,7 +11,7 @@ import uuid
 from copy import deepcopy
 from app.analysis_runtime import budgeted_analysis, current as runtime_budget
 from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import StrictBool, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class Turn(BaseModel):
@@ -34,6 +34,13 @@ class AnalysisRequest(BaseModel):
     target_versions: list[StageTargets] = Field(default_factory=list,max_length=16)
     scenario_legs: list[ScenarioLeg] = Field(default_factory=list,max_length=20)
     research_context: ResearchIntent | None = None
+    execution_timing: StrictBool = False  # Explicit analysis intent, never evidence or authorization.
+
+    def wire_payload(self):
+        value = self.model_dump(mode="json")
+        if not self.execution_timing:
+            value.pop("execution_timing")  # Preserve old Worker requests and idempotency receipts.
+        return value
 
     @model_validator(mode="after")
     def scenarios_use_same_view(self):
@@ -291,9 +298,11 @@ async def analyze(path, portfolio_id, scenario, arguments, *, contract=None, syn
     from backend.services.investment_policy.runtime import current as policy_current, bind as policy_bind
     from backend.services.investment_policy.parser import PolicyError
     from backend.services.investment_policy.consumers import finalize_output
+    from backend.services.investment_policy.execution_timing import bind_reference
     from types import SimpleNamespace
+    timing = scenario in {"review_portfolio", "analyze_position"} and arguments.get("execution_timing") is True
     session=policy_current(portfolio_id)
-    with policy_bind(session):
+    with policy_bind(session), bind_reference(timing) as method:
         try:
             session.ensure_current()
             if session.mode=='POLICY_ACTIVE':
@@ -318,9 +327,12 @@ async def analyze(path, portfolio_id, scenario, arguments, *, contract=None, syn
                     return AnalysisResult(synthetic=synthetic, scenario=scenario, status='partial',
                         queried_at=datetime.now(timezone.utc).isoformat(), snapshot_id=request.snapshot_id,
                         scope={'policy_reference': session.context['policy_reference'],
-                               'snapshot_id': request.snapshot_id, 'analysis_scope': 'investments'},
+                               'snapshot_id': request.snapshot_id, 'analysis_scope': 'investments',
+                               **({'execution_timing_method': method} if method else {})},
                         conclusion=('按可核对的已存投资子集估算，人民币小计 ' + estimate['observed_subtotal_cny']
-                                    + ' 元。来源可能陈旧或仍缺时点，正式分母和风险资格为 UNKNOWN。'),
+                                    + ' 元。来源可能陈旧或仍缺时点，正式分母和风险资格为 UNKNOWN。'
+                                    + ('执行时机参考 v1.0：先核实既定调整需求与预算。此估算未取得情绪或合格总回报证据。'
+                                       if method and method['status'] == 'PO_APPROVED' else '')),
                         evidence={'allocation': estimate}, issues=estimate['issues'],
                         limitations=['各类别占比以可核对小计为分母，资产范围或身份缺证会影响结果。']
                     ).model_dump(mode='json')
@@ -349,11 +361,14 @@ async def analyze(path, portfolio_id, scenario, arguments, *, contract=None, syn
                     if out.research_v2_final is not None:
                         result['evidence']['l1_research_v2'] = out.research_v2_final
                 session.ensure_current()
+            if method is not None:
+                result.setdefault("scope", {})["execution_timing_method"] = method
             _finalize_research_completion(result, scenario)
             return result
         except PolicyError as exc:
             return AnalysisResult(synthetic=synthetic,scenario=scenario,status='unavailable',issues=[str(exc)],
-                queried_at=datetime.now(timezone.utc).isoformat(),conclusion='政策版本或资格无法核验；未创建交易。').model_dump(mode='json')
+                queried_at=datetime.now(timezone.utc).isoformat(),conclusion='政策版本或资格无法核验；未创建交易。',
+                scope={'execution_timing_method': method} if method else {}).model_dump(mode='json')
 
 
 async def _analyze_owned(path, portfolio_id, scenario, arguments, *, contract=None, synthetic=False, worker_process=False, asset_view=None, async_l1=False, deadline_monotonic=None, research_delivery=None):

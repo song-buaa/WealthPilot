@@ -636,8 +636,11 @@ class ExpressingAgent:
             out.research_v2 = ResearchRun()
             holding = assessment.get('l1_holding_context') or {}
         try:
+            from backend.services.investment_policy.execution_timing import prompt_text
+
             payload, diagnostic = messages(assessment, executed.research_question,
-                                          policy=policy, holding=holding, history=executed.research_history, research_run=out.research_v2)
+                                          policy=policy, holding=holding, history=executed.research_history,
+                                          research_run=out.research_v2, analysis_guidance=prompt_text())
             executed.research_context_diagnostics = diagnostic
             logger.info('l1_context_preflight %s', json.dumps(diagnostic,ensure_ascii=True))
             response = await asyncio.to_thread(lambda:chat_completion(get_client(),
