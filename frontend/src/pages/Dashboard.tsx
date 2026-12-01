@@ -21,7 +21,7 @@ import { fmtCny, fmtCnySigned, fmtDelta, fmtQty, fmtFx, fmtLeverage } from '@/li
 import { allocationApi } from '@/lib/allocation-api'
 import EmptyState from '@/components/shared/EmptyState'
 import AssetAllocationCard from '@/components/allocation/AssetAllocationCard'
-import InvestmentPolicyBoundary from '@/components/InvestmentPolicyBoundary'
+import { useInvestmentPolicy } from '@/lib/investment-policy'
 import DataTip from '@/components/shared/DataTip'
 import { dataManagementBarStyle, dataManagementExportButtonStyle } from '@/components/shared/dataManagementStyles'
 import DonutDistributionCard from '@/components/shared/DonutDistributionCard'
@@ -56,6 +56,7 @@ function displayPlatform(platform: string): string {
 
 // ── 主组件 ────────────────────────────────────────────────────
 export default function Dashboard() {
+  const policy = useInvestmentPolicy('risk')
   const [summary, setSummary]       = useState<PortfolioSummary | null>(null)
   const [positions, setPositions]   = useState<Position[]>([])
   const [liabilities, setLiabilities] = useState<Liability[]>([])
@@ -161,7 +162,8 @@ export default function Dashboard() {
   const returnRate = pnl == null || cost == null ? null : cost > 0 ? (pnl / cost) * 100 : 0
   const netWorth = bs.net_worth
   const levMult = bs.total_assets / Math.max(netWorth, 1)
-  const levGrade = leverageGrade(levMult)
+  const showLegacyRisk = policy?.mode === 'LEGACY' && bs.valuation_complete !== false
+  const levGrade = showLegacyRisk ? leverageGrade(levMult) : null
 
   // 平台分布
   const platEntries = Object.entries(bs.platform_distribution)
@@ -250,28 +252,27 @@ export default function Dashboard() {
           )}
         </div>
 
-        {/* Legacy investment-policy grades never label active policy risk. */}
-        <InvestmentPolicyBoundary view="risk" activeChildren={<div style={{ padding: 20, background: '#fff', borderRadius: 12 }}><div>账面杠杆倍数 {fmtLeverage(levMult)}</div><p>仅为原资产负债事实比值；不沿用旧杠杆风险档位。资金、债务及完整分母资格未核验时为 UNKNOWN。</p></div>}>
-        <div data-tip={levGrade.tip} style={{
+        {/* Tertiary：杠杆倍数 */}
+        <div data-tip={levGrade?.tip} style={{
           background: '#fff', border: '1px solid #E5E7EB', borderRadius: 12,
           padding: '16px 18px', boxShadow: 'var(--shadow-sm)',
           display: 'flex', flexDirection: 'column', justifyContent: 'space-between', minHeight: 100,
           cursor: 'default',
         }}>
           <div style={{ fontSize: 11, fontWeight: 500, color: '#9CA3AF', textTransform: 'uppercase', letterSpacing: '0.5px' }}>杠杆倍数</div>
-          <div style={{ fontSize: 18, fontWeight: 600, letterSpacing: '-0.3px', fontVariantNumeric: 'tabular-nums', marginTop: 4, color: levMult > 1.05 ? '#DC2626' : '#374151' }}>
-            {fmtLeverage(levMult)}
+          <div style={{ fontSize: 18, fontWeight: 600, letterSpacing: '-0.3px', fontVariantNumeric: 'tabular-nums', marginTop: 4, color: showLegacyRisk && levMult > 1.05 ? '#DC2626' : '#374151' }}>
+            {bs.valuation_complete === false ? 'UNKNOWN' : fmtLeverage(levMult)}
           </div>
-          <div style={{ fontSize: 11, fontWeight: 600, color: levGrade.color, marginTop: 4 }}>
+          {levGrade ? <div style={{ fontSize: 11, fontWeight: 600, color: levGrade.color, marginTop: 4 }}>
             {levGrade.icon} {levGrade.label}
-          </div>
+          </div> : <div style={{ fontSize: 11, color: '#9CA3AF', marginTop: 4 }}>账面比值 · 风险状态未知</div>}
         </div>
-      </InvestmentPolicyBoundary>
       </div>
 
       {/* ── 图表区 3fr 2fr ── */}
       <div style={{ display: 'grid', gridTemplateColumns: '3fr 2fr', gap: 16, marginBottom: 16 }}>
-        <InvestmentPolicyBoundary><AssetAllocationCard allocation={bs.allocation} cashRange={cashRange} /></InvestmentPolicyBoundary>
+        <AssetAllocationCard allocation={bs.allocation} cashRange={cashRange}
+          showLegacyTargets={showLegacyRisk} valuationComplete={bs.valuation_complete !== false} />
 
         <PlatformCard platEntries={platEntries} />
       </div>

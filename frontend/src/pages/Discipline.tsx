@@ -6,6 +6,8 @@
  */
 import React, { useState, useEffect, useRef } from 'react'
 import InvestmentPolicyBoundary from '@/components/InvestmentPolicyBoundary'
+import type { PolicyContext } from '@/lib/investment-policy'
+import ActiveAllocation from '@/components/allocation/ActiveAllocation'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
@@ -231,7 +233,57 @@ function computeKPIs(
 
 // ── 主组件 ────────────────────────────────────────────────────
 export default function Discipline() {
-  return <InvestmentPolicyBoundary view="full"><LegacyDiscipline /></InvestmentPolicyBoundary>
+  return <InvestmentPolicyBoundary view="full" renderActive={context => <ActiveDiscipline context={context} />}><LegacyDiscipline /></InvestmentPolicyBoundary>
+}
+
+function DisciplineHeading() {
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 20 }}>
+      <div style={{
+        width: 38, height: 38, borderRadius: 10,
+        background: 'linear-gradient(135deg, #1B2A4A, #2D4A7A)',
+        display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 17,
+      }}>📋</div>
+      <div>
+        <div style={{ fontSize: 20, fontWeight: 700, color: '#1B2A4A', letterSpacing: -0.3 }}>投资纪律</div>
+        <div style={{ fontSize: 12, color: '#9CA3AF', marginTop: 1 }}>规则管理 · 纪律手册</div>
+      </div>
+    </div>
+  )
+}
+
+function ActiveDiscipline({ context }: { context: PolicyContext }) {
+  const [handbookOpen, setHandbookOpen] = useState(true)
+  const clauses = Object.values(context.obligations ?? {}).filter(clause => clause.text)
+  const riskUnknown = !context.risk_diagnostic || context.risk_diagnostic.status === 'UNKNOWN'
+  return (
+    <div>
+      <DisciplineHeading />
+      <section style={{ ...S.card, padding: '16px 20px', marginBottom: 16 }}>
+        <div style={S.sectionTitle}>🎯 账户风险仪表盘</div>
+        <p role="status">{riskUnknown ? '风险状态未知，资产证据待核验。' : '风险评估以当前投资政策为准。'}</p>
+      </section>
+      <section style={{ ...S.card, padding: '20px 24px', marginBottom: 16 }}>
+        <div style={S.sectionTitle}>🛡️ 核心规则配置</div>
+        <p>当前投资政策只读。{context.synthetic && '隔离模拟'}</p>
+      </section>
+      <section style={{ ...S.card, overflow: 'hidden' }}>
+        <button type="button" aria-expanded={handbookOpen} onClick={() => setHandbookOpen(open => !open)}
+          style={{ ...S.btnSecondary, width: '100%', padding: '16px 24px', justifyContent: 'space-between', border: 'none' }}>
+          <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <BookOpen size={15} color="#3B82F6" /> 投资纪律手册
+          </span>
+          {handbookOpen ? <ChevronUp size={15} color="#9CA3AF" /> : <ChevronDown size={15} color="#9CA3AF" />}
+        </button>
+        {handbookOpen && <div style={{ padding: '16px 24px 20px' }}>
+          {clauses.length > 0
+            ? <HandbookContent content={clauses.map(clause => clause.text).join('\n\n')} />
+            : <p>当前纪律条款无法读取。</p>}
+        </div>}
+      </section>
+      {context.bundle_sha && <ActiveAllocation key={context.bundle_sha} policySha={context.bundle_sha} />}
+    </div>
+  )
 }
 
 function LegacyDiscipline() {
@@ -350,18 +402,7 @@ function LegacyDiscipline() {
 
   return (
     <div>
-      {/* ── 页面标题 ── */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 20 }}>
-        <div style={{
-          width: 38, height: 38, borderRadius: 10,
-          background: 'linear-gradient(135deg, #1B2A4A, #2D4A7A)',
-          display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 17,
-        }}>📋</div>
-        <div>
-          <div style={{ fontSize: 20, fontWeight: 700, color: '#1B2A4A', letterSpacing: -0.3 }}>投资纪律</div>
-          <div style={{ fontSize: 12, color: '#9CA3AF', marginTop: 1 }}>规则管理 · 纪律手册</div>
-        </div>
-      </div>
+      <DisciplineHeading />
 
       {/* ── 状态摘要 ── */}
       <StatusSummary kpis={kpis} />

@@ -36,7 +36,7 @@ interface RiskCheckResponse {
   confirmation_text_required: string | null
 }
 
-type IBKRConfirmation = { batch: ExecutionBatchResponse; requestId: string; onChanged: (batch: ExecutionBatchResponse) => void }
+type IBKRConfirmation = { batch: ExecutionBatchResponse; onChanged: (batch: ExecutionBatchResponse) => void }
 type Props = { open: boolean; onClose: () => void; onOrderPlaced: () => void } & (
   {strategy: SymbolStrategyResponse; ibkr?: never} | {strategy?: never; ibkr: IBKRConfirmation}
 )
@@ -74,7 +74,7 @@ export default function ConfirmOrderDialog({ open, onClose, strategy = {} as Sym
     return () => clearTimeout(timer)
   }, [ibkr])
   const [uncertain, setUncertain] = useState(false)
-  const [tradeStates, setTradeStates] = useState<{order_id: string; trade_status: string; filled_quantity: number; ordered_quantity: number; average_filled_price?: string | null; currency?: string | null; actual_filled_at?: string | null; actual_commission?: {status: string; amount: string | null; currency: string | null}; asset_sync: {status: string; reason_code?: string}}[]>([])
+  const [tradeStates, setTradeStates] = useState<{order_id: string; trade_status: string; filled_quantity: number; ordered_quantity: number; average_filled_price?: string | null; currency?: string | null; actual_filled_at?: string | null; actual_commission?: {status: string; amount: string | null; currency: string | null}; asset_sync: {status: string;}}[]>([])
   useEffect(() => {
     if (!ibkr || !executed) return
     let active = true
@@ -245,15 +245,12 @@ export default function ConfirmOrderDialog({ open, onClose, strategy = {} as Sym
           <div style={{ padding: '16px 20px', overflowY: 'auto', minHeight: 0 }}>
             <div role="status" style={{ marginBottom: 12 }}>交易环境：{ibkr ? 'IBKR · LSEETF / USD / SMART' : executionLabel}</div>
             {ibkr && <>
-              <details><summary>请求诊断</summary><p>当前请求：{ibkr.requestId}</p></details>
               {executed && <p role="status" data-testid="ibkr-existing-order">此请求已关联订单：{batch?.status} / {leg?.status}。不会重复准备或提交买单。</p>}
               {tradeStates.map(item => <div key={item.order_id} role="status" data-testid="trade-sync-result">
                 <p>{tradeLabels[item.trade_status] ?? item.trade_status} · 成交 {item.filled_quantity}/{item.ordered_quantity}</p>
-                <details><summary>订单状态诊断</summary><code>{item.trade_status}</code></details>
                 <p>实际成交均价：{item.average_filled_price ?? 'UNKNOWN'} {item.currency ?? ''} · 成交时间：{item.actual_filled_at ?? 'UNKNOWN'}</p>
                 <p>实际佣金：{item.actual_commission?.status === 'KNOWN' ? `${item.actual_commission.amount ?? '多币种，查询详情'} ${item.actual_commission.currency ?? ''}` : 'UNKNOWN，不能以预估费用替代'}</p>
                 <p>{tradeLabels[item.asset_sync.status] ?? item.asset_sync.status}</p>
-                {item.asset_sync.reason_code && <small>{item.asset_sync.reason_code}</small>}
               </div>)}
               {executed && !tradeStates.length && <p>资产同步状态尚未取得，请查询原请求；不会重新下单。</p>}
               <IBKRReviewFields batch={ibkr.batch} readOnly={executed || submitting || uncertain} limit={limit} onLimitChange={value => {setLimit(value); setDirty(true); setCheckboxChecked(false); setConfirmText('')}} />

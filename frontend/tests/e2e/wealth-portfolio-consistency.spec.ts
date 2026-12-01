@@ -64,3 +64,26 @@ test('real service + SQLite: A minus B minus C, before and after committed sync'
   await details.getByRole('link', { name: '投资资产汇总' }).click()
   await expect(page.getByText('¥1,400', { exact: true }).first()).toBeVisible()
 })
+
+test('full Web edits a manual asset and liability through the current API', async ({ page, request }) => {
+  await page.goto(`${base}/#/wealth`)
+  const details = page.getByRole('region', { name: '资产与负债明细' })
+  for (const [kind, name, amount] of [
+    ['asset', 'housing_fund', 250],
+    ['liability', 'credit_card', 1550],
+  ] as const) {
+    await details.getByRole('button', { name: kind === 'asset' ? '资产' : '负债', exact: true }).click()
+    const row = details.getByRole('row').filter({ hasText: name })
+    await row.getByLabel(`${name}更多操作`).click()
+    await row.getByRole('button', { name: '编辑', exact: true }).click()
+    await page.getByLabel('当前金额（元）').fill(String(amount))
+    const saved = page.waitForResponse(response =>
+      response.request().method() === 'PATCH' && response.url().includes('/api/wealth/items/'),
+    )
+    await page.getByRole('button', { name: '保存更新' }).click()
+    expect((await saved).ok()).toBeTruthy()
+    await expect(row).toContainText(`¥${amount.toLocaleString('en-US')}`)
+    const { items } = await (await request.get(`${base}/api/wealth/items?kind=${kind}`)).json()
+    expect(items.find((item: { name: string }) => item.name === name).current_value).toBe(amount)
+  }
+})

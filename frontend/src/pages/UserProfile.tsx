@@ -16,47 +16,14 @@ export default function UserProfile() {
   const [profile, setProfile] = useState<TUserProfile | null>(null)
   const [loading, setLoading] = useState(true)
 
-  // 投资理念状态
-  const [philosophy, setPhilosophy] = useState<{ source: string; content: string } | null>(null)
-  const [philOpen, setPhilOpen] = useState(true)
-  const [philUploading, setPhilUploading] = useState(false)
-  const philFileRef = useRef<HTMLInputElement>(null)
-
   useEffect(() => {
-    Promise.all([
-      profileApi.get().then(data => {
+    profileApi.get()
+      .then(data => {
         if (data && Object.keys(data).length > 0) setProfile(data as TUserProfile)
-      }),
-      philosophyApi.get().then(setPhilosophy),
-    ])
+      })
       .catch(console.error)
       .finally(() => setLoading(false))
   }, [])
-
-  async function handlePhilUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0]
-    if (!file) return
-    setPhilUploading(true)
-    try {
-      const result = await philosophyApi.upload(file)
-      setPhilosophy(result)
-    } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : '上传失败')
-    } finally {
-      setPhilUploading(false)
-      if (philFileRef.current) philFileRef.current.value = ''
-    }
-  }
-
-  async function handlePhilReset() {
-    if (!confirm('确定恢复默认投资理念？当前内容将丢失。')) return
-    try {
-      const result = await philosophyApi.reset()
-      setPhilosophy(result)
-    } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : '恢复失败')
-    }
-  }
 
   if (loading) {
     return (
@@ -89,9 +56,55 @@ export default function UserProfile() {
         : <ProfileForm onProfileCreated={setProfile} />
       }
 
-      {/* ── 投资理念板块 ── */}
-      <InvestmentPolicyBoundary view="philosophy">
-      <div style={{
+      <InvestmentPolicyBoundary view="philosophy"
+        renderActive={context => <PhilosophyPanel activeText={context.philosophy?.text ?? ''} />}>
+        <PhilosophyPanel />
+      </InvestmentPolicyBoundary>
+    </div>
+  )
+}
+
+
+function PhilosophyPanel({ activeText }: { activeText?: string }) {
+  const readOnly = activeText !== undefined
+  // 投资理念状态
+  const [philosophy, setPhilosophy] = useState<{ source: string; content: string } | null>(null)
+  const [philOpen, setPhilOpen] = useState(true)
+  const [philUploading, setPhilUploading] = useState(false)
+  const philFileRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (!readOnly) philosophyApi.get().then(setPhilosophy).catch(console.error)
+  }, [readOnly])
+
+  async function handlePhilUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0]
+    if (!file) return
+    setPhilUploading(true)
+    try {
+      const result = await philosophyApi.upload(file)
+      setPhilosophy(result)
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : '上传失败')
+    } finally {
+      setPhilUploading(false)
+      if (philFileRef.current) philFileRef.current.value = ''
+    }
+  }
+
+  async function handlePhilReset() {
+    if (!confirm('确定恢复默认投资理念？当前内容将丢失。')) return
+    try {
+      const result = await philosophyApi.reset()
+      setPhilosophy(result)
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : '恢复失败')
+    }
+  }
+
+  const content = readOnly ? activeText : philosophy?.content
+  return (
+    <div style={{
         background: '#fff', border: '1px solid #E5E7EB', borderRadius: 12,
         overflow: 'hidden', marginTop: 20,
       }}>
@@ -108,18 +121,18 @@ export default function UserProfile() {
             <span style={{
               fontSize: 10, fontWeight: 500, padding: '2px 7px', borderRadius: 10,
               background: '#F0FDF4', color: '#16A34A',
-            }}>官方版</span>
+            }}>{readOnly ? '当前政策' : '官方版'}</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }} onClick={e => e.stopPropagation()}>
             <input ref={philFileRef} type="file" accept=".md,.txt" style={{ display: 'none' }} onChange={handlePhilUpload} />
             {philOpen && (
               <>
                 {/* 下载 */}
-                {philosophy && (
+                {content && (
                   <button
                     style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '5px 12px', borderRadius: 6, fontSize: 12, fontWeight: 500, background: '#F3F4F6', color: '#374151', border: 'none', cursor: 'pointer' }}
                     onClick={() => {
-                      const blob = new Blob([philosophy.content], { type: 'text/markdown' })
+                      const blob = new Blob([content], { type: 'text/markdown' })
                       const url = URL.createObjectURL(blob)
                       const a = document.createElement('a')
                       a.href = url
@@ -131,6 +144,7 @@ export default function UserProfile() {
                     <Download size={12} />下载
                   </button>
                 )}
+                {!readOnly && <>
                 {/* 上传 */}
                 <button
                   style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '5px 12px', borderRadius: 6, fontSize: 12, fontWeight: 500, background: '#F3F4F6', color: '#374151', border: 'none', cursor: 'pointer' }}
@@ -146,6 +160,7 @@ export default function UserProfile() {
                 >
                   <RefreshCw size={12} />恢复默认
                 </button>
+                </>}
               </>
             )}
             {philOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
@@ -153,17 +168,14 @@ export default function UserProfile() {
         </div>
 
         {/* 内容 */}
-        {philOpen && philosophy && (
+        {philOpen && (content || readOnly) && (
           <div style={{ padding: '16px 24px 20px' }}>
-            <PhilosophyContent content={philosophy.content} />
+            {content ? <PhilosophyContent content={content} /> : <p>当前投资理念无法读取。</p>}
           </div>
         )}
       </div>
-      </InvestmentPolicyBoundary>
-    </div>
   )
 }
-
 
 // ── 投资理念 MD 渲染（参照 Discipline.tsx 的 HandbookContent）──
 

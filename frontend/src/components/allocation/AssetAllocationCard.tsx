@@ -32,27 +32,31 @@ interface Props {
   allocation: PortfolioSummary['allocation']
   /** 货币类绝对金额区间（元），传入后货币行的 tooltip 显示金额区间 */
   cashRange?: { min: number; max: number }
+  showLegacyTargets?: boolean
+  valuationComplete?: boolean
 }
 
-export default function AssetAllocationCard({ allocation, cashRange }: Props) {
+export default function AssetAllocationCard({ allocation, cashRange, showLegacyTargets = true, valuationComplete = true }: Props) {
   return (
     <div style={{ background: '#fff', border: '1px solid #E5E7EB', borderRadius: 12, padding: '16px 20px 8px', boxShadow: 'var(--shadow-sm)' }}>
       <div style={{ fontSize: 13, fontWeight: 600, color: '#374151', marginBottom: 10, display: 'flex', alignItems: 'center', gap: 6 }}>
         📊 大类资产配置
-        <span style={{ fontSize: 11, fontWeight: 400, color: '#9CA3AF', marginLeft: 2 }}>当前 vs 目标区间</span>
+        <span style={{ fontSize: 11, fontWeight: 400, color: '#9CA3AF', marginLeft: 2 }}>{showLegacyTargets ? '当前 vs 目标区间' : valuationComplete ? '账面资产占比' : '估值覆盖不完整'}</span>
       </div>
       {/* 图例 */}
-      <div style={{ display: 'flex', gap: 14, marginBottom: 8, fontSize: 11, color: '#9CA3AF', alignItems: 'center' }}>
+      {valuationComplete && <div style={{ display: 'flex', gap: 14, marginBottom: 8, fontSize: 11, color: '#9CA3AF', alignItems: 'center' }}>
+        {showLegacyTargets && <>
         <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
           <div style={{ width: 18, height: 7, background: 'rgba(59,130,246,0.14)', borderRadius: 3, border: '1px solid rgba(59,130,246,0.28)' }} />目标区间
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
           <div style={{ width: 2, height: 11, background: 'rgba(59,130,246,0.45)', borderRadius: 1 }} />目标中值
         </div>
+        </>}
         <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
           <div style={{ width: 11, height: 11, borderRadius: '50%', background: '#3B82F6', border: '2px solid white', boxShadow: '0 0 0 1px rgba(0,0,0,0.12)' }} />当前配置
         </div>
-      </div>
+      </div>}
       {/* 偏差列表：所有五类使用统一的条形图样式 */}
       <div>
         {ALLOC_CATS.map(cat => {
@@ -88,25 +92,27 @@ export default function AssetAllocationCard({ allocation, cashRange }: Props) {
                 {cat.label}
               </span>
               <div style={{ position: 'relative', height: 7, background: '#F3F4F6', borderRadius: 4 }}>
+                {showLegacyTargets && <>
                 <div data-tip={rangeTip} style={{ position: 'absolute', top: 0, bottom: 0, left: `${min}%`, width: `${bw}%`, background: 'rgba(59,130,246,0.12)', border: '1px solid rgba(59,130,246,0.25)', borderRadius: 4 }} />
                 <div style={{ position: 'absolute', top: -2, bottom: -2, left: `${mid}%`, width: 2, background: 'rgba(59,130,246,0.35)', borderRadius: 1 }} />
-                <div data-tip={amountTip} style={{ position: 'absolute', top: '50%', left: `${dotPos}%`, transform: 'translate(-50%,-50%)', width: 11, height: 11, borderRadius: '50%', background: cat.color, border: '2px solid white', boxShadow: '0 0 0 1px rgba(0,0,0,0.12)', zIndex: 2 }} />
+                </>}
+                {valuationComplete && <div data-tip={amountTip} style={{ position: 'absolute', top: '50%', left: `${dotPos}%`, transform: 'translate(-50%,-50%)', width: 11, height: 11, borderRadius: '50%', background: cat.color, border: '2px solid white', boxShadow: '0 0 0 1px rgba(0,0,0,0.12)', zIndex: 2 }} />}
               </div>
               <span style={{ fontSize: 13, fontWeight: 600, color: '#1B2A4A', fontVariantNumeric: 'tabular-nums', textAlign: 'right' }}>
-                {fmtPct(cur)}
+                {valuationComplete ? fmtPct(cur) : '—'}
               </span>
-              <span style={{
+              {showLegacyTargets && <span style={{
                 display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
                 padding: '4px 10px', borderRadius: 5, fontSize: 11, fontWeight: 600,
                 whiteSpace: 'nowrap', background: badge.bg, color: badge.color,
               }}>
                 {badge.text}
-              </span>
+              </span>}
             </div>
           )
         })}
         {(allocation.unknown?.value ?? 0) > 0 && <div style={{ padding: '10px 0', color: '#6B7280', fontSize: 12 }}>
-          未分类 {fmtCny(allocation.unknown.value)} · {fmtPct(allocation.unknown.pct)}（已计入总资产，分类待核对）
+          未分类 {fmtCny(allocation.unknown.value)}{valuationComplete && ' · ' + fmtPct(allocation.unknown.pct)}（分类待核对）
         </div>}
       </div>
     </div>

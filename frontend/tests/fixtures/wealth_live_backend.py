@@ -14,8 +14,10 @@ os.environ["BROKER_MODE"] = "mock"
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 import uvicorn
+from app import state
 from app.database import Base, get_engine, get_session
 from app.models import Portfolio, Position
+from backend.api.wealth import router as wealth_router
 from backend.services import portfolio_service, wealth_service
 
 Base.metadata.create_all(get_engine())
@@ -35,6 +37,8 @@ for item_type, value, linked, kind in [
                                      current_value=value, already_investment_accounted=linked))
 
 app = FastAPI()
+state.portfolio_id = 1
+app.include_router(wealth_router, prefix="/api/wealth")
 sync = {"time": "old", "status": "success", "polls": 0}
 
 @app.get("/api/demo/status")
@@ -48,15 +52,6 @@ def portfolio_summary():
 @app.get("/api/portfolio/positions")
 def positions():
     return portfolio_service.get_positions(1)
-
-@app.get("/api/wealth/summary")
-def wealth_summary():
-    return wealth_service.get_summary(1)
-
-@app.get("/api/wealth/items")
-def wealth_items(kind: str | None = None):
-    items = wealth_service.list_items(1, kind)
-    return {"items": items, "total": len(items)}
 
 @app.post("/api/broker-sync/trigger")
 def trigger():

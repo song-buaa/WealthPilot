@@ -250,7 +250,7 @@ export default function Action() {
           onRecalculate: () => { void quoteIBKR(ibkrLink, ibkrLimit) }, onConfirm: confirmIBKRIntent}} />}
       {ibkrBatch && ibkrLink && <ConfirmOrderDialog key={ibkrLink.request_id} open
         onClose={closeIBKR} onOrderPlaced={() => {}}
-        ibkr={{batch: ibkrBatch, requestId: ibkrLink.request_id, onChanged: batch => {
+        ibkr={{batch: ibkrBatch, onChanged: batch => {
           if (batch.source_conversation_id === ibkrLink.request_id) setIbkrBatch(batch)
         }}} />}
       {/* ActionDraftCard 弹层 */}

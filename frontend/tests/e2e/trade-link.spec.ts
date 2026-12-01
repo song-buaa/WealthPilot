@@ -158,9 +158,7 @@ for (const mobile of [false,true]) {
     const final=page.getByTestId('confirm-order-dialog')
     await expect(final).toContainText('最终确认下单')
     await expect(final).toContainText('WhatIf：PASS')
-    await final.getByText('请求诊断',{exact:true}).click()
-    await expect(final).toContainText('当前请求：')
-    await expect(final).toContainText(new URLSearchParams(new URL(url).hash.split('?')[1]).get('request_id')!)
+    await expect(final.getByText('请求诊断',{exact:true})).toHaveCount(0)
     await expect(final.getByTestId('submit-btn')).toBeDisabled()
     await final.getByTestId('risk-confirm-input').fill('我已知晓风险并坚持下单')
     await expect(final.getByTestId('confirm-ibkr-plan')).not.toBeVisible()
@@ -458,10 +456,7 @@ for(const outcome of ['filled','partially_filled','broker_pending','unknown','ne
     await expect(final.getByTestId('submit-btn')).toBeDisabled()
     await expect(final.getByTestId('trade-sync-result')).toBeVisible()
     await expect(final).toContainText(outcome==='filled'?'覆盖尚未证实':outcome==='partially_filled'?'部分成交':outcome==='broker_pending'?'已提交，等待券商确认或成交':'待券商对账')
-    if(outcome==='broker_pending') {
-      await final.getByText('订单状态诊断',{exact:true}).click()
-      await expect(final.locator('code')).toHaveText('broker_pending')
-    }
+    await expect(final.getByText('订单状态诊断',{exact:true})).toHaveCount(0)
     expect(submitted).toBe(1)
     const counts=await(await request.get(`${base}/__test/ibkr-counts`)).json()
     expect(counts.real_order_calls).toBe(0)
