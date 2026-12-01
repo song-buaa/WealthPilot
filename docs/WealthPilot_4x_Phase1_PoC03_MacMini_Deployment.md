@@ -223,6 +223,19 @@ sudo "$WP_PY" "$WP_TOOLS/deploy.py" --root "$WP_ROOT" switch \
 离线安装不能联网核对 CI，操作者必须保存可信 main/CI 记录并匹配 SHA。原 56aa7ed 包仅为 Stage 1 准备资产，不作为本轮已完成完整发布 Gate 的首次 Prod 候选。应急安装同样不自动开通真实，Stage 2 实测不得省略。
 
 
+### MCP 工具合同发布与 ChatGPT 验收
+
+本流程仅用于新增、删除、重命名工具，或改动外部可见的 Schema、描述、权限注解。工具合同无变化的发布沿用原流程。
+
+1. **服务端注册。** 部署后确认生产 MCP 健康并读取实际 `tools/list`，对照本次发布预期核实工具名称、参数、描述、权限注解及条件注册。
+2. **客户端刷新与发现。** 在 ChatGPT 网页端打开现有 WealthPilot 插件的管理详情页，执行「刷新工具」。核对 ChatGPT 实际可发现的工具、参数及适用权限，确认它们与本次发布和该连接器的启用范围一致。确认应删除或停用的工具已不可用。
+3. **真实调用。** 在 ChatGPT 中对本次新增或修改且可用的工具做必要的业务验证，确认实际选中工具、传入正确参数并得到预期结果。写入、同步、付费研究等副作用仍须在原授权内执行。缺少调用授权时，真实验收记为待验收。
+4. **发布回执。** 在原生产回执分别记录服务端部署及注册、ChatGPT 工具发现和真实调用结果。注明未通过或仍待验收的范围。
+
+服务端健康且注册清单正确、ChatGPT 仍显示旧工具时，先刷新客户端工具。刷新后仍有差异，再检查连接器、会话和工具发现。仅凭客户端清单滞后，不触发 Mac mini 重部署、插件删除重装或重新授权，也不改动正常运行的服务代码。
+
+2026-12-01 通用行情发布中，ChatGPT 刷新前可见 29 项工具，刷新后可见 31 项。`get_market_quote` 与 `get_market_kline` 均完成真实 ChatGPT 调用验收。[PM5 验收记录（PR #174）](https://github.com/song-buaa/WealthPilot/pull/174#issuecomment-7304812527) · [OpenAI 自定义 MCP 插件指南](https://developers.openai.com/api/docs/guides/custom-mcp-server)
+
 ## 9. Tunnel v0.0.16 修复后继续执行（已有配置、数据和 Key 保留）
 
 根因：`--profile-file` 指定 profile YAML，拒绝 `.json` 后缀；`--config` 是通用配置入口。固定 v0.0.16 实测可加载 deploy.py 生成的同一 JSON，并解析 `file:` Key 引用。runner 将该参数改为 `--config`，同时将 `--log.file` 设为空值：v0.0.16 将非空 `stdout` 当文件名，空值才使用标准输出，由现有 wrapper 丢弃，避免创建文件使 Git checkout 变脏。未转换 YAML、升级客户端或增加 OAuth。doctor 的配置子检查 PASS 不表示整体 readyz/OAuth/远程调用 PASS；验收依据实际运行。[官方 Tunnel 指引](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)

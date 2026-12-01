@@ -112,6 +112,8 @@ def _sealed_digest(candidate):
 
 
 def fast_store_identity(store):
+    if hasattr(store, "fast_publisher_identity"):
+        return store.fast_publisher_identity()
     info = store.path.stat()
     return digest({"policy_store": store_identity(store), "device": info.st_dev, "inode": info.st_ino})
 

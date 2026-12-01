@@ -30,6 +30,7 @@ SAFE_ERRORS |= TRANSITION_REJECTION_CODES | {"POLICY_VERSION_CONFLICT", "POLICY_
                                              "CONCENTRATION_POLICY_BINDING_MISMATCH"}
 from backend.services.portfolio_history.sources import ERRORS as HISTORY_ERRORS
 SAFE_ERRORS |= HISTORY_ERRORS
+SAFE_ERRORS |= {"PUBLIC_KLINE_REQUEST_INVALID", "PUBLIC_KLINE_RANGE_INVALID"}
 SAFE_ERRORS |= {"S3_RESEARCH_UNAVAILABLE", "S3_ARTIFACT_UNAVAILABLE", "S3_ARCHIVE_INVALID", "S3_SYNTHETIC_SOURCE_REQUIRED"}
 
 # Transport metadata only; importing it must not load a model client in the
@@ -40,7 +41,7 @@ MODEL_ENV_KEYS = {"WEALTHPILOT_LLM_PROFILE", "WEALTHPILOT_LLM_MAIN_MODEL",
 OWNER_EVIDENCE_ENV_KEY = "WEALTHPILOT_INVESTABLE_EVIDENCE_FILE"
 
 
-def load_analysis_environment(path, *, model_policy_only=False, sec_identity_only=False):
+def load_analysis_environment(path, *, model_policy_only=False, sec_identity_only=False, market_data_only=False):
     if sec_identity_only:
         if model_policy_only:raise ValueError("SEC_IDENTITY_LOAD_MODE_CONFLICT")
         from research_v2.sec_identity import SEC_IDENTITY_KEYS, private_identity
@@ -52,6 +53,12 @@ def load_analysis_environment(path, *, model_policy_only=False, sec_identity_onl
     values = json.loads(Path(path).read_text())
     if not isinstance(values, dict):
         raise ValueError("ANALYSIS_CONFIGURATION_INVALID")
+    if market_data_only:
+        from backend.services.market_data.av_fundamentals_service import AV_KEY_NAMES
+        for key in AV_KEY_NAMES:
+            os.environ.pop(key, None)
+        os.environ.update({key: values[key] for key in AV_KEY_NAMES if isinstance(values.get(key), str)})
+        return
     if model_policy_only and MODEL_ENV_KEYS.intersection(values):
         if any(not isinstance(values[key],str) for key in MODEL_ENV_KEYS.intersection(values)):
             raise ValueError("ANALYSIS_MODEL_POLICY_INVALID")
@@ -204,6 +211,7 @@ def main():
         init_mock(args.init_mock, args.portfolio_id)
         print(json.dumps({"ok": True, "synthetic": True})); return
     workflow = None
+    quote_av_loaded = False
     try:
         # app.config can be imported by an earlier read operation. Establish
         # model policy before that first import, not only at analysis time.
@@ -248,7 +256,18 @@ def main():
                     events = request.get("diagnostic_events") is True
                     progress(phase)
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                    if operation == 'get_investment_policy_context':
+                    if operation in {"get_market_quote", "get_market_kline"}:
+                        allow_network = bool(args.real_config and not args.mock_database and not args.synthetic_input)
+                        if allow_network and args.analysis_env_file and not quote_av_loaded:
+                            load_analysis_environment(args.analysis_env_file, market_data_only=True)
+                            quote_av_loaded = True
+                        if operation == "get_market_quote":
+                            from backend.services.market_data.quote_service import market_quotes
+                            result = market_quotes(a["symbols"], allow_network=allow_network)
+                        else:
+                            from backend.services.market_data.public_kline import get_market_kline
+                            result = get_market_kline(**a, allow_network=allow_network)
+                    elif operation == 'get_investment_policy_context':
                         from backend.services.investment_policy.runtime import bind, context, current
                         portfolio_id = config['portfolio_id'] if config else args.portfolio_id
                         with bind(current(portfolio_id)):

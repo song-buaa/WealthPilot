@@ -6,8 +6,9 @@ from services.market_data.cache import TTLCache
 
 def test_quote_data_defaults():
     q = QuoteData(symbol="LI.US", current_price=17.63, change_pct=-2.3)
-    assert q.update_frequency == "realtime"
+    assert q.update_frequency == "unknown"
     assert q.source == "futu"
+    assert q.currency is None
     assert q.current_price == 17.63
 
 
@@ -34,7 +35,7 @@ def test_market_data_bundle_snapshot():
     assert snap["analystConsensus"] == "Strong Buy"
     assert snap["targetPriceUpsidePct"] == 32.8
     assert snap["revenueGrowthYoY"] == 18.0
-    assert snap["quoteUpdateFrequency"] == "realtime"
+    assert snap["quoteUpdateFrequency"] == "unknown"
     assert snap["fundamentalsUpdateFrequency"] == "daily"
 
 

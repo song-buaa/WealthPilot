@@ -443,3 +443,81 @@ def test_persistent_unsafe_sidecar_still_fails_closed(shared, kind):
         sidecar.symlink_to(sidecar.with_name("missing-synthetic-journal"))
     with pytest.raises(ValueError):
         shared_sqlite.check_file(db, shared_sqlite.load_contract(contract_path))
+
+
+def _portable_stable_identity(path):
+    return {"volume_uuid": "aaaaaaaa-0000-0000-0000-000000000001",
+            "inode": path.stat().st_ino, "birthtime_ns": 1_800_000_000_000_000_000}
+
+
+def test_stable_binding_ignores_device_number_but_refuses_other_files(shared, monkeypatch):
+    _, db, contract_path = shared
+    contract = shared_sqlite.load_contract(contract_path)
+    monkeypatch.setattr(shared_sqlite, "_stable_identity", _portable_stable_identity)
+    contract.update(schema=shared_sqlite.STABLE_SCHEMA, file_identity=[-1, db.stat().st_ino],
+                    stable_file_identity=_portable_stable_identity(db))
+    common.write_json(contract_path, contract)
+    assert shared_sqlite.verify(db, contract_path, integrity=True) == contract
+
+    for changed in ({"volume_uuid": "bbbbbbbb-0000-0000-0000-000000000002"}, {"birthtime_ns": 2}):
+        common.write_json(contract_path, {**contract, "stable_file_identity": {**contract["stable_file_identity"], **changed}})
+        with pytest.raises(ValueError, match="SHARED_DATABASE_IDENTITY_MISMATCH"):
+            shared_sqlite.verify(db, contract_path)
+    common.write_json(contract_path, contract)
+    replacement = db.with_name("other.db")
+    snapshot.backup(db, replacement)
+    os.replace(replacement, db)
+    with pytest.raises(ValueError, match="SHARED_DATABASE_IDENTITY_MISMATCH"):
+        shared_sqlite.verify(db, contract_path)
+
+
+def test_upgrade_legacy_contract_preserves_formal_and_fast_policy_history(shared, monkeypatch):
+    from backend.services.investment_policy.colocated import CoLocatedPolicyStore
+    from backend.services.investment_policy.contracts import digest
+    from backend.services.investment_policy.fast_release import fast_store_identity
+
+    root, db, contract_path = shared
+    c = shared_sqlite.load_contract(contract_path)
+    c.pop("stable_file_identity", None)
+    c.update(schema=shared_sqlite.LEGACY_SCHEMA, file_identity=[db.stat().st_dev, db.stat().st_ino])
+    common.write_json(contract_path, c)
+    original = contract_path.read_bytes()
+    historic_pair = [c["file_identity"][0] - 1, c["file_identity"][1]]
+    predecessor = root / "backups" / "before-device-only-rebind.json"
+    common.write_json(predecessor, {**c, "file_identity": historic_pair})
+    monkeypatch.setattr(shared_sqlite, "_stable_identity", _portable_stable_identity)
+    monkeypatch.setattr(cutover, "binding_fields", lambda path, *, legacy_identity: {
+        "schema": shared_sqlite.STABLE_SCHEMA, "file_identity": legacy_identity,
+        "stable_file_identity": _portable_stable_identity(path),
+    })
+
+    assert cutover.upgrade_identity(root, predecessor=predecessor)["requires_stopped_services"]
+    assert contract_path.read_bytes() == original
+    with pytest.raises(ValueError, match="STOP_SERVICES"):
+        cutover.upgrade_identity(root, apply=True, predecessor=predecessor)
+    wrong = predecessor.with_name("wrong.json")
+    common.write_json(wrong, {**c, "file_identity": historic_pair, "portfolio_id": 99})
+    with pytest.raises(ValueError, match="SHARED_IDENTITY_PREDECESSOR_MISMATCH"):
+        cutover.upgrade_identity(root, predecessor=wrong)
+
+    result = cutover.upgrade_identity(root, services_stopped=True, apply=True, predecessor=predecessor)
+    assert (Path(result["previous_contract_backup"]) / "database-contract.json").read_bytes() == original
+    assert shared_sqlite.verify(db, contract_path, integrity=True)["file_identity"] == historic_pair
+    store = CoLocatedPolicyStore(db, contract_path)
+    publisher = digest({"policy_store": str(db), "file_identity": historic_pair,
+                        "scope": "portfolio:7", "binding": "shared-sqlite-policy.v1"})
+    assert store.publisher_identity() == publisher
+    assert fast_store_identity(store) == digest({"policy_store": publisher, "device": historic_pair[0],
+                                                 "inode": historic_pair[1]})
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin volume identity ABI")
+def test_native_volume_and_creation_time_survive_an_in_place_update(shared):
+    _, db, contract = shared
+    before = shared_sqlite.verify(db, contract)["stable_file_identity"]
+    assert before["inode"] == db.stat().st_ino
+    assert abs(before["birthtime_ns"] / 1_000_000_000 - db.stat().st_birthtime) < 0.001
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("UPDATE positions SET market_value_cny=1500")
+        conn.commit()
+    assert shared_sqlite.verify(db, contract, integrity=True)["stable_file_identity"] == before

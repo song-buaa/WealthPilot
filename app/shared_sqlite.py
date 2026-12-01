@@ -1,16 +1,22 @@
 """Opt-in local WAL contract. No business calculations or schema migrations.
 
-The private receipt binds a live file (device/inode), schema and portfolio, not
+The private receipt binds a live file, schema and portfolio, not
 its changing contents. It is an operator boundary, not protection against a
 malicious process running as the same OS user. Backup hashes remain immutable.
 """
 from contextlib import closing
+import ctypes
 import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
 import stat
+import sys
+from uuid import UUID
+
+LEGACY_SCHEMA = "wealthpilot.shared-sqlite.v1"
+STABLE_SCHEMA = "wealthpilot.shared-sqlite.v2"
 
 
 def require(condition, code):
@@ -37,12 +43,71 @@ def schema_digest(connection):
     return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
 
 
+class _AttrList(ctypes.Structure):
+    # Darwin <sys/attr.h>, struct attrlist.
+    _fields_ = [("bitmapcount", ctypes.c_uint16), ("reserved", ctypes.c_uint16),
+                ("commonattr", ctypes.c_uint32), ("volattr", ctypes.c_uint32),
+                ("dirattr", ctypes.c_uint32), ("fileattr", ctypes.c_uint32),
+                ("forkattr", ctypes.c_uint32)]
+
+
+def _stable_identity(path):
+    if sys.platform != "darwin":
+        raise ValueError("SHARED_STABLE_IDENTITY_UNAVAILABLE")
+    get_attributes = ctypes.CDLL(None, use_errno=True).fgetattrlist
+    get_attributes.argtypes = (ctypes.c_int, ctypes.POINTER(_AttrList),
+                               ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong)
+    get_attributes.restype = ctypes.c_int
+
+    def attribute(fd, attrs, error):
+        # Each reply starts with a uint32 length followed by a uuid_t or timespec.
+        raw = ctypes.create_string_buffer(20)
+        status = get_attributes(fd, ctypes.byref(attrs), raw, len(raw), 0)
+        require(status == 0 and int.from_bytes(raw.raw[:4], sys.byteorder) == len(raw), error)
+        return raw.raw[4:]
+
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1,
+                "SHARED_DATABASE_IDENTITY_MISMATCH")
+        volume = UUID(bytes=attribute(fd, _AttrList(5, 0, 0, 0x80040000, 0, 0, 0),
+                                      "SHARED_VOLUME_UUID_UNAVAILABLE"))  # ATTR_VOL_INFO | ATTR_VOL_UUID
+        created = attribute(fd, _AttrList(5, 0, 0x00000200, 0, 0, 0, 0),
+                            "SHARED_BIRTHTIME_UNAVAILABLE")  # ATTR_CMN_CRTIME
+        seconds = int.from_bytes(created[:8], sys.byteorder, signed=True)
+        nanoseconds = int.from_bytes(created[8:], sys.byteorder, signed=True)
+        require(volume.int != 0, "SHARED_VOLUME_UUID_UNAVAILABLE")
+        require(seconds > 0 and 0 <= nanoseconds < 1_000_000_000, "SHARED_BIRTHTIME_UNAVAILABLE")
+        return {"volume_uuid": str(volume), "inode": info.st_ino,
+                "birthtime_ns": seconds * 1_000_000_000 + nanoseconds}
+    finally:
+        os.close(fd)
+
+
+def binding_fields(database, *, legacy_identity=None):
+    path = private_file(database, 0o600)
+    info = path.stat()
+    fields = {"schema": LEGACY_SCHEMA, "file_identity": [info.st_dev, info.st_ino]}
+    if sys.platform == "darwin":
+        fields.update(schema=STABLE_SCHEMA, stable_file_identity=_stable_identity(path))
+        # The original pair is an opaque input to historical Policy proofs.
+        # It does not grant access to the database.
+        if legacy_identity is not None:
+            fields["file_identity"] = legacy_identity
+    return fields
+
+
 def load_contract(path):
     path = private_file(path)
     contract = json.loads(path.read_text())
-    require(contract.get("schema") == "wealthpilot.shared-sqlite.v1" and
+    require(contract.get("schema") in (LEGACY_SCHEMA, STABLE_SCHEMA) and
             contract.get("mode") == "shared_wal" and
             type(contract.get("portfolio_id")) is int and contract["portfolio_id"] > 0,
+            "SHARED_CONTRACT_INVALID")
+    history = contract.get("file_identity")
+    require(isinstance(history, list) and len(history) == 2 and all(type(i) is int for i in history),
             "SHARED_CONTRACT_INVALID")
     return contract
 
@@ -54,8 +119,12 @@ def check_file(database, contract):
     require(parent.st_uid == os.getuid() and stat.S_IMODE(parent.st_mode) == 0o700,
             "SHARED_DIRECTORY_MODE_0700_REQUIRED")
     info = path.stat()
-    require([info.st_dev, info.st_ino] == contract["file_identity"],
-            "SHARED_DATABASE_IDENTITY_MISMATCH")
+    if contract["schema"] == STABLE_SCHEMA:
+        require(info.st_nlink == 1 and _stable_identity(path) == contract.get("stable_file_identity"),
+                "SHARED_DATABASE_IDENTITY_MISMATCH")
+    else:
+        require(contract["schema"] == LEGACY_SCHEMA and [info.st_dev, info.st_ino] == contract["file_identity"],
+                "SHARED_DATABASE_IDENTITY_MISMATCH")
     for suffix in ("-wal", "-shm", "-journal"):
         sidecar = Path(str(path) + suffix)
         if sidecar.exists() or sidecar.is_symlink():

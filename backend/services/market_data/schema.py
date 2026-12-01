@@ -26,12 +26,19 @@ class QuoteData:
     eps: Optional[float] = None
     dividend_yield: Optional[float] = None
     turnover_rate: Optional[float] = None
-    currency: str = "USD"
-    update_frequency: Literal["realtime"] = "realtime"
+    currency: Optional[str] = None
+    update_frequency: Literal["realtime", "unknown"] = "unknown"
     data_as_of: Optional[datetime] = None
     source: str = "futu"
     provenance: dict = field(default_factory=dict)
     missing_fields: list[str] = field(default_factory=list)
+
+    previous_close: Optional[float] = None
+    open_price: Optional[float] = None
+    high_price: Optional[float] = None
+    low_price: Optional[float] = None
+    turnover: Optional[float] = None
+    suspended: Optional[bool] = None
 
 
 @dataclass
@@ -193,7 +200,7 @@ class MarketDataBundle:
             "dataSource": self._resolve_data_source(q, f),
             "quoteDataAsOf": utc_iso(q.data_as_of) if q else None,
             "fundamentalsDataAsOf": f.data_as_of if f else None,
-            "quoteUpdateFrequency": "realtime",
+            "quoteUpdateFrequency": q.update_frequency if q else None,
             "fundamentalsUpdateFrequency": "daily",
             "missingFields": list(set(
                 (q.missing_fields if q else []) +

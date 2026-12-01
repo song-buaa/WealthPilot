@@ -6,6 +6,8 @@ Alpha Vantage 财报、现金流 + 分析师数据 adapter。
 import os
 import json
 import logging
+from threading import Lock
+import time
 import re
 import urllib.request
 import urllib.parse
@@ -20,6 +22,10 @@ logger = logging.getLogger(__name__)
 
 AV_BASE = "https://www.alphavantage.co/query"
 RELEASE_METADATA_TTL = 15 * 60
+_REQUEST_LOCK = Lock()
+_NEXT_REQUEST = 0.0
+_REQUEST_INTERVAL = 0.85  # Under the verified 75/min plan, within this process.
+
 
 # One live selection shared by financials, market data and stored-research adapters.
 AV_KEY_NAMES = ("ALPHA_VANTAGE_API_KEY", "ALPHAVANTAGE_API_KEY", "AV_API_KEY",
@@ -74,12 +80,26 @@ def _wp_symbol_to_av_ticker(wp_symbol: str) -> Optional[str]:
     return symbol_to_av_ticker(wp_symbol) if parse_symbol(wp_symbol)[1] == "US" else None
 
 
-def _av_get(function: str, symbol: str, api_key: str) -> Optional[dict]:
+def _av_get(function: str, symbol: str, api_key: str, *, timeout=15, options=None, deadline=None) -> Optional[dict]:
     """调 AV REST API，返回 dict 或 None。"""
-    params = {"function": function, "symbol": symbol, "apikey": api_key}
+    global _NEXT_REQUEST
+    with _REQUEST_LOCK:
+        now = time.monotonic()
+        dispatch = max(now, _NEXT_REQUEST)
+        if deadline is not None and dispatch >= deadline:
+            return {"_av_error": "budget_exhausted"}
+        _NEXT_REQUEST = dispatch + _REQUEST_INTERVAL
+    if dispatch > now:
+        time.sleep(dispatch - now)
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {"_av_error": "budget_exhausted"}
+        timeout = min(timeout, remaining)
+    params = {**(options or {}), "function": function, "symbol": symbol, "apikey": api_key}
     url = AV_BASE + "?" + urllib.parse.urlencode(params)
     try:
-        with urllib.request.urlopen(url, timeout=15) as resp:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
             data = json.loads(resp.read())
         return data
     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -117,7 +137,7 @@ def _rate_limit_scope(payload):
 def _response_status(function, payload):
     if not isinstance(payload, dict) or not payload:
         return "missing"
-    if payload.get("_av_error") in {"network_error", "invalid_response", "rate_limited", "access_denied", "provider_error"}:
+    if payload.get("_av_error") in {"network_error", "invalid_response", "rate_limited", "access_denied", "provider_error", "budget_exhausted"}:
         return payload["_av_error"]
     notice = _notice(payload)
     if re.search(r'(?:api[ _-]*key|apikey).*?(?:invalid|not valid|missing)|(?:invalid|missing).*?(?:api[ _-]*key|apikey)', notice):

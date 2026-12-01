@@ -18,7 +18,7 @@
 |---|---|
 | ChatGPT Web / iOS | 个人 Pro 的自然语言交互、相关上下文、工具选择、追问、原专业结果的最终组织与呈现。 |
 | Secure MCP Tunnel | 现有个人范围连接，把 ChatGPT 接到 Mini 上的 Streamable HTTP MCP；不是业务计算或交易引擎。 |
-| 生产 MCP | `pocs/chatgpt_skills/server.py`；原七项加U2/B2/B3只读扩展，经原worker/业务owner；可选显式prepare独立鉴权，经受保护loopback调原同步（第13节）。原读取工具不获得隐式写权限；目录名pocs保留，不表示试验部署。 |
+| 生产 MCP | `pocs/chatgpt_skills/server.py`；按真实配置注册，复用原 worker 和业务 owner；可选显式prepare独立鉴权，经受保护loopback调原同步（第13节）。原读取工具不获得隐式写权限；目录名pocs保留，不表示试验部署。 |
 | WealthPilot Core | 完整 `backend/main.py` / `backend/api/` / `backend/services/`、PEER四Agent、14份Skill定义（Loader成功发现13项）、数据源、规则/信号、专业 LLM 与报告模板。 |
 | 完整 React Web | `frontend/src/App.tsx` 的 HashRouter，财富、投资账户、消费、投研、决策、投资行动等原页面与可视化；最终人工交易确认。 |
 | 数据与知识 | `app/database.py`、`app/models.py`、`app/shared_sqlite.py` 与各业务模型；共享 SQLite WAL。根 `knowledge_base/` Markdown 为知识真相源，Chroma 为可重建索引。 |
@@ -65,27 +65,11 @@ flowchart TB
 
 ChatGPT 消费原专业结论后再次组织、解释和回答。它没有替代 Expressing 或原专业决策引擎。MCP 分析入口执行一次原专业链路，不复制另一套计算或模型分析；多轮相关历史由 ChatGPT 传入。ChatGPT 自身可能重复调用工具，不能把重复请求误称为同一工具内部只执行一次的保证。
 
-## 3. 七个生产工具
+## 3. MCP 工具与权限
 
-当前真实配置分支有12项基础工具（原七项、U2/B2/B3三项及异步start/get），可选prepare另增1项；显式E1库增加Thesis/Review/due三项只读，研究写开关增加preview/commit两项，全启用为18项。此为历史验收配置，不是无配置默认工具数。E1可选写只限研究库，MCP不能笼统视为纯只读；real_config在Mock交易写工具注册前返回。
+现行工具名、各入口的业务 Owner、权限、条件注册和最近启用证据统一见 [MCP 工具清单](CAPABILITY_REGISTRY.md#mcp-工具清单)。详细协议合同由 [Server](../pocs/chatgpt_skills/server.py) 及相应适配模块定义。真实配置在 Mock 交易工具注册前返回。显式 prepare、付费研究和独立私有写入各沿原权限机制，最终交易确认仍在 Web。
 
-本表保留4.0原七项合同；4.1另有只读`get_trade_and_sync_status`、`get_trade_history`、`get_instrument_tradability`，分别见第14节、B2/B3节及[原server](../pocs/chatgpt_skills/server.py)。可选prepare独立鉴权、允许本地同步写入，原七项读取边界不变，不能把新增工具或工具数当成账户权限证据。
-
-| 工具 | 原业务复用与返回 | 访问边界 |
-|---|---|---|
-| `get_wealth_overview` | WealthService / PortfolioService：资产、负债、净资产、币种、时间与质量；金额为整数最小单位，scale=2 | 只读事务；不调用会写聚合快照的完整 Web summary |
-| `get_manual_wealth_items` | 现有手工资产/负债模型，支持类型与条目筛选 | 不返回备注、凭证等不必要字段；金额单位见工具契约 |
-| `get_investment_details` | 原投资持仓/账户归属、数量、市值、盈亏、仓位、来源日期 | 账户为不透明引用，不返回原始券商账户敏感字段；存储持仓不冒充实时账户盘点 |
-| `prepare_trade_confirmation_link` | 规范化明确订单参数，返回原 Web 预填 URL 与摘要 | 纯计算，不连接券商、不写草稿/持仓/订单；缺必要参数须澄清 |
-| `analyze_position` | PositionDecision / position_single；原持仓、未持仓纯研究或明确建仓评估，复用规则、信号、研究和专业结论 | 明确单标研究出现 Education / position_single 冲突时仅在标的明确且无需澄清的分析入口对齐专业路由；通用投教仍走 general，其他不一致 fail closed。只读分析不能据建议自动下单；缺数据时澄清或降级 |
-
-正常异步单标结果的 `stage_diagnostics` 只记录 Planning、Executing、Expressing、Reviewing 的安全阶段状态及专业结果资格；`missing_stages` 可标识已完成阶段后的结果资格失败。阶段无回执时保留未观测状态，不将空数组解释为专业分析成功。
-| `review_portfolio` | PortfolioReview / AssetAllocation；原配置快照、目标、偏离和组合结论 | 不混用完整财富与投资持仓分母；无行业证据不推断行业归属 |
-| `analyze_performance` | PerformanceAnalysis / 原 `_build_performance_data`：当前持仓账面盈亏及贡献 | 不编造历史区间、TWR/MWR、已实现交易收益或决策因果归因 |
-
-代码索引：[`server.py`](../pocs/chatgpt_skills/server.py)、[`worker.py`](../pocs/chatgpt_skills/worker.py)、[`reader.py`](../pocs/chatgpt_skills/reader.py)、[`trade_link.py`](../pocs/chatgpt_skills/trade_link.py)、[`analysis.py`](../pocs/chatgpt_skills/analysis.py)。
-
-测试用 Mock 写工具在 real 配置分支返回后不会注册；生产不开放 `create_trade_draft` / `confirm_trade` 等 Mock 工具。不使用 Business/Edu，也不部署独立 Mock ChatGPT 应用或额外 Tunnel。
+正常异步单标结果的 `stage_diagnostics` 只记录 Planning、Executing、Expressing、Reviewing 的安全阶段状态及专业结果资格。`missing_stages` 可标识已完成阶段后的结果资格失败。阶段无回执时保留未观测状态，空数组不代表专业分析成功。
 
 ## 4. 原 PEER 与内部 Skills 保留
 
@@ -218,7 +202,7 @@ U0 只增加 run 的 context_json 和活动 owner 唯一索引；共享 SQLite �
 
 ## 13. U1 固定资产视图（已交付）
 
-[原 prepare 编排](../backend/services/asset_analysis.py) 复用 U0 SyncExecutor/账户 claim/Last-good。显式 prepare 由受保护 loopback Backend 接收；原 MCP 七工具仍只读，另有可选启用、明确非纯只读的 prepare 工具，不能以原只读权限暗中刷新。任务 ID 与 Portfolio 在原 WealthSnapshot 的 nullable 身份字段和 partial unique 索引约束，payload 保存不可变派生视图；原趋势观察排除分析行。
+[原 prepare 编排](../backend/services/asset_analysis.py) 复用 U0 SyncExecutor/账户 claim/Last-good。显式 prepare 由受保护 loopback Backend 接收；存量读取入口保持只读，prepare 为显式启用的非纯只读工具，不能以原只读权限暗中刷新。任务 ID 与 Portfolio 在原 WealthSnapshot 的 nullable 身份字段和 partial unique 索引约束，payload 保存不可变派生视图；原趋势观察排除分析行。
 
 同一 SQLite Backup 版本上的原 Portfolio/Wealth/reader 结果持久化；原 PEER/Skills 在限时、私有、hash 验证且只读的任务输入上运行，不改 decision_engine 或主 Backend 的全局 engine。Web/MCP 按 snapshot_id 读原 payload，不能查询当前表冒充旧 ID。账户同步、证券/行情、FX 和手工日期分列；缺失/过期则降级并取消精确调仓资格。Issuer 映射只合并已证实直接权益的 CNY 敞口，保留证券/数量/成本，不按币种/同名猜测。
 
@@ -240,7 +224,7 @@ PR #24 修复：原 Run context 在原子发布时记录实际 Position 投影�
 
 [fill_sync 合同](../app/fill_sync.py) 只核对原交易前快照加已观察成交变化，不写预计持仓/现金，不提供交易状态机或收益计算。缺基线/原始券商持仓现金水位/实际成交时间、净零反向交易、未知实际费用/跨币种费用、现金延迟、execution 矛盾均保守未证实；同步抓取时间不替代源水位，当前 IBKR 原始持仓时间未知时不会宣称覆盖。实际成本继续由原券商同步发布，不能把数量对账当历史成本归因。IBKR 继续映射 snowball，同账户/Portfolio 绑定；Tiger 只消费已配置 Owner，Futu/国金不自动启用。
 
-[原数据上的只读状态投影](../app/trade_status.py) 经 `/api/action/trade-and-sync-status` 和 MCP `get_trade_and_sync_status` 返回交易事实与同步/覆盖两种状态。新工具无 refresh/broker I/O，原七项权限不变，U2/B2/B3补充三个只读工具；可选prepare不是纯读取，须独立鉴权。没有原账号、Token、anchor 或原始 SDK 回包。U1 冻结副本识别待覆盖进度，`FILL_SYNC_PENDING_OR_UNVERIFIED` 阻止未经说明的精确建议，旧视图不改。
+[原数据上的只读状态投影](../app/trade_status.py) 经 `/api/action/trade-and-sync-status` 和 MCP `get_trade_and_sync_status` 返回交易事实与同步/覆盖两种状态。新工具无 refresh/broker I/O，U2/B2/B3 的补充工具均保持只读；可选prepare不是纯读取，须独立鉴权。没有原账号、Token、anchor 或原始 SDK 回包。U1 冻结副本识别待覆盖进度，`FILL_SYNC_PENDING_OR_UNVERIFIED` 阻止未经说明的精确建议，旧视图不改。
 
 原 OrderRecord JSON 中的有界刷新预算与覆盖证明分开：缺基线不会在首次缓存响应后停刷，永久缺证据也不会无限请求。已验证历史证明保留，后续 Run 派生 checkpoint 仅验证当前发布增量，不签认新目标；真实回退/冲突仍降级。细节由 U2 实现说明维护。
 
