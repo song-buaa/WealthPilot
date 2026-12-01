@@ -47,7 +47,7 @@ WealthPilot 是个人项目；个人生产 Mini 只沿既有 **Tailscale + macOS
 
 - `.env*`、本地配置、SQLite、备份、私钥、Token、完整账户号和真实财务 payload 不进 Git / 公开报告 / 未授权外部范围；公开验收仅留脱敏时间、状态和比较结论。
 - 券商连接不等于交易授权。IBKR 默认 Gateway Read-Only API 开启、`IBKR_READ_ONLY_MODE=true`、`ENABLE_IBKR_LIVE_TRADING=false`；未经逐次明确授权，禁止 place/submit/cancel/modify/replace 及任何等价 mutation。
-- 生产 MCP 只读，最终人工交易确认在原 Web。打开链接、预览、Mock 成交和参数 `confirmed=true` 均不替代真实人工授权；历史私人读取/PoC 授权不能泛化为当前任务或其他 workspace 的权限。
+- 生产 MCP 读取工具按原只读边界运行。独立启用的同步、研究启动及私有写入沿各自权限和确认机制。最终人工交易确认仍在原 Web。打开链接、预览、Mock 成交和参数 `confirmed=true` 均不替代真实人工授权。历史私人读取/PoC 授权不自动扩展到当前任务或其他 workspace。
 - 查询/连接/超时失败须显式报告，不伪装空账户、空订单或零费用；现有缺源降级例外及质量限制见架构，规范要求不冒充代码已全面满足。
 - 共享 SQLite WAL 的 Web/原服务写入和 MCP 只读边界不得放宽。按现有契约核对路径/属主/文件身份/schema/Portfolio/WAL；合法业务更新不与固定迁移 SHA 比较。使用 SQLite Backup API 一致性备份，不直接复制活动库、不因旧 0400 副本说明覆盖权限/数据。实现/恢复证据见 [Batch 1](WealthPilot_4x_Web_Data_Sync_Batch1.md)。
 - 凭证默认最小权限。既有个人宽权限例外仅按[原部署记录第 9 节](WealthPilot_4x_Phase1_PoC03_MacMini_Deployment.md#9-tunnel-v0016-修复后继续执行已有配置数据和-key-保留)的单成员/本人空间、普通独立 Key、明确接受及时间/Key 绑定适用，`minimal_permissions_verified=false` 不得改写，其余 Gate 不豁免；不授权共享访问/交易，也不消除历史凭证事故。未核实条件不扩大例外。
@@ -95,7 +95,7 @@ CI 对 main / codex 分支 push、面向 main 的 PR 及手动 dispatch 运行�
 | [AGENTS.md](../AGENTS.md) | Codex 默认行为硬规则、启动必读入口 | 引用其余三份核心文档和 README；不复制详细架构/工作流 |
 | [ARCHITECTURE_CURRENT.md](ARCHITECTURE_CURRENT.md) | 当前分层/模块边界、数据与状态权威 | 引用 Registry 的代码/测试入口、治理的变更流程；不定义第二套发布规则 |
 | [PROJECT_GOVERNANCE.md](PROJECT_GOVERNANCE.md) | 风险、标准开发/复用检查、测试、PR/CI、发布和生产安全 | 引用架构事实、Registry 索引、PR 模板及历史证据 |
-| [CAPABILITY_REGISTRY.md](CAPABILITY_REGISTRY.md) | 已有能力、权威入口、复用方式、测试/限制索引 | 具体口径回链架构，维护条件由第 9 节定义；不创建业务权威或独立工作流 |
+| [CAPABILITY_REGISTRY.md](CAPABILITY_REGISTRY.md) | 已有能力、权威入口、复用方式、测试/限制索引及 MCP 工具清单 | 具体口径回链架构，维护条件由第 9 节定义；不创建业务权威或独立工作流 |
 
 实际代码和相应运行/测试证据优先于过时实现文档；出现冲突必须报告证据及影响，并在同一任务修正文档；无法核实写 UNKNOWN，不自行编造。代码事实不豁免权限，安全冲突保留更严格边界。README 是产品/上手入口，CHANGELOG 是历史，PRD 是目标；均不自动证明当前实现/生产状态。
 
@@ -122,6 +122,14 @@ CI 对 main / codex 分支 push、面向 main 的 PR 及手动 dispatch 运行�
 - **修改权威代码入口或职责边界**：必须同 PR 更新对应条目/链接，口径或 owner 关系改变同时更新架构。
 - **废弃、迁移、合并能力**：必须同 PR 更新状态、替代入口、复用建议与限制，避免继续指向旧 owner。
 - **无能力变化（如局部 Bug）**：PR 写“Registry 无需更新”及原因；不要求机械修改索引或无关架构文档。
+
+### MCP 轻量治理
+
+1. **先复用，再决定入口。** 在 [MCP 工具清单](CAPABILITY_REGISTRY.md#mcp-工具清单) 和注册、Worker、业务代码中查同类能力。新增要解决独立的外部 Agent 任务，写明原工具无法复用的具体缺口。参数差异优先由现有工具兼容扩展。协议层只做输入校验、权限限制、业务路由和安全投影，计算及状态归原 Skill、PEER、Service 或 Provider。
+2. **让 Agent 能选对工具。** 新工具使用稳定的 `snake_case` 动词和业务对象组合，例如 `get_`、`list_`、`preview_`、`start_`、`save_`。描述交代何时用、何时转用已有工具、是否访问外部来源、耗用付费额度或改变持久状态。输入明确身份、范围和时点。输出保留单位、来源、数据时间、质量和运行状态。Schema、参数及错误码以代码为准。
+3. **权限按实际效果核对。** 静态存量、带外部查询的只读结果、研究、预览与持久写入分别说明。MCP 注解用于提示，服务端的权限、账户及快照绑定、预算、幂等和人工确认继续独立执行。只读查询不得隐含同步、写入、付费研究或交易。缺证、过期、进行中、失败和未知维持原区别，错误只返回可操作的稳定安全码。已有请求或作业按原 ID 查询，未知或超时不自动重做。
+4. **随业务 PR 一起维护。** 新增、改名、影响语义/权限/注册条件的修改及退役，更新 Registry 对应行，填原 PR 模板的复用证据与维护判断。兼容入口的合并或退役先核实调用者、替代路径和迁移限制。无 MCP 变化沿用原流程。
+5. **复用现有验证。** 影响注册或权限时，在该工具原协议回归中验证条件开启和关闭、注解与实际行为、必要的拒绝/失败及兼容路径。文档 checker 负责链接。新行与代码注册、业务入口和已有测试同 PR 核对，不维护第二份 Schema，也不把任何生产工具总数写入治理门禁。沿用现有四项 CI 和风险分级。
 
 ### 提交与验收
 

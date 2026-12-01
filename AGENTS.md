@@ -21,7 +21,7 @@ Web UI 主动研发冻结（[#119](https://github.com/song-buaa/WealthPilot/issu
 
 - **Reuse First / Minimal Diff**：优先扩展能力索引中的权威实现；只改需求必需路径。PR 写明复用了什么、为什么已有入口不足。
 - **Single Source of Truth / Clear Ownership**：按当前架构的数据权威表选来源，写明币种、单位、账户归属、时间、去重和状态 owner；前端、MCP 不复制业务计算。
-- **Thin MCP**：仅做协议、参数校验、权限约束与结果适配，专业分析调用原 PEER/业务服务。资产/交易读取不获得隐式写权限；既有显式prepare及E1独立研究预览确认写遵守各自授权，不能扩大到交易。任何写工具变更均走高风险审查。
+- **Thin MCP**：按外部 Agent 的实际任务设计工具，先查 [Registry](docs/CAPABILITY_REGISTRY.md#mcp-工具清单) 和代码。协议适配复用原 Skill、PEER、Service 或 Provider。描述标明何时使用、不适用场景和副作用。保留原权限与确认边界，读取不得隐含同步、写入、付费研究或交易。工具新增、变更或退役随原 PR 更新 Registry，具体见 [MCP 轻量治理](docs/PROJECT_GOVERNANCE.md#mcp-轻量治理)。
 - **No Parallel System**：新增平行交易、持仓、收益服务/模型/流程前，必须在 PR 或现有设计文档中记录无法复用的原因、权威归属、迁移/退出方案，并取得人工明确批准后才实施。不得以新入口需求绕开原确认、风控或券商适配器。
 - PEER 是唯一决策主链路；禁止恢复 `USE_V3_AGENTS` 等双轨开关。不得直接修改 `decision_engine/` 核心引擎；新增能力沿用 Skill + Tool / `invoke_skill()`，不在 ExecutingAgent 堆业务 if-else。不改内部 SKILL.md 的 `type` / `entry_point` / `tool_name` 契约。
 - 五层投资决策架构（政策约束、共享证据、分析Skills、综合决策、授权执行与复盘）是业务职责视图，继续由原PEER跨层编排，不新增Agent Runtime；当前实现与目标缺口分别见[当前架构](docs/ARCHITECTURE_CURRENT.md)和[统一架构](docs/v4.3/UNIFIED_INVESTMENT_DECISION_ARCHITECTURE.md)。

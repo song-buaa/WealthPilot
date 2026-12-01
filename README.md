@@ -28,7 +28,7 @@
 
 ## ChatGPT与Web入口
 
-原财富总览、手工资产/负债、投资明细、单标分析、组合评估、当前收益分析及交易预填链接保留；4.1补充只读`get_trade_and_sync_status`、`get_trade_history`、`get_instrument_tradability`。显式`prepare_asset_analysis`使用独立鉴权触发只读券商同步及本地视图更新，不能当成原读取工具的隐式写权限。工具注册/权限以[当前架构](docs/ARCHITECTURE_CURRENT.md#3-七个生产工具)及原server为准。
+原财富总览、手工资产/负债、投资明细、单标分析、组合评估、当前收益分析及交易预填链接保留；4.1补充只读`get_trade_and_sync_status`、`get_trade_history`、`get_instrument_tradability`。显式`prepare_asset_analysis`使用独立鉴权触发只读券商同步及本地视图更新，不能当成原读取工具的隐式写权限。工具注册/权限以[MCP 工具清单](docs/CAPABILITY_REGISTRY.md#mcp-工具清单)及原server为准。
 
 交易仍复用ActionDraft、Typed Intent、ExecutionBatch和OrderManager；原30秒报价TTL、WhatIf、新鲜原币现金、风险、确认版本/哈希及Web最终人工授权全部保留。UNKNOWN不重发，SYNC_UNVERIFIED不等于交易失败；合约存在、历史成交或WhatIf成功均不能直接证明当前账户可交易。
 
