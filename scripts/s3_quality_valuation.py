@@ -40,6 +40,27 @@ def main():
     for action in ("read", "replay"):
         item = sub.add_parser(action)
         item.add_argument("bundle", type=Path)
+    v11 = sub.add_parser("v11", help="Signed frozen v1.1 dual-channel research")
+    v11.add_argument("baseline", type=Path)
+    v11.add_argument("archive", type=Path)
+    reprice = sub.add_parser("v11-reprice", help="Revalue a v1.1 parent with its signed price receipt")
+    reprice.add_argument("parent", type=Path)
+    reprice.add_argument("price_receipt", type=Path)
+    reprice.add_argument("archive", type=Path)
+    verify = sub.add_parser("v11-replay", help="Independently verify v1.1 with zero Provider use")
+    verify.add_argument("bundle", type=Path)
+    verify.add_argument("--parent", type=Path)
+    verify.add_argument("--price-receipt", type=Path)
+    joint = sub.add_parser("v11-joint", help="Run and freeze the signed D10 sensitivity grid")
+    joint.add_argument("parent", type=Path)
+    joint.add_argument("archive", type=Path)
+    joint_replay = sub.add_parser("v11-joint-replay", help="Independently replay the frozen D10 grid")
+    joint_replay.add_argument("bundle", type=Path)
+    price_scope = sub.add_parser("v11-price-scope", help="Assess GOOG/META rights applicability")
+    price_scope.add_argument("symbol", choices=("GOOG", "META"))
+    price_input = price_scope.add_mutually_exclusive_group(required=True)
+    price_input.add_argument("--frozen-receipt", type=Path)
+    price_input.add_argument("--proposed-input", type=Path)
     diff = sub.add_parser("diff")
     diff.add_argument("old", type=Path)
     diff.add_argument("new", type=Path)
@@ -85,7 +106,29 @@ def main():
     socket.socket.connect = deny
     socket.create_connection = deny
     from backend.services.quality_valuation_research import make_bundle, save_bundle, read_bundle, replay, difference
-    if args.command == 'operating':
+    if args.command in {"v11-joint", "v11-joint-replay"}:
+        from backend.services.s3_v11_joint import research as joint_research
+        if args.command == "v11-joint":
+            result = joint_research.freeze(args.parent, args.archive)
+        else:
+            result = joint_research.replay(args.bundle)
+    elif args.command == "v11-price-scope":
+        from backend.services.s3_v11_joint import price_scope as contract
+        if args.frozen_receipt:
+            result = contract.frozen(args.symbol, args.frozen_receipt)
+        else:
+            supplied = json.loads(args.proposed_input.read_text())
+            result = contract.assess(args.symbol, supplied["quote"], events=supplied.get("events", ()),
+                contract_windows=supplied.get("contract_windows", ()), bridge=supplied.get("bridge"))
+    elif args.command in {"v11", "v11-reprice", "v11-replay"}:
+        from backend.services.s3_v11 import research
+        if args.command == "v11":
+            result = research.freeze(args.archive, baseline_path=args.baseline)
+        elif args.command == "v11-reprice":
+            result = research.freeze(args.archive, parent_path=args.parent, receipt_path=args.price_receipt)
+        else:
+            result = research.replay(args.bundle, args.parent, args.price_receipt)
+    elif args.command == 'operating':
         from backend.services.s3_operating_research import make_bundle as operating_bundle
         bundle,files=operating_bundle(args.parent,json.loads(args.dossier.read_text()))
         target=save_bundle(args.archive,bundle,files)

@@ -100,3 +100,19 @@ def test_professional_optional_method_uses_same_jobs_archive_and_refusal_cards(t
             read=value(await c.call_tool('read_company_pool_research',{'artifact_id':artifact}))
             assert read==report
     asyncio.run(run())
+
+
+def test_v11_rejects_scope_expansion_without_changing_existing_request_defaults():
+    import pytest
+    from backend.services.s3_research_entry import CompanyPoolRequest
+    from backend.services.s3_v11_entry import SYMBOLS
+    from pydantic import ValidationError
+
+    assert CompanyPoolRequest(symbols=["AAPL"], purpose="legacy").method == "standard"
+    payload = {"method": "v1.1", "symbols": list(SYMBOLS), "purpose": "Signed freeze"}
+    assert CompanyPoolRequest(**payload).method == "v1.1"
+    for override in ({"symbols": ["AAPL"]}, {"scope": "active_us_direct"},
+                     {"symbols": [s if s != "GOOG:US" else "GOOGL" for s in SYMBOLS]},
+                     {"price": 10}, {"decision_at": "2026-11-28T01:53:01Z"}):
+        with pytest.raises(ValidationError):
+            CompanyPoolRequest(**{**payload, **override})

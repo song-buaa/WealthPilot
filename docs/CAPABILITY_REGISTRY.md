@@ -329,3 +329,8 @@ S3 4.5 Phase 1 policy-scoped relative valuation and fixed-endpoint price revalua
 
 - P0.1 使用经实际响应证明的 AV 15 分钟延迟报价与分钟线。日期级 Snapshot 保留日期精度，分钟线参考价标注为已完成 K 线收盘；港股在原快照失败时尝试 Tiger 原始 5 分钟参考价。按交易日历过滤半日市及非正常时段，行情授权与实时资格独立。
 - `get_market_kline` 复用 [原 KlineProvider Registry](../backend/services/execution_plan/kline_provider.py) 的[行情读取配置](../backend/services/market_data/public_kline.py)。支持单证券最多 500 根，明确实际周期、价格口径、时区、日期范围及完成状态。可选 US 日线列出单独的 adjusted close，OHLC 仍是原始价格。显式区间的覆盖按可核验的交易日日历判定，无法确认完整性时仅报告已观察范围。不启动专业研究，不进入交易或严格 PIT 合同。
+
+### S3 v1.1 签发历史研究
+
+- 原 [公司池 MCP](../pocs/chatgpt_skills/company_pool.py) 增加显式 `request.method=v1.1`。原工具、默认路由及原工件兼容。仅签发八股历史范围，从同一私人归档按精确内容地址核实输入，沿 [签发模型](../backend/services/s3_v11/research.py) 返回 M/E 双轨、资格及限定原因。无 Provider、账户和交易调用。
+- [固定终点价格重估和 D10](v4.3/S3_V11_SIGNED_RESEARCH.md) 仅验收签发冻结价格。GOOG/META Level 1 关闭。真实持有人分派及生产 MCP 待独立验收。

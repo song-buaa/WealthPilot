@@ -1,0 +1,188 @@
+{
+  "AAPL": {
+    "cautious": {
+      "terminal": 146.79814489,
+      "pv": 95.24414806,
+      "annual": -0.15749139,
+      "growth": [
+        0.02,
+        0.02,
+        0.025,
+        0.025,
+        0.025
+      ],
+      "margin": 0.28,
+      "conv": 0.8,
+      "drift": 0.0,
+      "multiple": 18.0,
+      "conv0": 0.83621720453237
+    },
+    "base": {
+      "terminal": 299.94140138,
+      "pv": 190.3340615,
+      "annual": -0.03161152,
+      "growth": [
+        0.07,
+        0.065,
+        0.06,
+        0.055,
+        0.05
+      ],
+      "margin": 0.325,
+      "conv": 0.82,
+      "drift": -0.015,
+      "multiple": 24.0,
+      "conv0": 0.83621720453237
+    },
+    "optimistic": {
+      "terminal": 516.98505107,
+      "pv": 325.10109162,
+      "annual": 0.0781784,
+      "growth": [
+        0.11,
+        0.105,
+        0.095,
+        0.085,
+        0.075
+      ],
+      "margin": 0.36,
+      "conv": 0.85,
+      "drift": -0.02,
+      "multiple": 30.0,
+      "conv0": 0.83621720453237
+    }
+  },
+  "MSFT": {
+    "cautious": {
+      "terminal": 284.06094516,
+      "pv": 191.23938203,
+      "annual": -0.09231567,
+      "growth": [
+        0.06,
+        0.055,
+        0.05,
+        0.05,
+        0.045
+      ],
+      "margin": 0.36,
+      "conv": 0.75,
+      "drift": 0.005,
+      "multiple": 18.0,
+      "conv0": 0.8234216347715254
+    },
+    "base": {
+      "terminal": 741.43178058,
+      "pv": 475.23068629,
+      "annual": 0.09078111,
+      "growth": [
+        0.16,
+        0.14,
+        0.12,
+        0.11,
+        0.1
+      ],
+      "margin": 0.43,
+      "conv": 0.82,
+      "drift": 0.0,
+      "multiple": 25.0,
+      "conv0": 0.8234216347715254
+    },
+    "optimistic": {
+      "terminal": 1382.32901792,
+      "pv": 873.17744685,
+      "annual": 0.23254349,
+      "growth": [
+        0.2,
+        0.19,
+        0.17,
+        0.15,
+        0.13
+      ],
+      "margin": 0.49,
+      "conv": 0.86,
+      "drift": -0.003,
+      "multiple": 32.0,
+      "conv0": 0.8234216347715254
+    }
+  },
+  "NVDA": {
+    "cautious": {
+      "terminal": 91.64825794,
+      "pv": 60.69714435,
+      "annual": -0.08475518,
+      "growth": [
+        0.16,
+        0.1,
+        0.06,
+        0.04,
+        0.04
+      ],
+      "margin": 0.42,
+      "tax": 0.25,
+      "conv": 0.9,
+      "drift": 0.012,
+      "multiple": 16.0,
+      "ref_tax": 0.2,
+      "normalized_eps": 8.20280162,
+      "reserve": 22.0,
+      "assets": 73.80215,
+      "claims": 211.257,
+      "guarantee": 118.0,
+      "investment": 20.0,
+      "infra": 27.0,
+      "acquisition": 12.9
+    },
+    "base": {
+      "terminal": 361.02487577,
+      "pv": 227.95883029,
+      "annual": 0.19453971,
+      "growth": [
+        0.32,
+        0.22,
+        0.16,
+        0.12,
+        0.09
+      ],
+      "margin": 0.55,
+      "tax": 0.2,
+      "conv": 0.97,
+      "drift": -0.005,
+      "multiple": 23.0,
+      "ref_tax": 0.2,
+      "normalized_eps": 8.2809568,
+      "reserve": 16.0,
+      "assets": 121.33325,
+      "claims": 86.957,
+      "guarantee": 17.7,
+      "investment": 10.0,
+      "infra": 13.5,
+      "acquisition": 12.4
+    },
+    "optimistic": {
+      "terminal": 877.53460552,
+      "pv": 548.67073506,
+      "annual": 0.42444216,
+      "growth": [
+        0.45,
+        0.32,
+        0.23,
+        0.18,
+        0.13
+      ],
+      "margin": 0.62,
+      "tax": 0.18,
+      "conv": 1.02,
+      "drift": -0.012,
+      "multiple": 32.0,
+      "ref_tax": 0.2,
+      "normalized_eps": 8.33306025,
+      "reserve": 10.0,
+      "assets": 172.4114,
+      "claims": 50.657,
+      "guarantee": 0.0,
+      "investment": 0.0,
+      "infra": 5.4,
+      "acquisition": 11.9
+    }
+  }
+}

@@ -1,0 +1,336 @@
+{
+  "GOOG": {
+    "scenarios": {
+      "base": {
+        "annualized_return": "0.07213983",
+        "conditional_value": "240.24675017",
+        "dividends_cash": "4.40000000",
+        "terminal_price": "381.54730562"
+      },
+      "cautious": {
+        "annualized_return": "-0.09343886",
+        "conditional_value": "104.18790188",
+        "dividends_cash": "4.40000000",
+        "terminal_price": "162.42316985"
+      },
+      "optimistic": {
+        "annualized_return": "0.21189039",
+        "conditional_value": "442.80935938",
+        "dividends_cash": "4.40000000",
+        "terminal_price": "707.77641337"
+      }
+    },
+    "params": {
+      "base": [
+        ".70",
+        ".60",
+        ".50",
+        ".50",
+        "1.16",
+        ".73",
+        "420",
+        ".005"
+      ],
+      "cautious": [
+        ".50",
+        ".35",
+        ".25",
+        "0",
+        "1.22",
+        ".76",
+        "300",
+        ".025"
+      ],
+      "optimistic": [
+        ".90",
+        ".85",
+        ".75",
+        "1",
+        "1.10",
+        ".69",
+        "600",
+        "-.01"
+      ]
+    },
+    "components": {
+      "base": {
+        "cash_retained_fraction": "0.50",
+        "forecast_shares_m": "12684.97603550",
+        "net_bridge_usd_m": "105146.34062500",
+        "new_debt_gross_usd_m": "11340.00000000",
+        "operating_ev_usd_m": "4734772.08754782",
+        "preferred_cash_cost_usd_m": "2255.85937500",
+        "preferred_converted_shares_m": "45.83425000",
+        "scenario_overlay": {
+          "atm_gross": "13800.00000000",
+          "atm_net_retained": "6900.00000000",
+          "atm_shares": "32.85714286",
+          "coupon_cash": "2255.85937500",
+          "coupon_shares": "1.84573668",
+          "hedge_cash": "0.00000000",
+          "hedge_shares": "0.00000000",
+          "waymo_draw": "2500.00000000",
+          "waymo_net_claim": "1250.00000000"
+        }
+      },
+      "cautious": {
+        "cash_retained_fraction": "0",
+        "forecast_shares_m": "13963.99081928",
+        "net_bridge_usd_m": "-3811.91250000",
+        "new_debt_gross_usd_m": "11880.00000000",
+        "operating_ev_usd_m": "2271887.56518291",
+        "preferred_cash_cost_usd_m": "3007.81250000",
+        "preferred_converted_shares_m": "54.45825000",
+        "scenario_overlay": {
+          "atm_gross": "0.00000000",
+          "atm_net_retained": "0.00000000",
+          "atm_shares": "0.00000000",
+          "coupon_cash": "3007.81250000",
+          "coupon_shares": "0.00000000",
+          "hedge_cash": "0.00000000",
+          "hedge_shares": "0.00000000",
+          "waymo_draw": "5000.00000000",
+          "waymo_net_claim": "5000.00000000"
+        }
+      },
+      "optimistic": {
+        "cash_retained_fraction": "1",
+        "forecast_shares_m": "11783.61845483",
+        "net_bridge_usd_m": "221812.52620568",
+        "new_debt_gross_usd_m": "10740.00000000",
+        "operating_ev_usd_m": "8118354.68023776",
+        "preferred_cash_cost_usd_m": "1503.90625000",
+        "preferred_converted_shares_m": "43.56275000",
+        "scenario_overlay": {
+          "atm_gross": "27600.00000000",
+          "atm_net_retained": "20700.00000000",
+          "atm_shares": "46.00000000",
+          "coupon_cash": "1503.90625000",
+          "coupon_shares": "2.58403136",
+          "hedge_cash": "3847.93245568",
+          "hedge_shares": "0.00000000",
+          "waymo_draw": "1250.00000000",
+          "waymo_net_claim": "0.00000000"
+        }
+      }
+    },
+    "financial": {
+      "cash_and_non_equity_marketable": "174714",
+      "finance_leases": "3705",
+      "interest_bearing_notes": "126118",
+      "nci": "6900",
+      "nonmarketable_equity": "135230",
+      "other_marketable_equities": "15184",
+      "spacex_restricted": "75200"
+    },
+    "operating": {
+      "base": {
+        "revenue_cagr": ".09",
+        "terminal_ebit_margin": ".34",
+        "terminal_ebit_usd_m": "249198.53092357",
+        "terminal_ev_ebit": "19",
+        "terminal_operating_ev_usd_m": "4734772.08754782",
+        "terminal_sales_usd_m": "732936.85565756"
+      },
+      "cautious": {
+        "revenue_cagr": ".04",
+        "terminal_ebit_margin": ".28",
+        "terminal_ebit_usd_m": "162277.68322735",
+        "terminal_ev_ebit": "14",
+        "terminal_operating_ev_usd_m": "2271887.56518291",
+        "terminal_sales_usd_m": "579563.15438339"
+      },
+      "optimistic": {
+        "revenue_cagr": ".13",
+        "terminal_ebit_margin": ".37",
+        "terminal_ebit_usd_m": "324734.18720951",
+        "terminal_ev_ebit": "25",
+        "terminal_operating_ev_usd_m": "8118354.68023776",
+        "terminal_sales_usd_m": "877659.96543111"
+      }
+    }
+  },
+  "META": {
+    "scenarios": {
+      "base": {
+        "annualized_return": "0.01948138",
+        "conditional_value": "431.52775282",
+        "dividends_cash": "10.50000000",
+        "financial_claims_usd_m": "234768.05902778",
+        "forward_cash_retained_usd_m": "14312.80411875",
+        "net_assets_before_forward_usd_m": "118198.88750000",
+        "operating_ev_usd_m": "1984873.75057405",
+        "ordinary_equity_usd_m": "1882617.38316502",
+        "preferred_cash_coupon_usd_m": "2611.05902778",
+        "projected_a_and_b_m": "2732.63524738",
+        "projected_c_m": "2789.66532347",
+        "terminal_c_shares_per_original_a": "1.00000000",
+        "terminal_price": "682.15905120"
+      },
+      "cautious": {
+        "annualized_return": "-0.23049000",
+        "conditional_value": "106.81436506",
+        "dividends_cash": "10.50000000",
+        "financial_claims_usd_m": "333965.50902778",
+        "forward_cash_retained_usd_m": "5329.69282500",
+        "net_assets_before_forward_usd_m": "79864.53250000",
+        "operating_ev_usd_m": "712851.82880025",
+        "ordinary_equity_usd_m": "464080.54509747",
+        "preferred_cash_coupon_usd_m": "2611.05902778",
+        "projected_a_and_b_m": "2914.98920753",
+        "projected_c_m": "0.00000000",
+        "terminal_c_shares_per_original_a": "0.00000000",
+        "terminal_price": "159.20489307"
+      },
+      "optimistic": {
+        "annualized_return": "0.20162921",
+        "conditional_value": "979.83092918",
+        "dividends_cash": "10.50000000",
+        "financial_claims_usd_m": "170779.20902778",
+        "forward_cash_retained_usd_m": "19200.62410050",
+        "net_assets_before_forward_usd_m": "150526.58375000",
+        "operating_ev_usd_m": "4187831.51589318",
+        "ordinary_equity_usd_m": "4186779.51471591",
+        "preferred_cash_coupon_usd_m": "2611.05902778",
+        "projected_a_and_b_m": "2607.77671593",
+        "projected_c_m": "8093.85718408",
+        "terminal_c_shares_per_original_a": "3.00000000",
+        "terminal_price": "1565.20679976"
+      }
+    },
+    "params": {
+      "base": {
+        "foa_cagr": ".105",
+        "foa_terminal_margin": ".34",
+        "rl_terminal_loss_m": "18000",
+        "operating_ev_multiple": "17",
+        "cash_reserve_m": "13000",
+        "public_equity_recovery": ".85",
+        "private_equity_recovery": ".65",
+        "restricted_cash_release": ".55",
+        "eur_usd": "1.13",
+        "bond_proceeds_retention": ".4",
+        "preferred_proceeds_retention": ".5",
+        "forward_price_multiplier": "1",
+        "forward_cash_retention": ".5",
+        "share_drift": ".010",
+        "a_vwap": "690",
+        "a_to_c_ratio": "1.10",
+        "legal_payment_fraction": ".75",
+        "infrastructure_net_financing_m": "85000",
+        "venture_residual_fraction": ".25",
+        "net_corporate_tax_claim_m": "9000"
+      },
+      "cautious": {
+        "foa_cagr": ".065",
+        "foa_terminal_margin": ".25",
+        "rl_terminal_loss_m": "23000",
+        "operating_ev_multiple": "12",
+        "cash_reserve_m": "20000",
+        "public_equity_recovery": ".55",
+        "private_equity_recovery": ".30",
+        "restricted_cash_release": "0",
+        "eur_usd": "1.20",
+        "bond_proceeds_retention": ".1",
+        "preferred_proceeds_retention": ".2",
+        "forward_price_multiplier": ".93",
+        "forward_cash_retention": ".2",
+        "share_drift": ".019",
+        "a_vwap": "480",
+        "a_to_c_ratio": "1.22",
+        "legal_payment_fraction": "1",
+        "infrastructure_net_financing_m": "155000",
+        "venture_residual_fraction": ".65",
+        "net_corporate_tax_claim_m": "16000"
+      },
+      "optimistic": {
+        "foa_cagr": ".145",
+        "foa_terminal_margin": ".42",
+        "rl_terminal_loss_m": "8500",
+        "operating_ev_multiple": "22",
+        "cash_reserve_m": "10000",
+        "public_equity_recovery": "1.1",
+        "private_equity_recovery": "1.05",
+        "restricted_cash_release": ".9",
+        "eur_usd": "1.05",
+        "bond_proceeds_retention": ".7",
+        "preferred_proceeds_retention": ".75",
+        "forward_price_multiplier": "1.04",
+        "forward_cash_retention": ".75",
+        "share_drift": ".004",
+        "a_vwap": "930",
+        "a_to_c_ratio": "1.03",
+        "legal_payment_fraction": ".5",
+        "infrastructure_net_financing_m": "40000",
+        "venture_residual_fraction": ".05",
+        "net_corporate_tax_claim_m": "4000"
+      }
+    },
+    "financial": {
+      "a_shares_m": "2214.472367",
+      "b_shares_m": "341.768886",
+      "cloud_contingent_five_year_max_m": "14720",
+      "eur_notes_estimated_net_m": "8960",
+      "eur_notes_issued_m": "9000",
+      "foa_nine_month_ebit_m": "67410",
+      "foa_nine_month_revenue_m": "180436",
+      "forward_initial_price_usd": "622.91875",
+      "funded_note_face_m": "84000",
+      "legal_accrual_m": "19881",
+      "liquid_cash_and_debt_securities_m": "79324",
+      "marketable_equity_m": "3125",
+      "max_venture_residual_guarantees_m": "41493",
+      "noncancelable_purchase_m": "454520",
+      "ordinary_quarterly_anchor": ".525",
+      "preferred_annual_coupon_per_share": "65",
+      "preferred_first_pay_date": "2027-02-15",
+      "preferred_fixed_max": "1.600",
+      "preferred_fixed_min": "1.362",
+      "preferred_initial_estimated_expenses_m": "4",
+      "preferred_initial_issue_date": "2026-10-29",
+      "preferred_initial_issued_m": "12.5",
+      "preferred_initial_net_before_issuer_expenses_m": "12458.375",
+      "preferred_liquidation_per_share": "1000",
+      "preferred_option_issue_date": "2026-11-02",
+      "preferred_option_issued_m": "1.875",
+      "preferred_option_net_actual_m": "1869",
+      "preferred_remaining_full_quarters": 10,
+      "private_investments_m": "32624",
+      "restricted_cash_m": "13132",
+      "rl_nine_month_loss_m": "12775",
+      "share_date": "2026-10-16",
+      "uncommenced_operating_and_finance_lease_m": "355730",
+      "usd_notes_issued_m": "15000",
+      "usd_notes_proceeds_before_expenses_m": "14947.07500",
+      "venture_funding_m": "3703"
+    },
+    "capital": {
+      "base": {
+        "all_c_fraction": "0",
+        "conditional_new_issue_usd_m": "9000",
+        "forward_a_vwap": "615",
+        "forward_c_vwap": "530",
+        "new_issue_class": "C",
+        "new_issue_retention": ".40",
+        "post_ex_ratio_40_day": "1.18",
+        "preferred_class_vwap": "545"
+      },
+      "cautious": {
+        "conditional_new_issue_usd_m": "18000",
+        "new_issue_class": "A",
+        "new_issue_retention": ".20"
+      },
+      "optimistic": {
+        "all_c_fraction": "1",
+        "conditional_new_issue_usd_m": "6000",
+        "forward_a_vwap": "730",
+        "forward_c_vwap": "640",
+        "founder_events": 1,
+        "new_issue_class": "C",
+        "new_issue_retention": ".65",
+        "post_ex_ratio_40_day": "1.04",
+        "preferred_class_vwap": "810"
+      }
+    }
+  }
+}
