@@ -64,7 +64,7 @@ S3 P2本地研究候选沿[原Financial Research](../backend/services/market_dat
 | 工具 | 用途 | Owner | 实现入口 | 权限及主要效果 | 状态与首次建议 |
 | --- | --- | --- | --- | --- | --- |
 | `get_market_quote` | 有限标的批量行情及报价质量 | 市场数据 | [Server](../pocs/chatgpt_skills/server.py)、[Worker](../pocs/chatgpt_skills/worker.py)、[QuoteService](../backend/services/market_data/quote_service.py) | 可访问只读行情源，保留延迟、来源和失败状态；不接账务同步 | 代码已登记 · 生产待验 · KEEP |
-| `get_market_kline` | 受限历史 K 线与报价口径 | 市场数据 | [#169](https://github.com/song-buaa/WealthPilot/pull/169) 的 Server/Worker 与 Public Kline，基于 #168 分支 | 可访问只读行情源，按历史区间和口径返回 | 候选 · KEEP |
+| `get_market_kline` | 受限历史 K 线与报价口径 | 市场数据 | [Server](../pocs/chatgpt_skills/server.py)、[Worker](../pocs/chatgpt_skills/worker.py)、[Public Kline](../backend/services/market_data/public_kline.py) | 可访问只读行情源，按历史区间和口径返回 | 代码已登记 · 生产待验 · KEEP |
 
 ### 隔离测试与历史入口
 
