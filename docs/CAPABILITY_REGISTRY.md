@@ -321,10 +321,6 @@ S3 4.5 Phase 1 policy-scoped relative valuation and fixed-endpoint price revalua
 
 复用 [SEC 原件解析](../research_v2/sec_disclosures.py)、[Evidence](../backend/services/market_data/evidence.py)和原 L1 v2 Context Pack。LI/XPEV 申报的独立月度总交付保留期间、车辆单位、来源及原件哈希；[冻结验证与 #92 去留](V42_PR92_CLOSEOUT.md)。
 
-S3 v1.1 独立 Research Only 候选沿原 [S3 内部 CLI](../scripts/s3_quality_valuation.py) 和原内容寻址归档提供签发八股的 M/E 双渠道、冻结同基准 A/B 和固定终点重估。[方法入口](../backend/services/s3_v11/research.py)只消费签发 A 工件和原价格收据，现有生产方法及严格 PIT 入口保持原版本。验收与放行边界见 [S3 v1.1 实施合同](v4.3/S3_V11_SIGNED_RESEARCH.md)。
-
-
-S3 v1.1 D10 候选在同一离线入口增加 [八股四轴联合敏感性](../backend/services/s3_v11_joint/grid.py)、[GOOG/META 价格适用性诊断](../backend/services/s3_v11_joint/price_scope.py)及可复算归档。只开放确切冻结收据，非冻结价继续拒绝结算。[D10 验收与剩余门禁](v4.3/S3_V11_SIGNED_RESEARCH.md#d10-独立产品回审增量)。
 ### MCP 通用市场报价
 
 - `get_market_quote` 复用[市场数据 QuoteData 与缓存](../backend/services/market_data/schema.py)、[Tiger／富途／AV／Binance 只读报价适配](../backend/services/market_data/quote_service.py)及[现有 MCP worker](../pocs/chatgpt_skills/worker.py)，支持 1–20 个明确市场的标的、逐项失败和有界备用来源。普通报价和涨跌幅优先使用该工具。
@@ -333,3 +329,8 @@ S3 v1.1 D10 候选在同一离线入口增加 [八股四轴联合敏感性](../b
 
 - P0.1 使用经实际响应证明的 AV 15 分钟延迟报价与分钟线。日期级 Snapshot 保留日期精度，分钟线参考价标注为已完成 K 线收盘；港股在原快照失败时尝试 Tiger 原始 5 分钟参考价。按交易日历过滤半日市及非正常时段，行情授权与实时资格独立。
 - `get_market_kline` 复用 [原 KlineProvider Registry](../backend/services/execution_plan/kline_provider.py) 的[行情读取配置](../backend/services/market_data/public_kline.py)。支持单证券最多 500 根，明确实际周期、价格口径、时区、日期范围及完成状态。可选 US 日线列出单独的 adjusted close，OHLC 仍是原始价格。显式区间的覆盖按可核验的交易日日历判定，无法确认完整性时仅报告已观察范围。不启动专业研究，不进入交易或严格 PIT 合同。
+
+### S3 v1.1 签发历史研究
+
+- 原 [公司池 MCP](../pocs/chatgpt_skills/company_pool.py) 增加显式 `request.method=v1.1`。原工具、默认路由及原工件兼容。仅签发八股历史范围，从同一私人归档按精确内容地址核实输入，沿 [签发模型](../backend/services/s3_v11/research.py) 返回 M/E 双轨、资格及限定原因。无 Provider、账户和交易调用。
+- [固定终点价格重估和 D10](v4.3/S3_V11_SIGNED_RESEARCH.md) 仅验收签发冻结价格。GOOG/META Level 1 关闭。真实持有人分派及生产 MCP 待独立验收。

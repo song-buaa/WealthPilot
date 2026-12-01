@@ -31,6 +31,8 @@ SAFE_ERRORS |= TRANSITION_REJECTION_CODES | {"POLICY_VERSION_CONFLICT", "POLICY_
 from backend.services.portfolio_history.sources import ERRORS as HISTORY_ERRORS
 SAFE_ERRORS |= HISTORY_ERRORS
 SAFE_ERRORS |= {"PUBLIC_KLINE_REQUEST_INVALID", "PUBLIC_KLINE_RANGE_INVALID"}
+SAFE_ERRORS |= {"S3_V11_ROOT_ARTIFACT_REQUIRED", "SIGNED_FIXED_PRICE_RECEIPT_REQUIRED",
+                "METHOD_DRIFT_REPLAY_REQUIRES_ORIGINAL_VERSION"}
 SAFE_ERRORS |= {"S3_RESEARCH_UNAVAILABLE", "S3_ARTIFACT_UNAVAILABLE", "S3_ARCHIVE_INVALID", "S3_SYNTHETIC_SOURCE_REQUIRED"}
 
 # Transport metadata only; importing it must not load a model client in the
@@ -141,7 +143,8 @@ def pool_worker(args):
         operation, arguments = envelope['operation'], envelope['arguments']
         if operation not in {'compare_company_pool', 'read_company_pool_research'}:
             raise ValueError('S3_RESEARCH_UNAVAILABLE')
-        live = operation == 'compare_company_pool' and not args.s3_source_root
+        signed_frozen = operation == 'compare_company_pool' and arguments.get('method') == 'v1.1'
+        live = operation == 'compare_company_pool' and not args.s3_source_root and not signed_frozen
         if live and args.synthetic_input:
             raise ValueError('S3_SYNTHETIC_SOURCE_REQUIRED')
         os.environ.update(PUBLIC_DEMO_MODE='false' if live else 'true',

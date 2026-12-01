@@ -89,3 +89,11 @@ D10 正式报告位于新工件的 `sources/s3-v11-d10-sensitivity.md`，每个�
 ### D10 最终定向补验
 
 META A 轴 ±4pp 仅施加在预测 FoA 营收，RL 独立亏损和原 ELASTIC_RESPONSE 变换沿用签发口径。使用直接 FoA 公式核对 243 条 META 路径，并用旧工件比对影响范围与 10% 阈值变动。TSLA E 报告明确标为「未校准（限定经济范围）」。新 D10 工件独立冻结，旧工件按原版本保留。GOOG/META 价格适用性限定验收为 PASS_WITH_SCOPE，Level 1 继续关闭。
+
+## 最终接线候选
+
+原 `start_company_pool_research` 接受显式 `method: "v1.1"`、`scope: "explicit"` 及恰好签发八股：AAPL、GOOG（Class C）、MSFT、NVDA、META（Class A）、BRK.B、TSLA、ANT（Class A）。同一请求必须提供原 `purpose` 字段。它作为作业用途，签发报告与工件保持固定。缺省方法仍为 standard，professional 继续原入口。
+
+原部署配置的私有 S3 归档根必须包含已验收的原 A 工件和签发价格收据，各占以原工件 ID 命名的目录并附原 sources、cards 及视图。无需额外的 Worker、工具或外部数据源。首次 start 按签发 A 复算；传已验证的 v1.1 根 `parent_artifact_id` 才可对签发报价执行固定终点重估。原 get 返回异步结果，原 read 从私有归档校验内容地址、方法、父子、视图和原价格收据。传输保留逐股三情景条件输入和 M/E 结果，完整年度和尾值账本保存在冻结工件。
+
+A/B 研究基准为 2026-11-28 01:53:01.323224 UTC，重估子工件的收据时钟为 2026-11-28 02:25:06.359391 UTC。相同价格、固定终点，后者不能解释为变价验收。v1.1 有意拒绝客户端价格、源路径、时钟及参数。GOOG/META Level 1 关闭，缺证或校验失败时停止。真实分派须具备证券类别、除息、登记、实际支付及持有人资格，当前仅保留签发周年条件现金，实际权益 UNKNOWN。生产归档加载、正式真实价格变化和实际权益检验由产品及 PM5 单独验收。
