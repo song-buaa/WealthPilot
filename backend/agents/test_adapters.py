@@ -75,38 +75,25 @@ def test_discipline_adapter_empty_rule_details():
     print(f"✅ Adapter 空 rule_details 正确处理")
 
 
-def test_discipline_adapter_via_invoke_skill():
-    """端到端：invoke_skill → Adapter → RuleResult。"""
-    from unittest.mock import patch
-    from backend.skills import invoke_skill
+def test_discipline_adapter_via_invoke_skill(monkeypatch):
+    """The existing adapter passes through the formal UNKNOWN result without legacy limits."""
     from backend.agents.adapters import discipline_output_to_rule_result
-    from decision_engine.rule_engine import RuleResult
+    from backend.services.investment_policy.runtime import POLICY_ENV_KEYS
+    from backend.skills import invoke_skill
 
-    deterministic_result = RuleResult(
-        violation=False,
-        warning=None,
-        current_weight=0.10,
-        max_position=0.40,
-        position_ratio=0.25,
-        rule_details=["仓位健康"],
+    for key in POLICY_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+
+    output = invoke_skill(
+        "wp-check-discipline", asset_name="贵州茅台", portfolio_id=1, action_type="HOLD",
     )
-    with (
-        patch("decision_engine.data_loader.load", return_value=object()),
-        patch("decision_engine.rule_engine.check", return_value=deterministic_result),
-    ):
-        output = invoke_skill(
-            "wp-check-discipline",
-            asset_name="贵州茅台",
-            portfolio_id=1,
-            action_type="HOLD",
-        )
-
     rule_result = discipline_output_to_rule_result(output)
 
-    # Analysis presentation cannot certify unconfirmed defaults as personal PASS.
-    assert (rule_result.violation,rule_result.current_weight,rule_result.max_position,rule_result.position_ratio)==(deterministic_result.violation,deterministic_result.current_weight,deterministic_result.max_position,deterministic_result.position_ratio)
-    assert '个人纪律未核验' in rule_result.warning
-    assert output.raw_rule_details == deterministic_result.rule_details
+    assert output.personal_discipline_status == "UNKNOWN"
+    assert not rule_result.violation
+    assert rule_result.max_position is None and rule_result.position_ratio is None
+    assert '"status":"UNKNOWN"' in rule_result.warning
+    assert not output.raw_rule_details
 
 
 # ════════════════════════════════════════════════

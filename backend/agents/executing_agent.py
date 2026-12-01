@@ -82,6 +82,9 @@ class ExecutingAgent:
             elif route == "portfolio":
                 self._execute_portfolio(out, planning_output, user_query)
             elif route == "general":
+                from decision_engine.data_loader import LoadedData, UserProfile
+
+                out.loaded_data = LoadedData(profile=UserProfile(), positions=[], target_position=None)
                 out.mark_completed()
             elif route in ("clarify", "low_confidence"):
                 self._execute_passthrough(out, planning_output)
