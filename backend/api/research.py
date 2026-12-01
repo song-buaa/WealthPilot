@@ -309,14 +309,10 @@ def v2_update_time_sensitivity(card_id: str, req: dict):
         session.commit()
         _logger.info(f"DB 更新: card_id={card_id}, time_sensitivity={ts}")
 
-        # 2. 尝试更新对应 MD 文件的 frontmatter + 重新索引
+        # 2. 尝试更新对应 MD 文件的 frontmatter
         try:
             from pathlib import Path
             from backend.knowledge.frontmatter import update_yaml
-            from backend.knowledge.store import KnowledgeStore
-            from backend.knowledge.indexer import KnowledgeIndexer
-            from backend.knowledge.chunker import KnowledgeChunker
-            from backend.knowledge.status_tracker import StatusTracker
 
             # 查找关联的 ResearchDocument，获取 knowledge_file_path
             # v2 卡片通过 ingested_at 时间窗口与 document 关联
@@ -339,20 +335,12 @@ def v2_update_time_sensitivity(card_id: str, req: dict):
                     update_yaml(md_file, {"time_sensitivity": ts})
                     _logger.info(f"MD frontmatter 更新: {kb_path}, time_sensitivity={ts}")
 
-                    # 触发重新索引
-                    kb_root = project_root / "knowledge_base"
-                    store = KnowledgeStore.get_instance()
-                    if store.is_ready():
-                        tracker = StatusTracker(kb_root / "_index" / "file_index.json")
-                        indexer = KnowledgeIndexer(kb_root, store, KnowledgeChunker(), tracker)
-                        indexer.on_file_write(md_file)
-                        _logger.info(f"Chroma 重新索引: {kb_path}")
                 else:
                     _logger.warning(f"MD 文件不存在: {kb_path}，仅 DB 更新")
             else:
                 _logger.info(f"无关联 knowledge_file_path（历史数据），仅 DB 更新")
         except Exception as e:
-            _logger.warning(f"MD/Chroma 更新失败（不阻断）: {e}")
+            _logger.warning(f"MD 更新失败（不阻断）: {e}")
 
         # 3. 返回更新后的卡片
         from research_v2.repository import _orm_to_card

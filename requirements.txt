@@ -36,9 +36,7 @@ snbpy
 ib_async==2.1.0
 
 # ── v3.6 知识层基础设施 ────────────────────────────────────────────────────
-chromadb>=0.5.0
 python-frontmatter>=1.1.0
-langchain-text-splitters>=0.2.0
 pypinyin>=0.53.0
 
 # Offline L1 context preflight; reference encoding is not provider usage.

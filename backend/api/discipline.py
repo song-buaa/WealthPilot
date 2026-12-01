@@ -2,7 +2,7 @@
 Discipline API 路由 — 投资纪律
 """
 
-from fastapi import APIRouter, HTTPException, UploadFile, File
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from app import state as _state
@@ -40,10 +40,6 @@ class EvaluateRequest(BaseModel):
 
 class UpdateRulesRequest(BaseModel):
     rules: dict
-
-
-class SaveHandbookRequest(BaseModel):
-    content: str
 
 
 # ── 交易评估 ──────────────────────────────────────────────────────────────────
@@ -87,41 +83,17 @@ def reset_rules():
 def get_handbook():
     """
     获取当前手册内容。
-    返回 {"source": "custom"|"official", "content": "...markdown..."}
+    仅返回现任正式政策的已签发原文。
     """
-    return svc.get_handbook()
+    from backend.services.investment_policy.parser import PolicyError
+    try:
+        return svc.get_handbook()
+    except PolicyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.post("/handbook")
-async def upload_handbook(file: UploadFile = File(...)):
-    """
-    上传定制手册（Markdown 文件）。
-    Content-Type: multipart/form-data
-    """
-    _editable()
-    data = await file.read()
-    try:
-        content = data.decode("utf-8")
-    except UnicodeDecodeError:
-        content = data.decode("gbk", errors="replace")
-    svc.save_handbook(content)
-    return svc.get_handbook()
-
-
 @router.put("/handbook")
-def save_handbook_json(req: SaveHandbookRequest):
-    """
-    直接以 JSON body 保存手册内容（前端编辑器场景）。
-    """
-    _editable()
-    if not req.content.strip():
-        raise HTTPException(status_code=422, detail="content 不能为空")
-    svc.save_handbook(req.content)
-    return svc.get_handbook()
-
-
 @router.delete("/handbook")
-def reset_handbook():
-    """删除定制手册，恢复官方版本"""
-    _editable()
-    return svc.reset_handbook()
+def reject_direct_handbook_edit():
+    raise HTTPException(status_code=409, detail="POLICY_BUNDLE_READ_ONLY_USE_CONTROLLED_RELEASE")

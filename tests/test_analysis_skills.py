@@ -93,9 +93,6 @@ def peer(monkeypatch):
     monkeypatch.setattr(svc,'parse_trade_intent',lambda *a,**kw:None)
     async def no_pattern(*a):return None,None
     monkeypatch.setattr(svc,'_collect_decision_pattern_evidence',no_pattern)
-    # Disable external research retrieval at its existing optional Knowledge boundary.
-    from backend.knowledge.store import KnowledgeStore
-    monkeypatch.setattr(KnowledgeStore,'get_instance',classmethod(lambda cls:SimpleNamespace(is_ready=lambda:False)))
     return calls
 
 
@@ -247,12 +244,3 @@ def test_existing_new_entry_path_preserves_its_original_structured_result(analys
     assert result['professional_result']['analysis_result']['is_new_entry'] is True
     assert result['professional_result']['analysis_result']['analysisQualification']['L3']['allowed'] is False
     assert 'FIXTURE observe new entry' not in result['conclusion']
-
-
-def test_ephemeral_analysis_does_not_create_knowledge_index(tmp_path,monkeypatch):
-    from backend.knowledge import store
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv('WEALTHPILOT_EPHEMERAL_ANALYSIS','true')
-    knowledge=store.KnowledgeStore()
-    assert not knowledge.is_ready()
-    assert not (tmp_path/'knowledge_base/_index/chroma_db').exists()

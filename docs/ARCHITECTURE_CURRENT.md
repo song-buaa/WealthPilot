@@ -19,9 +19,9 @@
 | ChatGPT Web / iOS | 个人 Pro 的自然语言交互、相关上下文、工具选择、追问、原专业结果的最终组织与呈现。 |
 | Secure MCP Tunnel | 现有个人范围连接，把 ChatGPT 接到 Mini 上的 Streamable HTTP MCP；不是业务计算或交易引擎。 |
 | 生产 MCP | `pocs/chatgpt_skills/server.py`；按真实配置注册，复用原 worker 和业务 owner；可选显式prepare独立鉴权，经受保护loopback调原同步（第13节）。原读取工具不获得隐式写权限；目录名pocs保留，不表示试验部署。 |
-| WealthPilot Core | 完整 `backend/main.py` / `backend/api/` / `backend/services/`、PEER四Agent、14份Skill定义（Loader成功发现13项）、数据源、规则/信号、专业 LLM 与报告模板。 |
+| WealthPilot Core | 完整 `backend/main.py` / `backend/api/` / `backend/services/`、PEER四Agent、Skill 定义由 Loader 实际注册、数据源、规则/信号、专业 LLM 与报告模板。 |
 | 完整 React Web | `frontend/src/App.tsx` 的 HashRouter，财富、投资账户、消费、投研、决策、投资行动等原页面与可视化；最终人工交易确认。 |
-| 数据与知识 | `app/database.py`、`app/models.py`、`app/shared_sqlite.py` 与各业务模型；共享 SQLite WAL。根 `knowledge_base/` Markdown 为知识真相源，Chroma 为可重建索引。 |
+| 数据与知识 | `app/database.py`、`app/models.py`、`app/shared_sqlite.py` 与各业务模型；共享 SQLite WAL。正式投资原则以 ACTIVE Policy 为准；历史 Markdown 通过原授权文件入口只读回看。 |
 | Mac Mini Prod | 原生 ARM Python / Node、launchd、完整 Web/后端、MCP/Tunnel、生产数据库及原业务服务。数据、配置、凭证、日志和备份位于代码外。 |
 | MacBook Dev / GitHub | 本地开发与隔离测试 → 短期分支 / PR / 四项 CI → 经授权集成 → Mini 安装确认的完整 SHA，不在生产直接改业务代码。 |
 | 个人历史回测研究（离线） | [research_backtest](../research_backtest/__init__.py)复用已验收的个人AV文件转换、独立Decimal账本和原生LEAN隔离runner；[资格边界](v4.3/AV_LEAN_RESEARCH_INFRA.md)。只消费不可变AV响应/事件/日历，不复制采集客户端、不导入生产Owner运行时；不是Portfolio历史收益服务或交易模型。五ETF研究PASS、严格结算PARTIAL；严格请求启动前拒绝，默认研究模式不得替代。 |
@@ -89,7 +89,7 @@ Web 继续 `decision_service.run_chat_stream` → `decision_service_v3.run_chat_
 
 正常异步L1沿原Worker使用一次性进程，统一600秒研究/660秒IPC（可由同一运行策略调整），最终帧在executor join前flush；父进程有界回收该子进程。Expressing前的合格证据由原Owner内存保留，局部推断失败返回明确facts-only partial，不保留未Review模型文字；同步/其他读取及E1不扩展。详见[可靠性合同](V42_IMPLEMENTATION.md#正常异步-l1-可靠性2026-10-29-开发候选)。
 
-分析 worker 使用 SQLite mode=ro、query_only 和 authorizer，保持进程退出前只读；显式临时分析模式不写 Web 会话或图 checkpoints、不执行交易意图解析。复用既有分析 Python / Provider 配置与知识工作目录，知识索引缺失则降级，不创建第二个 Chroma 数据库。相关实现细节见 [P3/P4/P5 适配记录](WealthPilot_4x_P345_Analysis_Skills.md)。
+分析 worker 使用 SQLite mode=ro、query_only 和 authorizer，保持进程退出前只读；显式临时分析模式不写 Web 会话或图 checkpoints、不执行交易意图解析。复用既有分析 Python / Provider 配置与工作目录。退休的向量索引不再是启动或恢复的依赖。相关实现细节见 [P3/P4/P5 适配记录](WealthPilot_4x_P345_Analysis_Skills.md)。
 
 生成模型配置和 API 适配统一由 [app/llm_config.py](../app/llm_config.py) 维护，原客户端/PEER/Skills 仍为调用入口。正常候选使用 Sol/Luna；显式 legacy profile 才可回滚，Provider 失败不切旧模型。此 owner 仅管理模型请求，不赋予证据资格、可信目标或交易权限。 [观测元数据](../app/llm_observation.py)只沿原 PEER 与隔离进程收集/投影匿名运行字段，经原 SSE/MCP/Explain 传递；不建表、不开放原文日志、不参与资格或交易判断。调用矩阵、API/ARM 兼容及有限 A/B 限制见[升级记录](GPT6_MODEL_UPGRADE.md)，用户报告38c3faf已部署、真实三标仍BLOCKED。仅验收专用进程复用原PEER和[发送前预算](../app/llm_acceptance.py)，不将其并入生产计费/资格owner；原账本可在显式操作员授权和摘要绑定下追加一次LI独立复验，历史claim与累计24次/USD3不变，无snapshot单标入口，不恢复三标循环；范围与固定视图方案见[4.2记录](V42_IMPLEMENTATION.md#最终真实验收阻断定点收口2026-10-23独立-pr-候选)。
 
@@ -147,7 +147,7 @@ GitHub 为主要发布路径：固定完整 SHA、main ancestry 和 exact-commit
 | 汇率、币种与分类 | [FXService](../app/fx_service.py)、[canonical classification](../backend/services/instruments/classification.py) | Web 金额字段与 MCP 最小单位契约分开（overview scale=2；details CNY 元/原币字段见契约）。secType=STK 不证明 Equity，未知分类保留 UNKNOWN，禁止前端/MCP 再映射一套分类 |
 | 配置/专业分析 | [AllocationService](../backend/services/allocation_service.py)、[原 PEER](../backend/services/decision_service_v3.py)、原 Skills 与模板 | 正值已分类投资持仓配置分母、单标投资权重和完整财富分别解释。ChatGPT 组织原专业结果，不替换其数值/证据 owner |
 | 当前收益 / 历史范围 | 原[当前表现](../decision_engine/llm_engine.py)与原Portfolio域[历史事实/归因](../backend/services/portfolio_history) | 当前账面盈亏与B2移动平均/券商原口径分开；execution、费用、独立期初/覆盖和历史FX决定可计算范围。OrderRecord不充当完整历史源，不把财富快照当收益账本 |
-| 知识 | 根 [knowledge_base](../knowledge_base) Markdown | Chroma 是可重建索引；不复制另一套个人知识库 |
+| 投资政策与历史资料 | 正式 [Policy Runtime](../backend/services/investment_policy/runtime.py)、[历史 Markdown](../knowledge_base/README.md) | 历史资料不会被默认为政策；现有 Evidence 与研究归档继续使用原入口 |
 
 Web `wealth_service.get_summary` 会记录聚合快照；MCP overview 通过 [readonly reader](../pocs/poc02_wealth_mcp/reader.py) 复用只读计算，details 经 [reader](../pocs/chatgpt_skills/reader.py) 读取存储持仓及质量。所谓“最新状态”仅表示当次读取的已提交业务状态，必须同时看来源同步时间、失败记录与质量；调用时间不能冒充估值时间。
 

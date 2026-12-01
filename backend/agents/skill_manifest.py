@@ -58,7 +58,7 @@ SKILL_MANIFEST = {
 
     # ── general（不经 load-context，Step 0 核实）──
     "general::keyword_hit": {
-        "executing":  [S("wp-retrieve-principles")],
+        "executing":  [],
         "expressing": [REASON("llm_engine.chat")],
     },
     "general::keyword_miss": {

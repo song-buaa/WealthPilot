@@ -428,7 +428,7 @@ chat_answer 输出格式：
 
 
 _ASSET_ALLOCATION_PROMPT = """当前任务：资产配置（AssetAllocation）
-根据用户的资金规模、风险偏好、当前持仓结构，给出具体的资产配置方案。
+仅使用已核验的正式配置目标及合格资金证据。缺少目标时解释限制，不提供建议比例或金额。
 
 首先判断当前场景属于哪种主线：
 - 主线A（新增资金配置）：用户有一笔新钱要投入或重新配置，问"怎么分"
@@ -465,7 +465,7 @@ _ASSET_ALLOCATION_PROMPT = """当前任务：资产配置（AssetAllocation）
 - 超配风险 = 偏离度为正的资产类别，说明"当前X%，已超目标中值Z%"
 - 禁止凭空估算目标比例，目标区间以target_ranges为准
 
-如果target_ranges为空（用户未设置配置目标），基于通用稳健配置原则给建议，
+如果target_ranges为空，说明正式配置目标不可用，仅解释条件，
 并提示用户可以在"资产配置"模块设置个人目标区间。
 
 - computed_plan字段：如果存在，是系统精确计算的配置方案，包含每类资产的建议金额和比例
@@ -632,53 +632,9 @@ _GENERAL_CHAT_PROMPT = """当前任务：通用问答（GeneralChat / Education�
 - 不提供针对具体持仓的买卖建议（当前上下文中没有持仓数据）
 - 如果是投教类问题，结合实际例子解释，帮助用户建立认知
 - 回答长度以问题复杂度为准，能简则简，不凑字数
-- 个性化要求（重要）：回答必须结合用户当前持仓数据做个性化举例，不得给纯教科书式的通用答案。方式：先说通用原则或方法论，然后用"以您当前持仓为例"引出具体数据，让用户感受到答案是针对他自己情况说的。例如：解释再平衡时，结合用户当前权益占64.7%、目标区间等实际数据举例；解释分散投资时，结合用户理想汽车占28.2%的集中持仓现状举例。
+- 个性化要求（重要）：仅在本轮提供已核验的持仓或正式政策时结合这些事实回答。通用问题可以直接讲解概念；切勿猜测用户持仓、比例、策略或纪律。
 - 如果问题涉及可以具体操作的场景（如"止损""减仓""加仓"），结尾用一句话引导用户进入对应的决策模块：例如"如果您想针对某个具体标的做决策，可以直接告诉我标的名称，我来帮您分析。"
 - 禁止用###标题把回答切割成模块化结构，保持对话自然流"""
-
-
-# v3.6.5: 用户个性化投资原则注入模板（reason() 专用）
-_PRINCIPLES_SOURCE_TYPE_LABELS = {
-    "investment_principles": "投资纪律",
-    "investment_style": "投资理念",
-    "allocation_principles": "资产配置原则",
-}
-
-_PRINCIPLES_PROMPT_TEMPLATE = """以下是用户的个性化投资原则（从知识库召回），请在推理中主动参考：
-
-{principles_text}
-
-要求：
-- 当用户原则与当前决策相关时，在分析中明确引用（如"根据您的投资纪律…"）
-- 当用户行为与自身原则矛盾时，温和提醒
-- 不要逐条复述原则，自然融入分析即可
-- 如果召回的原则与当前问题无关，忽略即可"""
-
-
-def _extract_principles_prompt(data) -> str:
-    """从 LoadedData 提取 retrieved_principles 并格式化为 prompt 段落。
-
-    返回完整的 principles_prompt（含 _PRINCIPLES_PROMPT_TEMPLATE 包装），
-    无 principles 时返回空字符串。
-    """
-    raw_principles = getattr(data, "retrieved_principles", None) or []
-    if not raw_principles:
-        return ""
-
-    lines = []
-    for chunk in raw_principles:
-        source_type = getattr(chunk, "source_type", "")
-        label = _PRINCIPLES_SOURCE_TYPE_LABELS.get(source_type, source_type)
-        content = getattr(chunk, "content", "")
-        if content:
-            lines.append(f"[{label}] {content}")
-
-    if not lines:
-        return ""
-
-    principles_text = "\n\n".join(lines)
-    print(f"[llm_engine] 注入 {len(raw_principles)} 条用户原则到 prompt", flush=True)
-    return _PRINCIPLES_PROMPT_TEMPLATE.replace("{principles_text}", principles_text)
 
 
 # ── 客户端（懒加载）──────────────────────────────────────────────────────────
@@ -913,24 +869,17 @@ def reason(
     except ImportError:
         pass
 
-    # v3.6.5: 从 LoadedData 提取 retrieved_principles 并格式化为 prompt 段落
-    principles_prompt = _extract_principles_prompt(data)
-
     # Phase 2: 构建 DecisionContext 并注入 system prompt
     try:
         pid = data.raw_portfolio.id if data.raw_portfolio and hasattr(data.raw_portfolio, 'id') else 1
         decision_ctx = build_decision_context(user_query, data, portfolio_id=pid)
         context_prompt = format_context_prompt(decision_ctx)
         system_prompt = _BASE_PROMPT
-        if principles_prompt:
-            system_prompt += "\n\n" + principles_prompt
         system_prompt += "\n\n" + context_prompt + "\n\n" + position_prompt
         print(f"[llm_engine] DecisionContext 注入成功，prompt 长度={len(system_prompt)} 字符, followup={is_followup}", flush=True)
     except Exception as e:
         print(f"[llm_engine] DecisionContext 构建失败，降级到无上下文: {e}", flush=True)
         system_prompt = _BASE_PROMPT
-        if principles_prompt:
-            system_prompt += "\n\n" + principles_prompt
         system_prompt += "\n\n" + position_prompt
 
     if pattern_ai_context is not None:
@@ -1556,44 +1505,9 @@ def _build_result(parsed: dict, raw: str) -> LLMResult:
 # WealthPilot 资产配置理念（v3.6 fallback 常量）
 # 知识库就绪时优先使用 RAG 召回内容，否则 fallback 到此常量。
 # v3.6.1+ 知识库稳定运行后可删除此常量。
-WEALTHPILOT_ALLOCATION_PRINCIPLES = """
-## WealthPilot 资产配置理念
-
-**多元资产配置**：货币保流动性，固收稳底盘，权益求增长，另类分散风险，衍生作战术工具，不同资产解决不同问题。
-
-**目标区间管理**：每类资产都有自己的目标区间，资产配置的重点不是判断短期涨跌，而是让整体结构长期保持在合理范围内。
-
-**动态再平衡**：当配置出现偏离时，优先通过新增资金自然修正，减少不必要的卖出操作，只有偏离明显时才考虑主动调整。
-"""
-
-_ALLOCATION_PRINCIPLES_GUIDE = (
-    "当用户问及资产配置相关概念（如多元资产配置、目标区间管理、动态再平衡）时，"
-    "请优先采用以下 WealthPilot 自有定义来回答，保持产品语言一致性。"
-)
-
-
-def _get_allocation_principles_text(principles_override: Optional[str] = None) -> str:
-    """
-    获取资产配置原则文本（v3.6 fallback 模式）。
-
-    优先使用知识库 RAG 召回内容（principles_override），
-    fallback 到硬编码常量 WEALTHPILOT_ALLOCATION_PRINCIPLES。
-
-    Args:
-        principles_override: 从知识库召回的原则文本（M5 阶段由 ExpressingAgent 传入）
-
-    Returns:
-        配置原则文本，用于注入 system prompt
-    """
-    if principles_override:
-        return principles_override
-    return WEALTHPILOT_ALLOCATION_PRINCIPLES
-
-
 def chat(
     user_query: str,
     context: Optional[list] = None,
-    principles_override: Optional[str] = None,
 ) -> str:
     """
     普通对话模式（intent_type=general_chat），不进入决策流程，不输出结构化结论。
@@ -1601,7 +1515,6 @@ def chat(
     Args:
         user_query: 用户当前输入
         context:    最近 1 轮对话记录（[{"role": "user", "content": ...}, {"role": "assistant", ...}]）
-        principles_override: v3.6 知识库召回的配置原则文本（可选，None 时 fallback 到常量）
 
     Returns:
         纯文本回复
@@ -1615,8 +1528,6 @@ def chat(
                 messages.append({"role": role, "content": content})
     messages.append({"role": "user", "content": user_query})
 
-    allocation_text = _get_allocation_principles_text(principles_override)
-
     try:
         client = _get_client()
         response = chat_completion(client,
@@ -1625,8 +1536,6 @@ def chat(
             timeout=20,
             messages=[{"role": "system", "content": (
                 _BASE_PROMPT + "\n\n" + _GENERAL_CHAT_PROMPT
-                + "\n\n" + _ALLOCATION_PRINCIPLES_GUIDE
-                + "\n\n" + allocation_text
             )}] + messages,
         )
         return response.choices[0].message.content.strip()
@@ -1733,6 +1642,10 @@ def _build_allocation_payload(
 
     pid = portfolio_id or (data.raw_portfolio.id if data.raw_portfolio and hasattr(data.raw_portfolio, "id") else 1)
 
+    if (getattr(data, "policy_context", None) or {}).get("mode") != "POLICY_ACTIVE":
+        base.update(target_ranges=None, deviation_from_target=None, computed_plan=None)
+        return base
+
     try:
         from backend.services.allocation_service import (
             get_targets, get_deviation, compute_initial_plan, compute_increment_plan,
@@ -1819,14 +1732,11 @@ def _call_generic_llm(
     prompt: str,
     payload: dict,
     conversation_history: list[dict] | None = None,
-    principles_prompt: str = "",
 ) -> GenericLLMResult:
     """通用 LLM 调用，供组合级别意图共用。"""
     try:
         client = _get_client()
         system_content = _BASE_PROMPT
-        if principles_prompt:
-            system_content += "\n\n" + principles_prompt
         system_content += "\n\n" + prompt
         messages = [{"role": "system", "content": system_content}]
         if conversation_history:
@@ -1877,8 +1787,7 @@ def review_portfolio(
     prompt = _PORTFOLIO_REVIEW_PROMPT
     if extra_instruction:
         prompt = _PORTFOLIO_REVIEW_PROMPT + "\n\n" + extra_instruction
-    return _call_generic_llm("portfolio_review", prompt, payload, conversation_history,
-                             principles_prompt=_extract_principles_prompt(data))
+    return _call_generic_llm("portfolio_review", prompt, payload, conversation_history)
 
 
 def analyze_allocation(
@@ -1890,8 +1799,7 @@ def analyze_allocation(
 ) -> GenericLLMResult:
     """资产配置 LLM 推理（AssetAllocation）"""
     payload = _build_allocation_payload(user_query, data, capital_amount, portfolio_id)
-    return _call_generic_llm("asset_allocation", _ASSET_ALLOCATION_PROMPT, payload, conversation_history,
-                             principles_prompt=_extract_principles_prompt(data))
+    return _call_generic_llm("asset_allocation", _ASSET_ALLOCATION_PROMPT, payload, conversation_history)
 
 
 def analyze_performance(
@@ -1901,8 +1809,7 @@ def analyze_performance(
 ) -> GenericLLMResult:
     """收益分析 LLM 推理（PerformanceAnalysis）"""
     payload = _build_portfolio_payload(user_query, data)
-    return _call_generic_llm("performance_analysis", _PERFORMANCE_ANALYSIS_PROMPT, payload, conversation_history,
-                             principles_prompt=_extract_principles_prompt(data))
+    return _call_generic_llm("performance_analysis", _PERFORMANCE_ANALYSIS_PROMPT, payload, conversation_history)
 
 
 # ── 多标的横向对比（P2 新增）─────────────────────────────────────────────────

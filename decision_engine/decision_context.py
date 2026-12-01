@@ -14,15 +14,11 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Optional
 
 from app.database import get_session
-from app.discipline.config import get_rules as _get_discipline_rules
 from app.models import (
     DecisionLog,
     Portfolio,
-    ResearchCard,
-    ResearchDocument,
     UserProfile as UserProfileModel,
 )
 
@@ -165,18 +161,6 @@ def _build_user_profile_summary(session, portfolio_id: int) -> dict:
     except Exception as e:
         print(f"[decision_context] userProfile 读取失败: {e}", flush=True)
 
-    try:
-        # hardConstraints: 统一从 discipline/config.py 读取，与 data_loader/llm_engine 同源
-        dr = _get_discipline_rules()
-        constraints = []
-        max_pos = dr["single_asset_limits"]["max_position_pct"]
-        constraints.append(f"单标的仓位上限 {max_pos:.0%}")
-        min_cash = dr["liquidity_limits"]["min_cash_pct"]
-        constraints.append(f"最低现金比例 {min_cash:.0%}")
-        result["hardConstraints"] = constraints
-    except Exception as e:
-        print(f"[decision_context] hardConstraints 读取失败: {e}", flush=True)
-
     return result
 
 
@@ -216,136 +200,6 @@ def _build_position_snapshot(loaded_data: LoadedData, target_asset: str) -> dict
         "totalAssets":          loaded_data.total_assets,
     }
     return result
-
-
-# ── disciplineRules ─────────────────────────────────────────────────────────
-
-# 规则 key → 可读标题
-_RULE_TITLES: dict[str, str] = {
-    "single_asset_limits":      "单标的持仓限制",
-    "position_sizing":          "加仓规模控制",
-    "leverage_limits":          "杠杆使用限制",
-    "liquidity_limits":         "流动性要求",
-    "rebalancing_rules":        "再平衡规则",
-    "stop_loss_rules":          "止损规则",
-    "asset_allocation_ranges":  "资产配置区间",
-    "cooldown_rules":           "冷静期规则",
-    "portfolio_circuit_breaker": "组合熔断机制",
-}
-
-# 规则 key → content 生成函数
-def _rule_content(key: str, val: dict) -> str:
-    """把 config 中的规则数值拼成一句话描述（≤100字）。"""
-    if key == "single_asset_limits":
-        return f"单标的仓位硬性上限 {val.get('max_position_pct', 0.4):.0%}，警戒线 {val.get('warning_position_pct', 0.3):.0%}"
-    if key == "position_sizing":
-        return f"单次加仓不超过总资产 {val.get('max_single_add_pct', 0.1):.0%}，至少分 {val.get('min_batches_required', 2)} 批"
-    if key == "leverage_limits":
-        return f"杠杆ETF持仓上限 {val.get('level_1_max_pct', 0.05):.0%}，总杠杆率警戒线 {val.get('leverage_ratio_warning_max', 1.35)}"
-    if key == "liquidity_limits":
-        return f"最低现金比例 {val.get('min_cash_pct', 0.2):.0%}，极端市况预留 {val.get('extreme_reserve_pct', 0.1):.0%}"
-    if key == "stop_loss_rules":
-        return f"逻辑破坏硬止损，软止损触发阈值 {val.get('soft_stop_review_trigger_pct', 0.3):.0%}"
-    if key == "cooldown_rules":
-        return f"单日净值跌幅超 {val.get('daily_nav_drop_trigger_pct', 0.05):.0%} 触发 {val.get('cooldown_hours', 24)} 小时冷静期"
-    if key == "portfolio_circuit_breaker":
-        return f"组合回撤超 {val.get('drawdown_trigger_pct', 0.25):.0%} 暂停所有买入"
-    if key == "rebalancing_rules":
-        return f"偏离 {val.get('deviation_warning_pct', 0.1):.0%} 预警，偏离 {val.get('deviation_force_rebalance_pct', 0.2):.0%} 强制再平衡"
-    if key == "asset_allocation_ranges":
-        return f"权益 {val.get('equity_min', 0.4):.0%}-{val.get('equity_max', 0.8):.0%}，固收 {val.get('fixed_income_min', 0.2):.0%}-{val.get('fixed_income_max', 0.6):.0%}"
-    return json.dumps(val, ensure_ascii=False)[:100]
-
-
-def _rule_trigger(key: str, val: dict) -> str:
-    """从 config 阈值字段生成 triggerCondition。"""
-    if key == "single_asset_limits":
-        return f"单标的仓位 ≥ {val.get('warning_position_pct', 0.3):.0%} 时触发预警"
-    if key == "leverage_limits":
-        return f"总杠杆率 > {val.get('leverage_ratio_acceptable_max', 1.2)} 时触发预警"
-    if key == "liquidity_limits":
-        return f"现金比例 < {val.get('min_cash_pct', 0.2):.0%} 时触发"
-    if key == "stop_loss_rules":
-        return f"标的亏损 ≥ {val.get('soft_stop_review_trigger_pct', 0.3):.0%} 或逻辑破坏时触发"
-    if key == "cooldown_rules":
-        return f"单日跌幅 ≥ {val.get('daily_nav_drop_trigger_pct', 0.05):.0%} 时触发"
-    if key == "portfolio_circuit_breaker":
-        return f"组合回撤 ≥ {val.get('drawdown_trigger_pct', 0.25):.0%} 时触发"
-    return "按条件自动触发"
-
-
-def _build_discipline_rules(target_asset: str) -> list[dict]:
-    """从 config.py 读取硬编码规则并转换为 PRD 格式。"""
-    try:
-        rules = _get_discipline_rules()
-    except Exception:
-        return []
-
-    all_rules = []
-    for key, val in rules.items():
-        if not isinstance(val, dict):
-            continue
-        all_rules.append({
-            "ruleId":           key,
-            "title":            _RULE_TITLES.get(key, key.replace("_", " ").title()),
-            "content":          _rule_content(key, val),
-            "triggerCondition": _rule_trigger(key, val),
-        })
-
-    # 过滤：targetAsset 不为空时优先返回相关规则
-    if target_asset:
-        # 对单标的操作最相关的规则
-        priority_keys = ["single_asset_limits", "position_sizing", "stop_loss_rules"]
-        prioritized = [r for r in all_rules if r["ruleId"] in priority_keys]
-        if prioritized:
-            return prioritized[:3]
-
-    return all_rules[:3]
-
-
-# ── researchViews ───────────────────────────────────────────────────────────
-
-def _build_research_views(session, target_asset: str) -> list[dict]:
-    """从 research_cards 表读取投研观点。"""
-    if not target_asset:
-        return []
-
-    try:
-        cards = (
-            session.query(ResearchCard)
-            .join(ResearchDocument, ResearchCard.document_id == ResearchDocument.id)
-            .filter(ResearchDocument.object_name.ilike(f"%{target_asset}%"))
-            .filter(ResearchDocument.parse_status.in_(["parsed", "saved_only"]))
-            .order_by(ResearchCard.created_at.desc())
-            .limit(2)
-            .all()
-        )
-
-        result = []
-        for card in cards:
-            # key_metrics: JSON list → 最多取 3 条
-            metrics = []
-            if card.key_metrics:
-                try:
-                    raw = json.loads(card.key_metrics)
-                    if isinstance(raw, list):
-                        metrics = [str(m)[:60] for m in raw[:3]]
-                except (json.JSONDecodeError, TypeError):
-                    pass
-
-            result.append({
-                "asset":      card.document.object_name or target_asset if card.document else target_asset,
-                "viewDate":   card.created_at.strftime("%Y-%m-%d") if card.created_at else "未知",
-                "bullCase":   (card.bull_case or "")[:80],
-                "bearCase":   (card.bear_case or "")[:80],
-                "keyMetrics": metrics,
-            })
-
-        return result
-
-    except Exception as e:
-        print(f"[decision_context] researchViews 读取失败: {e}", flush=True)
-        return []
 
 
 # ── recentRecords ───────────────────────────────────────────────────────────
@@ -425,8 +279,6 @@ def build_decision_context(
         # Step 3: 各字段数据获取
         profile_summary = _build_user_profile_summary(session, portfolio_id)
         position_snapshot = _build_position_snapshot(loaded_data, target_asset)
-        discipline_rules = _build_discipline_rules(target_asset)
-        research_views = _build_research_views(session, target_asset)
         recent_records = _build_recent_records(session, target_asset, portfolio_id)
     finally:
         session.close()
@@ -435,8 +287,8 @@ def build_decision_context(
         "decisionTask":        task,
         "userProfileSummary":  profile_summary,
         "positionSnapshot":    position_snapshot,
-        "disciplineRules":     discipline_rules,
-        "researchViews":       research_views,
+        "disciplineRules":     [],
+        "researchViews":       [],
         "recentRecords":       recent_records,
         "newsItems":           [],  # Phase 2 占位，后续模块接入
     }

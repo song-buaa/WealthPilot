@@ -45,7 +45,7 @@ def prepare_portfolio(plan, executed, *, at=None):
         research=[r for r in records if r.get('symbol')==symbol],
         events=[r for r in records if r.get('symbol')==symbol and r.get('metadata',{}).get('evidence_kind')=='event'],
         planner=plan.planner_trace,
-        principles_available=bool(getattr(executed.loaded_data,'retrieved_principles',[]))) for symbol in symbols]
+        principles_available=(getattr(executed.loaded_data, 'policy_context', None) or {}).get('mode') == 'POLICY_ACTIVE') for symbol in symbols]
 
 
 def prepare(plan, executed, *, asset_view=None, options=None, at=None):
@@ -70,14 +70,13 @@ def prepare(plan, executed, *, asset_view=None, options=None, at=None):
     assessment=invoke_skill("wp-assess-position-evidence",market_data=market,symbol=symbol,at=at,current_research=at is None,
         asset_view=qualification_view(asset_view,options.get("scenario_legs",[]),at=at) if asset_view else None,research=research,events=events,
         planner=plan.planner_trace,stored_price=native[0].get("current_price") if native else None,
-        principles_available=bool(getattr(loaded,"retrieved_principles",[])))
+        principles_available=(getattr(loaded, 'policy_context', None) or {}).get('mode') == 'POLICY_ACTIVE')
     issuer_id=IDENTITIES.get((symbol,currency))
-    effective_rules=mapping(getattr(loaded,"rules",{}))
-    rule_source=getattr(loaded,"rules_provenance",None) or {"basis":"effective_rules_unverified"}
-    formal_rules=effective_rules if rule_source.get("basis")=="configured_rule_file" else None
-    context=target_context(asset_view or {"portfolio_id":plan.portfolio_id},issuer_id,options.get("target_versions",[]),formal_rules,
-        dict(allocation=[t.model_dump(mode="json") for t in get_targets()],
-             effective_rules=effective_rules,rule_source=rule_source),at=at)
+    policy_context = getattr(loaded, "policy_context", None) or {}
+    rule_source = policy_context.get("policy_reference") or {"status": "NOT_ACTIVE"}
+    allocation = [t.model_dump(mode="json") for t in get_targets()] if policy_context.get("mode") == "POLICY_ACTIVE" else []
+    context=target_context(asset_view or {"portfolio_id":plan.portfolio_id},issuer_id,options.get("target_versions",[]),None,
+        dict(allocation=allocation,rule_source=rule_source),at=at)
     context["effective_rules_provenance"]=rule_source
     member_ids={m["id"] for m in (context.get("company_exposure") or {}).get("members",[])}
     context["security_inputs"]=[r for r in rows if r.get("id") in member_ids]

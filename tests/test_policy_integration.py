@@ -109,7 +109,7 @@ def test_old_editors_cannot_bypass_bundle(active,monkeypatch):
 
 
 def test_unversioned_index_not_used_and_original_prompt_receives_no_old_numeric_limits(active):
-    from backend.graph.tools import execute_retrieve_principles
+    from backend.graph.tools import TOOL_EXECUTORS
     from decision_engine.data_loader import LoadedData,UserProfile,InvestmentRules
     from decision_engine.llm_engine import _build_portfolio_payload
     loaded=LoadedData(profile=UserProfile(),positions=[],target_position=None,rules=InvestmentRules(.4,.8,.2,1.35),full_discipline_rules={'old':True})
@@ -120,7 +120,7 @@ def test_unversioned_index_not_used_and_original_prompt_receives_no_old_numeric_
         assert 'NOT_APPLICABLE' in encode(clean.rules)['max_single_position']
         assert all('NOT_APPLICABLE' in v for v in payload['rules'].values())
         assert clean.full_discipline_rules=={} and clean.retrieved_principles==[]
-        assert execute_retrieve_principles('review')['chunks']==[]
+        assert 'retrieve_principles' not in TOOL_EXECUTORS
 
 
 def test_release_retries_cas_conflict_rollback_history_and_source_immutability(active):

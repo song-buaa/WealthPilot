@@ -134,20 +134,6 @@ def main():
     hits = [kw for kw in FORBIDDEN if kw in vp_content]
     check("种子观点无操作词", len(hits) == 0, f"命中: {hits}")
 
-    # 2c. Chroma 种子观点检索干净
-    try:
-        from backend.knowledge.store import KnowledgeStore
-        store = KnowledgeStore.get_instance()
-        if store.is_ready():
-            results = store.retrieve(query="理想汽车投资策略", source_types=["research_views"], top_k=5)
-            chroma_text = " ".join(r.content for r in results)
-            chroma_hits = [kw for kw in FORBIDDEN if kw in chroma_text]
-            check("Chroma 种子检索无操作词", len(chroma_hits) == 0, f"命中: {chroma_hits}")
-        else:
-            check("Chroma 种子检索无操作词", True)  # store not ready, skip
-    except Exception as e:
-        check("Chroma 种子检索", False, str(e))
-
     # ═══════════════════════════════════════════════════════════
     section("3. 行情缓存")
     # ═══════════════════════════════════════════════════════════

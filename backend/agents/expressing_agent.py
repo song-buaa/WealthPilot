@@ -114,6 +114,14 @@ async def _emit_text_chunks(
 # Intent → LLM Function 映射
 # ════════════════════════════════════════════════════════════
 
+def refers_to_personal_policy(query: str) -> bool:
+    if any(term in query for term in ("现行政策", "生效政策", "正式投资政策", "ACTIVE Policy")):
+        return True
+    return any(term in query for term in ("我的", "我目前", "我当前", "本组合", "WealthPilot")) and any(
+        term in query for term in ("配置", "再平衡", "仓位", "持仓", "组合", "风险", "政策", "纪律", "理念", "买", "卖")
+    )
+
+
 def _resolve_intent_type(planning_output: PlanningOutput) -> str:
     """
     从 PlanningOutput 解析出意图类型字符串。
@@ -422,11 +430,21 @@ class ExpressingAgent:
 
         try:
             intent_type = _resolve_intent_type(planning_output)
-            from backend.services.investment_policy.runtime import prompt
-            if getattr(execution_output,"analysis_mode","") != "l1_research":
-                user_query += prompt(planning_output.portfolio_id,
-                    position_only=planning_output.route == "position_single",
-                    loaded=getattr(execution_output, "loaded_data", None))
+            from backend.services.investment_policy.runtime import current, prompt
+            general = planning_output.route == "general"
+            needs_context = refers_to_personal_policy(user_query) if general else (
+                getattr(execution_output, "analysis_mode", "") != "l1_research"
+            )
+            if needs_context:
+                mode = current(planning_output.portfolio_id).mode
+                if general and mode == "UNAVAILABLE":
+                    user_query += "\n[正式投资政策暂不可读，只能解释一般概念，不推定个人比例、规则或交易资格。]"
+                else:
+                    if mode == "LEGACY":
+                        user_query += "\n[当前无生效的正式投资政策。不得推定投资比例、风险阈值或交易资格。]"
+                    user_query += prompt(planning_output.portfolio_id,
+                        position_only=planning_output.route == "position_single",
+                        loaded=getattr(execution_output, "loaded_data", None))
             out.prompt_template_id = self._intent_to_template_id(intent_type)
             out.citation_rules_applied = ["wp-citation-rules"]
 
@@ -445,7 +463,6 @@ class ExpressingAgent:
             elif intent_type in ("GeneralChat", "Education"):
                 async for chunk in self._express_general_chat(
                     out, user_query, conversation_history,
-                    execution_output=execution_output,  # v3.6: 透传知识库召回
                 ):
                     yield chunk
             else:
@@ -873,24 +890,12 @@ class ExpressingAgent:
         out: ExpressionOutput,
         user_query: str,
         conversation_history: Optional[list[dict]] = None,
-        execution_output: Optional[ExecutionOutput] = None,
     ) -> AsyncGenerator[str, None]:
-        """通用对话：调用 llm_engine.chat()。v3.6 新增知识库原则注入。"""
         from decision_engine import llm_engine
-
-        # v3.6: 从 execution_output 提取知识库原则
-        principles_text = ""
-        if execution_output and execution_output.loaded_data:
-            chunks = getattr(execution_output.loaded_data, "retrieved_principles", [])
-            if chunks:
-                principles_text = "\n\n".join(
-                    getattr(c, "content", str(c)) for c in chunks
-                )
 
         try:
             chat_text = await asyncio.to_thread(
                 llm_engine.chat, user_query, conversation_history,
-                principles_text or None,  # v3.6: fallback 到常量
             )
         except Exception as e:
             out.mark_failed(f"LLM chat 失败: {e}")

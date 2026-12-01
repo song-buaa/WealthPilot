@@ -9,7 +9,6 @@ SKILL_PHASE = {
     "wp-load-context":              "executing",
     "wp-fetch-holdings":            "executing",
     "wp-fetch-research":            "executing",
-    "wp-retrieve-principles":       "executing",
     "wp-check-discipline":          "executing",
     "wp-generate-signals":          "executing",
     "wp-reasoning":                 "expressing",

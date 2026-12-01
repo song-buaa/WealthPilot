@@ -116,6 +116,7 @@ async def run_chat_stream_v3(*args, **kwargs):
         policy_session.attach_asset_view(kwargs.get('analysis_context'))
     import os
     guarded = policy_session.mode != 'LEGACY' or bool(os.environ.get('WEALTHPILOT_POLICY_DB_PATH'))
+    allow_unavailable = policy_session.mode == "UNAVAILABLE" and not kwargs.get("analysis_only", False)
     pending, buffered = [], []
     final_policy_text = None
     callback = kwargs.get('result_callback')
@@ -131,7 +132,10 @@ async def run_chat_stream_v3(*args, **kwargs):
             # Context tokens cannot span a yield: callers may interleave streams
             # or close them from a different task after disconnect.
             with bind_run(trace), bind_policy(policy_session):
-                policy_session.ensure_current()
+                if allow_unavailable:
+                    policy_session.ensure_current(allow_unavailable=True)
+                else:
+                    policy_session.ensure_current()
                 try:
                     event = await anext(stream)
                 except StopAsyncIteration:
@@ -157,7 +161,10 @@ async def run_chat_stream_v3(*args, **kwargs):
             else:
                 yield event
         if guarded:
-            policy_session.ensure_current()
+            if allow_unavailable:
+                policy_session.ensure_current(allow_unavailable=True)
+            else:
+                policy_session.ensure_current()
             if callback:
                 for values in pending:
                     with post_model_stage('result_callback', values[2]):
@@ -198,6 +205,9 @@ async def _run_chat_stream_v3(
 
     Planning → Executing → Expressing(流式) → Reviewing → done
     """
+    from backend.services.investment_policy.parser import PolicyError
+    from backend.services.investment_policy.runtime import current as policy_current
+
     decision_id = f"decision_{uuid.uuid4().hex[:12]}"
     trade_intent_input = user_input
 
@@ -259,7 +269,7 @@ async def _run_chat_stream_v3(
         planning = get_planning_agent()
         async def analysis_trade_intent():
             # Analysis does not need a second, parallel trade-parameter LLM call.
-            if analysis_only:
+            if analysis_only or policy_current(portfolio_id).mode == "UNAVAILABLE":
                 return None
             return await asyncio.to_thread(parse_trade_intent, trade_intent_input, conversation_history)
 
@@ -293,6 +303,9 @@ async def _run_chat_stream_v3(
             from backend.agents.planning_agent import align_explicit_single_research
             align_explicit_single_research(plan_out, analysis_options.get("requested_symbol"),
                                            analysis_options.get("research_question", ""))
+
+        if plan_out.route != "general" and policy_current(portfolio_id).mode == "UNAVAILABLE":
+            raise PolicyError("POLICY_CONTEXT_UNAVAILABLE")
 
         rationale = plan_out.rationale
         if (analysis_only and (analysis_options or {}).get("enable_l1_research_v2")
@@ -556,8 +569,8 @@ async def _run_chat_stream_v3(
         # Optional in-process result adapter; Web SSE behavior stays unchanged.
         from backend.services.investment_policy.consumers import finalize_output
         with post_model_stage('peer_active_finalization', expr_out):
-            finalize_output(plan_out, exec_out, expr_out)
-        from backend.services.investment_policy.runtime import current as policy_current
+            if plan_out.route != 'general':
+                finalize_output(plan_out, exec_out, expr_out)
         if policy_current(portfolio_id).mode=='POLICY_ACTIVE':
             yield _sse('policy_final_text',{'text':expr_out.chat_answer})
         elif analysis_only and exec_out.analysis_mode == 'l1_research':
@@ -588,6 +601,8 @@ async def _run_chat_stream_v3(
         )
         yield _sse("done", done_payload)
 
+    except PolicyError:
+        raise
     except Exception as e:
         logger.exception(f"[v3] run_chat_stream_v3 异常: {e}")
         yield _sse("error", {"code": "internal_error", "message": str(e)})

@@ -102,11 +102,11 @@ class PolicySession:
     def mode(self):
         return self.context["mode"]
 
-    def ensure_current(self):
+    def ensure_current(self, *, allow_unavailable=False):
         actual = resolve(self.portfolio_id)
         if actual["mode"] != self.mode or actual.get("policy_reference") != self.context.get("policy_reference"):
             raise PolicyError("POLICY_VERSION_CONFLICT")
-        if actual["status"] == "UNAVAILABLE":
+        if actual["status"] == "UNAVAILABLE" and not allow_unavailable:
             raise PolicyError("POLICY_CONTEXT_UNAVAILABLE")
 
     def consumer(self, name):
@@ -342,15 +342,13 @@ class AbsentLegacyThreshold(str):
 
 def sanitize_loaded(loaded, portfolio_id):
     raw = current(portfolio_id).consumer("peer")
-    if raw["mode"] == "LEGACY":
-        return loaded
     from copy import copy
     from decision_engine.data_loader import InvestmentRules
     loaded = copy(loaded)
     loaded.rules = InvestmentRules(*[AbsentLegacyThreshold() for _ in range(4)])
     loaded.full_discipline_rules = {}
-    loaded.retrieved_principles = []  # Unversioned Chroma is not formal policy.
+    loaded.retrieved_principles = []  # Preserve the historical payload shape.
     loaded.policy_context = peer_context(portfolio_id,
         position_only=getattr(loaded, "target_position", None) is not None, loaded=loaded)
-    loaded.rules_provenance = raw.get("policy_reference") or {"status": "UNAVAILABLE"}
+    loaded.rules_provenance = raw.get("policy_reference") or {"status": raw["status"]}
     return loaded

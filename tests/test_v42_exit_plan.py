@@ -55,7 +55,8 @@ def test_three_stock_limited_exit_reports(symbol,issuer):
     if issuer=="LI_AUTO":
         assert len(plan["account_holdings"])==4
         assert "PRICE_OUTSIDE_52W_RANGE" in assessment["conflicts"]
-        assert "TARGET_DISCIPLINE_CASH_CONFLICT" in assessment["issues"]
+        assert "TARGET_DISCIPLINE_CASH_CONFLICT" not in assessment["issues"]
+        assert assessment["allocation_context"]["formal_discipline"] is None
     else:
         assert plan["tranches"][0]["stage"]=="operating_review"
     assert v==original
@@ -73,7 +74,6 @@ def test_missing_or_self_confirmed_targets_cannot_grant_precise_exit_plan(suppli
     data["quote"]["data_as_of"]="2026-10-21"
     executed.market_data=data
     executed.loaded_data.rules={}
-    executed.loaded_data.retrieved_principles=["available"]
     executed.loaded_data.research_evidence=[verified("research"),
         verified("event",metadata={"evidence_kind":"event"})]
     options=dict(target_versions=[t] if supplied_targets else [],

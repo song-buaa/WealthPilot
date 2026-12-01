@@ -9,7 +9,7 @@ from backend.agents.skill_reconcile import reconcile_executing_skills, Reconcile
 def test_case1_position_single_main():
     """position_single 主干（有 ticker）：3 个稳定差异。"""
     selected = [
-        "wp-fetch-holdings", "wp-fetch-research", "wp-retrieve-principles",
+        "wp-fetch-holdings", "wp-fetch-research",
         "wp-check-discipline", "wp-generate-signals",
         "wp-reasoning", "wp-citation-rules", "wp-output-validator",
     ]
@@ -25,7 +25,7 @@ def test_case1_position_single_main():
     assert r.has_unknown is False
 
     assert r.declared_exec == sorted([
-        "wp-fetch-holdings", "wp-fetch-research", "wp-retrieve-principles",
+        "wp-fetch-holdings", "wp-fetch-research",
         "wp-check-discipline", "wp-generate-signals",
     ])
     assert r.invoked_exec == sorted([
@@ -33,7 +33,7 @@ def test_case1_position_single_main():
     ])
     assert r.matched == sorted(["wp-check-discipline", "wp-generate-signals"])
     assert r.declared_not_invoked == sorted([
-        "wp-fetch-holdings", "wp-fetch-research", "wp-retrieve-principles",
+        "wp-fetch-holdings", "wp-fetch-research",
     ])
     assert r.invoked_not_declared == ["wp-load-context"]
     assert r.pseudo_observed == sorted([
@@ -47,7 +47,7 @@ def test_case1_position_single_main():
 def test_case2_position_new_entry():
     """新建仓分支：全部 5 个 declared 未 invoke，2 个伪标记进 pseudo。"""
     selected = [
-        "wp-fetch-holdings", "wp-fetch-research", "wp-retrieve-principles",
+        "wp-fetch-holdings", "wp-fetch-research",
         "wp-check-discipline", "wp-generate-signals",
         "wp-reasoning", "wp-citation-rules", "wp-output-validator",
     ]
@@ -62,7 +62,7 @@ def test_case2_position_new_entry():
     assert r.matched == []
     assert r.declared_not_invoked == sorted([
         "wp-check-discipline", "wp-fetch-holdings", "wp-fetch-research",
-        "wp-generate-signals", "wp-retrieve-principles",
+        "wp-generate-signals",
     ])
     assert r.invoked_not_declared == ["wp-load-context"]
     assert r.pseudo_observed == sorted([
@@ -75,7 +75,7 @@ def test_case2_position_new_entry():
 def test_case3_portfolio_review():
     """PortfolioReview：fetch-research 条件 append，一致 1 个。"""
     selected = [
-        "wp-fetch-holdings", "wp-fetch-research", "wp-retrieve-principles",
+        "wp-fetch-holdings", "wp-fetch-research",
         "wp-calc-allocation-deviation", "wp-propose-allocation",
         "wp-reasoning", "wp-citation-rules", "wp-output-validator",
     ]
@@ -85,12 +85,12 @@ def test_case3_portfolio_review():
     assert r.is_consistent is False
     assert r.has_unknown is False
     assert r.declared_exec == sorted([
-        "wp-fetch-holdings", "wp-fetch-research", "wp-retrieve-principles",
+        "wp-fetch-holdings", "wp-fetch-research",
     ])
     assert r.invoked_exec == sorted(["wp-fetch-research", "wp-load-context"])
     assert r.matched == ["wp-fetch-research"]
     assert r.declared_not_invoked == sorted([
-        "wp-fetch-holdings", "wp-retrieve-principles",
+        "wp-fetch-holdings",
     ])
     assert r.invoked_not_declared == ["wp-load-context"]
 
@@ -100,7 +100,7 @@ def test_case3_portfolio_review():
 def test_case4_portfolio_other_intents():
     """PerformanceAnalysis/AssetAllocation：不 append fetch-research。"""
     selected = [
-        "wp-fetch-holdings", "wp-fetch-research", "wp-retrieve-principles",
+        "wp-fetch-holdings", "wp-fetch-research",
         "wp-calc-allocation-deviation", "wp-propose-allocation",
         "wp-reasoning", "wp-citation-rules", "wp-output-validator",
     ]
@@ -112,7 +112,7 @@ def test_case4_portfolio_other_intents():
     assert r.invoked_exec == ["wp-load-context"]
     assert r.matched == []
     assert r.declared_not_invoked == sorted([
-        "wp-fetch-holdings", "wp-fetch-research", "wp-retrieve-principles",
+        "wp-fetch-holdings", "wp-fetch-research",
     ])
     assert r.invoked_not_declared == ["wp-load-context"]
 
@@ -121,15 +121,15 @@ def test_case4_portfolio_other_intents():
 
 def test_case5_general_investment_hit():
     """general 投资关键词命中：唯一 is_consistent=True。"""
-    selected = ["wp-retrieve-principles", "wp-reasoning"]
-    invoked = ["wp-retrieve-principles"]
+    selected = ["wp-fetch-holdings", "wp-reasoning"]
+    invoked = ["wp-fetch-holdings"]
     r = reconcile_executing_skills("general", selected, invoked)
 
     assert r.is_consistent is True
     assert r.has_unknown is False
-    assert r.declared_exec == ["wp-retrieve-principles"]
-    assert r.invoked_exec == ["wp-retrieve-principles"]
-    assert r.matched == ["wp-retrieve-principles"]
+    assert r.declared_exec == ["wp-fetch-holdings"]
+    assert r.invoked_exec == ["wp-fetch-holdings"]
+    assert r.matched == ["wp-fetch-holdings"]
     assert r.declared_not_invoked == []
     assert r.invoked_not_declared == []
 
@@ -138,16 +138,16 @@ def test_case5_general_investment_hit():
 
 def test_case6_general_non_investment():
     """general 非投资话题：invoked 空，declared_not_invoked = retrieve-principles。"""
-    selected = ["wp-retrieve-principles", "wp-reasoning"]
+    selected = ["wp-fetch-holdings", "wp-reasoning"]
     invoked = []
     r = reconcile_executing_skills("general", selected, invoked)
 
     assert r.is_consistent is False
     assert r.has_unknown is False
-    assert r.declared_exec == ["wp-retrieve-principles"]
+    assert r.declared_exec == ["wp-fetch-holdings"]
     assert r.invoked_exec == []
     assert r.matched == []
-    assert r.declared_not_invoked == ["wp-retrieve-principles"]
+    assert r.declared_not_invoked == ["wp-fetch-holdings"]
     assert r.invoked_not_declared == []
 
 
@@ -181,17 +181,17 @@ def test_unknown_invoked_skill():
 
 def test_none_selected_skills():
     """selected_skills=None 不抛异常。"""
-    r = reconcile_executing_skills("general", None, ["wp-retrieve-principles"])
+    r = reconcile_executing_skills("general", None, ["wp-fetch-holdings"])
     assert r.declared_exec == []
-    assert r.invoked_exec == ["wp-retrieve-principles"]
+    assert r.invoked_exec == ["wp-fetch-holdings"]
     assert r.is_consistent is False  # invoked_not_declared 非空
 
 
 def test_none_invoked_skills():
     """invoked_skills=None 不抛异常。"""
-    r = reconcile_executing_skills("general", ["wp-retrieve-principles"], None)
+    r = reconcile_executing_skills("general", ["wp-fetch-holdings"], None)
     assert r.invoked_exec == []
-    assert r.declared_exec == ["wp-retrieve-principles"]
+    assert r.declared_exec == ["wp-fetch-holdings"]
 
 
 def test_none_route():
@@ -214,7 +214,7 @@ def test_all_none():
 def test_reconcile_exception_does_not_crash_agent():
     """mock reconcile_executing_skills 抛异常，ExecutingAgent.run() 仍正常返回 out。
 
-    走 general 路由（真实会触发对账的路径）。mock 掉 KnowledgeStore 避免 DB 依赖。
+    走 general 路由（无需检索，也会触发对账）。
     验证：对账异常完全不影响主流程产出。
     """
     from backend.agents.executing_agent import ExecutingAgent
@@ -226,22 +226,16 @@ def test_reconcile_exception_does_not_crash_agent():
     planning = PlanningOutput(
         route="general",
         intent={"primary_intent": "Education", "user_query": "什么是再平衡", "confidence": 0.9},
-        selected_skills=["wp-retrieve-principles", "wp-reasoning"],
+        selected_skills=["wp-reasoning"],
     )
 
-    # mock KnowledgeStore 避免 DB 依赖，mock reconcile 抛异常
-    mock_store = type("MockStore", (), {"is_ready": lambda self: False})()
     with patch(
         "backend.agents.executing_agent.reconcile_executing_skills",
         side_effect=RuntimeError("deliberate test explosion"),
-    ), patch(
-        "backend.knowledge.store.KnowledgeStore.get_instance",
-        return_value=mock_store,
     ):
         out = agent.run(planning, user_query="什么是再平衡")
 
     # run() 正常返回，不抛异常
     assert out is not None
     assert out.status == AgentTaskStatus.COMPLETED
-    # general 路由正常完成时 invoked_skills 应已填充（投资关键词"再平衡"命中）
-    assert "wp-retrieve-principles" in out.invoked_skills
+    assert not out.invoked_skills

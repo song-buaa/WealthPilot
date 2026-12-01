@@ -221,7 +221,7 @@ def test_formal_release_real_original_consumers_and_old_cache_isolation(formal_p
     from backend.services.investment_policy.runtime import context,bind,PolicySession,sanitize_loaded
     from backend.services import discipline_service,allocation_service,philosophy_service
     from backend.services.investment_policy.consumers import finalize_output
-    from backend.graph.tools import execute_retrieve_principles
+    from backend.graph.tools import TOOL_EXECUTORS
     from decision_engine.data_loader import LoadedData,UserProfile,InvestmentRules
     from types import SimpleNamespace
     monkeypatch.setattr(state,'portfolio_id',7)
@@ -234,7 +234,7 @@ def test_formal_release_real_original_consumers_and_old_cache_isolation(formal_p
         for consumer in CONSUMERS:assert context(7,consumer=consumer)['policy_reference']==expected
         loaded=LoadedData(profile=UserProfile(),positions=[],target_position=None,rules=InvestmentRules(.4,.8,.2,1.35),full_discipline_rules={'old_cached_limits':True})
         assert sanitize_loaded(loaded,7).full_discipline_rules=={}
-        assert execute_retrieve_principles('old rules')['chunks']==[]
+        assert 'retrieve_principles' not in TOOL_EXECUTORS
         out=SimpleNamespace(chat_answer='建议买入100股',structured_payload={},actionable=True)
         finalize_output(SimpleNamespace(portfolio_id=7),SimpleNamespace(loaded_data=None),out)
         assert out.structured_payload['policy_reference']==expected

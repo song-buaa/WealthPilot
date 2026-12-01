@@ -5,10 +5,10 @@ Philosophy API — 投资理念文档端点。
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, HTTPException
 
 from backend.services import philosophy_service as svc
-from backend.api.discipline import _editable
+from backend.services.investment_policy.parser import PolicyError
 
 router = APIRouter()
 
@@ -16,28 +16,13 @@ router = APIRouter()
 @router.get("")
 def get_philosophy():
     """获取投资理念文档内容。"""
-    return svc.get_philosophy()
+    try:
+        return svc.get_philosophy()
+    except PolicyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.post("")
-async def upload_philosophy(file: UploadFile = File(...)):
-    """上传投资理念文档（Markdown 文件）。"""
-    _editable()
-    data = await file.read()
-    try:
-        content = data.decode("utf-8")
-    except UnicodeDecodeError:
-        content = data.decode("gbk", errors="replace")
-
-    if not content.strip():
-        raise HTTPException(status_code=422, detail="文件内容为空")
-
-    svc.save_philosophy(content)
-    return svc.get_philosophy()
-
-
 @router.delete("")
-def reset_philosophy():
-    """恢复默认投资理念文档。"""
-    _editable()
-    return svc.reset_philosophy()
+def reject_direct_edit():
+    raise HTTPException(status_code=409, detail="POLICY_BUNDLE_READ_ONLY_USE_CONTROLLED_RELEASE")

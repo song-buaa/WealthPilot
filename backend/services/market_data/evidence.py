@@ -589,7 +589,7 @@ def assess(market_data=None, *, research=(), events=(), at=None, symbol=None,
     if not technical_verified(technical,symbol,at):
         issues.append("TECHNICAL_UNAVAILABLE")
     if not principles_available:
-        issues.append("PRINCIPLES_RETRIEVAL_UNAVAILABLE")
+        issues.append("FORMAL_POLICY_UNAVAILABLE")
     if fundamental and number(fundamental.get("free_cash_flow_ttm")) is None:
         issues.append("FREE_CASH_FLOW_UNAVAILABLE")
     issues += conflicts + [i for r in records for i in r["issues"]]
@@ -628,7 +628,7 @@ def assess(market_data=None, *, research=(), events=(), at=None, symbol=None,
         l3.append("CAN_PROPOSE_REBALANCE_FALSE")
     l3 += conflicts
     if not principles_available:
-        l3.append("PRINCIPLES_RETRIEVAL_UNAVAILABLE")
+        l3.append("FORMAL_POLICY_UNAVAILABLE")
     for level, blockers in (("L1", l1), ("L2", l2), ("L3", l3),
                             ("L4", l3+["MANUAL_TRADE_PREPARATION_NOT_AUTHORIZED"])):
         levels[level] = dict(allowed=not blockers, blockers=sorted(set(blockers)))

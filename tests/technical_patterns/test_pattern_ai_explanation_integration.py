@@ -210,7 +210,6 @@ def _capture_reason_messages(monkeypatch, pattern_context):
     monkeypatch.setattr(llm_engine, "_build_payload", lambda *a, **k: {"baseline": True})
     monkeypatch.setattr(llm_engine, "build_decision_context", lambda *a, **k: {})
     monkeypatch.setattr(llm_engine, "format_context_prompt", lambda _ctx: "BASE_CONTEXT")
-    monkeypatch.setattr(llm_engine, "_extract_principles_prompt", lambda _data: "")
 
     llm_engine.reason(
         "分析 AAPL",

@@ -71,21 +71,11 @@ def test_pdd_higher_scope_and_currency_not_silently_certified():
 
 def test_keyword_optimism_is_not_a_financial_or_personal_rule_pass():
     from backend.graph.tools import execute_generate_signals,execute_check_discipline
-    from decision_engine.rule_engine import RuleResult
-    from decision_engine.signal_engine import SignalResult,EventSignal
-    from app.discipline.config import _DEFAULT_RULES
-    loaded=SimpleNamespace(full_discipline_rules=deepcopy(_DEFAULT_RULES))
-    rules=RuleResult(current_weight=.127,max_position=.4,position_ratio=.127/.4,violation=False,warning=None,rule_details=['单一持仓正常：当前12.7%，上限40.0%。'])
-    sig=SignalResult(position_signal='合理',fundamental_signal='正面',sentiment_signal='中性',event_signal=EventSignal('低','中性'))
-    with patch('decision_engine.data_loader.load',return_value=loaded),patch('decision_engine.rule_engine.check',return_value=rules),patch('decision_engine.signal_engine.generate',return_value=sig):
-        d=execute_check_discipline('美团');s=execute_generate_signals('美团')
-    assert d.violation==rules.violation and d.max_position==.4 and d.current_weight==.127
-    assert d.personal_discipline_status=='UNVERIFIED' and '个人纪律未核验' in d.warning
-    assert all('单一持仓正常' not in line for line in d.rule_details)
-    assert d.raw_rule_details==rules.rule_details
-    assert s.fundamental_signal=='UNKNOWN' and s.raw_fundamental_signal=='正面'
-    assert s.position_signal.startswith('UNKNOWN') and s.raw_position_signal=='合理'
-    assert _DEFAULT_RULES==loaded.full_discipline_rules  # no 6%/8% chat rule persisted
+    d = execute_check_discipline('美团')
+    s = execute_generate_signals('美团')
+    assert d.personal_discipline_status == 'UNKNOWN'
+    assert d.max_position is None and d.position_ratio is None
+    assert s.fundamental_signal == 'UNKNOWN' and s.position_signal == 'UNKNOWN_POLICY_DIAGNOSTIC'
 
 
 def test_exact_exhibit_identity_does_not_accept_similar_numbers():

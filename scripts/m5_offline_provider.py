@@ -1,6 +1,6 @@
 """Deterministic external-provider fixtures for the M5 offline gate.
 
-This module replaces only unstable boundaries (LLM, search, knowledge retrieval,
+This module replaces only unstable boundaries (LLM, search,
 and clock input).  The FastAPI/SSE endpoint and the PEER pipeline remain real.
 Unknown requests fail closed; there is deliberately no live fallback here.
 """
@@ -46,7 +46,6 @@ class OfflineFixtureStore:
         self.path = path
         self.frozen_timestamp = str(payload["frozen_timestamp"])
         self.search_results = list(payload.get("search_results") or [])
-        self.principles = list(payload.get("principles") or [])
         self._by_query: dict[str, dict[str, Any]] = {}
         self._by_id: dict[str, dict[str, Any]] = {}
         for case in cases:
@@ -165,28 +164,9 @@ class OfflineOpenAIProvider:
         )
 
 
-class OfflineKnowledgeStore:
-    """Knowledge-store seam that returns auditable fixture chunks."""
-
-    def __init__(self, principles: list[dict[str, Any]]):
-        self._principles = principles
-        self._config = {"decay": {"enabled": False}}
-
-    def is_ready(self) -> bool:
-        return True
-
-    def retrieve(self, *, source_types=None, top_k=5, **_kwargs):
-        from backend.knowledge.schemas import RetrievedChunk
-
-        allowed = set(source_types or [])
-        rows = [row for row in self._principles if not allowed or row["source_type"] in allowed]
-        return [RetrievedChunk(**row) for row in rows[:top_k]]
-
-
 def install_offline_provider(fixtures: OfflineFixtureStore) -> OfflineOpenAIProvider:
     """Install external seams after app import and return the call recorder."""
     import openai
-    from backend.knowledge.store import KnowledgeStore
     from decision_engine import data_loader, llm_engine
     from intent_engine import _llm_client
 
@@ -194,9 +174,6 @@ def install_offline_provider(fixtures: OfflineFixtureStore) -> OfflineOpenAIProv
     openai.OpenAI = lambda *args, **kwargs: provider.client  # type: ignore[assignment]
     _llm_client._client = provider.client
     llm_engine._client = provider.client
-
-    knowledge = OfflineKnowledgeStore(fixtures.principles)
-    KnowledgeStore.get_instance = classmethod(lambda cls: knowledge)  # type: ignore[method-assign]
 
     fixed_search = list(fixtures.search_results)
     data_loader.search_portfolio_research = lambda _positions: list(fixed_search)

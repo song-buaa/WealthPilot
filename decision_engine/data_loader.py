@@ -128,10 +128,10 @@ class LoadedData:
 
     # v3.6: 知识层 RAG 召回结果
     retrieved_research_views: list = field(default_factory=list)
-    """知识库中投研观点原文的语义召回，list[RetrievedChunk]。"""
+    """历史观点引用的兼容字段，现役加载不填充。"""
 
     retrieved_principles: list = field(default_factory=list)
-    """wp-retrieve-principles 召回的原则类知识，list[RetrievedChunk]。"""
+    """历史证据载荷的兼容字段，现役加载不填充。"""
 
     @property
     def has_required_data(self) -> bool:
@@ -149,27 +149,6 @@ class LoadedData:
 
 
 # ── Mock 数据（用于 demo / 数据缺失时的 fallback）────────────────────────────
-
-_MOCK_RESEARCH = {
-    "理想汽车": [
-        "看好 2025 年新车型产品周期，L9 / MEGA 销量稳定",
-        "短期销量承压，市场竞争加剧，需关注月度交付数据",
-        "公司现金流健康，自研芯片进展超预期",
-    ],
-    "腾讯": [
-        "游戏业务回暖，海外收入增长明显",
-        "监管环境趋于稳定，港股估值具备吸引力",
-    ],
-    "英伟达": [
-        "AI 算力需求持续爆发，数据中心业务增长强劲",
-        "估值偏高，短期存在波动风险",
-    ],
-}
-
-_DEFAULT_MOCK_RESEARCH = [
-    "暂无该标的的投研观点，建议自行研究或参考市场报告。"
-]
-
 
 # ── 投研缓存（联网搜索）──────────────────────────────────────────
 
@@ -728,63 +707,7 @@ def load(asset_name: Optional[str], pid: int = default_portfolio_id, user_query:
             # ── 非基金场景：保持原有通用联网搜索 ──
             research = _load_research(session, pid, asset_name)
 
-        # ── 7a. 投研观点 RAG 补充（v3.6 新增）──────────────────────────────
-        # 从知识库召回该标的的历史投研原文，作为 research 字段的语义补充。
-        # 失败不阻塞主流程（graceful degrade）。
-        # 读取衰减配置（7a/7b 共用）
-        _decay_enabled = False
-        try:
-            from backend.knowledge.store import _load_config as _lc
-            _decay_enabled = _lc().get("decay", {}).get("enabled", False)
-        except Exception:
-            pass
-
-        retrieved_research_views = []
-        if asset_name:
-            try:
-                from backend.knowledge.store import KnowledgeStore
-                _ks = KnowledgeStore.get_instance()
-                if _ks.is_ready():
-                    retrieved_research_views = _ks.retrieve(
-                        query=user_query or asset_name,
-                        source_types=["research_views"],
-                        top_k=5,
-                        filters={"asset": asset_name},
-                        apply_decay=_decay_enabled,
-                    )
-            except Exception as _rag_err:
-                import logging as _rag_log
-                _rag_log.getLogger(__name__).warning(
-                    f"投研 RAG 检索失败（不阻断）: {_rag_err}"
-                )
-
-        # ── 7b. 用户原则 RAG（v3.6 新增）──────────────────────────────────
-        # 从知识库召回投资纪律/投资理念/资产配置原则的定性内容。
-        # 失败不阻塞主流程。
-        retrieved_principles = []
-        try:
-            from backend.knowledge.store import KnowledgeStore as _KS_7b
-            _ks_7b = _KS_7b.get_instance()
-            if _ks_7b.is_ready():
-                retrieved_principles = _ks_7b.retrieve(
-                    query=user_query or asset_name or "投资决策",
-                    source_types=[
-                        "investment_principles",
-                        "investment_style",
-                        "allocation_principles",
-                    ],
-                    top_k=5,
-                    apply_decay=_decay_enabled,
-                )
-        except Exception as _pr_err:
-            import logging as _pr_log
-            _pr_log.getLogger(__name__).warning(
-                f"原则 RAG 检索失败（不阻断）: {_pr_err}"
-            )
-
-        # ── 8. 用户画像（MVP mock）──────────────────────────────────────────
         profile = UserProfile()
-
         return LoadedData(
             profile=profile,
             positions=positions,
@@ -799,8 +722,6 @@ def load(asset_name: Optional[str], pid: int = default_portfolio_id, user_query:
             av_fundamentals=av_fundamentals,
             market_not_supported_message=market_not_supported_message,
             full_discipline_rules=_dr,  # M8.5: 完整 dict 供新建仓 prompt 注入
-            retrieved_research_views=retrieved_research_views,  # v3.6: 投研 RAG
-            retrieved_principles=retrieved_principles,          # v3.6: 原则 RAG
         )
 
     finally:
@@ -1166,7 +1087,7 @@ def _load_research(session, pid: int, asset_name: Optional[str]) -> list[str]:
 
     流程:
       1. confirmed 卡（用户判断，长期有效）
-      2. AV 近期数据（客观事实，3 天内）— 有则补充，无则后台异步拉取
+      2. AV 近期数据（客观事实，3 天内）— 有则补充
       3. 去重合并
       4. 完全无数据时 fallback 联网
     """
@@ -1174,7 +1095,7 @@ def _load_research(session, pid: int, asset_name: Optional[str]) -> list[str]:
     _lr_logger = logging.getLogger(__name__ + "._load_research")
 
     if not asset_name:
-        return _DEFAULT_MOCK_RESEARCH
+        return []
 
     symbol_str = _resolve_symbol(asset_name, session)
     results: list[str] = []
@@ -1197,14 +1118,6 @@ def _load_research(session, pid: int, asset_name: Optional[str]) -> list[str]:
             if recent_av:
                 results.extend(recent_av)
                 _lr_logger.info("AV 近期数据: %d 条", len(recent_av))
-            elif symbol_str.endswith(":US"):
-                # v3.12: 不再触发后台写库拉取（PRD: 短期信号用完即弃、不入库）
-                # _trigger_bg_ingest(symbol_str)  # 已禁用：去掉写库后异步拉取无副作用、空转烧额度
-                _lr_logger.info("AV 近期数据为空，尝试 relaxed 查询兜底: %s", symbol_str)
-                # 用现有 pending/relaxed 卡兜底
-                relaxed = repository.query_for_decision_relaxed(session, symbol_str)
-                if relaxed:
-                    results.extend(relaxed)
         except Exception:
             _lr_logger.exception("AV 近期数据查询异常")
 
@@ -1224,8 +1137,8 @@ def _load_research(session, pid: int, asset_name: Optional[str]) -> list[str]:
         _lr_logger.info("fallback 联网，返回 %d 条", len(online))
         return online
 
-    _lr_logger.info("全部路径空，返回 mock")
-    return _DEFAULT_MOCK_RESEARCH
+    _lr_logger.info("未取得投研证据")
+    return []
 
 
 def _safe_pct(value, default: float) -> float:

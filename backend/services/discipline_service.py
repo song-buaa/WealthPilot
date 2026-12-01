@@ -8,7 +8,6 @@ Discipline Service — 投资纪律业务逻辑
 from __future__ import annotations
 
 import re
-from pathlib import Path
 from typing import Optional
 
 from app.models import Position, Liability, get_session
@@ -18,9 +17,6 @@ from app.discipline.models import (
     UserState, TradeAction,
 )
 from app.discipline.engine_runner import evaluate_action
-
-_OFFICIAL_HANDBOOK_FILE = Path("knowledge_base/investment_principles/handbook_official.md")
-_CUSTOM_HANDBOOK_FILE   = Path("knowledge_base/investment_principles/handbook_custom.md")
 
 _LEVERAGE_ETF_KEYWORDS = ["杠杆", "TQQQ", "SOXL", "UPRO", "TECL", "LABU", "FNGU"]
 _OPTIONS_KEYWORDS = ["期权", "认购", "认沽", "call", "put"]
@@ -168,37 +164,19 @@ def reset_rules() -> dict:
     return get_rules()
 
 
-# ── 手册管理 ──────────────────────────────────────────────────────────────────
+# ── 已签发手册 ─────────────────────────────────────────────────────────────────
 
 def get_handbook() -> dict:
-    """返回当前手册内容及来源"""
-    from backend.services.investment_policy.runtime import current
-    if current().mode != 'LEGACY':
-        from backend.services.investment_policy.consumers import policy_document
-        return policy_document('policy')
-    custom = _load_custom_handbook()
-    if custom is not None:
-        return {"source": "custom", "content": custom}
-    return {"source": "official", "content": _load_official_handbook()}
-
+    from backend.services.investment_policy.consumers import policy_document
+    return policy_document("policy")
 
 def save_handbook(content: str) -> None:
-    """保存用户定制手册"""
-    from backend.services.investment_policy.runtime import assert_editable
-    assert_editable()
-    _CUSTOM_HANDBOOK_FILE.parent.mkdir(parents=True, exist_ok=True)
-    _CUSTOM_HANDBOOK_FILE.write_text(content, encoding="utf-8")
-
+    from backend.services.investment_policy.parser import PolicyError
+    raise PolicyError("POLICY_BUNDLE_READ_ONLY_USE_CONTROLLED_RELEASE")
 
 def reset_handbook() -> dict:
-    """删除定制手册，恢复官方版"""
-    from backend.services.investment_policy.runtime import assert_editable
-    assert_editable()
-    if _CUSTOM_HANDBOOK_FILE.exists():
-        _CUSTOM_HANDBOOK_FILE.unlink()
-    reset_rules_to_default()
-    return {"source": "official", "content": _load_official_handbook()}
-
+    from backend.services.investment_policy.parser import PolicyError
+    raise PolicyError("POLICY_BUNDLE_READ_ONLY_USE_CONTROLLED_RELEASE")
 
 # ── 内部：数据加载 ────────────────────────────────────────────────────────────
 
@@ -370,17 +348,3 @@ def _parse_trade_intent(text: str, raw: list[dict], total_assets: float) -> dict
         result["unresolved"].append("操作金额")
 
     return result
-
-
-# ── 内部：手册文件读写 ────────────────────────────────────────────────────────
-
-def _load_official_handbook() -> str:
-    if _OFFICIAL_HANDBOOK_FILE.exists():
-        return _OFFICIAL_HANDBOOK_FILE.read_text(encoding="utf-8")
-    return "# 投资纪律手册\n\n官方手册文件未找到（knowledge_base/investment_principles/handbook_official.md）。"
-
-
-def _load_custom_handbook() -> Optional[str]:
-    if _CUSTOM_HANDBOOK_FILE.exists():
-        return _CUSTOM_HANDBOOK_FILE.read_text(encoding="utf-8")
-    return None

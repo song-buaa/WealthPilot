@@ -17,7 +17,6 @@ from app.llm_observation import peer_stage
 
 import json
 import logging
-import os
 import contextvars
 from typing import Optional
 
@@ -34,18 +33,6 @@ from backend.agents.adapters import (
 from backend.agents.skill_reconcile import reconcile_executing_skills
 
 logger = logging.getLogger(__name__)
-
-
-def _use_skill_retrieve_principles() -> bool:
-    """C2 双轨 flag：默认开（走 invoke_skill），显式设 =0 切回老直连。"""
-    return os.environ.get("WP_USE_SKILL_RETRIEVE_PRINCIPLES", "1") != "0"
-
-
-def _adapt_retrieve_result(raw: dict) -> list:
-    """将 invoke_skill("wp-retrieve-principles") 返回的 dict 转回 list[RetrievedChunk]。"""
-    from backend.knowledge.schemas import RetrievedChunk
-    chunks_data = raw.get("chunks", [])
-    return [RetrievedChunk.model_validate(c) for c in chunks_data]
 
 
 def _is_futu_opend_available(host: str = "127.0.0.1", port: int = 11111, timeout: float = 0.5) -> bool:
@@ -95,7 +82,7 @@ class ExecutingAgent:
             elif route == "portfolio":
                 self._execute_portfolio(out, planning_output, user_query)
             elif route == "general":
-                self._execute_general(out, planning_output, user_query)
+                out.mark_completed()
             elif route in ("clarify", "low_confidence"):
                 self._execute_passthrough(out, planning_output)
             else:
@@ -642,97 +629,6 @@ class ExecutingAgent:
         }
 
     # ────────────────────────────────────────────────────────
-    # General 路径（v3.6 新增）
-    # ────────────────────────────────────────────────────────
-
-    # 投资相关关键词（用于子意图判断，避免闲聊被知识污染）
-    _INVESTMENT_KEYWORDS = [
-        "资产配置", "再平衡", "配置原则", "五大类", "资产类别",
-        "投资纪律", "投资风格", "杠杆", "止损", "仓位",
-        "建仓", "加仓", "减仓", "组合", "持仓",
-        "权益", "固收", "另类", "衍生", "货币",
-    ]
-
-    def _execute_general(
-        self,
-        out: ExecutionOutput,
-        planning_output: PlanningOutput,
-        user_query: str = "",
-    ) -> None:
-        """
-        v3.6 新增：general 路由的轻量执行。
-
-        不调用 wp-load-context（不需要持仓/纪律），
-        仅在 query 命中投资关键词时召回 allocation_principles。
-        构造轻量 LoadedData（rules=None）。
-        """
-        from decision_engine.data_loader import LoadedData, UserProfile
-
-        retrieved_principles = []
-
-        if self._should_retrieve_principles(user_query):
-            out.invoked_skills.append("wp-retrieve-principles")
-            try:
-                if _use_skill_retrieve_principles():
-                    raw = invoke_skill(
-                        "wp-retrieve-principles",
-                        query=user_query,
-                        source_types=["allocation_principles"],
-                        top_k=3,
-                    )
-                    results = _adapt_retrieve_result(raw)
-                else:
-                    from backend.knowledge.store import KnowledgeStore
-                    store = KnowledgeStore.get_instance()
-                    if store.is_ready():
-                        results = store.retrieve(
-                            query=user_query,
-                            source_types=["allocation_principles"],
-                            top_k=3,
-                        )
-                    else:
-                        results = []
-                retrieved_principles = results
-                out.skill_results["wp-retrieve-principles"] = {
-                    "chunks_count": len(results),
-                    "source_types": ["allocation_principles"],
-                    "triggered_by": "investment_keyword_match",
-                }
-            except Exception as e:
-                logger.warning(f"[ExecutingAgent] general 路由知识检索失败（不阻断）: {e}")
-                out.skill_results["wp-retrieve-principles"] = {"error": str(e)}
-        else:
-            out.skill_results["wp-retrieve-principles"] = {
-                "skipped": True,
-                "reason": "non_investment_query",
-            }
-
-        out.loaded_data = LoadedData(
-            profile=UserProfile(),
-            positions=[],
-            target_position=None,
-            rules=None,
-            research=[],
-            total_assets=0.0,
-            retrieved_principles=retrieved_principles,
-            retrieved_research_views=[],
-        )
-        out.mark_completed()
-
-    @staticmethod
-    def _should_retrieve_principles(user_query: str) -> bool:
-        """判断 general 路由下是否需要召回原则知识。"""
-        if not user_query or len(user_query) < 2:
-            return False
-        return any(
-            kw in user_query
-            for kw in ExecutingAgent._INVESTMENT_KEYWORDS
-        )
-
-    # ────────────────────────────────────────────────────────
-    # 直通路径
-    # ────────────────────────────────────────────────────────
-
     def _execute_passthrough(
         self,
         out: ExecutionOutput,

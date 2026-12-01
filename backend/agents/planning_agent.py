@@ -31,14 +31,13 @@ logger = logging.getLogger(__name__)
 
 
 # ─────────────────────────────────────────────────────────────────────────
-# v3.8.2: LEGACY 兼容表。内容 == v3.8.1 旧 _SKILL_BUNDLES_BY_ROUTE 逐字不变。
+# v3.8.2: LEGACY 兼容表。保留原路由顺序，排除已退役 Skill。
 # 仅用于 _select_skills_for_route → PlanningOutput.selected_skills 兼容输出。
 # 真实任务分工描述见 skill_manifest.py 的 SKILL_MANIFEST。
 #
 # 已知不一致（v3.8.1 对账层已结构化记录）：
 #   1. wp-reasoning / wp-citation-rules / wp-output-validator 非 Executing 阶段
-#   2. wp-retrieve-principles 在 position/portfolio 下被 data_loader 内部吞
-#   3. wp-calc-allocation-deviation / wp-propose-allocation 为幽灵 Skill（留 v3.8.3 清理）
+#   2. wp-calc-allocation-deviation / wp-propose-allocation 为幽灵 Skill（留 v3.8.3 清理）
 # ─────────────────────────────────────────────────────────────────────────
 
 LEGACY_SELECTED_SKILLS_BY_ROUTE: dict[str, list[str]] = {
@@ -46,7 +45,6 @@ LEGACY_SELECTED_SKILLS_BY_ROUTE: dict[str, list[str]] = {
     "position_single": [
         "wp-fetch-holdings",
         "wp-fetch-research",
-        "wp-retrieve-principles",    # v3.6 新增：原则类知识检索
         "wp-check-discipline",
         "wp-generate-signals",
         "wp-reasoning",
@@ -58,7 +56,6 @@ LEGACY_SELECTED_SKILLS_BY_ROUTE: dict[str, list[str]] = {
     "position_multi": [
         "wp-fetch-holdings",
         "wp-fetch-research",
-        "wp-retrieve-principles",    # v3.6 新增
         "wp-check-discipline",
         "wp-generate-signals",
         "wp-reasoning",
@@ -69,7 +66,6 @@ LEGACY_SELECTED_SKILLS_BY_ROUTE: dict[str, list[str]] = {
     "portfolio": [
         "wp-fetch-holdings",
         "wp-fetch-research",
-        "wp-retrieve-principles",    # v3.6 新增
         # TODO(v3.8): 以下两个为"幽灵 Skill"——存在于本配置和 LLM Selector
         # 候选集中，但 ExecutingAgent 和 decision_service 任何路径都不调用。
         # v3.8 统一决策：接通为真实资产配置能力，或从 bundle 与 selector 中移除。
@@ -82,7 +78,6 @@ LEGACY_SELECTED_SKILLS_BY_ROUTE: dict[str, list[str]] = {
     ],
     # GeneralChat：v3.6 知识库检索 + LLM 推理
     "general": [
-        "wp-retrieve-principles",    # v3.6 新增
         "wp-reasoning",
     ],
     # Clarify：不进 Executing/Expressing，由 SSE 层直接返回

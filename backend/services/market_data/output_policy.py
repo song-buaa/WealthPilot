@@ -80,7 +80,8 @@ def captured_facts(assessment, *, at, asset_view=None):
                         allowed_periods.add((period,ref))
     fresh=assess(market,symbol=original.get('symbol'),research=research,events=events,at=at,
                  asset_view=asset_view,planner=original.get('planner'),
-                 principles_available='PRINCIPLES_RETRIEVAL_UNAVAILABLE' not in original['qualification']['L3']['blockers'],
+                 principles_available=not {'FORMAL_POLICY_UNAVAILABLE', 'PRINCIPLES_RETRIEVAL_UNAVAILABLE'}
+                    .intersection(original['qualification']['L3']['blockers']),
                  disclosure_verifier=proofs.get)
     # Period authority is explicit, never inherited from an aggregate ref.
     for row in original.get('verified_period_records',[]):

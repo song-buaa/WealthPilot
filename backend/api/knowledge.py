@@ -41,7 +41,7 @@ async def get_knowledge_file(path: str = Query(..., description="相对于 knowl
     target = (_KNOWLEDGE_ROOT / clean_path).resolve()
     root_resolved = _KNOWLEDGE_ROOT.resolve()
 
-    if not str(target).startswith(str(root_resolved)):
+    if not target.is_relative_to(root_resolved):
         raise HTTPException(status_code=403, detail="路径不合法")
 
     if not target.exists() or not target.is_file():

@@ -124,7 +124,7 @@ def test_server_confirmed_targets_enable_only_evidence_qualified_l3(tmp_path,mon
     v['portfolio_id']=7
     v['data_quality']['can_propose_rebalance']=True
     e.loaded_data.rules={}
-    e.loaded_data.retrieved_principles=['available']
+    e.loaded_data.policy_context={'mode':'POLICY_ACTIVE','policy_reference':{'bundle_id':'synthetic-confirmed-policy'}}
     e.loaded_data.research_evidence=[verified('research'),verified('event',metadata={'evidence_kind':'event'})]
     market=asdict(e.market_data)
     market['fundamentals']=verified('fundamentals')

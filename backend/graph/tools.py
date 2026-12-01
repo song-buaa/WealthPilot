@@ -127,55 +127,13 @@ CHECK_DISCIPLINE_SCHEMA = {
     },
 }
 
-# action 枚举 → IntentResult.action_type 中文映射
-_ACTION_TO_CN = {
-    "BUY": "买入判断",
-    "ADD": "加仓判断",
-    "SELL": "卖出判断",
-    "STOP_LOSS": "卖出判断",
-    "TAKE_PROFIT": "减仓判断",
-    "REDUCE": "减仓判断",
-    "HOLD": "持有评估",
-    "ANALYZE": "持有评估",
-}
-
 def execute_check_discipline(
     asset_name: str,
     portfolio_id: int = 1,
     action_type: str = "HOLD",
 ) -> DisciplineCheckOutput:
-    from backend.services.investment_policy.runtime import current
-    if current(portfolio_id).mode != 'LEGACY':
-        from backend.services.investment_policy.consumers import discipline_tool
-        return discipline_tool(asset_name, portfolio_id)
-    from decision_engine import data_loader, rule_engine
-    from decision_engine.types import IntentResult
-
-    data = data_loader.load(asset_name=asset_name, pid=portfolio_id)
-
-    # 构造最小 IntentResult 供 rule_engine.check 使用
-    intent = IntentResult(
-        asset=asset_name,
-        action_type=_ACTION_TO_CN.get(action_type.upper(), "持有评估"),
-        time_horizon="未知",
-        trigger=None,
-        confidence_score=1.0,
-    )
-
-    result = rule_engine.check(data, intent)
-    from app.discipline.config import describe_effective_rules, analysis_rule_projection
-    provenance = describe_effective_rules(getattr(data, "full_discipline_rules", None))
-    projected = analysis_rule_projection(result, provenance)
-    return DisciplineCheckOutput(
-        violation=result.violation,
-        warning=projected["warning"],
-        current_weight=result.current_weight,
-        max_position=result.max_position,
-        position_ratio=result.position_ratio,
-        rule_details=projected["rule_details"],
-        raw_rule_details=list(result.rule_details or []),
-        rule_provenance=provenance,
-    )
+    from backend.services.investment_policy.consumers import discipline_tool
+    return discipline_tool(asset_name, portfolio_id)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -214,6 +172,9 @@ CALC_DEVIATION_SCHEMA = {
 }
 
 def execute_calc_deviation(portfolio_id: int = 1) -> CalcDeviationOutput:
+    from backend.services.investment_policy.runtime import current
+    if current(portfolio_id).consumer("peer")["mode"] != "POLICY_ACTIVE":
+        return CalcDeviationOutput(by_class=[], summary="无生效的正式投资政策，无法判断目标偏离。")
     from backend.services.allocation_service import get_deviation
     snapshot = get_deviation(portfolio_id)
     items = []
@@ -282,6 +243,10 @@ def execute_propose_increment(
     portfolio_id: int = 1,
     increment_amount: float = 0,
 ) -> IncrementPlanOutput:
+    from backend.services.investment_policy.runtime import current
+    if current(portfolio_id).consumer("peer")["mode"] != "POLICY_ACTIVE":
+        return IncrementPlanOutput(total_amount=increment_amount, plan_items=[],
+                                   summary="无生效的正式投资政策，无法生成配置方案。")
     from backend.services.allocation_service import compute_increment_plan
     result = compute_increment_plan(portfolio_id, increment_amount)
     items = []
@@ -501,50 +466,12 @@ def execute_generate_signals(
     portfolio_id: int = 1,
     action_type: str = "持有评估",
 ) -> GenerateSignalsOutput:
-    """生成 4 维度市场信号。内部组装 LoadedData + IntentResult + RuleResult。"""
+    """保留信号载荷，等待正式政策与合格证据提供诊断。"""
     from backend.services.investment_policy.runtime import current
-    if current(portfolio_id).mode != 'LEGACY':
-        current(portfolio_id).consumer('peer')
-        return GenerateSignalsOutput(asset_name=asset_name, position_signal='UNKNOWN_POLICY_DIAGNOSTIC',
-            fundamental_signal='UNKNOWN', sentiment_signal='UNKNOWN',event_uncertainty='UNKNOWN',event_direction='UNKNOWN')
-    try:
-        from decision_engine import data_loader, rule_engine, signal_engine
-        from decision_engine.types import IntentResult
-
-        loaded = data_loader.load(asset_name=asset_name, pid=portfolio_id)
-
-        intent = IntentResult(
-            asset=asset_name,
-            action_type=action_type,
-            time_horizon="未知",
-            trigger=None,
-            confidence_score=1.0,
-        )
-
-        rule_result = rule_engine.check(loaded, intent)
-        signal_result = signal_engine.generate(loaded, intent, rule_result)
-
-        return GenerateSignalsOutput(
-            asset_name=asset_name,
-            position_signal="UNKNOWN（个人纪律未核验；历史持仓参考）",
-            fundamental_signal="UNKNOWN",
-            raw_position_signal=signal_result.position_signal,
-            raw_fundamental_signal=signal_result.fundamental_signal,
-            sentiment_signal=signal_result.sentiment_signal,
-            event_uncertainty=signal_result.event_signal.uncertainty if signal_result.event_signal else "未知",
-            event_direction=signal_result.event_signal.direction if signal_result.event_signal else "未知",
-        )
-
-    except Exception as e:
-        return GenerateSignalsOutput(
-            asset_name=asset_name,
-            position_signal="未知",
-            fundamental_signal="N/A",
-            sentiment_signal="中性",
-            event_uncertainty="未知",
-            event_direction="未知",
-            error=str(e),
-        )
+    current(portfolio_id).consumer('peer')
+    return GenerateSignalsOutput(asset_name=asset_name, position_signal='UNKNOWN_POLICY_DIAGNOSTIC',
+        fundamental_signal='UNKNOWN', sentiment_signal='UNKNOWN', event_uncertainty='UNKNOWN',
+        event_direction='UNKNOWN')
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -605,9 +532,6 @@ def execute_load_decision_context(
         from backend.services.investment_policy.runtime import sanitize_loaded
         loaded = sanitize_loaded(loaded, portfolio_id)
 
-        from app.discipline.config import describe_effective_rules
-        if not getattr(loaded,'policy_context',None):
-            loaded.rules_provenance=describe_effective_rules(getattr(loaded,"full_discipline_rules",None))
         # Preserve the original read contract while carrying source records to
         # the evidence Skill. No provider refresh, card write or narrative KPI.
         symbol=getattr(getattr(loaded,"target_position",None),"symbol",None)
@@ -907,85 +831,6 @@ def execute_get_latest_quotations(cal_date: str = "") -> GetLatestQuotationsOutp
 
 
 # ══════════════════════════════════════════════════════════════════
-# v3.6: wp-retrieve-principles Tool
-# ══════════════════════════════════════════════════════════════════
-
-def execute_retrieve_principles(
-    query: str = "",
-    source_types: list[str] | None = None,
-    top_k: int = 5,
-) -> dict:
-    """v3.6: wp-retrieve-principles Tool — 从知识库检索用户原则类知识。"""
-    from backend.services.investment_policy.runtime import current, context
-    if current().mode != 'LEGACY':
-        return {'chunks':[], 'total_retrieved':0, 'policy_context':context(view='philosophy',consumer='peer'),
-                'warning':'UNVERSIONED_INDEX_NOT_A_FORMAL_RULE_SOURCE'}
-    import logging as _rp_log
-    _rp_logger = _rp_log.getLogger("tools.retrieve_principles")
-
-    if not query or not query.strip():
-        return {"chunks": [], "total_retrieved": 0}
-
-    if source_types is None:
-        source_types = [
-            "investment_principles",
-            "investment_style",
-            "allocation_principles",
-        ]
-
-    try:
-        from backend.knowledge.store import KnowledgeStore
-        store = KnowledgeStore.get_instance()
-        if not store.is_ready():
-            _rp_logger.warning("KnowledgeStore 未就绪，返回空结果")
-            return {"chunks": [], "total_retrieved": 0, "warning": "knowledge_store_not_ready"}
-
-        _decay_on = store._config.get("decay", {}).get("enabled", False)
-        chunks = store.retrieve(
-            query=query,
-            source_types=source_types,
-            top_k=top_k,
-            apply_decay=_decay_on,
-        )
-        for c in chunks:
-            c.source_channel = "local_principles"
-
-        return {
-            "chunks": [c.model_dump() for c in chunks],
-            "total_retrieved": len(chunks),
-        }
-    except Exception as e:
-        _rp_logger.exception("retrieve_principles 调用失败")
-        return {"chunks": [], "total_retrieved": 0, "error": str(e)}
-
-
-RETRIEVE_PRINCIPLES_SCHEMA = {
-    "name": "retrieve_principles",
-    "description": "从知识库检索用户原则类知识（投资纪律、投资理念、资产配置原则）。",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "query": {
-                "type": "string",
-                "description": "检索 query",
-            },
-            "source_types": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "知识类型过滤",
-            },
-            "top_k": {
-                "type": "integer",
-                "description": "返回结果数量",
-                "default": 5,
-            },
-        },
-        "required": ["query"],
-    },
-}
-
-
-# ══════════════════════════════════════════════════════════════════
 # wp-generate-execution-plan (v3.11)
 # ══════════════════════════════════════════════════════════════════
 
@@ -1217,7 +1062,6 @@ TOOL_SCHEMAS = [
     DIAGNOSE_FUND_SCHEMA,
     SEARCH_FINANCIAL_NEWS_SCHEMA,
     GET_LATEST_QUOTATIONS_SCHEMA,
-    RETRIEVE_PRINCIPLES_SCHEMA,
 ]
 
 def execute_assess_position_evidence(**kwargs):
@@ -1343,7 +1187,6 @@ TOOL_EXECUTORS = {
     "diagnose_fund":              execute_diagnose_fund,
     "search_financial_news":      execute_search_financial_news,
     "get_latest_quotations":      execute_get_latest_quotations,
-    "retrieve_principles":        execute_retrieve_principles,
     "generate_execution_plan":    execute_generate_execution_plan,
 }
 

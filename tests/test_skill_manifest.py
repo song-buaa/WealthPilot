@@ -83,8 +83,7 @@ def test_portfolio_performance_expressing():
 
 def test_general_keyword_hit_executing():
     m = SKILL_MANIFEST["general::keyword_hit"]
-    assert _names(m["executing"]) == ["wp-retrieve-principles"]
-    assert m["executing"][0]["kind"] == "skill"
+    assert _names(m["executing"]) == []
 
 
 def test_general_keyword_hit_expressing():

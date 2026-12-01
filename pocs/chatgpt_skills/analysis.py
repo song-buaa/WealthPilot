@@ -236,10 +236,8 @@ def captured_evidence(result, captured, portfolio_id):
                 result.issues.append('MARKET_DATA_INCOMPLETE')
             if any(s in str(getattr(part,'source','')).lower() for s in ('seed','demo','mock')):
                 result.issues.append('DEMONSTRATION_MARKET_SOURCE')
-    if not loaded.retrieved_principles:
-        result.issues.append('PRINCIPLES_RETRIEVAL_UNAVAILABLE')
-    if loaded.research and not loaded.retrieved_research_views:
-        result.issues.append('RESEARCH_PROVENANCE_UNVERIFIED')
+    if (getattr(loaded, 'policy_context', None) or {}).get('mode') != 'POLICY_ACTIVE':
+        result.issues.append('FORMAL_POLICY_UNAVAILABLE')
     if loaded.is_new_entry:
         result.limitations.append('Virtual-security evaluation path does not establish a current holding or purchase intent; use the qualified conclusion and risks.')
     result.limitations.append('Original research may fall back to examples without verified dates; do not present unverified research as live evidence.')

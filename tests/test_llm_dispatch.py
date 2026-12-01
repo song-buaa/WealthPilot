@@ -26,7 +26,6 @@ def test_llm_dispatch_general_chat_returns_str():
             prompt_template_id="general_chat",
             user_query="什么是夏普比率",
             context=None,
-            principles_override=None,
         )
 
         assert isinstance(result, str)
@@ -34,7 +33,6 @@ def test_llm_dispatch_general_chat_returns_str():
         mock_chat.assert_called_once_with(
             user_query="什么是夏普比率",
             context=None,
-            principles_override=None,
         )
 
 

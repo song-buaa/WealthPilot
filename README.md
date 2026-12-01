@@ -119,7 +119,6 @@ WealthPilot 维护两种明确隔离的本地运行模式：
 - **OpenAI 2.29.0**（LLM 调用）
 - **LangGraph**（保留图/工具层依赖；当前决策主路径为 PEER service）
 - **LangChain**（Text Splitter 文档切片）
-- **ChromaDB**（向量库，支持知识库 RAG 语义检索）
 - **AKShare**（港股 / A 股行情数据）
 - **Alpha Vantage API**（美股基本面 / 新闻 / 财报数据）
 - **Tiger OpenAPI SDK / Futu OpenD / 盈透 API / 国金 QMT API**（券商持仓同步）
@@ -240,8 +239,7 @@ source .env
 
 隔离 Demo 使用 `PUBLIC_DEMO_MODE=true`、`DEMO_ALLOW_MARKET_DATA=false` 和
 `BROKER_MODE=mock`，并通过 `WEALTHPILOT_DB_PATH` 指向临时数据库。Demo 必须设置
-`DEMO_ACCESS_PASSWORD`；无需知识检索或输出校验 Skill 时，可将
-`WP_USE_SKILL_RETRIEVE_PRINCIPLES` 和 `WP_USE_SKILL_OUTPUT_VALIDATOR` 设为 `false`。
+`DEMO_ACCESS_PASSWORD`；无需输出校验 Skill 时，可将 `WP_USE_SKILL_OUTPUT_VALIDATOR` 设为 `false`。
 
 v3.14 的 Execution Plan 在隔离 Demo 中使用提交的静态 OHLCV fixture 计算技术因子；
 它不会连接实时行情、LLM、券商或交易接口。

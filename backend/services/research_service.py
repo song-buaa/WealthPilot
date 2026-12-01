@@ -311,7 +311,7 @@ def parse_text(content: str, title: str, source_url: Optional[str] = None) -> di
         # v2 副作用：同步生成 ViewpointCard（失败不阻断 v1 流程）
         _try_generate_v2_card(content, resolved_title, source_url, card_data.get("object_name"))
 
-        # v3.6: 原文落盘到知识库 MD 文件 + 触发索引（失败不阻断主流程）
+        # v3.6: 原文落盘到历史 Markdown 路径（失败不阻断主流程）
         kb_path = _persist_to_knowledge_base(content, card_data, resolved_title) if ENABLE_V1_WRITE else None
 
         # v3.6.3: 回存知识库文件路径到 DB
@@ -666,7 +666,7 @@ def _persist_to_knowledge_base(
     resolved_title: str,
 ) -> Optional[str]:
     """
-    v3.6: 将投研观点原文落盘为 MD 文件并触发知识库索引。
+    将投研观点原文落盘为历史 Markdown 文件。
 
     失败不阻断主流程——try/except 包住，只记录日志。
 
@@ -705,30 +705,6 @@ def _persist_to_knowledge_base(
         file_path.write_text(_fm.dumps(post), encoding="utf-8")
 
         _kb_logger.info(f"投研观点落盘成功: {file_path}")
-
-        # 触发知识库索引
-        try:
-            from backend.knowledge.store import KnowledgeStore
-            store = KnowledgeStore.get_instance()
-            if store.is_ready():
-                from backend.knowledge.indexer import KnowledgeIndexer
-                from backend.knowledge.chunker import KnowledgeChunker
-                from backend.knowledge.status_tracker import StatusTracker
-
-                tracker = StatusTracker(
-                    _KNOWLEDGE_BASE_ROOT / "_index" / "file_index.json"
-                )
-                chunker = KnowledgeChunker()
-                indexer = KnowledgeIndexer(
-                    knowledge_root=_KNOWLEDGE_BASE_ROOT,
-                    store=store,
-                    chunker=chunker,
-                    status_tracker=tracker,
-                )
-                indexer.on_file_write(file_path)
-                _kb_logger.info(f"投研观点索引成功: {file_path}")
-        except Exception as idx_err:
-            _kb_logger.warning(f"投研观点索引失败（不阻断）: {idx_err}")
 
         # 返回相对路径
         try:

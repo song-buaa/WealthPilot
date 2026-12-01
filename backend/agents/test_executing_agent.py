@@ -83,7 +83,7 @@ def test_executing_agent_passthrough():
     assert exec_out.status == AgentTaskStatus.COMPLETED
     assert exec_out.loaded_data is not None
     assert exec_out.loaded_data.positions == []
-    assert exec_out.skill_results["wp-retrieve-principles"]["skipped"] is True
+    assert not exec_out.invoked_skills
 
 
 def test_executing_agent_task_id_propagation():
