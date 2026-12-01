@@ -1,12 +1,13 @@
 """Read-only point quotes over existing provider transports and process cache."""
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 from math import isfinite
 from pathlib import Path
 import os
 import re
 import time
-from threading import Lock
+from threading import Event, Lock
 
 from backend.services.market_data.cache import get_cached, set_cached
 from backend.services.market_data.schema import QuoteData
@@ -14,7 +15,16 @@ from backend.utils.symbol import normalize_symbol, parse_symbol, symbol_to_tiger
 
 MARKETS = {"US": ("USD", "XNYS"), "HK": ("HKD", "XHKG"), "LSE": (None, "XLON")}
 DIGITAL = "BTCUSDT:SPOT"
-BATCH_SECONDS = 6
+BATCH_SECONDS = 8.5
+TIGER_HEDGE_SECONDS = 0.8
+OTHER_PRIMARY_SECONDS = 3.2
+AV_FALLBACK_LIMIT = 4
+AV_EXPECTED_RESPONSE_SECONDS = 3.7
+_IO_LIMIT = 8
+_IO_POOL = ThreadPoolExecutor(max_workers=_IO_LIMIT, thread_name_prefix="market-quote")
+_IO_LOCK = Lock()
+_INFLIGHT = set()
+_CURRENT_JOB = ContextVar("quote_provider_job", default=None)
 CACHE_SECONDS = 15
 _FUTU_LOCK = Lock()
 
@@ -140,6 +150,7 @@ def _tiger_client():
 
 
 def _tiger(symbols, market):
+    _trace("SDK_INITIALIZATION")
     try:
         client = _tiger_client()
     except ValueError:
@@ -147,12 +158,18 @@ def _tiger(symbols, market):
     tickers = {symbol_to_tiger_ticker(symbol): symbol for symbol in symbols}
     us = market == "US"
     reason = "TIGER_NO_QUALIFIED_PRICE"
+    _trace("NETWORK")
     try:
         frame = (client.get_stock_delay_briefs(list(tickers)) if us else
                  client.get_stock_briefs(list(tickers), include_hour_trading=False))
     except Exception as error:
-        reason = "TIGER_SNAPSHOT_ACCESS_DENIED" if getattr(error, "code", None) == 4 else "TIGER_REQUEST_FAILED"
+        cause = error.__cause__ or error.__context__
+        if isinstance(error, TimeoutError) or isinstance(cause, TimeoutError):
+            reason = "TIGER_NETWORK_TIMEOUT"
+        else:
+            reason = "TIGER_SNAPSHOT_ACCESS_DENIED" if getattr(error, "code", None) == 4 else "TIGER_REQUEST_FAILED"
         frame = None
+    _trace("PARSE")
     now = datetime.now(timezone.utc)
     if frame is None or "symbol" not in frame:
         if us:
@@ -187,6 +204,7 @@ def _tiger(symbols, market):
 
 
 def _tiger_hk_missing(client, tickers, now):
+    _trace("NETWORK")
     from tigeropen.common.consts import QuoteRight
     from backend.services.execution_plan.kline_provider import KlineResult
     from backend.services.market_data.public_kline import observed_bars
@@ -262,6 +280,7 @@ def _tiger_recent_close(frame, tickers, market):
 
 
 def _futu(symbols):
+    _trace("NETWORK")
     import socket
     # Avoid entering the SDK reconnect loop on a host without OpenD.
     with socket.create_connection(("127.0.0.1", 11111), timeout=.2):
@@ -310,14 +329,18 @@ def _av(symbol, deadline=None):
     if blocked := get_cached("mcp:market_quote:av_rate_limit"):
         return {}, blocked
     deadline = deadline or time.monotonic() + 5.6
+    job = _CURRENT_JOB.get()
+    controls = {"cancel": job.stop, "on_stage": _trace, "min_budget": AV_EXPECTED_RESPONSE_SECONDS} if job else {}
     payload = av._av_get("GLOBAL_QUOTE", ticker, key, timeout=4.5,
-                         options={"entitlement": "delayed"}, deadline=deadline)
+                         options={"entitlement": "delayed"}, deadline=deadline, **controls)
     now = datetime.now(timezone.utc)
     calendar, last_close, state = _session(market, now)
     local_day = now.astimezone(calendar.tz).date()
     row = payload.get("Global Quote - DATA DELAYED BY 15 MINUTES") if isinstance(payload, dict) else None
     if not isinstance(row, dict) or row.get("01. symbol") != ticker:
         status = av._response_status("GLOBAL_QUOTE", payload)
+        if status in {"premium", "provider_notice"} and re.search(r"not (?:yet )?entitled", av._notice(payload)):
+            status = "delayed_entitlement_denied"
         if status == "rate_limited":
             scope = av._rate_limit_scope(payload) or "unknown"
             reason = "AV_RATE_LIMITED_" + scope.upper()
@@ -325,6 +348,8 @@ def _av(symbol, deadline=None):
             return {}, reason
         reason = "AV_DELAYED_IDENTITY_OR_ENTITLEMENT_UNVERIFIED" if status == "missing" else "AV_" + status.upper()
         day = None
+        if status in {"canceled", "budget_exhausted", "pacing_queue_budget_exhausted"}:
+            return {}, reason
     else:
         try:
             day = date.fromisoformat(row["07. latest trading day"])
@@ -333,22 +358,30 @@ def _av(symbol, deadline=None):
         except (KeyError, ValueError, TypeError):
             day = None
         reason = "AV_TRADING_DATE_UNAVAILABLE"
+    minute_reason = None
     if state == "OPEN" and (day != local_day or not _number(row.get("05. price"), positive=True)):
         from backend.services.market_data.public_kline import av_rows, observed_bars
-        try:
-            chart = av_rows(symbol, "5m", deadline=deadline)
-            now = datetime.now(timezone.utc)
-            bars, _, _ = observed_bars(chart, market, at=now)
-            if reference := _bar_reference(symbol, market, chart, bars, now):
-                return {symbol: reference}, ""
-        except (ValueError, TypeError, KeyError):
-            pass
+        if deadline - time.monotonic() >= AV_EXPECTED_RESPONSE_SECONDS and (job is None or not job.stop.is_set()):
+            try:
+                chart = av_rows(symbol, "5m", deadline=deadline, **controls)
+                now = datetime.now(timezone.utc)
+                bars, _, _ = observed_bars(chart, market, at=now)
+                if reference := _bar_reference(symbol, market, chart, bars, now):
+                    return {symbol: reference}, ""
+            except (ValueError, TypeError, KeyError) as error:
+                detail = str(error)
+                minute_reason = detail if re.fullmatch(r"AV_[A-Z_]+", detail) else "AV_MINUTE_FALLBACK_UNAVAILABLE"
+        else:
+            minute_reason = "AV_MINUTE_FALLBACK_BUDGET_INSUFFICIENT"
     if not day:
-        return {}, reason
+        return {}, reason + (":" + minute_reason if minute_reason else "")
 
+    price = _number(row.get("05. price"), positive=True)
+    if price is None:
+        return {}, "AV_NO_QUALIFIED_PRICE"
     finish = calendar.schedule.loc[day:day].iloc[0]["close"]
     is_closed_price = last_close is not None and day <= last_close and now >= finish + timedelta(minutes=15)
-    quote = QuoteData(symbol, current_price=_number(row.get("05. price"), positive=True),
+    quote = QuoteData(symbol, current_price=price,
                       currency="USD", source="alphavantage",
                       previous_close=_number(row.get("08. previous close"), positive=True),
                       open_price=_number(row.get("02. open"), positive=True),
@@ -358,10 +391,12 @@ def _av(symbol, deadline=None):
                       provenance={"fetched_at": now.isoformat(), "access": "DELAYED_ENDPOINT"})
     return {symbol: _pack(quote, market, now, day=day, kind="EOD" if is_closed_price else "DELAYED",
                           extra=dict(change_basis="PREVIOUS_CLOSE", volume_unit="SHARES", turnover_currency="USD",
-                                     delayed_minutes=15, price_basis="GLOBAL_QUOTE_DATE_ONLY"))}, ""
+                                     delayed_minutes=15, price_basis="GLOBAL_QUOTE_DATE_ONLY",
+                                     **({"minute_fallback_reason": minute_reason} if minute_reason else {})))}, ""
 
 
 def _binance():
+    _trace("NETWORK")
     from backend.services.broker_sync.binance.client import BinanceReadonlyClient
 
     client = BinanceReadonlyClient.public_market_data(timeout=1)
@@ -400,26 +435,137 @@ def _binance():
                                      volume_unit="BTC", turnover_currency="USDT"))}, ""
 
 
-def _phase(tasks, deadline):
-    """Bound transport fan-out and stop waiting at the common request deadline."""
-    if not tasks or time.monotonic() >= deadline:
-        return []
-    with_results = []
-    pool = ThreadPoolExecutor(max_workers=min(len(tasks), 4))
-    try:
-        jobs = {pool.submit(call, *args): (symbols, label) for symbols, label, call, args in tasks}
-        done, pending = wait(jobs, timeout=max(0, deadline - time.monotonic()))
-        for job in done:
-            symbols, label = jobs[job]
-            try:
-                results, reason = job.result()
-            except Exception:
-                results, reason = {}, label + "_REQUEST_FAILED"
-            with_results.append((symbols, results, reason))
-        with_results.extend((jobs[job][0], {}, "QUOTE_BUDGET_EXHAUSTED") for job in pending)
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
-    return with_results
+class _QuoteJob:
+    def __init__(self, label, symbols):
+        self.label, self.symbols = label, symbols
+        self.stop = Event()
+        self.stage = "DISPATCH"
+
+    def budget_reason(self):
+        phase = "PACING_QUEUE" if self.stage == "PACING" else self.stage
+        return self.label + "_" + phase + "_BUDGET_EXHAUSTED"
+
+
+def _trace(stage):
+    if job := _CURRENT_JOB.get():
+        job.stage = stage
+
+
+def _submit(label, scope, symbols, call, args):
+    key = (label, scope)
+    with _IO_LOCK:
+        if key in _INFLIGHT:
+            return None, label + "_IN_FLIGHT"
+        if len(_INFLIGHT) >= _IO_LIMIT:
+            return None, label + "_CAPACITY_UNAVAILABLE"
+        _INFLIGHT.add(key)
+    job = _QuoteJob(label, symbols)
+
+    def invoke():
+        token = _CURRENT_JOB.set(job)
+        try:
+            return call(*args)
+        except Exception as error:
+            if isinstance(error, TimeoutError):
+                return {}, label + "_" + job.stage + "_TIMEOUT"
+            return {}, label + "_" + job.stage + "_FAILED"
+        finally:
+            _CURRENT_JOB.reset(token)
+
+    def release(_):
+        with _IO_LOCK:
+            _INFLIGHT.remove(key)
+
+    result = _IO_POOL.submit(invoke)
+    result.add_done_callback(release)
+    return (result, job), None
+
+
+def _query_providers(pending, candidates, collect, started, deadline):
+    """Only hedge US fallback when the Tiger result is slow or insufficient."""
+    jobs = {}
+
+    def launch(route, label, scope, symbols, call, args):
+        task, reason = _submit(label, scope, symbols, call, args)
+        if task:
+            future, job = task
+            jobs[future] = (job, route)
+        else:
+            collect(symbols, {}, reason)
+
+    def remove(future, *, reason=None):
+        job, _ = jobs.pop(future)
+        job.stop.set()
+        future.cancel()
+        if reason:
+            collect(job.symbols, {}, reason)
+
+    def need_av(symbol):
+        quote = candidates.get(symbol)
+        return not quote or quote["freshness"] == "STALE" or (
+            quote["freshness"] == "RECENT_CLOSE" and quote["market_state"] == "OPEN")
+
+    us = pending.get("US", set())
+    hk = pending.get("HK", set())
+    if us:
+        launch("US", "TIGER_US", "US", us, _tiger, (sorted(us), "US"))
+    if hk:
+        launch("HK", "TIGER_HK", "HK", hk, _tiger, (sorted(hk), "HK"))
+    if "SPOT" in pending:
+        launch("SPOT", "BINANCE", "SPOT", {DIGITAL}, _binance, ())
+
+    av_started, futu_started = not us, not hk
+    hedge_at = started + TIGER_HEDGE_SECONDS
+    other_at = started + OTHER_PRIMARY_SECONDS
+    while True:
+        for future in list(jobs):
+            if future.done():
+                job, _ = jobs.pop(future)
+                found, reason = future.result()
+                collect(job.symbols, found, reason)
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        routes = {route for _, route in jobs.values()}
+        if not av_started and ("US" not in routes or now >= hedge_at):
+            av_started = True
+            fallback = [symbol for symbol in sorted(us) if need_av(symbol)]
+            if fallback and "US" in routes:
+                job = next(job for job, route in jobs.values() if route == "US")
+                collect(set(fallback), {}, "TIGER_US_" + job.stage + "_SLOW")
+            for index, symbol in enumerate(fallback):
+                if index >= AV_FALLBACK_LIMIT:
+                    collect({symbol}, {}, "AV_FALLBACK_FANOUT_LIMIT")
+                elif deadline - now < AV_EXPECTED_RESPONSE_SECONDS:
+                    collect({symbol}, {}, "AV_FALLBACK_BUDGET_INSUFFICIENT")
+                else:
+                    launch("AV", "AV", symbol, {symbol}, _av, (symbol, deadline))
+        if now >= other_at:
+            for future, (job, route) in list(jobs.items()):
+                if route in {"HK", "SPOT"}:
+                    remove(future, reason=job.budget_reason())
+        if not futu_started and not any(route == "HK" for _, route in jobs.values()):
+            futu_started = True
+            missing = {symbol for symbol in hk if symbol not in candidates or
+                       candidates[symbol]["freshness"] == "STALE" or
+                       candidates[symbol]["access"] in {"RAW_DAILY_BAR", "BAR_REFERENCE"}}
+            if missing:
+                launch("FUTU", "FUTU", "HK", missing, _futu, (missing,))
+
+        for future, (job, route) in list(jobs.items()):
+            if route == "AV" and all(not need_av(symbol) and candidates[symbol]["provider"] == "tiger"
+                                     for symbol in job.symbols):
+                remove(future)
+            elif route == "US" and all(not need_av(symbol) for symbol in us):
+                remove(future)
+        if not jobs:
+            return
+        next_event = min(deadline, hedge_at if not av_started else deadline,
+                         other_at if now < other_at else deadline)
+        wait(jobs, timeout=max(0, next_event - time.monotonic()), return_when=FIRST_COMPLETED)
+
+    for future, (job, _) in list(jobs.items()):
+        remove(future, reason=job.budget_reason())
 
 
 def _quality(row):
@@ -463,43 +609,24 @@ def market_quotes(raw_symbols, *, allow_network):
     reasons = {symbol: [] for symbols in pending.values() for symbol in symbols}
     candidates = {}
 
-    def collect(results):
-        for symbols, found, reason in results:
-            for symbol in symbols:
-                if row := found.get(symbol):
-                    prior = candidates.get(symbol)
-                    if not prior or _quality(row) > _quality(prior):
-                        candidates[symbol] = row
-                    if row.get("access") in {"RAW_DAILY_BAR", "BAR_REFERENCE"} and reason:
-                        reasons[symbol].append(reason)
-                elif reason:
+    def collect(symbols, found, reason):
+        for symbol in symbols:
+            if row := found.get(symbol):
+                prior = candidates.get(symbol)
+                if not prior or _quality(row) > _quality(prior):
+                    candidates[symbol] = row
+                if row.get("access") in {"RAW_DAILY_BAR", "BAR_REFERENCE"} and reason:
                     reasons[symbol].append(reason)
+            elif reason:
+                reasons[symbol].append(reason)
 
     if allow_network:
-        tasks = [(symbols, "TIGER", _tiger, (sorted(symbols), market))
-                 for market, symbols in pending.items() if market in {"US", "HK"}]
-        if DIGITAL in reasons:
-            tasks.append(({DIGITAL}, "BINANCE", _binance, ()))
-        collect(_phase(tasks, min(deadline, started + 3.2)))
-        us_symbols = pending.get("US", ())
-        has_us_close = any(candidates.get(symbol, {}).get("freshness") == "RECENT_CLOSE"
-                           for symbol in us_symbols)
-        us_open = has_us_close and _session("US", datetime.now(timezone.utc))[2] == "OPEN"
-        fallback = [symbol for symbol in sorted(us_symbols) if symbol not in candidates
-                    or candidates[symbol]["freshness"] == "STALE"
-                    or us_open and candidates[symbol]["freshness"] == "RECENT_CLOSE"]
-        hk_fallback = {symbol for symbol in pending.get("HK", ())
-                       if symbol not in candidates or candidates[symbol]["freshness"] == "STALE"
-                       or candidates[symbol]["access"] in {"RAW_DAILY_BAR", "BAR_REFERENCE"}}
-        tasks = [({s}, "AV", _av, (s, deadline)) for s in fallback]
-        if hk_fallback:
-            tasks.insert(0, (hk_fallback, "FUTU", _futu, (hk_fallback,)))
-        collect(_phase(tasks, deadline))
+        _query_providers(pending, candidates, collect, started, deadline)
     for market, symbols in pending.items():
         for symbol in symbols:
             row = candidates.get(symbol)
             if row:
-                row = dict(row, status="AVAILABLE", reasons=reasons[symbol], cache_hit=False)
+                row = dict(row, status="AVAILABLE", reasons=list(dict.fromkeys(reasons[symbol])), cache_hit=False)
                 set_cached("mcp:market_quote:" + symbol, row, CACHE_SECONDS)
             else:
                 why = "MARKET_DATA_DISABLED" if not allow_network else "NO_QUALIFIED_SOURCE"

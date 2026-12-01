@@ -158,3 +158,94 @@ def test_av_rate_limit_is_sanitized_and_bounded(monkeypatch):
     assert svc._av("QQQ:US") == ({}, "AV_RATE_LIMITED_DAILY")
     assert calls == ["AAPL"]
     _cache.clear()
+
+
+def _delayed_fixture(symbol, provider):
+    return dict(symbol=symbol, provider=provider, freshness="DELAYED", price_type="DELAYED",
+                market_state="OPEN", access="DELAYED_ENDPOINT",
+                quote_time="2026-12-01T15:00:00+00:00", fetched_at="2026-12-01T15:15:00+00:00")
+
+
+def test_fast_tiger_does_not_spend_av_quota(monkeypatch):
+    _cache.clear()
+    monkeypatch.setattr(svc, "_tiger", lambda ids, market: (
+        {s: _delayed_fixture(s, "tiger") for s in ids}, ""))
+    av_calls = []
+    monkeypatch.setattr(svc, "_av", lambda *args: av_calls.append(args) or ({}, "UNEXPECTED_AV"))
+    row = svc.market_quotes(["NVDA:US"], allow_network=True)["quotes"][0]
+    cached = svc.market_quotes(["NVDA:US"], allow_network=True)["quotes"][0]
+    assert row["provider"] == "tiger" and cached == dict(row, cache_hit=True)
+    assert not av_calls
+    _cache.clear()
+
+
+def test_slow_tiger_hedges_without_waiting_for_primary_deadline(monkeypatch):
+    from threading import Event
+
+    _cache.clear()
+    monkeypatch.setattr(svc, "TIGER_HEDGE_SECONDS", 0.02)
+    monkeypatch.setattr(svc, "BATCH_SECONDS", .4)
+    monkeypatch.setattr(svc, "AV_EXPECTED_RESPONSE_SECONDS", .1)
+    release_tiger, av_started, tiger_done = Event(), Event(), Event()
+
+    def tiger(ids, market):
+        try:
+            assert release_tiger.wait(2)
+            return {}, "TIGER_NETWORK_TIMEOUT"
+        finally:
+            tiger_done.set()
+
+    def av(symbol, deadline):
+        av_started.set()
+        return ({symbol: _delayed_fixture(symbol, "alphavantage")}, "") if symbol == "AAPL:US" else ({}, "AV_ACCESS_DENIED")
+
+    monkeypatch.setattr(svc, "_tiger", tiger)
+    monkeypatch.setattr(svc, "_av", av)
+    try:
+        # No wait for the slow primary is needed if the entire US request is satisfied.
+        out = svc.market_quotes(["AAPL:US"], allow_network=True)
+        assert (out["status"], out["quotes"][0]["provider"]) == ("OK", "alphavantage")
+        assert av_started.is_set() and not tiger_done.is_set()
+        with svc._IO_LOCK:
+            assert ("TIGER_US", "US") in svc._INFLIGHT
+        repeated = svc.market_quotes(["NVDA:US"], allow_network=True)
+        assert repeated["quotes"][0]["reasons"][:2] == ["TIGER_US_IN_FLIGHT", "AV_ACCESS_DENIED"]
+    finally:
+        release_tiger.set()
+        assert tiger_done.wait(1)
+        _cache.clear()
+
+
+def test_av_pacing_distinguishes_queued_budget_cancellation_and_network(monkeypatch):
+    from threading import Event
+    import time
+    from backend.services.market_data import av_fundamentals_service as av
+
+    next_slot = time.monotonic() + 5
+    monkeypatch.setattr(av, "_NEXT_REQUEST", next_slot)
+    canceled = Event()
+    canceled.set()
+    assert av._av_get("GLOBAL_QUOTE", "NVDA", "fixture", cancel=canceled) == {"_av_error": "canceled"}
+    assert av._av_get("GLOBAL_QUOTE", "NVDA", "fixture", deadline=time.monotonic()+.1) == {
+        "_av_error": "pacing_queue_budget_exhausted"}
+    assert av._NEXT_REQUEST == next_slot
+    monkeypatch.setattr(av, "_NEXT_REQUEST", 0)
+    def timeout(*args, **kwargs):
+        raise TimeoutError()
+    monkeypatch.setattr(av.urllib.request, "urlopen", timeout)
+    assert av._av_get("GLOBAL_QUOTE", "NVDA", "fixture") == {"_av_error": "network_timeout"}
+
+
+def test_fallback_keeps_valid_symbol_when_another_is_denied(monkeypatch):
+    _cache.clear()
+    monkeypatch.setattr(svc, "_tiger", lambda *args: ({}, "TIGER_NETWORK_TIMEOUT"))
+    monkeypatch.setattr(svc, "_av", lambda symbol, deadline: (
+        ({symbol: _delayed_fixture(symbol, "alphavantage")}, "") if symbol == "AAPL:US"
+        else ({}, "AV_DELAYED_ENTITLEMENT_DENIED")))
+    result = svc.market_quotes(["AAPL:US", "NVDA:US"], allow_network=True)
+    assert result["status"] == "PARTIAL"
+    good, bad = result["quotes"]
+    assert good["status"] == "AVAILABLE" and good["reasons"] == ["TIGER_NETWORK_TIMEOUT"]
+    assert bad["reasons"] == ["TIGER_NETWORK_TIMEOUT", "AV_DELAYED_ENTITLEMENT_DENIED",
+                              "NO_QUALIFIED_SOURCE"]
+    _cache.clear()

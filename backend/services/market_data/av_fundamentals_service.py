@@ -6,6 +6,7 @@ Alpha Vantage 财报、现金流 + 分析师数据 adapter。
 import os
 import json
 import logging
+import socket
 from threading import Lock
 import time
 import re
@@ -80,33 +81,57 @@ def _wp_symbol_to_av_ticker(wp_symbol: str) -> Optional[str]:
     return symbol_to_av_ticker(wp_symbol) if parse_symbol(wp_symbol)[1] == "US" else None
 
 
-def _av_get(function: str, symbol: str, api_key: str, *, timeout=15, options=None, deadline=None) -> Optional[dict]:
-    """调 AV REST API，返回 dict 或 None。"""
+def _av_get(function: str, symbol: str, api_key: str, *, timeout=15, options=None, deadline=None,
+            cancel=None, on_stage=None, min_budget=0) -> Optional[dict]:
+    """Pace actual dispatches without reserving slots for canceled work."""
     global _NEXT_REQUEST
-    with _REQUEST_LOCK:
-        now = time.monotonic()
-        dispatch = max(now, _NEXT_REQUEST)
-        if deadline is not None and dispatch >= deadline:
-            return {"_av_error": "budget_exhausted"}
-        _NEXT_REQUEST = dispatch + _REQUEST_INTERVAL
-    if dispatch > now:
-        time.sleep(dispatch - now)
+    if on_stage:
+        on_stage("PACING")
+    waited = False
+    while True:
+        with _REQUEST_LOCK:
+            now = time.monotonic()
+            if cancel is not None and cancel.is_set():
+                return {"_av_error": "canceled"}
+            if deadline is not None and max(now, _NEXT_REQUEST) + min_budget >= deadline:
+                paced = waited or _NEXT_REQUEST > now
+                return {"_av_error": "pacing_queue_budget_exhausted" if paced else "budget_exhausted"}
+            delay = _NEXT_REQUEST - now
+            if delay <= 0:
+                _NEXT_REQUEST = now + _REQUEST_INTERVAL
+                break
+        waited = True
+        if cancel is not None:
+            cancel.wait(delay)
+        else:
+            time.sleep(delay)
     if deadline is not None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return {"_av_error": "budget_exhausted"}
         timeout = min(timeout, remaining)
+    if cancel is not None and cancel.is_set():
+        return {"_av_error": "canceled"}
+    if on_stage:
+        on_stage("NETWORK")
     params = {**(options or {}), "function": function, "symbol": symbol, "apikey": api_key}
     url = AV_BASE + "?" + urllib.parse.urlencode(params)
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
-            data = json.loads(resp.read())
+            body = resp.read()
+        if on_stage:
+            on_stage("PARSE")
+        data = json.loads(body)
         return data
     except (json.JSONDecodeError, UnicodeDecodeError):
         return {"_av_error": "invalid_response"}
     except urllib.error.HTTPError as exc:
         return {"_av_error": "rate_limited" if exc.code == 429 else
                 "access_denied" if exc.code in {401, 403} else "provider_error"}
+    except (TimeoutError, socket.timeout):
+        return {"_av_error": "network_timeout"}
+    except urllib.error.URLError as exc:
+        return {"_av_error": "network_timeout" if isinstance(exc.reason, TimeoutError) else "network_error"}
     except Exception:
         # Exception strings can contain the credential-bearing request URL.
         logger.warning("AV transport failure: %s/%s", function, symbol)
@@ -137,7 +162,8 @@ def _rate_limit_scope(payload):
 def _response_status(function, payload):
     if not isinstance(payload, dict) or not payload:
         return "missing"
-    if payload.get("_av_error") in {"network_error", "invalid_response", "rate_limited", "access_denied", "provider_error", "budget_exhausted"}:
+    if payload.get("_av_error") in {"network_error", "invalid_response", "rate_limited", "access_denied", "provider_error", "budget_exhausted", "canceled",
+                                 "network_timeout", "pacing_queue_budget_exhausted"}:
         return payload["_av_error"]
     notice = _notice(payload)
     if re.search(r'(?:api[ _-]*key|apikey).*?(?:invalid|not valid|missing)|(?:invalid|missing).*?(?:api[ _-]*key|apikey)', notice):

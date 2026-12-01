@@ -13,7 +13,7 @@ PERIODS = (*MINUTES, "1d", "1w")
 OHLCV = ("open", "high", "low", "close", "volume")
 
 
-def av_rows(symbol, period, *, adjusted=False, month=None, full=False, deadline=None):
+def av_rows(symbol, period, *, adjusted=False, month=None, full=False, deadline=None, cancel=None, on_stage=None, min_budget=0):
     from backend.services.market_data import av_fundamentals_service as av
     from backend.utils.symbol import symbol_to_av_ticker
 
@@ -39,7 +39,8 @@ def av_rows(symbol, period, *, adjusted=False, month=None, full=False, deadline=
     cache_key = f"public-kline:av:{hash(key)}:{symbol}:{period}:{adjusted}:{month}:{full}"
     if cached := get_cached(cache_key):
         return cached
-    payload = av._av_get(endpoint, ticker, key, timeout=5.4, options=options, deadline=deadline)
+    controls = {"cancel": cancel, "on_stage": on_stage, "min_budget": min_budget} if cancel is not None else {}
+    payload = av._av_get(endpoint, ticker, key, timeout=5.4, options=options, deadline=deadline, **controls)
     stamp = datetime.now(timezone.utc)
     meta = payload.get("Meta Data", {}) if isinstance(payload, dict) else {}
     series = payload.get(series_key) if isinstance(payload, dict) else None
