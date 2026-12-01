@@ -30,3 +30,26 @@ def test_versioned_report_preserves_case_status_and_uses_extended_tsla_attributi
     assert all(f"## {symbol}:US" in view for symbol in report.model.SYMS)
     assert "bundle.json" not in view
     assert result == original
+
+
+def test_cash_reconciliation_and_settlement_labels_keep_signed_scopes():
+    aapl = report.model.route("AAPL", "cautious")
+    assert tuple(map(report.number, report.closing_cash_bridge(aapl))) == (
+        "448.02", "35.00", "413.02"
+    )
+    for channel in ("M", "E"):
+        terminal, proxy, wealth = report.settlement_row(aapl, channel)
+        assert terminal == report.number(aapl[channel]["terminal"])
+        assert proxy == "5.40"
+        assert wealth == report.number(aapl[channel]["wealth"])
+
+    goog = report.model.route("GOOG", "cautious")
+    assert report.closing_cash_bridge(goog) is None
+    assert set(report.settlement_row(goog, "M")) == {"N/F（融资失败）"}
+    tsla = report.model.route("TSLA")
+    assert report.closing_cash_bridge(tsla) is None
+    assert set(report.settlement_row(tsla, "E")) == {"未校准（限定经济范围）"}
+    ant = report.model.route("ANT")
+    closing, reserve, excess = report.closing_cash_bridge(ant)
+    assert ant["adapter_details"]["cash"] == closing
+    assert excess == closing - reserve
