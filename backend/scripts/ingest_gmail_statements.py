@@ -28,7 +28,7 @@ def _snapshot(session):
     }
 
 
-def import_sandbox(archive: Path):
+def import_sandbox(archive: Path, *, ccb_enabled=False):
     directory = private_directory(archive / "p2-sandbox")
     path = directory / "gmail-consumption.sqlite3"
     fd = os.open(path, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
@@ -60,7 +60,7 @@ def import_sandbox(archive: Path):
         with sessionmaker(bind=engine).begin() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             before = _snapshot(session)
-            result = ingest_archive(session, archive)
+            result = ingest_archive(session, archive, ccb_enabled=ccb_enabled)
             after = _snapshot(session)
         return {"import": result, "before": before, "after": after}
     finally:
@@ -73,6 +73,7 @@ def main(argv=None):
     parser.add_argument("--oauth-state", type=Path, help="If set, fetch live mail before importing")
     parser.add_argument("--manual-cmb", type=Path, nargs="*", default=[])
     parser.add_argument("--manual-ccb", type=Path, nargs="*", default=[])
+    parser.add_argument("--enable-ccb-sandbox", action="store_true")
     args = parser.parse_args(argv)
     logging.disable(logging.CRITICAL)
     try:
@@ -88,7 +89,8 @@ def main(argv=None):
                     except GmailRequestError as exc:
                         reports[kind.value] = {"gmail_http_error": exc.status_code}
                         failed = True
-        print(json.dumps({"collection": reports, **import_sandbox(archive)}, ensure_ascii=False, indent=2))
+        print(json.dumps({"collection": reports, **import_sandbox(archive, ccb_enabled=args.enable_ccb_sandbox)},
+                         ensure_ascii=False, indent=2))
         return int(failed)
     except Exception as exc:
         print(f"Gmail sandbox sync failed ({type(exc).__name__}).")

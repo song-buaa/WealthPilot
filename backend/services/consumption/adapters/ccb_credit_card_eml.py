@@ -19,6 +19,7 @@ from backend.services.consumption.contracts import (
     FieldAvailability,
     NormalizedRawTransaction,
     ParsedStatement,
+    StatementBalance,
     StatementMetadata,
     source_file_hash,
 )
@@ -50,7 +51,7 @@ def _message_html(source_bytes: bytes) -> str:
     html_parts: list[str] = []
     text_parts: list[str] = []
     for part in message.walk():
-        if part.is_multipart() or part.get_content_type() not in {"text/html", "text/plain"}:
+        if part.is_multipart() or part.get_content_disposition() == "attachment" or part.get_content_type() not in {"text/html", "text/plain"}:
             continue
         try:
             payload = part.get_content()
@@ -210,7 +211,8 @@ def parse_ccb_credit_card_eml(
     soup = BeautifulSoup(html, "html.parser")
     period_values = set()
     statement_dates = set()
-    for node in soup.find_all(string=re.compile(r"账单周期|本期账单日")):
+    due_dates = set()
+    for node in soup.find_all(string=re.compile(r"账单周期|本期账单日|本期到期还款日")):
         label = normalized_text(str(node))
         cell = node.find_parent(["td", "th"])
         sibling = cell.find_next_sibling(["td", "th"]) if cell else None
@@ -223,6 +225,10 @@ def parse_ccb_credit_card_eml(
             statement_date, _, _ = extract_period(value.split("本期账单日", 1)[1])
             if statement_date:
                 statement_dates.add(statement_date)
+        if "本期到期还款日" in label:
+            due, _, _ = extract_period(value.split("本期到期还款日", 1)[1])
+            if due:
+                due_dates.add(due)
     period_start, period_end = next(iter(period_values)) if len(period_values) == 1 else (None, None)
     period_status = FieldAvailability.AVAILABLE if period_end else FieldAvailability.SOURCE_UNAVAILABLE
     candidates = re.findall(r"(?:卡号|尾号)[：:\s]*([0-9*Xx\- ]{4,})", visible_text)
@@ -234,6 +240,7 @@ def parse_ccb_credit_card_eml(
     metadata = StatementMetadata(
         institution="CCB", statement_type="CREDIT_CARD", source_format="EML", parser_version=PARSER_VERSION,
         statement_date=next(iter(statement_dates)) if len(statement_dates) == 1 else None,
+        payment_due_date=next(iter(due_dates)) if len(due_dates) == 1 else None,
         statement_period_start=period_start, statement_period_end=period_end,
         account_masked=identity, instrument_masked=identity, source_file_hash=source_file_hash(source_bytes),
         field_availability={
@@ -254,4 +261,18 @@ def parse_ccb_credit_card_eml(
             transactions.append(NormalizedRawTransaction(
                 **{**row.__dict__, "source_row_index": len(transactions) + 1}
             ))
-    return ParsedStatement(metadata=metadata, transactions=tuple(transactions))
+    balances = set()
+    for node in soup.find_all(string=lambda text: bool(text and text.strip() == "上期全部应还款额")):
+        heading = node.find_parent("tr")
+        if heading is None:
+            continue
+        for tag in heading.find_next_siblings("tr"):
+            cells = [normalized_text(cell.get_text(" ", strip=True)) for cell in tag.find_all(["td", "th"], recursive=False)]
+            if len(cells) != 5:
+                continue
+            currency = re.search(r"\b[A-Z]{3}\b", cells[0])
+            values = [_money_from_cell(cell) for cell in cells[1:]]
+            if currency and all(value is not None for value in values):
+                balances.add(StatementBalance(currency[0], *values))
+    return ParsedStatement(metadata=metadata, transactions=tuple(transactions),
+                           balances=tuple(sorted(balances, key=lambda item: (item.currency, item.previous, item.closing))))

@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from backend.services.consumption.adapters.ccb_credit_card_eml import (
     parse_ccb_credit_card_eml,
 )
+from backend.services.consumption.adapters.ccb_credit_card_pdf import parse_ccb_credit_card_pdf
 from backend.services.consumption.adapters.cmb_credit_card_pdf import (
     parse_cmb_credit_card_pdf,
 )
@@ -121,7 +122,10 @@ def prepare_sources(sources: Iterable[BootstrapSource]) -> tuple[PreparedSource,
     for source in sources:
         definition = SOURCE_DEFINITIONS[source.kind]
         try:
-            parsed = (source.parser or definition.parser)(source.source_bytes)
+            parser = source.parser or definition.parser
+            if source.parser is None and source.kind == SourceKind.CCB_CREDIT and source.source_bytes.startswith(b"%PDF-"):
+                parser = parse_ccb_credit_card_pdf
+            parsed = parser(source.source_bytes)
         except Exception as exc:  # parser details may include source text; never surface them
             raise BootstrapError(
                 f"{definition.label} parser failed ({type(exc).__name__})"

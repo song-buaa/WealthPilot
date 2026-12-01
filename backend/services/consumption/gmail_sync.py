@@ -22,7 +22,7 @@ from backend.services.consumption.contracts import source_file_hash
 from backend.services.consumption.gmail_auth import private_directory
 from backend.services.consumption.gmail_auth import refresh
 from backend.services.consumption.gmail_collector import CCB, CMB, Gmail, GmailRequestError, collect
-from backend.services.consumption.gmail_ingest import RECEIPTS, ingest_archive
+from backend.services.consumption.gmail_ingest import CCB_QUALITY_DECISIONS, CCB_REVIEWS, RECEIPTS, ingest_archive
 from backend.services.consumption.models import ImportBatch
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -31,7 +31,7 @@ _IMPORT_TABLES = frozenset({
     "consumption_accounts", "consumption_payment_instruments", "consumption_import_batches",
     "consumption_raw_transactions", "consumption_economic_events", "consumption_event_raw_links",
     "consumption_event_projection_revisions", "consumption_interpretations",
-    "consumption_interpretation_audits", RECEIPTS.name,
+    "consumption_interpretation_audits", RECEIPTS.name, CCB_REVIEWS.name, CCB_QUALITY_DECISIONS.name,
 })
 
 
@@ -93,6 +93,8 @@ class SyncRuntime:
         self.manual = tuple((CMB, Path(path).resolve(strict=True)) for path in config["manual_cmb"])
         if self.contract and self.write_enabled and not self.manual:
             raise ValueError("MANUAL_BASELINE_REQUIRED")
+        self.manual += tuple((CCB, Path(path).resolve(strict=True)) for path in config.get("manual_ccb", ()))
+        self.ccb_enabled = config.get("ccb_auto_import", False) is True
         self.cron = config.get("cron_enabled", False) is True and self.write_enabled
 
     @classmethod
@@ -137,6 +139,9 @@ class SyncRuntime:
                     if self.contract:
                         # Provisioned in the maintenance window; online runs never perform DDL.
                         conn.execute(RECEIPTS.select().limit(0))
+                        if self.ccb_enabled:
+                            for table in (CCB_REVIEWS, CCB_QUALITY_DECISIONS):
+                                conn.execute(table.select().limit(0))
                     else:
                         RECEIPTS.create(conn, checkfirst=True)
                 else:
@@ -257,10 +262,11 @@ class SyncRuntime:
         try:
             if self.manual:
                 with self.session() as db:
-                    existing = {row[0] for row in db.query(ImportBatch.source_file_hash).filter_by(
-                        institution="CMB", statement_type="CREDIT_CARD", status="COMPLETED",
-                    )}
-                if any(source_file_hash(path.read_bytes()) not in existing for _, path in self.manual):
+                    existing = set(db.query(ImportBatch.institution, ImportBatch.source_file_hash).filter_by(
+                        statement_type="CREDIT_CARD", status="COMPLETED",
+                    ))
+                if any((("CMB" if kind == CMB else "CCB"), source_file_hash(path.read_bytes())) not in existing
+                       for kind, path in self.manual):
                     result["error"] = "MANUAL_BASELINE_NOT_IMPORTED"
                     return
             credentials = _retry(lambda: refresh(self.oauth))
@@ -271,7 +277,7 @@ class SyncRuntime:
                     try:
                         report = _retry(lambda: collect(gmail, self.archive, (kind,), self.manual, incremental=True))[kind.value]
                         result["banks"][kind.value] = report | {
-                            "state": "REVIEW_ONLY" if kind == CCB else (
+                            "state": "REVIEW_ONLY" if kind == CCB and not self.ccb_enabled else (
                                 "PARTIAL" if report["parse_failed"] or report["missing_payload"] else "OK"
                             ),
                         }
@@ -282,16 +288,20 @@ class SyncRuntime:
                         result["banks"][kind.value] = {"state": "FAILED", "error": _error(exc)}
             with self.session(write=True) as db:
                 before = self._eligible(db)
-                imported = ingest_archive(db, self.archive)
+                inserted = {}
+                imported = ingest_archive(
+                    db, self.archive, ccb_enabled=self.ccb_enabled,
+                    bank_insertions=inserted, schema_provisioned=self.contract is not None,
+                )
                 after = self._eligible(db)
                 result["net_consumption_change_cny"] = str(sum(after.values(), Decimal(0)) - sum(before.values(), Decimal(0)))
                 result["new_consumption_cny"] = str(sum((after[key] for key in after.keys() - before.keys()), Decimal(0)))
             result["import"] = imported
             result["duplicate_and_review_scope"] = "archive"
-            result["banks"].setdefault(CMB.value, {})["inserted"] = {
-                "statements": imported["new"], "transactions": imported["inserted_raw"],
-                "new_consumption_cny": result["new_consumption_cny"],
-            }
+            for kind in (CMB, CCB):
+                result["banks"].setdefault(kind.value, {})["inserted"] = inserted.get(
+                    kind.value, {"statements": 0, "transactions": 0},
+                )
             if imported["new"]:
                 result["data_updated_at"] = _now()
                 result["notify"] = True

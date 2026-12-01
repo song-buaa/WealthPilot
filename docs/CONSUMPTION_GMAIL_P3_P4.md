@@ -2,6 +2,8 @@
 
 2026-11-28，MacBook 私有隔离验收。P4 Web 方案已取消。
 
+建行补寄 PDF 的后续隔离接入和待审记录见 [建行双格式专项验收](CONSUMPTION_CCB_DUAL_FORMAT_ACCEPTANCE.md)。本报告保留 P3/P4 当时的验收快照。
+
 ## 接口与权限
 
 | MCP 工具 | 合同 | 权限 |
@@ -45,7 +47,7 @@
 
 正式部署以实际消费数据所在的现役共享库为权威。停写并完成一致性备份和隔离恢复后，使用 `scripts/migrate_b0_safety.py` 的 `--stage consumption` 执行 plan / apply / verify，只创建原 Gmail 入库收据表并更新共享 SQLite 合同。不得在业务运行中创建该表。
 
-在同一私有配置中以 `production_db` 取代 `isolated_db`。它必须是运行 Backend 的 `WEALTHPILOT_DB_PATH`，并通过现有 `WEALTHPILOT_SQLITE_CONTRACT` 的路径、UID、权限、文件身份、Schema、WAL 和组合校验。正式写入默认关闭。确认手动招商账单哈希已在目标库提交，审核真实招行新增、去重和冲突后，显式设置 `production_sync_enabled=true`，保留 `cron_enabled=false`，先运行一次正式同步及幂等复核。同步事务只写消费导入表，SQLite 拒绝其他表写入及 DDL。建行自动入库继续关闭。两笔确认的历史修复先在正式备份副本对照明确行身份，再按独立变更回执处理。
+在同一私有配置中以 `production_db` 取代 `isolated_db`。它必须是运行 Backend 的 `WEALTHPILOT_DB_PATH`，并通过现有 `WEALTHPILOT_SQLITE_CONTRACT` 的路径、UID、权限、文件身份、Schema、WAL 和组合校验。正式写入默认关闭。确认手动招商账单哈希已在目标库提交，审核真实招行新增、去重和冲突后，显式设置 `production_sync_enabled=true`，保留 `cron_enabled=false`，先运行一次正式同步及幂等复核。同步事务只写消费导入表，SQLite 拒绝其他表写入及 DDL。建行自动入库默认关闭。准备启用时先用 `consumption` 离线迁移补齐审核和质量收据表，并保留共享库 v2 文件身份。按[双格式质量门](CONSUMPTION_CCB_DUAL_FORMAT_ACCEPTANCE.md)核验直发原件与真实 ImportBatch。确认的历史修复先在正式备份副本对照原件和行身份，再按独立变更回执处理。
 
 通过生产和 ChatGPT 端验收后才启用每日 09:00 调度。回退先关闭 Cron 和主动写入，等待在途 Run 收口，保留归档和运行记录；有后续人工录入等并发写入时，采用定向修复，避免覆盖正式库。
 

@@ -25,7 +25,7 @@ from backend.services.consumption.adapters.cmb_credit_card_eml import (
 
 SOURCE_SUFFIXES = {
     SourceKind.CMB_CREDIT: {".pdf", ".eml"},
-    SourceKind.CCB_CREDIT: {".eml"},
+    SourceKind.CCB_CREDIT: {".eml", ".pdf"},
     SourceKind.CMB_DEBIT: {".pdf"},
 }
 

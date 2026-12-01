@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 
 from backend.services.consumption.contracts import canonical_json, source_file_hash
+from backend.services.consumption.ccb_quality import ccb_facts, reconciliation_errors
 from backend.services.consumption.gmail_auth import private_directory, write_private
 from backend.services.consumption.import_runner import BootstrapSource, SourceKind, prepare_sources
 
@@ -39,6 +40,7 @@ def is_statement(kind, sender: str, subject: str) -> bool:
         return address == CMB_SENDER and "招商银行信用卡电子账单" in subject
     return (
         address == CCB_SENDER
+        and not subject.casefold().startswith(("fwd:", "fw:", "转发:", "转发："))
         and "账单" in subject and ("信用卡" in subject or "龙卡" in subject)
     )
 
@@ -114,6 +116,8 @@ def parsed_statement_facts(kind, parsed):
     identity = None
     if cycle and (meta.account_masked or meta.instrument_masked):
         identity = (kind, meta.account_masked or meta.instrument_masked, cycle)
+    if kind == CCB:
+        return identity, ccb_facts(parsed), cycle
     # Ignore container/header and row positions. Retain multiset cardinality,
     # signed amounts, and the rest of the normalized source facts.
     rows = []
@@ -125,6 +129,26 @@ def parsed_statement_facts(kind, parsed):
             facts["statement_section"] = section
         rows.append(canonical_json(facts))
     return identity, tuple(sorted(rows)), cycle
+
+
+def ccb_mime_payloads(raw):
+    """Route a bank-direct MIME envelope; MIME type is only a hint."""
+    message = BytesParser(policy=policy.default).parsebytes(raw)
+    if not is_statement(CCB, str(message.get("From", "")), str(message.get("Subject", ""))):
+        return ()
+    pdfs = []
+    for part in message.iter_attachments():
+        value = part.get_payload(decode=True)
+        if value and value.startswith(b"%PDF-"):
+            pdfs.append((value, ".pdf"))
+        elif part.get_content_type() == "application/pdf" or (part.get_filename() or "").lower().endswith(".pdf"):
+            return ()
+    return tuple(pdfs) or ((raw, ".eml"),)
+
+
+def archive_artifacts(directory, kind):
+    suffixes = (".eml", ".pdf") if kind == CCB else (EXTENSIONS[kind],)
+    return [path for suffix in suffixes for path in directory.glob("*" + suffix)]
 
 
 def collect(gmail: Gmail, state: Path, kinds, manual_files=(), *, incremental=False):
@@ -146,15 +170,16 @@ def _collect_locked(gmail, state, kinds, manual_files, incremental):
         originals = private_directory(root / "originals")
         duplicates = private_directory(root / "duplicates")
         review = private_directory(root / "review")
+        messages = private_directory(root / "source-messages") if kind == CCB else None
         index = {}
         manual_hashes = set()
-        hashes = {p.stem for directory in (originals, duplicates, review) for p in directory.glob("*" + extension)}
+        hashes = {p.stem for directory in (originals, duplicates, review) for p in archive_artifacts(directory, kind)}
 
         def index_source(identity, rows):
             if identity:
                 index.setdefault(identity, set()).add(rows)
 
-        for path in (*originals.glob("*" + extension), *review.glob("*" + extension)):
+        for path in (*archive_artifacts(originals, kind), *archive_artifacts(review, kind)):
             try:
                 identity, rows, _ = statement_facts(kind, path.read_bytes())
                 index_source(identity, rows)
@@ -183,24 +208,48 @@ def _collect_locked(gmail, state, kinds, manual_files, incremental):
             if payloads is None:
                 continue
             stats["accepted_messages"] += 1
-            if not payloads:
+            artifacts = []
+            receipt = None
+            if kind == CCB:
+                for raw in payloads:
+                    if re.fullmatch(r"[A-Za-z0-9_-]+", message_id):
+                        write_private(messages / (message_id + ".eml"), raw)
+                        receipt = {"message_id": message_id, "mime_sha256": source_file_hash(raw), "statements": []}
+                    artifacts.extend(ccb_mime_payloads(raw))
+            else:
+                artifacts.extend((body, extension) for body in payloads)
+            if not artifacts:
                 stats["missing_payload"] += 1
             errors_before = stats["missing_payload"] + stats["parse_failed"]
-            for content in payloads:
+            for content, suffix in artifacts:
                 if not content or (kind == CMB and not content.startswith(b"%PDF-")):
                     stats["missing_payload"] += 1
                     continue
                 stats["acquired"] += 1
                 digest = source_file_hash(content)
                 try:
-                    identity, rows, cycle = statement_facts(kind, content)
+                    if kind == CCB:
+                        prepared, = prepare_sources((BootstrapSource(kind, content, "gmail-source"),))
+                        parsed = prepared.parsed_statement
+                        identity, rows, cycle = parsed_statement_facts(kind, parsed)
+                        errors = reconciliation_errors(parsed)
+                    else:
+                        identity, rows, cycle = statement_facts(kind, content)
+                        errors = ()
                 except Exception:
                     stats["parse_failed"] += 1
                     if digest not in hashes:
-                        write_private(review / (digest + extension), content)
+                        write_private(review / (digest + suffix), content)
                         hashes.add(digest)
                     continue
                 stats["parsed"] += 1
+                if receipt is not None:
+                    receipt["statements"].append({
+                        "source_sha256": digest, "source_format": suffix[1:].upper(),
+                        "statement_date": cycle.isoformat() if cycle else None,
+                        "statement_identity": list(identity[:2]) + [cycle.isoformat()] if identity else None,
+                        "quality_reasons": list(errors),
+                    })
                 if cycle:
                     months[cycle.strftime("%Y-%m")] += 1
                     latest = max(latest or cycle, cycle)
@@ -215,13 +264,17 @@ def _collect_locked(gmail, state, kinds, manual_files, incremental):
                     destination, status = duplicates, "same_statement"
                 elif identity in index:
                     destination, status = review, "cycle_conflict"
+                elif errors:
+                    destination, status = review, "quality_review"
                 else:
                     destination, status = originals, "new"
-                write_private(destination / (digest + extension), content)
+                write_private(destination / (digest + suffix), content)
                 hashes.add(digest)
                 index_source(identity, rows)
                 stats[status] += 1
-            if incremental and payloads and errors_before == stats["missing_payload"] + stats["parse_failed"]:
+            if receipt is not None:
+                write_private(messages / (message_id + ".json"), canonical_json(receipt).encode())
+            if incremental and artifacts and errors_before == stats["missing_payload"] + stats["parse_failed"]:
                 discovered.add(source_file_hash(message_id.encode()))
                 write_private(seen_path, json.dumps(sorted(discovered)).encode())
         reports[kind.value] = {**stats, "statement_months": dict(sorted(months.items())), "latest_statement_date": latest.isoformat() if latest else None}

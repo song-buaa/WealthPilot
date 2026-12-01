@@ -187,7 +187,14 @@ def make_plan(database, contract_path, corrections=()):
         existing = sum(int(any(row[1] == col for row in source.execute(f"PRAGMA table_info({table})")))
                        for table, cols in SCHEMA_COLUMNS.items() for col in cols)
         expected = sum(len(cols) for cols in SCHEMA_COLUMNS.values())
-        if MIGRATION_STAGE != "binance" and (existing not in {0, expected} or (existing == expected and statements)):
+        valid_existing = {0, expected}
+        if MIGRATION_STAGE == "consumption":
+            from app.consumption_schema import TABLE
+            # The original #166 import-receipt table may already be installed.
+            # ddl_plan has validated existing shapes. A lone new audit table is still partial.
+            if source.execute(f"PRAGMA table_info({TABLE})").fetchall():
+                valid_existing.add(len(SCHEMA_COLUMNS[TABLE]))
+        if MIGRATION_STAGE != "binance" and (existing not in valid_existing or (existing == expected and statements)):
             raise ValueError("PARTIAL_B0_SCHEMA_REQUIRES_RECEIPT_RECOVERY")
         if MIGRATION_STAGE in {"u1","u2","b2","binance","consumption"} and corrections:
             raise ValueError(MIGRATION_STAGE.upper()+"_HAS_NO_DATA_CORRECTIONS")

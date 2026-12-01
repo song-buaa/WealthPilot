@@ -100,12 +100,31 @@ class NormalizedRawTransaction:
 
 
 @dataclass(frozen=True)
+class StatementBalance:
+    currency: str
+    previous: Decimal
+    charges: Decimal
+    credits: Decimal
+    closing: Decimal
+
+    def to_dict(self):
+        return {"currency": self.currency, **{
+            field: _decimal_text(getattr(self, field))
+            for field in ("previous", "charges", "credits", "closing")
+        }}
+
+
+@dataclass(frozen=True)
 class ParsedStatement:
     metadata: StatementMetadata
     transactions: tuple[NormalizedRawTransaction, ...]
+    balances: tuple[StatementBalance, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {"metadata": self.metadata.to_dict(), "transactions": [item.to_dict() for item in self.transactions]}
+        result = {"metadata": self.metadata.to_dict(), "transactions": [item.to_dict() for item in self.transactions]}
+        if self.balances:
+            result["balances"] = [balance.to_dict() for balance in self.balances]
+        return result
 
     def canonical_json(self) -> str:
         return canonical_json(self.to_dict())

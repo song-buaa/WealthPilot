@@ -12,7 +12,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, HTTPException, Path
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
-from sqlalchemy import func
+from sqlalchemy import func, inspect, select
 
 from backend.services.consumption.analytics import ConsumptionAnalyticsService
 from backend.services.consumption.analytics_design import AverageMetric, DataCoverageStatus, evaluate_spending
@@ -181,18 +181,35 @@ def details(query: DetailQuery, runtime: Runtime):
 @router.get("/quality")
 def quality(runtime: Runtime):
     last = runtime.public_status()
-    from backend.services.consumption.gmail_collector import CCB, CMB, statement_facts
+    from backend.services.consumption.gmail_collector import CCB, CMB, archive_artifacts, statement_facts
+    from backend.services.consumption.gmail_ingest import CCB_QUALITY_DECISIONS, CCB_REVIEWS
 
     pending = {
         CMB: list((runtime.archive / CMB.value / "review").glob("*.pdf")),
-        CCB: [path for folder in ("review", "originals")
-              for path in (runtime.archive / CCB.value / folder).glob("*.eml")],
+        CCB: [path for folder in (("review",) if runtime.ccb_enabled else ("review", "originals"))
+              for path in archive_artifacts(runtime.archive / CCB.value / folder, CCB)],
     }
+    with runtime.session() as db:
+        inspector = inspect(db.connection())
+        decisions = list(db.execute(select(
+            CCB_QUALITY_DECISIONS.c.source_hash, CCB_QUALITY_DECISIONS.c.statement_date,
+            CCB_QUALITY_DECISIONS.c.status, CCB_QUALITY_DECISIONS.c.reason,
+        ).order_by(CCB_QUALITY_DECISIONS.c.statement_date.desc()))) if inspector.has_table(CCB_QUALITY_DECISIONS.name) else []
+        resolved = {digest for digest, *_ in decisions}
+        pending[CCB] = [path for path in pending[CCB] if path.stem not in resolved]
+        stored = dict()
+        if inspector.has_table(CCB_REVIEWS.name):
+            stored = {digest: {"bank": CCB.value, "statement_date": day, "reason": reason}
+                      for digest, day, reason in db.execute(select(
+                          CCB_REVIEWS.c.source_hash, CCB_REVIEWS.c.statement_date, CCB_REVIEWS.c.reason,
+                      ).order_by(CCB_REVIEWS.c.statement_date.desc())) if digest not in resolved}
     held = []
     if any(pending.values()):
         logging.getLogger("pypdf").setLevel(logging.CRITICAL + 1)
     for bank, paths in pending.items():
         for path in sorted(paths)[:5]:
+            if bank == CCB and path.stem in stored:
+                continue
             cycle = None
             if not path.is_symlink() and path.is_file():
                 try:
@@ -200,7 +217,8 @@ def quality(runtime: Runtime):
                 except Exception:
                     pass
             held.append({"bank": bank.value, "statement_date": cycle,
-                         "reason": "CCB_VALIDATION_PENDING" if bank == CCB else "SOURCE_OR_CYCLE_REVIEW"})
+                         "reason": "CCB_VALIDATION_PENDING" if bank == CCB and not runtime.ccb_enabled else "SOURCE_OR_CYCLE_REVIEW"})
+    held.extend(list(stored.values())[:20])
     with runtime.session() as db:
         coverage = db.query(
             ImportBatch.institution, ImportBatch.statement_type, func.min(ImportBatch.observed_transaction_start),
@@ -224,7 +242,10 @@ def quality(runtime: Runtime):
                          for a in db.query(Account).filter_by(status="ACTIVE").all()],
             "unmatched_refunds": [{"currency": c, "count": n, "original_amount": a, "known_cny": base}
                                   for c, n, a, base in refunds],
-            "held_files": {bank.value: len(paths) for bank, paths in pending.items()},
+            "held_files": {CMB.value: len(pending[CMB]),
+                           CCB.value: len(set(stored) | {path.stem for path in pending[CCB]})},
             "held_statements_preview": held,
-            "ccb_auto_import": "REVIEW_ONLY",
+            "ccb_quality_warnings": [{"statement_date": day, "status": status, "reason": reason}
+                                     for _, day, status, reason in decisions if status == "PASS_WITH_WARNING"][:20],
+            "ccb_auto_import": "QUALITY_GATED" if runtime.ccb_enabled else "REVIEW_ONLY",
         })

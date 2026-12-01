@@ -72,7 +72,7 @@ def classify_source(
         (("代发工资", "住房公积金管理中心代发"), EventType.INCOME),
         (("个贷放款",), EventType.LOAN_DISBURSEMENT),
         (("贷款本金偿还", "个贷本金偿还"), EventType.DEBT_REPAYMENT),
-        (("活动现金红包", "信用卡返现", "ccbcxmuse1pctrebate"), EventType.REBATE),
+        (("活动现金红包", "信用卡返现", "ccbcxmuse1pctrebate", "ccbvisaapplepaycashback"), EventType.REBATE),
         (("退款",), EventType.REFUND),
     )
     for phrases, event_type in exact_rules:

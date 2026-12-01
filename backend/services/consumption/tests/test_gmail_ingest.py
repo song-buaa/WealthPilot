@@ -112,13 +112,16 @@ def test_gmail_ingest_holds_first_cycle_when_two_versions_disagree(tmp_path, par
 def test_production_import_is_opt_in_and_cannot_write_outside_consumption(tmp_path, parser, monkeypatch):
     import json
     import os
+    import subprocess
+    import sys
     from contextlib import closing
 
+    from sqlalchemy import insert
     from sqlalchemy.exc import DatabaseError
 
     from app import database
     from app.consumption_schema import plan, verify
-    from app.shared_sqlite import schema_digest
+    from app.shared_sqlite import binding_fields, schema_digest
     from backend.services.consumption.gmail_sync import SyncRuntime
 
     archive = tmp_path / "archive"
@@ -131,18 +134,35 @@ def test_production_import_is_opt_in_and_cannot_write_outside_consumption(tmp_pa
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("CREATE TABLE IF NOT EXISTS portfolios (id INTEGER PRIMARY KEY)")
         db.execute("INSERT OR IGNORE INTO portfolios VALUES (1)")
-        db.execute("DROP TABLE consumption_gmail_import_receipts")
-        for statement in plan(db):
-            db.execute(statement)
-        verify(db)
         db.commit()
         digest = schema_digest(db)
-    info = business.stat()
     contract = tmp_path / "contract.json"
-    contract.write_text(json.dumps(dict(schema="wealthpilot.shared-sqlite.v1", mode="shared_wal",
-        portfolio_id=1, database_path=str(business), file_identity=[info.st_dev, info.st_ino],
-        schema_sha256=digest)))
+    identity = binding_fields(business)
+    contract.write_text(json.dumps(dict(
+        identity, mode="shared_wal", portfolio_id=1, database_path=str(business), schema_sha256=digest,
+    )))
     contract.chmod(0o600)
+    migration = Path(__file__).resolve().parents[4] / "scripts/migrate_b0_safety.py"
+    plan_path = tmp_path / "plan.json"
+    receipt_path = tmp_path / "receipt.json"
+    args = [
+        "--stage", "consumption", "--database", str(business),
+        "--contract", str(contract), "--plan", str(plan_path),
+    ]
+    subprocess.run([sys.executable, str(migration), "plan", *args], check=True)
+    upgrade = json.loads(plan_path.read_text())
+    assert len(upgrade["ddl"]) == 2
+    subprocess.run([
+        sys.executable, str(migration), "apply", *args,
+        "--backup", str(tmp_path / "backup.db"), "--receipt", str(receipt_path), "--writers-stopped",
+    ], check=True)
+    assert json.loads(receipt_path.read_text())["status"] == "VERIFIED"
+    updated = json.loads(contract.read_text())
+    assert {key: updated[key] for key in identity} == identity
+    with closing(sqlite3.connect(business)) as db:
+        verify(db)
+        assert plan(db) == []
+        assert schema_digest(db) == updated["schema_sha256"] == upgrade["target_schema_sha256"]
     monkeypatch.setattr(database, "DB_PATH", str(business))
     monkeypatch.setenv("WEALTHPILOT_SQLITE_CONTRACT", str(contract))
     config = dict(archive=str(archive), oauth_state=str(archive), manual_cmb=[],
@@ -158,9 +178,17 @@ def test_production_import_is_opt_in_and_cannot_write_outside_consumption(tmp_pa
     config["manual_cmb"] = [str(contract)]
     runtime = SyncRuntime(config)
     assert runtime.cron
+    runtime = SyncRuntime(config | {"ccb_auto_import": True})
     _archive(archive, _pdf("2026-08-12", "消费", "07/31 07/31 样本商户 50.00 4321 50.00"))
     with runtime.session(write=True) as session:
         assert gmail_ingest.ingest_archive(session, archive)["new"] == 1
+        session.execute(insert(gmail_ingest.CCB_REVIEWS), {
+            "source_hash": "synthetic-review", "reason": "TEST_REVIEW",
+        })
+        session.execute(insert(gmail_ingest.CCB_QUALITY_DECISIONS), {
+            "source_hash": "synthetic-warning", "statement_date": "2026-08-12",
+            "status": "PASS_WITH_WARNING", "reason": "TEST_WARNING", "evidence": "{}",
+        })
     with runtime.session(write=True) as session:
         assert gmail_ingest.ingest_archive(session, archive)["new"] == 0
         for forbidden in ("DELETE FROM portfolios", "DELETE FROM consumption_event_notes", "CREATE TABLE forbidden (id INTEGER)"):
