@@ -1,6 +1,8 @@
 """Explicit MCP adapter for the signed, fixed-universe S3 v1.1 archive."""
 
-from backend.services import quality_valuation_research as archive
+from hashlib import sha256
+
+from backend.services import quality_valuation_research as archive, s3_v11_report
 from backend.services.s3_v11 import model, research
 
 METHOD = "v1.1"
@@ -33,7 +35,23 @@ def read(root, artifact_id, bundle):
         )
 
     result = payload["result"]
+    operating = (archive.read_bundle(bundle_path(root, parent_id))["payload"]["result"]
+                 if parent_id else result)
     valuation = result["valuation"]
+    report = s3_v11_report.render(result, operating)
+    reading = {
+        "version": s3_v11_report.VERSION,
+        "artifact_id": artifact_id,
+        "sha256": sha256(report.encode("utf-8")).hexdigest(),
+    }
+    reference = s3_v11_report.reference()
+    reading["ab_attribution"] = s3_v11_report.attribution(operating, reference)
+    reading["d10"] = {key: reference["d10"][key]
+                      for key in ("artifact_id", "result_sha256", "origin", "count")}
+    reading["settlement_status_labels"] = {
+        **s3_v11_report.STATUS, "UNKNOWN": "UNKNOWN（证据不足或数值未提供）",
+    }
+    reading["reference_sha256"] = archive.digest(reference)
 
     def compact(case):
         return {key: value for key, value in case.items()
@@ -46,6 +64,7 @@ def read(root, artifact_id, bundle):
                            if key not in {"cards", "valuation", "v1_0"}}
     professional_result.update(
         cards=cards,
+        reading_view=reading,
         summary=valuation["summary"],
         common={name: {symbol: {k: case[k] for k in ("M", "E", "scope", "quality", "failure")}
                        for symbol, case in cases.items()} for name, cases in valuation["common"].items()},
@@ -56,7 +75,7 @@ def read(root, artifact_id, bundle):
     return dict(
         synthetic=False, scenario="company_pool_research", status="partial",
         issues=["S3_V11_SIGNED_FROZEN_SCOPE", "REAL_HOLDER_DISTRIBUTIONS_UNVERIFIED"],
-        queried_at=result["decision_at"], conclusion=research.render(result),
+        queried_at=result["decision_at"], conclusion=report,
         intent=dict(symbols=list(SYMBOLS), method=METHOD),
         professional_result=professional_result,
         evidence=dict(artifact_id=artifact_id, verification=verification,
