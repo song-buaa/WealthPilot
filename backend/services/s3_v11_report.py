@@ -4,9 +4,9 @@ from functools import lru_cache
 import json
 from pathlib import Path
 
-from backend.services.s3_v11 import economic_tail, model, research
+from backend.services.s3_v11 import economic_tail, issuers, model, research
 
-VERSION = "s3-v11.reading-view.gemini.v1"
+VERSION = "s3-v11.reading-view.gemini.v2"
 D10_ID = "0d89ecf02aad73f8721b5470466081cd6ffb84cb74827e1f8ad1ae860a860949"
 CASES = ("cautious", "base", "optimistic")
 LABEL = dict(zip(CASES, ("谨慎", "基准", "乐观")))
@@ -196,13 +196,13 @@ def render(result, operating):
     for shock in history["terminal_diagnostics"]["sensitivity"]:
         if shock["symbol"] == "AAPL" and shock["source_stress"] == "NORMAL":
             lines.append(f"- T3 {shock['test']}：E年化 {number(shock['annual'], True)}，现值 {number(shock['pv'])} USD。")
-    write_issuers(lines, history, ref)
+    write_issuers(lines, history, values, ref)
     write_stress(lines, values, ref)
     return "\n".join(lines) + "\n"
 
 
 BRIDGE_FIELDS = {
-    "opening_cash": "期初现金", "cash": "期末现金", "debt": "期末债务", "lease": "租赁债务",
+    "opening_cash": "期初现金", "debt": "期末债务", "lease": "租赁债务（已含于账本总债务）",
     "terminal_units_proxy": "期末权利单位代理", "shares": "期末股本",
     "terminal_equity_diagnostic": "M期末股东权益", "terminal_equity": "M期末股东权益",
     "equity": "M期末股东权益", "operating_value": "M经营价值",
@@ -214,6 +214,43 @@ BRIDGE_FIELDS = {
 UNITS = ("除明确标示外，金额为十亿美元，股本为十亿股或十亿原权利单位，价格及每股价值为 USD。"
          "TSLA 增量经营路径使用美元原额和车辆数，既有主营价值为每股 USD。"
          "空值代表 UNKNOWN，失败年之后没有完成账本。")
+
+
+def closing_cash_bridge(case):
+    """Label the signed Y5 cash basis. Never infer a Y5 value from an incomplete path."""
+    rows, adapter = case["rows"], case["adapter_details"]
+    if not rows or rows[-1]["year"] != 5 or case["failure"] or case["M"]["terminal"] is None:
+        return None
+    if case["symbol"] == "ANT":
+        reserve = float(issuers.r4.F["ANT"]["cases"][case["case"]]["minimum_liquidity_bn"])
+        return adapter["cash"], reserve, adapter["cash"] - reserve
+    if {"closing_cash", "reserve"} <= rows[-1].keys() and adapter.get("cash") is not None:
+        return rows[-1]["closing_cash"], rows[-1]["reserve"], adapter["cash"]
+    return None
+
+
+def settlement_row(case, channel):
+    values = case[channel]
+    # Wealth already includes the dated proxies applicable at this settlement's clock.
+    # Use the preserved per-share components to disclose their aggregate.
+    total = values.get("wealth")
+    terminal = values.get("terminal")
+    distributions = None if terminal is None or total is None else total - terminal
+    return (settlement(case, channel, "terminal"),
+            STATUS.get(values["status"], number(distributions)),
+            settlement(case, channel, "wealth"))
+
+
+def write_settlements(lines, triples):
+    lines.extend(["### 每股结算（USD）", "",
+        "期间分派代理为签发结算中的期末财富减每股终值。实际分派 UNKNOWN。",
+        "", "| 情景／渠道 | 每股终值 | 期间分派代理合计 | 期末财富 |",
+        "|---|---:|---:|---:|"])
+    for name, case in triples.items():
+        for channel in ("M", "E"):
+            cells = " | ".join(settlement_row(case, channel))
+            lines.append(f"| {name}／{channel} | {cells} |")
+    lines.append("")
 
 
 def write_paths(lines, sym, triples):
@@ -237,15 +274,49 @@ def write_paths(lines, sym, triples):
             lines.extend([failure, "首次超限停止，两轨均无期末结算。", ""])
         bridge = case["adapter_details"]
         vocabulary = [f"{label} {number(bridge[key])}" for key, label in BRIDGE_FIELDS.items() if key in bridge]
+        cash = closing_cash_bridge(case)
+        if cash is not None:
+            closing, reserve, excess = map(number, cash)
+            vocabulary[:0] = [f"账本期末现金 {closing}", f"最低保留现金 {reserve}",
+                              f"进入估值的超额现金 {excess}"]
+        elif sym in FACILITY or sym in {"NVDA", "ANT"}:
+            vocabulary.append("Y5账本期末现金／最低保留现金／估值超额现金 UNKNOWN")
+        if sym == "NVDA" and cash is not None:
+            debt = case["rows"][-1]["closing_debt"]
+            other_assets = (bridge["equity"] - bridge["operating_value"] - cash[2] + debt
+                            + bridge["tail_claim"] - bridge["additional_asset"])
+            vocabulary.extend([f"期末债务 {number(debt)}",
+                               f"期初其他非经营资产估值净额 {number(other_assets)}"])
+        if sym == "BRK.B" and bridge.get("equity") is not None:
+            net = bridge["equity"] - bridge["operating_value"]
+            vocabulary.append(f"非经营及权益净调整 {number(net)}（含监管折减）")
         if vocabulary:
-            lines.extend(["**条件账本与权益桥**。"+ "，".join(vocabulary) +"。", ""])
+            lines.extend(["**条件账本与权益桥**。" + "，".join(vocabulary) + "。", ""])
         economic = case["economic_tail_details"]
         if economic:
             metrics = {"ev5": "经营终值", "bridge": "非经营及权益净调整",
                        "terminal_equity": "期末股东权益", "operating_value_e": "E经营价值"}
             terms = [f"{label} {number(economic[k])}" for k, label in metrics.items() if k in economic]
+            if cash is not None and sym in {"GOOG", "MSFT", "META"} and "bridge" in economic:
+                net = economic["bridge"] - cash[2] + bridge["debt"]
+                terms.append(f"除超额现金及账本债务外的权益调整净额 {number(net)}")
             if terms:
                 lines.extend(["**E尾值桥**。" + "，".join(terms) + "。", ""])
+        elif case["economic_params"].get("operating_value_e") is not None:
+            lines.extend([f"**E尾值桥**。E经营价值 {number(case['economic_params']['operating_value_e'])}。"
+                          "其余非经营和权益项目沿用签发桥。", ""])
+        params = case["economic_params"]
+        if params:
+            rate = params.get("wacc", params.get("k"))
+            capital = [f"E折现率代理 {number(rate, True)}"]
+            if economic and "ke_proxy" in economic:
+                capital.append(f"股权成本代理 {number(economic['ke_proxy'], True)}")
+                i = CASES.index(name)
+                kd = economic_tail.KD[i] * (1 - economic_tail.TAX[sym][i])
+                capital.append(f"税后债务成本代理 {number(kd, True)}")
+            if bridge.get("claim_discount_rate") is not None:
+                capital.append(f"合同索偿折现率代理 {number(bridge['claim_discount_rate'], True)}")
+            lines.extend(["**资本成本**。" + "，".join(capital) + "。", ""])
         if sym == "TSLA":
             lines.extend(["TSLA为主营加增量经营的限定诊断。未披露的最低现金、期末债务和总股本不作补值。", ""])
 
@@ -257,7 +328,7 @@ def quality_fact(symbol, key, fact):
     return fact
 
 
-def write_issuers(lines, history, ref):
+def write_issuers(lines, history, values, ref):
     for sym in model.SYMS:
         security = f"{sym}:US"
         source = ref["cards"][security]
@@ -284,6 +355,7 @@ def write_issuers(lines, history, ref):
             lines.append(f"- **{label}**。原状态 {floor.get('status', 'UNKNOWN')}。"
                          f"{floor.get('reason', '')} 未重认证。")
         lines.extend(["", f"跟踪指标：{TRACK[sym]}。指标只用于检验上述经营假设。", ""])
+        write_settlements(lines, {LABEL[name]: values["triples"][sym][name] for name in CASES})
         write_paths(lines, sym, triples)
         lines.extend([f"### {security} {SECURITY.get(sym, '')} 发行人来源", ""])
         for key, doc in source["sources"].items():
@@ -306,6 +378,7 @@ def write_stress(lines, values, ref):
     for case in values["alternatives"]:
         outcome = "／".join(settlement(case, ch, "annual", True) for ch in ("M", "E"))
         lines.extend([f"- META:US Class A · {case['alternative']}。M／E {outcome}。", ""])
+    write_settlements(lines, {case["alternative"]: case for case in values["alternatives"]})
     d10 = ref["d10"]
     lines.extend(["## D10 已验联合敏感性", "",
         f"历史基准 {d10['origin']}，签发 {d10['count']} 条路径。工件 `{d10['artifact_id']}`，"
