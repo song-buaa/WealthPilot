@@ -126,7 +126,7 @@ def derive_revision(base, previous_philosophy, previous_policy, philosophy, poli
         inherited_content_approval_date=(base.inherited_content_approval_date
             if isinstance(base, ExternalSnapshot) else base.content_approved_on),
         allocation=allocation, rules=rules,
-        contextual_clauses=refs, strategic_review_scope=scope, **bindings)
+        contextual_clauses=refs, strategic_review_scope=scope, etf_listings=getattr(base, "etf_listings", {}), **bindings)
     if hasattr(base, "btc_governance"):
         from .btc_governance import SECTIONS
         snapshot = ExternalBtcSnapshot(**fields, btc_governance=base.btc_governance.model_dump() | {

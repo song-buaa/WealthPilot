@@ -500,27 +500,56 @@ def test_abandoned_generation_stops_before_fact_finalization(analysis_db,monkeyp
 
 @pytest.mark.parametrize('after_own_timeout',[False,True])
 def test_external_cancellation_is_not_relabelled_as_own_deadline(analysis_db,monkeypatch,after_own_timeout):
+    from app import analysis_runtime
     from backend.services import decision_service_v3 as svc
-    receipt=facts()
-    async def stream(*a,**kw):
-        kw['stage_callback'](NS(route='position_single'),NS(position_evidence=receipt))
+
+    receipt = facts()
+    elapsed = [0.0]
+    trace = []
+    monkeypatch.setattr(analysis_runtime, 'time', NS(monotonic=lambda: elapsed[0]))
+
+    async def cancel_as_caller():
+        elapsed[0] = .201  # Wall deadline is past in both cancellation cases.
+        trace.append('caller_cancel')
+        asyncio.current_task().cancel()
+        await asyncio.sleep(0)
+
+    async def stream(*a, **kw):
+        kw['stage_callback'](NS(route='position_single'), NS(position_evidence=receipt))
+        trace.append('stream')
+        outer, inner = [scope for scope, _ in current().timeout_scopes]
         if not after_own_timeout:
-            # Wall deadline passed, but neither owned timeout callback fired.
-            current().deadline=time.monotonic()-1
-            asyncio.current_task().cancel()
-            await asyncio.sleep(0)
+            assert not inner.expired() and not outer.expired()
+            await cancel_as_caller()
         else:
-            try:await asyncio.sleep(10)
+            loop = asyncio.get_running_loop()
+            inner.reschedule(loop.time())
+            try:
+                await loop.create_future()
             finally:
-                try:await asyncio.sleep(.5)
+                assert inner.expired() and not outer.expired()
+                trace.append('work_timeout')
+                outer.reschedule(loop.time())
+                try:
+                    await loop.create_future()
                 except asyncio.CancelledError:
-                    # A separate caller cancellation after the outer deadline.
-                    asyncio.current_task().cancel()
-                    await asyncio.sleep(0)
+                    assert outer.expired()
+                    trace.append('outer_timeout')
+                    await cancel_as_caller()
         yield
-    monkeypatch.setattr(svc,'run_chat_stream_v3',stream)
+
+    monkeypatch.setattr(svc, 'run_chat_stream_v3', stream)
+
     async def run():
-        with budget_context(Policy(total_seconds=.2)):
+        with budget_context(Policy(total_seconds=.2)) as budget:
+            # Keep real asyncio scopes but arm them at the asserted stage.
+            # The test controls the work budget independently of setup speed.
+            real_timeout = budget.timeout
+            monkeypatch.setattr(budget, 'timeout', lambda _seconds: real_timeout(None))
             with pytest.raises(asyncio.CancelledError):
-                await analyze(analysis_db,7,'analyze_position',dict(question='frozen'),synthetic=True,async_l1=True)
+                await analyze(analysis_db, 7, 'analyze_position', dict(question='frozen'),
+                              synthetic=True, async_l1=True)
+
     asyncio.run(run())
+    assert trace == (['stream', 'work_timeout', 'outer_timeout', 'caller_cancel']
+                     if after_own_timeout else ['stream', 'caller_cancel'])

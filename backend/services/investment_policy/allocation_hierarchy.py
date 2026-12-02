@@ -5,6 +5,7 @@ from fractions import Fraction
 import re
 
 from backend.services.execution_batch.trusted_instruments import TRUSTED_INSTRUMENTS
+from backend.services.instruments.etf_listings import US_EQUITY_ETF_SOURCES
 from backend.services.instruments.issuers import IDENTITIES, ISSUERS, extended_common_issuer, policy_target_identity
 from backend.utils.symbol import parse_symbol
 
@@ -15,12 +16,6 @@ from .parser import PolicyError
 STRATEGIC_BUCKETS = {
     'growth_and_alternatives': ('us_etf', 'us_direct', 'china', 'gold', 'btc'),
     'stable_pool': ('ib01', 'cbu3', 'cash'),
-}
-# Exact US listings independently identified by the issuers.
-US_EQUITY_ETFS = {
-    'SPY': 'https://www.ssga.com/us/en/intermediary/etfs/state-street-spdr-sp-500-etf-trust-spy',
-    'QQQ': 'https://www.invesco.com/us/en/financial-products/etfs/invesco-qqq-trust-series-1.html',
-    'SPMO': 'https://www.invesco.com/us/en/financial-products/etfs/invesco-sp-500-momentum-etf.html',
 }
 DIRECT_VEHICLES = {'COMMON_STOCK', 'ADR', 'DEPOSITARY_RECEIPT'}
 ACCOUNT_FACTS = {
@@ -49,7 +44,7 @@ def _binance_btc(row):
             and row.get("original_currency") == "USDT")
 
 
-def _identity(ref, row, economic, coverage, direct_symbols, listings):
+def _identity(ref, row, economic, coverage, direct_symbols, listings, etf_listings=None):
     """Return (policy bucket, optional ETF product, identity evidence)."""
     manual = ref.startswith('wealth:')
     vehicle = row.get('vehicle_type')
@@ -93,8 +88,16 @@ def _identity(ref, row, economic, coverage, direct_symbols, listings):
         return None
 
     if vehicle == 'ETF' and currency == 'USD':
-        if economic == 'EQUITY' and market == 'US' and ticker in US_EQUITY_ETFS:
-            return ('us_etf', ticker, [US_EQUITY_ETFS[ticker]]) if claim in {None, 'US_EQUITY_ETF'} else None
+        if economic == 'EQUITY' and market == 'US':
+            listing = (etf_listings or {}).get(symbol)
+            if listing is not None:
+                if (row.get("cusip") not in (None, listing.cusip)
+                        or row.get("isin") not in (None, listing.isin)):
+                    return None
+                return ('us_etf', ticker, [listing.evidence_url, listing.identity_filing_url, listing.evidence_sha256]
+                    ) if claim in {None, 'US_EQUITY_ETF'} else None
+            if ticker in US_EQUITY_ETF_SOURCES:
+                return ('us_etf', ticker, [US_EQUITY_ETF_SOURCES[ticker]]) if claim in {None, 'US_EQUITY_ETF'} else None
         if economic == 'FIXED_INCOME' and market == 'LSE':
             for key in ('IB01', 'CBU3'):
                 instrument = TRUSTED_INSTRUMENTS[key]
@@ -192,6 +195,7 @@ def build_hierarchy(snapshot: Snapshot, *, denominator, included, coverage):
     """Use B2-qualified CNY amounts and canonical economic classes from one freeze."""
     allocation = snapshot.allocation
     listings = getattr(snapshot, "listings", {})
+    etf_listings = getattr(snapshot, "etf_listings", {})
     target_issuers = getattr(snapshot, "target_issuers", {})
     direct_symbols = set()
     direct_targets = {}
@@ -218,7 +222,7 @@ def build_hierarchy(snapshot: Snapshot, *, denominator, included, coverage):
         if item.amount_cny == 0:
             continue
         ref = item.source_ref
-        match = _identity(ref, row, economic, coverage, direct_symbols, listings)
+        match = _identity(ref, row, economic, coverage, direct_symbols, listings, etf_listings)
         if match is None:
             unknown.append(ref)
             unclassified += item.amount_cny

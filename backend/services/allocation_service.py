@@ -597,10 +597,11 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
     from pydantic import TypeAdapter, ValidationError
 
     from backend.services.allocation_scenarios import CashLot, ScenarioHolding, TransitionRejected, simulate_transition
+    from backend.services.instruments.etf_listings import US_EQUITY_ETF_SOURCES, owner_etf_listings
     from backend.services.instruments.issuers import IDENTITIES, ISSUERS
     from backend.services.execution_batch.trusted_instruments import TRUSTED_INSTRUMENTS
     from backend.services.investable_assets import ScopeEvidence, _amount, manual_quality_issues, _source_current, project_investable_assets
-    from backend.services.investment_policy.allocation_hierarchy import US_EQUITY_ETFS, _identity, build_hierarchy, formal_strategic_review
+    from backend.services.investment_policy.allocation_hierarchy import _identity, build_hierarchy, formal_strategic_review
     from backend.services.investment_policy.concentration import analyze_scenario_concentration, _canonical, _pinned_policy
     from backend.services.investment_policy.concentration_adapter import _read_etf_evidence
     from backend.services.investment_policy.contracts import digest
@@ -744,10 +745,27 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
         instruments[symbol] = ({"symbol": symbol, "currency": "USD", "vehicle_type": "COMMON_STOCK",
                                 "economic_asset_class": "EQUITY", "cusip": getattr(listing, "cusip", None)},
                                "EQUITY", ("scenario:canonical_issuer_listing",))
-    for ticker, url in US_EQUITY_ETFS.items():
+    # Use the admissions bound to this PolicyReference, never the live
+    # policy publication configuration or the caller's scenario payload.
+    frozen_etfs = getattr(policy, "etf_listings", {})
+    try:
+        effective_etfs = owner_etf_listings(
+            (listing for listing in frozen_etfs.values() if listing.valid_from <= at.date() <= listing.valid_until),
+            at.date(), verify_owner=True)
+    except ValueError as exc:
+        raise TransitionRejected("SCENARIO_BUY_IDENTITY_OR_CASH_INVALID") from exc
+    if (any(key != listing.symbol for key, listing in frozen_etfs.items())
+            or instruments.keys() & effective_etfs.keys()):
+        raise TransitionRejected("SCENARIO_BUY_IDENTITY_OR_CASH_INVALID")
+    for ticker, url in US_EQUITY_ETF_SOURCES.items():
         symbol = f"{ticker}:US"
         instruments[symbol] = ({"symbol": symbol, "currency": "USD", "vehicle_type": "ETF",
                                 "economic_asset_class": "EQUITY"}, "EQUITY", (url,))
+    for symbol, listing in effective_etfs.items():
+        instruments.setdefault(symbol, (
+            {"symbol": symbol, "currency": listing.currency, "vehicle_type": listing.vehicle,
+             "economic_asset_class": "EQUITY", "cusip": listing.cusip, "isin": listing.isin},
+            "EQUITY", (listing.evidence_url, listing.identity_filing_url, listing.evidence_sha256)))
     for ticker in ("IB01", "CBU3"):
         product = TRUSTED_INSTRUMENTS[ticker]
         symbol = f"{product.local_symbol}:LSE"
@@ -819,7 +837,7 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
                    "investment_policy/allocation_hierarchy.py", "investment_policy/concentration.py",
                    "investment_policy/etf_observation.py", "investment_policy/etf_release.py",
                    "investment_policy/concentration_adapter.py", "instruments/issuers.py",
-                   "instruments/classification.py", "instruments/etf_holdings.py")
+                   "instruments/classification.py", "instruments/etf_holdings.py", "instruments/etf_listings.py")
         archive = {"evidence_archive": {
             "normalized_input": request.model_dump(mode="json"),
             "method": "wealthpilot.portfolio-transition.v1",

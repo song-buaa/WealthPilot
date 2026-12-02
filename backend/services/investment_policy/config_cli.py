@@ -230,7 +230,7 @@ def main(argv=None):
             else:
                 config = _json(private_artifact(args.config)) if args.config else None
                 candidate, sources = preview(publisher, args.scope, config, trust["listings"],
-                                             code_sha=trust["code_sha"], rollback_to=args.rollback_to)
+                                             code_sha=trust["code_sha"], rollback_to=args.rollback_to, etf_listings=trust.get("etf_listings", ()))
             if args.philosophy:
                 with store.connection() as db:
                     bundle = _candidate_content(store, db, candidate, tuple(sources.values()))
