@@ -433,10 +433,24 @@ class TransitionStage(TransitionModel):
     actions: list[TransitionAction] = Field(min_length=1, max_length=12)
 
 
-class TransitionRequest(TransitionModel):
-    snapshot_id: Annotated[str, Field(pattern=r"^asset-view:v1:[1-9][0-9]{0,17}$")]
-    snapshot_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-    policy_bundle_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+SnapshotId = Annotated[str, Field(pattern=r"^asset-view:v1:[1-9][0-9]{0,17}$")]
+SourceHash = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+class AllocationSourceReference(TransitionModel):
+    snapshot_id: SnapshotId | None = None
+    snapshot_sha256: SourceHash | None = None
+    policy_bundle_sha256: SourceHash | None = None
+
+    @model_validator(mode="after")
+    def complete_historical_reference(self):
+        parts = (self.snapshot_id, self.snapshot_sha256, self.policy_bundle_sha256)
+        if any(parts) and not all(parts):
+            raise ValueError("PORTFOLIO_HISTORICAL_REFERENCE_INCOMPLETE")
+        return self
+
+
+class TransitionRequest(AllocationSourceReference):
     paths: dict[Literal["A", "B"], list[TransitionStage]]
     assumed_denominator_cny: PositiveMoney | None = None
     assumed_amounts_cny: dict[Ref, Money] = Field(default_factory=dict, max_length=100)

@@ -69,7 +69,7 @@ def api_snapshot(snapshot_id: str | None = None) -> dict:
 
 @router.post("/simulate-transition")
 def api_simulate_transition(request: TransitionRequest) -> dict:
-    """Simulate against one explicitly selected private U1. No writes or refresh."""
+    """Simulate against one current registered inventory or explicitly selected U1."""
     import os
 
     from app.asset_views import ERRORS
@@ -81,7 +81,7 @@ def api_simulate_transition(request: TransitionRequest) -> dict:
                                       os.environ.get("WEALTHPILOT_SQLITE_CONTRACT"))
     except PolicyError as exc:
         code = str(exc)
-        if code in {"POLICY_VERSION_CONFLICT", "POLICY_SCOPE_MISMATCH"}:
+        if code in {"POLICY_VERSION_CONFLICT", "POLICY_SCOPE_MISMATCH", "REGISTERED_INVENTORY_VIEW_UNAVAILABLE"}:
             raise HTTPException(409, detail=code) from None
         if code == "POLICY_CONTEXT_UNAVAILABLE" or code.startswith("CONCENTRATION_"):
             raise HTTPException(503, detail=code) from None

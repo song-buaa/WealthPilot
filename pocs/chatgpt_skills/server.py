@@ -263,7 +263,7 @@ def create_server(settings):
         if prepare_config:
             instructions.append(
                 "Call prepare_asset_analysis only when a new view is needed and the refresh is authorized. "
-                "Ordinary holdings, wealth and historical report queries do not call prepare. Reuse the same "
+                "Ordinary holdings, wealth, current portfolio risk, simulation, decision preview, reconciliation and historical reports do not call prepare. Reuse the same "
                 "analysis_request_id for pending or lost responses and the same snapshot_id once ready. "
                 "Stop on failed or expired prepare and explain the limitation."
             )
@@ -316,7 +316,7 @@ def create_server(settings):
         register_consumption(server, consumption_config, security_meta)
     if os.environ.get('WEALTHPILOT_POLICY_DB_PATH'):
         @server.tool(meta=security_meta,annotations=ToolAnnotations(read_only_hint=True,destructive_hint=False,open_world_hint=False),
-            description='Read the same verified active Policy Bundle as original Web/PEER/Allocation. No policy writes, broker sync or orders. NOT_ACTIVE is not activation. Scope is a projection only; portfolio and private path are server-controlled. For scope=risk, an explicit snapshot_id adds a readonly concentration projection; no snapshot is generated. ETF observation amounts are research estimates with unknown tails. Use only formal policy_hits for risk decisions. Explain structured thresholds, never redefine them. For execution timing of new funds, builds, additions, trims, exits or rebalancing, set execution_timing=true to get the same PO-approved analysis method across chats. This lookup makes no market request. Follow evidence_workflow before replying, actively filling applicable gaps via the existing tools. Disclose method version and evidence qualifications. Do not request it for pure quotes, holdings, historic reports, valuation, or strategic target design.')
+            description='Read the same verified active Policy Bundle as original Web/PEER/Allocation. No policy writes, broker sync or orders. NOT_ACTIVE is not activation. Scope is a projection only; portfolio and private path are server-controlled. For scope=risk, read current registered assets by default. An explicit snapshot_id selects a historical U1. No prepare or snapshot is generated. ETF observation amounts are research estimates with unknown tails. Use only formal policy_hits for risk decisions. Explain structured thresholds, never redefine them. For execution timing of new funds, builds, additions, trims, exits or rebalancing, set execution_timing=true to get the same PO-approved analysis method across chats. Method lookup by itself makes no market request. Current risk may use existing public valuation. Follow evidence_workflow before replying, actively filling applicable gaps via the existing tools. Disclose method version and evidence qualifications. Do not request it for pure quotes, holdings, historic reports, valuation, or strategic target design.')
         def get_investment_policy_context(scope: Literal['portfolio','position','risk','full']='portfolio', symbol: str | None = None,
                 snapshot_id: Annotated[str, Field(pattern=r'^asset-view:v1:[1-9][0-9]{0,17}$')] | None = None,
                 execution_timing: StrictBool = False) -> dict:
@@ -325,10 +325,13 @@ def create_server(settings):
                     raise ToolError('POLICY_RISK_SNAPSHOT_SCOPE_REQUIRED')
                 result = client.call('get_investment_policy_context', {'scope': scope, 'snapshot_id': snapshot_id})
             else:
-                from backend.services.investment_policy.runtime import context
+                from backend.services.investment_policy.runtime import context, current
                 from backend.services.investment_policy.parser import PolicyError
                 try:
-                    result = context(settings.portfolio_id,consumer='mcp',view=scope,symbol=symbol)
+                    if scope == 'risk' and current(settings.portfolio_id).registered_assets:
+                        result = client.call('get_investment_policy_context', {'scope': scope, 'symbol': symbol})
+                    else:
+                        result = context(settings.portfolio_id,consumer='mcp',view=scope,symbol=symbol)
                 except PolicyError:
                     if not execution_timing:
                         raise ToolError('POLICY_CONTEXT_UNAVAILABLE') from None
@@ -340,7 +343,7 @@ def create_server(settings):
             return result
         @server.tool(meta=security_meta,
             annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False),
-            description=("Deterministic A/B portfolio simulation against one existing U1 and ACTIVE bundle. "
+            description=("Deterministic A/B simulation on one current registered portfolio and ACTIVE bundle. Omit all technical references for current analysis; supply all three original references only for explicit historical U1. Pass the returned analysis_ref to decision preview. "
                          "Amounts and fees use source currency (external salary is CNY). Transfer rate is destination "
                          "units per source unit. Preserve scenario and uncertainty labels. No model, sync, orders or policy writes."))
         def simulate_portfolio_transition(request: TransitionRequest) -> dict:

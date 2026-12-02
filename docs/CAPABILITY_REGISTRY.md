@@ -318,6 +318,10 @@ L1 v2 单标条件估值沿[原 4.2 研究准备](../backend/services/position_a
 
 下列阶段沿用历史编号与验收记录。现行 D 及 E/F 入口与历史候选状态分别按原发布证据核对。
 
+#### 4.5 当前资产默认入口
+
+C 风险、D 模拟、E 预览和 F 复核默认消费原 Allocation 的当前资产一致性读取，不要求先 prepare。D 所有路径共用同一基准；E 可通过服务端 `analysis_ref` 复用 D，在私有 Web 明确确认时归档已审阅事实；F 读取原决定档案并直接比较当前资产。原历史 U1、E1 决定及工具权限仍适用。参见 [当前及历史合同](ARCHITECTURE_CURRENT.md#45-当前资产组合分析与复核)和 [实际 MCP 协议验收](../pocs/chatgpt_skills/test_policy_protocol.py)。
+
 #### D 多阶段组合模拟（原隔离验收）
 
 - 场景 owner 继续为 `backend/services/allocation_scenarios.py`。原 `ScenarioLeg` 与单标消费保持兼容。D 通过 AllocationService 读取既有 U1、A-min 和同一 ACTIVE PolicyReference，按阶段复用 B3、C 及 ETF 观察投影。

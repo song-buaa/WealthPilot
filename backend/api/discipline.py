@@ -13,8 +13,13 @@ router = APIRouter()
 
 @router.get('/policy-context')
 def get_policy_context(view: str = 'portfolio', symbol: str | None = None):
-    from backend.services.investment_policy.runtime import context
+    from backend.services.investment_policy.runtime import context, current
     try:
+        if view == "risk" and current(_pid()).registered_assets:
+            from app.database import DB_PATH
+            from backend.services.allocation_service import read_risk_context
+
+            return read_risk_context(DB_PATH, _pid(), consumer="web", symbol=symbol)
         return context(_pid(), consumer='web', view=view, symbol=symbol)
     except ValueError:
         raise HTTPException(409, detail='POLICY_CONTEXT_UNAVAILABLE') from None

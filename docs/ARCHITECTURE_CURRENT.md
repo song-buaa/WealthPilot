@@ -390,6 +390,17 @@ F 只读原 E1 当前确认版或指定历史 revision，核对原 U1 摘要，�
 - 当前分母、B3 差距和 C 风险沿用原解析。正式新增/持续/有证可解除风险与观察估计分开。只读复核不会更改 E 风险/历史或批准下一腿。续办沿用 E 的预览及确认。
 - Web `POST /api/allocation/governance/reconcile`、MCP 与 PEER 继续使用原隔离组合治理入口，依赖未变。下一次复核时间由用户人工确定。无额外迁移、后台扫描、券商入口或生产启用。
 
+## 4.5 当前资产组合分析与复核
+
+A/B/C/D/E/F 共用原 Allocation 当前一致性读取及 ACTIVE 的登记非养老资产口径。省略历史引用时，读取已入库的券商和手工资产，使用现有行情及日汇率。原临时 SQLite 副本服务单次计算，C/D/E 预览和 F 读取均不要求 prepare、写入 U1 或刷新券商。
+
+- C 使用 `get_investment_policy_context(scope="risk")`。显式 `snapshot_id` 仍选择历史 U1。真实证据不足时，正式风险和 ETF 观察结果分别降级。
+- D 使用 `simulate_portfolio_transition(request={"paths": …})`。同一请求的所有路径和阶段共享资产、汇率、政策及 ETF 证据。当前结果的 `analysis_ref` 由服务端写入摘要绑定的私有分析缓存，五分钟内且仍存在时可供 E 引用。旧历史模式仍要求完整的 ID、快照 SHA 和政策 Bundle SHA；引用缺失或错误时拒绝。
+- E 使用 `preview_portfolio_review_decision` 直接预览当前资产，或以 `analysis_ref` + `selected_path` 复用 D。服务端校验组合、摘要及有效期；只在当前事实等价时接受 D 已审阅结果。报价取回时间与捕获时钟变化可通过，持仓、价格观察时点、FX、政策或有效风险证据变化需要重审。私有 Web 确认复核事实后，把原预览内容写入既有 `evidence_archive`。生产 MCP 继续仅可读或预览。
+- F 使用 `get_portfolio_review_followups(reconciliation={})` 读取最近未撤销决定并与当前资产比较，也支持指定历史决定和显式历史对照。没有决定时返回 `NO_REVIEW_OBJECT`。市值、现金及负债差异不构成成交或资金执行凭证。
+
+Web 与 MCP worker 沿用同一用户的原私有分析缓存目录。缓存丢失、淘汰或过期时重新模拟；正式历史由 E1 归档独立提供。无新表、工具或迁移。真实资产联合验收及正式保存分别受既有发布与用户授权约束。
+
 ## 4.4 E/F 最小生产启用合同
 
 默认关闭。正式环境配置 `WEALTHPILOT_E1_PORTFOLIO_MODE=PRODUCTION`、`WEALTHPILOT_E1_PORTFOLIO_ACCESS=READ|PREVIEW|CONFIRM`。三档依次允许读历史/风险候选/复核、增加无落盘预览、增加明确确认保存。Public Demo 和未配置的进程不开放生产合同。`ISOLATED` 沿用原隔离入口。

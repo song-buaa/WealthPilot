@@ -374,3 +374,161 @@ def test_ef_production_mcp_uses_private_read_and_never_registers_confirmation(tm
 
     asyncio.run(run())
     assert e1.path.read_bytes() == before
+
+
+def test_current_cdef_through_live_mcp_protocol(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    import sqlite3
+
+    from app.asset_views import cache_root
+    from backend.services.investment_thesis.portfolio_store import migrate_portfolio_governance
+    from tests.test_investment_thesis import sample
+    # Business fixture creation runs in the real backend environment, separate from the MCP server.
+    import subprocess
+
+    subprocess.run([os.environ["WP_BUSINESS_PYTHON"], "-c", """
+from pathlib import Path
+from datetime import datetime, timezone
+import json
+import sys
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from app.models import Position
+from services.broker_sync.models import PositionSnapshotRun
+from services.broker_sync.repository import published_positions
+from tests.test_analysis_skills import analysis_db
+from tests.test_policy_colocated import shared
+from tests.test_policy_fast_release_v11 import CODE, SCOPE, preview_content, registered_candidate, registered_sources, run, sources_for
+
+root = Path(sys.argv[1])
+with pytest.MonkeyPatch.context() as env:
+    shared_db = shared.__wrapped__(root, env)
+    evidence = registered_candidate(root, env, shared_db)
+    sources = registered_sources(*sources_for(evidence[0]))
+    draft = preview_content(evidence[0], SCOPE, sources, code_sha=CODE)
+    run(evidence, root, draft, sources)
+    database = analysis_db.__wrapped__(root, env)
+    at = datetime.now(timezone.utc)
+    with Session(create_engine("sqlite:///" + str(database))) as db:
+        position = db.get(Position, 1)
+        position.broker, position.broker_account_id, position.sync_source = "tiger", "TEST_ONLY", "api"
+        position.ticker, position.symbol = "600519", "600519:SH"
+        position.currency, position.original_currency = "CNY", "CNY"
+        position.vehicle_type, position.economic_asset_class = "COMMON_STOCK", "EQUITY"
+        position.classification_verification_status = "VERIFIED"
+        position.classification_source, position.classification_version = "TEST_ONLY", "canonical-v1"
+        run_record = PositionSnapshotRun(portfolio_id=7, broker="tiger", account_id="TEST_ONLY",
+            sync_source="api", started_at=at, finished_at=at, status="success")
+        db.add(run_record)
+        db.flush()
+        db.expire_all()
+        run_record.context_json = json.dumps(dict(quality="current", complete=True, issues=[],
+            positions_as_of=at.isoformat(), price_as_of=at.isoformat(),
+            published_positions=published_positions(db, run_record)))
+        db.commit()
+""", str(tmp_path)], check=True, timeout=60)
+    policy_db = tmp_path / "business.db"
+    analysis_db = tmp_path / "analysis.db"
+    monkeypatch.setenv("WEALTHPILOT_POLICY_DB_PATH", str(policy_db))
+    monkeypatch.setenv("WEALTHPILOT_POLICY_SCOPE", "portfolio:7")
+    monkeypatch.setenv("WEALTHPILOT_POLICY_SHARED_CONTRACT", str(tmp_path / "database-contract.json"))
+    cache = tmp_path / "private-cache"
+    monkeypatch.setenv("WEALTHPILOT_ANALYSIS_CACHE_DIR", str(cache))
+    monkeypatch.setenv("WEALTHPILOT_E1_PORTFOLIO_MODE", "ISOLATED")
+    e1 = ThesisStore(tmp_path / "private-e1" / "research.sqlite", 7)
+    e1.init()
+    thesis = e1.save(sample("meituan-v1"), 0, "current-test-thesis")
+    migrate_portfolio_governance(e1)
+    config = tmp_path / "read.json"
+    config.write_text(json.dumps({"database_path": str(analysis_db), "portfolio_id": 7}))
+    config.chmod(0o600)
+    analysis_db.chmod(0o400)
+    cfg = settings(e1.path, None)
+    cfg.prepare_config = None
+    cfg.e1_enable_writes = False
+    cfg.real_config = str(config)
+    before = analysis_db.read_bytes(), policy_db.read_bytes(), e1.path.read_bytes()
+    paths = {path: [{"label": "S1", "actions": [
+        {"kind": "SELL_TO_CASH", "action_id": "sale", "position_ref": "position:1", "amount": "1",
+         "fee": "0", "outcome": outcome, "assumption": "TEST_ONLY"}
+    ]}] for path, outcome in (("A", "APPLIED"), ("B", "FAILED"))}
+    now = datetime.now(timezone.utc)
+    proposal = {"bundle_id": "current-mcp", "request_id": "current-mcp-1", "expected_revision": 0,
+                "items": [{"item_id": "plan", "kind": "PLANNED_TRANSITION_HOLD", "reason": "TEST_ONLY",
+                           "stage_index": 1, "review_due_at": (now+timedelta(days=1)).isoformat(),
+                           "expires_at": (now+timedelta(days=2)).isoformat(), "revoke_when": "Facts change"}]}
+
+    async def run_protocol():
+        async with Client(create_server(cfg), mode="legacy") as client:
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+            assert "prepare_asset_analysis" not in tools
+
+            async def call(name, arguments):
+                result = await client.call_tool(name, arguments)
+                assert not result.is_error, result.content
+                return result.structured_content or json.loads(result.content[0].text)
+
+            allocation = await call("review_portfolio", {"request": {"question": "查看当前组合配置"}})
+            assert allocation["snapshot_id"] is None
+            assert allocation["evidence"]["allocation"]["denominator_qualified"]
+            risk = await call("get_investment_policy_context", {"scope": "risk"})
+            assert risk["concentration"]["status"] in {"DIAGNOSTIC", "CONDITIONAL_RISK"}, risk
+            assert "REGISTERED_INVENTORY_VIEW_UNAVAILABLE" not in risk["risk_diagnostic"]["asset_issues"]
+            simulation = await call("simulate_portfolio_transition", {"request": {"paths": paths}})
+            assert simulation["source_mode"] == "CURRENT"
+            assert simulation["paths"]["A"][0]["investment_assets_cny"] == allocation["evidence"]["allocation"]["denominator_cny"]
+            assert simulation["paths"]["A"][0] == simulation["paths"]["B"][0]
+            assert simulation["paths"]["B"][1]["actions"][0]["blocked_reason"] == "SCENARIO_ACTION_FAILED"
+            approved = {**proposal, "analysis_ref": simulation["analysis_ref"], "selected_path": "A"}
+            preview = await call("preview_portfolio_review_decision", {"request": approved})
+            independent = {**proposal, "request_id": "separate",
+                "items": [{k: v for k, v in proposal["items"][0].items() if k != "stage_index"}
+                          | {"kind": "CONDITIONAL_HOLD", "research": [
+                              {"thesis_id": thesis["thesis_id"], "revision": 1, "sha256": thesis["sha256"]}]}]}
+            await call("preview_portfolio_review_decision", {"request": independent})
+            empty = await call("get_portfolio_review_followups", {"reconciliation": {}})
+            assert empty["decision_state"] == "NO_REVIEW_OBJECT"
+            assert before == (analysis_db.read_bytes(), policy_db.read_bytes(), e1.path.read_bytes())
+            mismatch = await client.call_tool("preview_portfolio_review_decision",
+                {"request": {**approved, "analysis_ref": "f" * 64}})
+            assert mismatch.is_error and "INVALID_REANALYZE" in str(mismatch.content)
+            rejected = await client.call_tool("simulate_portfolio_transition",
+                {"request": {"paths": paths, "snapshot_id": "asset-view:v1:1"}})
+            assert rejected.is_error
+            spoofed = await client.call_tool("simulate_portfolio_transition",
+                {"request": {"paths": paths, "positions": [{"market_value_cny": 1}]}})
+            assert spoofed.is_error
+            confirmation = {"request": {**{key: preview[key] for key in (
+                "preview_token", "preview_fingerprint", "request_id")}, "selected_item_ids": ["plan"],
+                "confirmed": True, "confirmation": "保存这次组合决定"}}
+            saved = await call("commit_portfolio_review_decision", confirmation)
+            assert await call("commit_portfolio_review_decision", confirmation) == saved
+            readback = await call("get_portfolio_review_followups", {"request": {"bundle_id": "current-mcp", "revision": 1}})
+            archive = readback["records"][0]["evidence_archive"]
+            assert archive["scenario"]["paths"] == simulation["paths"]
+            assert archive["snapshot"]["snapshot_id"] == "current-observation"
+
+            stale = await call("preview_portfolio_review_decision",
+                {"request": {**approved, "request_id": "stale-preview", "bundle_id": "stale-bundle"}})
+            analysis_db.chmod(0o600)
+            with sqlite3.connect(analysis_db) as connection:
+                connection.execute("UPDATE positions SET market_value_cny=11000 WHERE id=1")
+            analysis_db.chmod(0o400)
+            changed = await client.call_tool("preview_portfolio_review_decision",
+                {"request": {**approved, "request_id": "current-mcp-after-change"}})
+            assert changed.is_error and "SOURCE_CHANGED_REPREVIEW" in str(changed.content)
+            stale_confirmation = {**confirmation["request"],
+                                  **{key: stale[key] for key in ("preview_token", "preview_fingerprint", "request_id")}}
+            blocked = await client.call_tool("commit_portfolio_review_decision", {"request": stale_confirmation})
+            assert blocked.is_error and "SOURCE_CHANGED_REPREVIEW" in str(blocked.content)
+            actual = await call("get_portfolio_review_followups", {"reconciliation": {}})
+            assert actual["decision_revision_ref"] == "current-mcp:1"
+            assert actual["checkpoints"][0]["actions"][0]["execution"]["status"] == "EVIDENCE_PENDING"
+            receipt = cache_root() / f"portfolio-transition-{simulation['analysis_ref']}.json"
+            receipt.write_bytes(receipt.read_bytes() + b" ")
+            tampered = await client.call_tool("preview_portfolio_review_decision", {"request": approved})
+            assert tampered.is_error and "INVALID_REANALYZE" in str(tampered.content)
+        assert before[1] == policy_db.read_bytes()
+
+    asyncio.run(run_protocol())

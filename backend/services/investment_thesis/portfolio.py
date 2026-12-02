@@ -113,11 +113,22 @@ class PortfolioGovernance(ResearchBridge):
         at = self.wall_clock()
         _require_unexpired_evidence(source, at)
         normalized = request.model_dump(mode="json")
+        if request.analysis_ref is None:
+            normalized.pop("analysis_ref")  # Historical confirmation receipts remain compatible.
         request_fingerprint = digest(normalized)
         policy_ref = source["policy"]["reference"]
         qualified = source["qualification"]["status"] == "QUALIFIED"
         facts = source["risk_facts"]
         scenario = source["scenario"]
+        if request.analysis_ref:
+            paths = scenario["paths"]
+            if request.selected_path not in paths:
+                raise ValueError("E1_PORTFOLIO_SCENARIO_SCOPE_MISMATCH")
+            for item in request.items:
+                if item.stage_index is not None and item.stage_index >= len(paths[request.selected_path]):
+                    raise ValueError("E1_PORTFOLIO_STAGE_NOT_FOUND")
+                if item.alternative_path and (item.alternative_path not in paths or item.alternative_path == request.selected_path):
+                    raise ValueError("E1_PORTFOLIO_ALTERNATIVE_NOT_FOUND")
         with self.store.connection() as db:
             require_schema(db)
             prior = self.store.request(db, request.request_id)
@@ -212,7 +223,9 @@ class PortfolioGovernance(ResearchBridge):
             risk_heads = self.store.risk_heads(db)
             decisions, events = self._selected(request, selected, payload, risk_heads, at)
             record = self._record(request, payload, pending, decisions, events, at, confirmation_fingerprint, token_sha256)
-            _require_unexpired_evidence(fresh, self.wall_clock())
+            checked_at = self.wall_clock()
+            _require_unexpired_evidence(fresh, checked_at)
+            _require_unexpired_evidence(pending["archive"], checked_at)
             self.store.insert(db, record, events)
         readback = self.store.query(bundle_id=request.bundle_id, revision=record["revision"], include_evidence=True)["records"]
         if len(readback) != 1 or readback[0]["sha256"] != digest(record):
@@ -291,7 +304,7 @@ class PortfolioGovernance(ResearchBridge):
             "bundle_id": request.bundle_id, "revision": revision, "request_id": request.request_id,
             "decision_bundle_ref": request.bundle_id, "decision_revision_ref": f"{request.bundle_id}:{revision}",
             "bundle_state": "REVOKED" if decisions[0]["proposal"]["kind"] == "REVOKE_DECISION" else "RECORDED",
-            "supersedes": payload["supersedes"], "base_snapshot_ref": {"id": request.snapshot_id, "sha256": request.snapshot_sha256},
+            "supersedes": payload["supersedes"], "base_snapshot_ref": {"id": archive["snapshot"]["snapshot_id"], "sha256": digest(archive["snapshot"])},
             "original_policy_reference": payload["policy_reference"], "review_due_at": due, "recorded_at": timestamp(at),
             "scenario_ref": {"path": request.selected_path, "input_sha256": scenario["scenario_revision_sha256"],
                              "evaluation_sha256": scenario["evaluation_sha256"], "replay_status": "HISTORICAL_RESULT_FROZEN_REPLAY_NOT_EXECUTED"}
@@ -299,7 +312,8 @@ class PortfolioGovernance(ResearchBridge):
             "qualification": payload["qualification"], "decisions": decisions,
             "risk_revisions": [{"risk_key": row["risk_key"], "revision": row["revision"], "state": row["state"]} for row in events],
             "expected_checkpoints": [row["checkpoint"] for row in decisions if row["checkpoint"] is not None],
-            "evidence_requirements": ["COMPARABLE_U1_FACTS", "OWNER_EXECUTION_EVIDENCE", "CURRENT_ACTIVE_POLICY"],
+            "evidence_requirements": ["COMPARABLE_U1_FACTS" if request.snapshot_id else "COMPARABLE_REGISTERED_ASSET_FACTS",
+                                      "OWNER_EXECUTION_EVIDENCE", "CURRENT_ACTIVE_POLICY"],
             "confirmation_receipt": {"confirmed_at": timestamp(at), "confirmation": "保存这次组合决定",
                 "authority": "PRIVATE_OPERATOR_CLIENT_ATTESTATION",
                 "preview_fingerprint": pending["preview"]["preview_fingerprint"],
