@@ -106,9 +106,76 @@ def test_verified_install_keeps_active_version_data_and_key(tmp_path, monkeypatc
     def build(package, wheels, tunnel, code):
         common.check_revision(code, revision); package.mkdir()
     monkeypatch.setattr(release, "build", build)
-    installed = root / "releases" / revision; installed.mkdir(parents=True)
+    installed = root / "releases" / revision; installed.mkdir(parents=True, mode=0o700)
     monkeypatch.setattr(release, "install_release", lambda *a: installed)
     assert release.install_github(root, revision, sys.executable) == installed
     assert (installed / "github-install.json").is_file()
     assert all((root / name).read_text() == "preserved fixture" for name in ("data", "runtime-key", "current"))
     assert not list((root / "run").iterdir())
+
+
+TREE = "c" * 40
+CANDIDATE = "b" * 40
+
+
+def release_api():
+    repo = {"full_name": release.REPOSITORY}
+    pr = {"number": 9, "merged_at": "2026-12-01T12:00:00Z", "merge_commit_sha": SHA,
+          "head": {"repo": repo, "sha": CANDIDATE}, "base": {"repo": repo, "ref": "main"}}
+    run = {"id": 123, "run_attempt": 2, "status": "completed", "conclusion": "success",
+           "head_sha": CANDIDATE, "path": ".github/workflows/ci.yml", "event": "pull_request",
+           "repository": repo, "head_repository": repo, "pull_requests": [],
+           "html_url": "https://github.com/fixture/run/123"}
+    job = {"id": 456, "name": "Release validation", "status": "completed", "conclusion": "success",
+           "steps": [{"name": f"Validated {CANDIDATE} tree {TREE}", "status": "completed", "conclusion": "success"}]}
+    endpoints = {
+        f"/commits/{SHA}/pulls?per_page=100": [pr],
+        f"/actions/workflows/ci.yml/runs?event=pull_request&head_sha={CANDIDATE}&per_page=100":
+            {"total_count": 1, "workflow_runs": [run]},
+        "/actions/runs/123/attempts/2/jobs?per_page=100": {"total_count": 1, "jobs": [job]},
+    }
+
+    def fetch(url):
+        return endpoints[url.removeprefix(f"https://api.github.com/repos/{release.REPOSITORY}")]
+
+    return fetch, pr, run, job
+
+
+def test_same_tree_accepts_rebased_merge_commit():
+    fetch, _, _, _ = release_api()
+    evidence = release.release_validation_evidence(SHA, TREE, fetch)
+    assert (evidence["revision"], evidence["candidate"], evidence["tree"], evidence["run_attempt"]) == (
+        SHA, CANDIDATE, TREE, 2
+    )
+
+
+def test_same_tree_rejects_other_tree_or_absent_marker():
+    fetch, _, _, job = release_api()
+    with pytest.raises(ValueError, match="VALIDATED_TREE_MISMATCH"):
+        release.release_validation_evidence(SHA, "d" * 40, fetch)
+    job["steps"].clear()
+    with pytest.raises(ValueError, match="VALIDATED_TREE_MISMATCH"):
+        release.release_validation_evidence(SHA, TREE, fetch)
+
+
+@pytest.mark.parametrize("field,value,expected", [
+    ("path", ".github/workflows/unrelated.yml", "RUN_MISSING"),
+    ("event", "push", "RUN_MISSING"),
+    ("head_repository", {"full_name": "fork/fake"}, "RUN_MISSING"),
+    ("pull_requests", [{"number": 10}], "RUN_MISSING"),
+    ("conclusion", "failure", "NOT_GREEN"),
+    ("status", "in_progress", "NOT_GREEN"),
+])
+def test_only_current_trusted_pr_workflow_run_accepted(field, value, expected):
+    fetch, _, run, _ = release_api()
+    run[field] = value
+    with pytest.raises(ValueError, match=expected):
+        release.release_validation_evidence(SHA, TREE, fetch)
+
+
+@pytest.mark.parametrize("field,value", [("merge_commit_sha", "f" * 40), ("merged_at", None)])
+def test_requires_associated_merged_main_pull_request(field, value):
+    fetch, pr, _, _ = release_api()
+    pr[field] = value
+    with pytest.raises(ValueError, match="UNIQUE_MERGED_RELEASE_PR_REQUIRED"):
+        release.release_validation_evidence(SHA, TREE, fetch)
