@@ -149,3 +149,63 @@ def test_complete_daily_window_still_capped_by_count(monkeypatch):
     no_range = query(21)
     assert [bar["trading_date"] for bar in no_range["bars"]] == dates[-21:]
     assert no_range["coverage"]["complete_range_verified"] is False
+
+
+def test_london_raw_close_listing_calendar_and_last_good(monkeypatch, tmp_path):
+    class LondonClock(datetime):
+        at = datetime(2026, 12, 2, 13, tzinfo=timezone.utc)
+
+        @classmethod
+        def now(cls, tz):
+            return cls.at.astimezone(tz)
+
+    _cache.clear()
+    monkeypatch.setattr(quotes, "datetime", LondonClock)
+    monkeypatch.setattr(bars, "datetime", LondonClock)
+    monkeypatch.setenv("WEALTHPILOT_FX_DAILY_CACHE", str(tmp_path / "fx-daily.json"))
+    monkeypatch.setattr(av, "get_next_av_key", lambda: "unit-test-key")
+    calls = []
+
+    def daily(endpoint, ticker, key, **kwargs):
+        assert endpoint == "TIME_SERIES_DAILY"
+        assert ticker in {"IB01.LON", "CBU3.LON"}
+        calls.append(ticker)
+        price = {"IB01.LON": 122.8, "CBU3.LON": 126.45}[ticker]
+        row = {"1. open": price, "2. high": price + 1, "3. low": price - 1, "4. close": price, "5. volume": 10}
+        return {"Meta Data": {"1. Information": "Daily Prices (open, high, low, close) and Volumes",
+                              "2. Symbol": ticker, "5. Time Zone": "US/Eastern"},
+                "Time Series (Daily)": {"2026-12-02": dict(row, **{"4. close": price + .5}), "2026-12-01": row}}
+
+    monkeypatch.setattr(av, "_av_get", daily)
+    try:
+        requested = ["IB01:LSE", "CBU3:LSE"]
+        initial = quotes.market_quotes(requested, allow_network=True)
+        assert initial["status"] == "OK"
+        assert [row["price"] for row in initial["quotes"]] == [122.8, 126.45]
+        for row in initial["quotes"]:
+            assert row["price_basis"] == "RAW_DAILY_CLOSE" and row["currency"] == "USD"
+            assert row["trading_date"] == "2026-12-01" and row["quote_time"] is None
+            assert row["time_precision"] == "DATE" and row["freshness"] == "RECENT_CLOSE"
+        _cache.clear()
+        assert all(row["cache_hit"] for row in quotes.market_quotes(requested, allow_network=True)["quotes"])
+        assert sorted(calls) == ["CBU3.LON", "IB01.LON"]
+        # A pre-close provider response cannot become a completed bar as the clock advances.
+        cached_chart = bars.av_rows("IB01:LSE", "1d")
+        after_close = datetime(2026, 12, 2, 16, 46, tzinfo=timezone.utc)
+        candles, _, _ = bars.observed_bars(cached_chart, "LSE", at=after_close)
+        assert candles[-1]["trading_date"] == "2026-12-02" and not candles[-1]["complete"]
+        LondonClock.at = after_close
+        assert bars.av_rows("IB01:LSE", "1d") is not cached_chart
+        assert calls.count("IB01.LON") == 3
+        with pytest.raises(ValueError, match="AV_LSE_RAW_DAILY_UNSUPPORTED"):
+            bars.av_rows("CBU3:LSE", "1d", adjusted=True)
+        with pytest.raises(ValueError, match="AV_LSE_RAW_DAILY_UNSUPPORTED"):
+            bars.av_rows("OTHER:LSE", "1d")
+        LondonClock.at = datetime(2026, 12, 3, 19, tzinfo=timezone.utc)
+        _cache.clear()
+        monkeypatch.setattr(av, "_av_get", lambda *a, **kw: {"Information": "no data"})
+        fallback = quotes.market_quotes(requested, allow_network=True)
+        for row in fallback["quotes"]:
+            assert row["freshness"] == "STALE" and "LSE_LAST_GOOD_CLOSE" in row["reasons"]
+    finally:
+        _cache.clear()

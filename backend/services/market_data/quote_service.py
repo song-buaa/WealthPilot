@@ -20,6 +20,8 @@ TIGER_HEDGE_SECONDS = 0.8
 OTHER_PRIMARY_SECONDS = 3.2
 AV_FALLBACK_LIMIT = 4
 AV_EXPECTED_RESPONSE_SECONDS = 3.7
+# XLON continuous close precedes the ETF closing auction and price publication.
+LSE_CLOSE_BUFFER = timedelta(minutes=15)
 _IO_LIMIT = 8
 _IO_POOL = ThreadPoolExecutor(max_workers=_IO_LIMIT, thread_name_prefix="market-quote")
 _IO_LOCK = Lock()
@@ -67,7 +69,8 @@ def _session(market, now):
     local_date = now.astimezone(calendar.tz).date()
     nearby = calendar.schedule.loc[local_date - timedelta(days=14):local_date]
     stamp = pd.Timestamp(now)
-    closed = nearby[nearby["close"] <= stamp]
+    close_times = nearby["close"] + LSE_CLOSE_BUFFER if market == "LSE" else nearby["close"]
+    closed = nearby[close_times <= stamp]
     active = nearby[(nearby["open"] <= stamp) & (stamp < nearby["close"])]
     if active.empty:
         state = "CLOSED"
@@ -435,6 +438,109 @@ def _binance():
                                      volume_unit="BTC", turnover_currency="USDT"))}, ""
 
 
+
+def _lse_close(symbol, deadline):
+    """Use the same raw daily provider and calendar as get_market_kline."""
+    from backend.services.market_data.public_kline import av_rows, london_daily_identity, observed_bars
+
+    identity = london_daily_identity(symbol)
+    if not identity:
+        return {}, "LSE_LISTING_UNVERIFIED"
+    job = _CURRENT_JOB.get()
+    controls = {"cancel": job.stop, "on_stage": _trace, "min_budget": AV_EXPECTED_RESPONSE_SECONDS} if job else {}
+    try:
+        chart = av_rows(symbol, "1d", deadline=deadline, **controls)
+        at = datetime.now(timezone.utc)
+        _, last_close, _ = _session("LSE", at)
+        bars, _, _ = observed_bars(chart, "LSE", at=at)
+        completed = [bar for bar in bars if bar["complete"] and bar["volume"] > 0]
+        if not completed or last_close is None:
+            return {}, "LSE_COMPLETED_CLOSE_UNAVAILABLE"
+        latest = completed[-1]
+        day = date.fromisoformat(latest["trading_date"])
+    except (ValueError, TypeError, KeyError) as error:
+        reason = str(error)
+        return {}, reason if re.fullmatch(r"AV_[A-Z_]+", reason) else "LSE_DAILY_DATA_UNAVAILABLE"
+    prior = completed[-2]["close"] if len(completed) >= 2 else None
+    quote = QuoteData(symbol, current_price=latest["close"], previous_close=prior,
+                      currency=identity.currency, source=chart.source, name=identity.long_name,
+                      open_price=latest["open"], high_price=latest["high"], low_price=latest["low"],
+                      volume=latest["volume"], provenance={"fetched_at": chart.diagnostics["fetched_at"],
+                                                          "access": "RAW_DAILY_BAR"})
+    row = _pack(quote, "LSE", at, day=day, kind="EOD", extra=dict(
+        price_basis="RAW_DAILY_CLOSE", con_id=identity.con_id, isin=identity.isin,
+        exchange=identity.exchange, identity_source=identity.verification_source,
+        provider_symbol=identity.local_symbol + ".LON", turnover_currency=identity.currency,
+        volume_unit="SHARES", change_basis="PREVIOUS_CLOSE"))
+    return ({symbol: row}, "") if row else ({}, "LSE_COMPLETED_CLOSE_UNAVAILABLE")
+
+
+def _lse_cache_path(symbol):
+    from app.fx_service import configured_daily_path
+    from backend.services.market_data.public_kline import london_daily_identity
+
+    daily = configured_daily_path()
+    identity = london_daily_identity(symbol)
+    return daily.with_name(f"lse-close-{identity.local_symbol}.json") if daily and identity else None
+
+
+def _lse_cached(symbol):
+    import json
+
+    candidate = get_cached("mcp:lse-close:" + symbol)
+    if candidate is None and (path := _lse_cache_path(symbol)):
+        try:
+            candidate = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+    if not isinstance(candidate, dict):
+        return None
+    from backend.services.market_data.public_kline import london_daily_identity
+
+    identity = london_daily_identity(symbol)
+    if (not identity or candidate.get("symbol") != symbol or candidate.get("provider") != "alphavantage"
+            or candidate.get("isin") != identity.isin or candidate.get("currency") != identity.currency
+            or candidate.get("con_id") != identity.con_id or candidate.get("status") != "AVAILABLE"
+            or candidate.get("provider_symbol") != identity.local_symbol + ".LON"
+            or candidate.get("price_basis") != "RAW_DAILY_CLOSE" or candidate.get("time_precision") != "DATE"
+            or candidate.get("quote_time") is not None
+            or _number(candidate.get("price"), positive=True) is None):
+        return None
+    _, completed, state = _session("LSE", datetime.now(timezone.utc))
+    cached_date = candidate.get("trading_date")
+    try:
+        if completed is None or date.fromisoformat(cached_date).isoformat() != cached_date or cached_date > completed.isoformat():
+            return None
+    except (TypeError, ValueError):
+        return None
+    return dict(candidate, market_state=state, cache_hit=True,
+                freshness="RECENT_CLOSE" if cached_date == completed.isoformat() else "STALE")
+
+
+def _store_lse_close(symbol, row):
+    import json
+    import tempfile
+
+    set_cached("mcp:lse-close:" + symbol, row, 7 * 86400)
+    path = _lse_cache_path(symbol)
+    if path is None:
+        return
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as handle:
+            staged = Path(handle.name)
+            json.dump(row, handle, allow_nan=False)
+        staged.replace(path)
+    except (OSError, ValueError):
+        pass
+    finally:
+        if staged is not None:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 class _QuoteJob:
     def __init__(self, label, symbols):
         self.label, self.symbols = label, symbols
@@ -515,6 +621,8 @@ def _query_providers(pending, candidates, collect, started, deadline):
         launch("SPOT", "BINANCE", "SPOT", {DIGITAL}, _binance, ())
 
     av_started, futu_started = not us, not hk
+    lse = pending.get("LSE", set())
+    lse_started = not lse
     hedge_at = started + TIGER_HEDGE_SECONDS
     other_at = started + OTHER_PRIMARY_SECONDS
     while True:
@@ -558,6 +666,13 @@ def _query_providers(pending, candidates, collect, started, deadline):
                 remove(future)
             elif route == "US" and all(not need_av(symbol) for symbol in us):
                 remove(future)
+        if av_started and not lse_started and not any(route == "AV" for _, route in jobs.values()):
+            lse_started = True
+            for symbol in sorted(lse):
+                if deadline - now < AV_EXPECTED_RESPONSE_SECONDS:
+                    collect({symbol}, {}, "AV_LSE_FALLBACK_BUDGET_INSUFFICIENT")
+                else:
+                    launch("LSE", "AV_LSE", symbol, {symbol}, _lse_close, (symbol, deadline))
         if not jobs:
             return
         next_event = min(deadline, hedge_at if not av_started else deadline,
@@ -594,14 +709,16 @@ def market_quotes(raw_symbols, *, allow_network):
         raise ValueError("MARKET_QUOTE_BATCH_INVALID")
     started = time.monotonic()
     deadline = started + BATCH_SECONDS
-    rows, pending, invalid = {}, {}, {}
+    rows, pending, invalid, last_good = {}, {}, {}, {}
     for raw in raw_symbols:
         try:
             symbol, market = quote_symbol(raw)
         except (ValueError, AttributeError):
             invalid[raw] = dict(symbol=raw, status="UNAVAILABLE", reasons=["MARKET_SYMBOL_UNSUPPORTED"])
             continue
-        cached = get_cached("mcp:market_quote:" + symbol) if allow_network else None
+        cached = (_lse_cached(symbol) if market == "LSE" else get_cached("mcp:market_quote:" + symbol)) if allow_network else None
+        if market == "LSE" and cached and cached["freshness"] == "STALE":
+            last_good[symbol], cached = cached, None
         if cached:
             rows[symbol] = dict(cached, cache_hit=True)
         else:
@@ -627,7 +744,16 @@ def market_quotes(raw_symbols, *, allow_network):
             row = candidates.get(symbol)
             if row:
                 row = dict(row, status="AVAILABLE", reasons=list(dict.fromkeys(reasons[symbol])), cache_hit=False)
-                set_cached("mcp:market_quote:" + symbol, row, CACHE_SECONDS)
+                if market == "LSE":
+                    previous = last_good.get(symbol)
+                    if previous and previous["trading_date"] >= row["trading_date"]:
+                        row = dict(previous, reasons=[*reasons[symbol], "LSE_LAST_GOOD_CLOSE"])
+                    elif row["freshness"] == "RECENT_CLOSE":
+                        _store_lse_close(symbol, row)
+                else:
+                    set_cached("mcp:market_quote:" + symbol, row, CACHE_SECONDS)
+            elif symbol in last_good:
+                row = dict(last_good[symbol], reasons=[*reasons[symbol], "LSE_LAST_GOOD_CLOSE"])
             else:
                 why = "MARKET_DATA_DISABLED" if not allow_network else "NO_QUALIFIED_SOURCE"
                 row = _unavailable(symbol, market, [*reasons[symbol], why])

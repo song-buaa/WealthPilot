@@ -363,11 +363,19 @@ def configured_daily_path():
 def refresh_configured_rates():
     from app.database import get_session
     from app.models import Position, WealthItem
+    from backend.utils.symbol import position_security_identity
 
     with get_session() as session:
         currencies = ({row[0] for row in session.query(Position.currency).distinct()}
                       | {row[0] for row in session.query(Position.original_currency).distinct()}
                       | {row[0] for row in session.query(WealthItem.currency).distinct()})
+        # Native Stock Connect rows store CNY valuation even though the listing trades in HKD.
+        native = session.query(Position.symbol, Position.original_currency, Position.currency).filter(
+            Position.broker == "guojin", Position.broker_security_type == "QNX_NATIVE_POSITION").distinct()
+        for symbol, original, currency in native:
+            _, listing_currency = position_security_identity(symbol, "guojin", "QNX_NATIVE_POSITION",
+                                                             original or currency)
+            currencies.add(listing_currency)
     # USD also covers the existing explicit USDT/USD account valuation convention.
     result = fx_service.refresh_daily({"USD", *(c for c in currencies if isinstance(c, str) and c.isalpha())})
     logger.info("FX daily attempt=%s failed=%s", result["attempt_day"], result["failed_currencies"])

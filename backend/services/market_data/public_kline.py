@@ -13,11 +13,30 @@ PERIODS = (*MINUTES, "1d", "1w")
 OHLCV = ("open", "high", "low", "close", "volume")
 
 
+
+def london_daily_identity(symbol):
+    """Manually verified AV London USD listings, bound to the existing identity owner."""
+    from backend.services.execution_batch.trusted_instruments import TRUSTED_INSTRUMENTS
+
+    alias, _, market = symbol.partition(":")
+    if market == "LSE" and alias in {"IB01", "CBU3"}:
+        identity = TRUSTED_INSTRUMENTS[alias]
+        if identity.currency == "USD" and identity.exchange == "LSEETF" and identity.local_symbol == alias:
+            return identity
+    return None
+
+
 def av_rows(symbol, period, *, adjusted=False, month=None, full=False, deadline=None, cancel=None, on_stage=None, min_budget=0):
     from backend.services.market_data import av_fundamentals_service as av
     from backend.utils.symbol import symbol_to_av_ticker
 
-    ticker = symbol_to_av_ticker(symbol)
+    if symbol.endswith(":LSE"):
+        identity = london_daily_identity(symbol)
+        if not identity or period != "1d" or adjusted:
+            raise ValueError("AV_LSE_RAW_DAILY_UNSUPPORTED")
+        ticker = identity.local_symbol + ".LON"
+    else:
+        ticker = symbol_to_av_ticker(symbol)
     key = av.get_next_av_key()
     if not ticker or key == "demo":
         raise ValueError("AV_NOT_CONFIGURED")
@@ -38,7 +57,13 @@ def av_rows(symbol, period, *, adjusted=False, month=None, full=False, deadline=
 
     cache_key = f"public-kline:av:{hash(key)}:{symbol}:{period}:{adjusted}:{month}:{full}"
     if cached := get_cached(cache_key):
-        return cached
+        if not symbol.endswith(":LSE"):
+            return cached
+        from backend.services.market_data.quote_service import _session
+
+        fetched = datetime.fromisoformat(cached.diagnostics["fetched_at"])
+        if _session("LSE", fetched)[1] == _session("LSE", datetime.now(timezone.utc))[1]:
+            return cached
     controls = {"cancel": cancel, "on_stage": on_stage, "min_budget": min_budget} if cancel is not None else {}
     payload = av._av_get(endpoint, ticker, key, timeout=5.4, options=options, deadline=deadline, **controls)
     stamp = datetime.now(timezone.utc)
@@ -50,6 +75,8 @@ def av_rows(symbol, period, *, adjusted=False, month=None, full=False, deadline=
             field.endswith(". Time Zone") and name in {"US/Eastern", "America/New_York"}
             for field, name in meta.items()):
         raise ValueError("AV_BAR_IDENTITY_OR_TIMEZONE_MISMATCH")
+    if symbol.endswith(":LSE") and meta.get("1. Information") != "Daily Prices (open, high, low, close) and Volumes":
+        raise ValueError("AV_RAW_DAILY_BASIS_UNVERIFIED")
     if intraday and (meta.get("4. Interval") != interval or
                      "DELAYED BY 15 MINUTES" not in str(meta.get("1. Information", ""))):
         raise ValueError("AV_BAR_INTERVAL_OR_ENTITLEMENT_UNVERIFIED")
@@ -76,7 +103,7 @@ class PublicKlineProvider(KlineProvider):
         if time.monotonic() >= self.deadline:
             return None
         try:
-            if self.name == "av" and market == "US":
+            if self.name == "av" and market in {"US", "LSE"}:
                 if self.start and period in MINUTES and self.start[:7] != self.end[:7]:
                     raise ValueError("AV_INTRADAY_RANGE_MUST_FIT_ONE_MONTH")
                 older = self.start and date.fromisoformat(self.start) < datetime.now(timezone.utc).date()-timedelta(days=100)
@@ -134,7 +161,7 @@ def binance_rows(count, start, end):
 
 def observed_bars(result, market, *, at):
     """Interpret source labels within actual sessions. Separate bar clocks from fetch time."""
-    from backend.services.market_data.quote_service import MARKETS, _number
+    from backend.services.market_data.quote_service import LSE_CLOSE_BUFFER, MARKETS, _number
 
     if market == "SPOT":
         calendar, zone = None, timezone.utc
@@ -144,6 +171,8 @@ def observed_bars(result, market, *, at):
         zone = calendar.tz
     cutoff = (datetime.fromtimestamp(result.diagnostics["exchange_clock_ms"]/1000, tz=timezone.utc)
               if market == "SPOT" else at - timedelta(minutes=result.delayed_minutes or 0))
+    if market == "LSE":
+        cutoff = min(cutoff, datetime.fromisoformat(result.diagnostics["fetched_at"]))
     rows = {}
     for row in result.bars.to_dict("records"):
         try:
@@ -201,8 +230,9 @@ def observed_bars(result, market, *, at):
             key = start.isoformat()
             if key in rows:
                 raise ValueError("DUPLICATE_KLINE_BAR")
+            completion = finish + LSE_CLOSE_BUFFER if market == "LSE" else finish
             rows[key] = dict(start_at=key, end_at=finish.isoformat(), trading_date=day.isoformat(),
-                             complete=finish <= cutoff and (result.period != "1w" or day == window.index[-1].date()),
+                             complete=completion <= cutoff and (result.period != "1w" or day == window.index[-1].date()),
                              **values)
         except (OverflowError, TypeError, KeyError):
             continue
@@ -229,7 +259,11 @@ def get_market_kline(symbol, period, count, start, end, basis, *, allow_network)
     if not allow_network:
         return dict(status="UNAVAILABLE", symbol=symbol, reasons=["MARKET_DATA_DISABLED"])
     begin = time.monotonic()
-    providers = {"US": ("av", "tiger"), "HK": ("tiger",), "SPOT": ("binance",)}.get(market, ())
+    london = london_daily_identity(symbol) if market == "LSE" else None
+    if market == "LSE" and (not london or period != "1d"):
+        return dict(status="UNAVAILABLE", symbol=symbol, requested_period=period,
+                    reasons=["LSE_RAW_DAILY_IDENTITY_OR_PERIOD_UNSUPPORTED"])
+    providers = {"US": ("av", "tiger"), "HK": ("tiger",), "SPOT": ("binance",), "LSE": ("av",)}.get(market, ())
     registry = KlineProviderRegistry([PublicKlineProvider(name, start=start, end=end, adjusted=adjusted,
                                      deadline=begin+6) for name in providers])
     result, _ = registry.resolve(symbol, market, period, count)
@@ -250,7 +284,7 @@ def get_market_kline(symbol, period, count, start, end, basis, *, allow_network)
         rows = [row for row in rows if start <= row['trading_date'] <= end]
     rows = rows[-count:]
     verified_range = False
-    if start and period == "1d" and market in {"US", "HK"}:
+    if start and period == "1d" and market in {"US", "HK", "LSE"}:
         from exchange_calendars import get_calendar
         schedule = get_calendar(calendar).schedule.loc[start:end]
         expected = {day.date().isoformat() for day in schedule.index}
@@ -258,7 +292,7 @@ def get_market_kline(symbol, period, count, start, end, basis, *, allow_network)
         verified_range = bool(expected) and observed == expected
     partial = (not verified_range) if start else len(rows) < count
     return dict(status="PARTIAL" if rows and partial else "OK" if rows else "UNAVAILABLE",
-                symbol=symbol, market=market, currency="USDT" if symbol == DIGITAL else MARKETS[market][0],
+                symbol=symbol, market=market, currency="USDT" if symbol == DIGITAL else london.currency if london else MARKETS[market][0],
                 requested_period=period, period=result.period, source=result.source, timezone=zone, calendar=calendar,
                 price_basis="RAW_OHLC_WITH_ADJUSTED_CLOSE" if adjusted else "RAW_OHLC",
                 delayed_minutes=result.delayed_minutes, fetched_at=result.diagnostics["fetched_at"],
