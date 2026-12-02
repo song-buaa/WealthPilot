@@ -4,9 +4,18 @@ interface PolicyClause {
   text: string
 }
 
+export interface HistoricalAllocationSource {
+  snapshot_id: string
+  snapshot_sha256: string
+  policy_bundle_sha256: string
+}
+
+export type PortfolioDecisionSource = { analysis_ref: string } | (HistoricalAllocationSource & { scenario: object })
+
 export interface PolicyContext {
   mode: 'LEGACY' | 'POLICY_ACTIVE' | 'UNAVAILABLE'
   bundle_sha?: string
+  targets?: { denominator?: string }
   synthetic?: boolean
   risk_diagnostic?: { status: string }
   obligations?: Record<string, PolicyClause>

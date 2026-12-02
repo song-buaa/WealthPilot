@@ -99,9 +99,12 @@ test('D previews both paths from a frozen 409 baseline without other writes', as
   expect(writes).toEqual(['/api/allocation/simulate-transition'])
 })
 
-test('E previews, cancels and confirms exactly one checked item', async ({ page }) => {
+test('Current D passes its reference to E, which cancels or saves exactly one checked item', async ({ page }) => {
   let saved = 0
   let cancelled = 0
+  let previews = 0
+  const analysisRef = 'c'.repeat(64)
+  const forbidden: string[] = []
   const baseGovernance = '/api/allocation/governance'
   const receipt = { request_id: 'test-once', preview_token: 't'.repeat(32), preview_fingerprint: 'a'.repeat(64),
     expires_at: '2026-11-27T12:00:00Z' }
@@ -109,13 +112,32 @@ test('E previews, cancels and confirms exactly one checked item', async ({ page 
     const path = new URL(route.request().url()).pathname
     if (path.includes('policy-context')) {
       await route.fulfill({ json: { mode: 'POLICY_ACTIVE', status: 'ACTIVE', bundle_sha: 'f'.repeat(64),
-        targets: { neutral: {}, etf_internal: {}, direct_equity: {}, growth_total: '.7', stable_total: '.3' } } })
-    } else if (path === '/api/allocation/snapshot') {
-      await route.fulfill({ status: 409, json: { detail: 'POLICY_FULL_INVESTABLE_DENOMINATOR_UNVERIFIED',
-        qualification: { snapshot_id: 'asset-view:v1:1', snapshot_sha256: 'a'.repeat(64) } } })
+        targets: { denominator: 'REGISTERED_NON_PENSION_ASSETS' } } })
+    } else if (path === '/api/allocation/simulate-transition') {
+      const body = route.request().postDataJSON()
+      expect(Object.keys(body)).toEqual(['paths'])
+      expect(Object.keys(body.paths)).toEqual(['A', 'B'])
+      const stage = { label: 'S0', investment_assets_cny: '300', liabilities_cny: '100',
+        newly_breached_issuers: [], allocation: {}, concentration: {}, cash: {}, actions: [] }
+      await route.fulfill({ json: { basis: 'QUALIFIED_BASELINE_SCENARIO',
+        analysis_ref: analysisRef, paths: { A: [stage], B: [stage] } } })
+    } else if (path === '/api/allocation/snapshot' || path.includes('prepare')) {
+      forbidden.push(path)
+      await route.fulfill({ status: 503, json: {} })
+    } else if (path === baseGovernance + '/risk-preview') {
+      expect(route.request().postDataJSON()).toEqual({})
+      await route.fulfill({ json: { qualification: { status: 'UNKNOWN' }, actual_risk_candidates: {} } })
     } else if (path === baseGovernance + '/preview') {
       const draft = route.request().postDataJSON()
-      expect(draft.policy_bundle_sha256).toBe('f'.repeat(64))
+      expect(draft).not.toHaveProperty('snapshot_id')
+      expect(draft).not.toHaveProperty('snapshot_sha256')
+      expect(draft).not.toHaveProperty('policy_bundle_sha256')
+      expect(draft).not.toHaveProperty('scenario')
+      if (++previews === 1) expect(draft).not.toHaveProperty('analysis_ref')
+      else {
+        expect(draft.analysis_ref).toBe(analysisRef)
+        expect(draft.selected_path).toBe('A')
+      }
       await route.fulfill({ json: { ...receipt, payload: {
         qualification: { status: 'UNKNOWN', issues: ['TEST_UNKNOWN'] }, request: { bundle_id: 'test' },
         policy_reference: { bundle_version: 3 }, simulation: null,
@@ -137,57 +159,76 @@ test('E previews, cancels and confirms exactly one checked item', async ({ page 
         await route.fulfill({ json: { saved: true } })
       }
     } else if (path === baseGovernance) {
-      await route.fulfill({ json: { records: saved ? [{ bundle_id: 'test', revision: 1, bundle_state: 'RECORDED' }] : [],
+      await route.fulfill({ json: { capabilities: ['read', 'preview', 'confirm'], records: saved ? [{ bundle_id: 'test', revision: 1, bundle_state: 'RECORDED' }] : [],
         followups: [], risk_events: [] } })
     } else await route.fulfill({ json: path.endsWith('/summary') ? null : {} })
   })
   await page.goto(base + '/#/discipline')
   await page.getByText('组合人工决策与复核', { exact: true }).click()
+  await page.getByRole('button', { name: '读取正式风险候选' }).click()
+  await expect(page.getByRole('status', { name: '' }).filter({ hasText: '资产资格 UNKNOWN' })).toBeVisible()
   await page.getByLabel('决策草案 JSON').fill('{"bundle_id":"test"}')
   await page.getByRole('button', { name: '预览组合决定' }).click()
   await expect(page.getByRole('button', { name: '保存这次组合决定（0 项）' })).toBeDisabled()
   await page.getByRole('button', { name: '取消预览' }).click()
   expect(cancelled).toBe(1)
   expect(saved).toBe(0)
+  await page.getByText('多阶段资产修复模拟', { exact: true }).click()
+  await page.getByRole('button', { name: '载入可编辑的 A/B 示例' }).click()
+  await page.getByRole('button', { name: '运行模拟' }).click()
+  await expect(page.getByRole('heading', { name: '路径 B' })).toBeVisible()
+  await page.getByRole('button', { name: '载入可编辑草案' }).click()
   await page.getByRole('button', { name: '预览组合决定' }).click()
   await page.getByRole('checkbox', { name: /hold/ }).check()
   await page.getByRole('button', { name: '保存这次组合决定（1 项）' }).click()
   await expect(page.getByText('已保存并读回确认版本。')).toBeVisible()
   expect(saved).toBe(1)
+  expect(forbidden).toEqual([])
 })
 
-test('F reads the last plan and keeps observation distinct from execution proof', async ({ page }) => {
-  const followups = '/api/allocation/governance'
-  const writes: string[] = []
-  await page.route('**/api/**', async route => {
-    const path = new URL(route.request().url()).pathname
-    if (route.request().method() !== 'GET') writes.push(path)
-    if (path.includes('policy-context')) {
-      await route.fulfill({ json: { mode: 'POLICY_ACTIVE', status: 'ACTIVE', bundle_sha: 'f'.repeat(64),
-        targets: { neutral: {}, etf_internal: {}, direct_equity: {}, growth_total: '.7', stable_total: '.3' } } })
-    } else if (path === '/api/allocation/snapshot') {
-      await route.fulfill({ status: 409, json: { detail: 'POLICY_FULL_INVESTABLE_DENOMINATOR_UNVERIFIED',
-        qualification: { snapshot_id: 'asset-view:v1:2', snapshot_sha256: 'a'.repeat(64) } } })
-    } else if (path === followups) {
-      await route.fulfill({ json: { records: [], followups: [], risk_events: [] } })
-    } else if (path === followups + '/reconcile') {
-      expect(route.request().postDataJSON()).toEqual({ snapshot_id: 'asset-view:v1:2',
-        snapshot_sha256: 'a'.repeat(64), bundle_id: null, order_links: {} })
-      await route.fulfill({ json: { decision_revision_ref: 'plan:1', decision_state: 'REVIEW_REQUIRED',
-        policy_changed: true, review_due_at: '2026-12-01T00:00:00Z',
-        checkpoints: [{ item_id: 'S1', stage_label: 'S1', observation_status: 'CHECKPOINT_REACHED',
-          actions: [{ action_id: 'PDD', observation_status: 'CHECKPOINT_REACHED',
-            execution: { status: 'EVIDENCE_PENDING' }, target_amount_cny: '0', current: { current_amount_cny: '0' } }] }],
-        next_review: 'REOPEN_E_PREVIEW_FOR_HUMAN_REVIEW',
-      } })
-    } else await route.fulfill({ json: path.endsWith('/summary') ? null : {} })
+for (const currentAssets of [false, true]) {
+  test(`F ${currentAssets ? 'current' : 'historical'} review keeps observation distinct from execution proof`, async ({ page }) => {
+    const followups = '/api/allocation/governance'
+    let reviews = 0
+    const writes: string[] = []
+    await page.route('**/api/**', async route => {
+      const path = new URL(route.request().url()).pathname
+      if (route.request().method() !== 'GET') writes.push(path)
+      if (path.includes('policy-context')) {
+        await route.fulfill({ json: { mode: 'POLICY_ACTIVE', status: 'ACTIVE', bundle_sha: 'f'.repeat(64),
+          targets: currentAssets ? { denominator: 'REGISTERED_NON_PENSION_ASSETS' } : {} } })
+      } else if (path === '/api/allocation/snapshot') {
+        await route.fulfill({ status: 409, json: { detail: 'POLICY_FULL_INVESTABLE_DENOMINATOR_UNVERIFIED',
+          qualification: { snapshot_id: 'asset-view:v1:2', snapshot_sha256: 'a'.repeat(64) } } })
+      } else if (path === followups) {
+        await route.fulfill({ json: { records: [], followups: [], risk_events: [] } })
+      } else if (path === followups + '/reconcile') {
+        expect(route.request().postDataJSON()).toEqual({ ...(currentAssets ? {} : {
+          snapshot_id: 'asset-view:v1:2', snapshot_sha256: 'a'.repeat(64) }), bundle_id: null, order_links: {} })
+        if (currentAssets && ++reviews === 1) {
+          await route.fulfill({ json: { decision_state: 'NO_REVIEW_OBJECT' } })
+          return
+        }
+        await route.fulfill({ json: { decision_revision_ref: 'plan:1', decision_state: 'REVIEW_REQUIRED',
+          policy_changed: true, review_due_at: '2026-12-01T00:00:00Z',
+          checkpoints: [{ item_id: 'S1', stage_label: 'S1', observation_status: 'CHECKPOINT_REACHED',
+            actions: [{ action_id: 'PDD', observation_status: 'CHECKPOINT_REACHED',
+              execution: { status: 'EVIDENCE_PENDING' }, target_amount_cny: '0', current: { current_amount_cny: '0' } }] }],
+          next_review: 'REOPEN_E_PREVIEW_FOR_HUMAN_REVIEW',
+        } })
+      } else await route.fulfill({ json: path.endsWith('/summary') ? null : {} })
+    })
+    await page.goto(base + '/#/discipline')
+    await page.getByText('组合人工决策与复核', { exact: true }).click()
+    await page.getByRole('button', { name: '复核上次方案' }).click()
+    if (currentAssets) {
+      await expect(page.getByText('暂无可复核的组合决定。')).toBeVisible()
+      await page.getByRole('button', { name: '复核上次方案' }).click()
+    }
+    const row = page.getByRole('row').filter({ hasText: 'PDD' })
+    await expect(row).toContainText('CHECKPOINT_REACHED')
+    await expect(row).toContainText('EVIDENCE_PENDING')
+    await expect(page.getByText(/ACTIVE 政策已变化/)).toBeVisible()
+    expect(writes).toEqual(Array(currentAssets ? 2 : 1).fill(followups + '/reconcile'))
   })
-  await page.goto(base + '/#/discipline')
-  await page.getByText('组合人工决策与复核', { exact: true }).click()
-  await page.getByRole('button', { name: '复核上次方案' }).click()
-  const row = page.getByRole('row').filter({ hasText: 'PDD' })
-  await expect(row).toContainText('CHECKPOINT_REACHED')
-  await expect(row).toContainText('EVIDENCE_PENDING')
-  await expect(page.getByText(/ACTIVE 政策已变化/)).toBeVisible()
-  expect(writes).toEqual([followups + '/reconcile'])
-})
+}

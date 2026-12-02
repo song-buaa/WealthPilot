@@ -1,8 +1,9 @@
 import { useState } from 'react'
+import type { HistoricalAllocationSource } from '@/lib/investment-policy'
 
-type Review = {
-  decision_revision_ref: string
+type PlanReview = {
   decision_state: string
+  decision_revision_ref: string
   policy_changed: boolean
   current_investable_denominator_cny?: string
   next_review: string
@@ -27,11 +28,11 @@ type Review = {
   risk_reassessment?: Record<string, { status: string; current_fact?: { subject: string } }>
 }
 
-export default function PortfolioReconciliation({ snapshotId, snapshotSha }:
-  { snapshotId: string; snapshotSha: string }) {
+export default function PortfolioReconciliation({ source }:
+  { source?: Pick<HistoricalAllocationSource, 'snapshot_id' | 'snapshot_sha256'> }) {
   const [bundle, setBundle] = useState('')
   const [links, setLinks] = useState('')
-  const [value, setValue] = useState<Review | null>(null)
+  const [value, setValue] = useState<PlanReview | { decision_state: 'NO_REVIEW_OBJECT' } | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
@@ -41,12 +42,12 @@ export default function PortfolioReconciliation({ snapshotId, snapshotSha }:
       const orderLinks = links.trim() ? JSON.parse(links) : {}
       const response = await fetch('/api/allocation/governance/reconcile', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ snapshot_id: snapshotId, snapshot_sha256: snapshotSha,
+        body: JSON.stringify({ ...(source && { snapshot_id: source.snapshot_id, snapshot_sha256: source.snapshot_sha256 }),
           bundle_id: bundle.trim() || null, order_links: orderLinks }),
       })
       const result = await response.json()
       if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : '复核资料无效')
-      setValue(result as Review)
+      setValue(result)
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : '复核暂不可用')
     } finally { setBusy(false) }
@@ -54,7 +55,8 @@ export default function PortfolioReconciliation({ snapshotId, snapshotSha }:
 
   return <section className="mt-4 border-t pt-3" aria-label="实际执行复核">
     <h4>实际执行复核</h4>
-    <p>使用此页已有快照。留空时读取最近一次带检查点的确认方案。</p>
+    <p>{source ? '使用此页已有快照。留空时读取最近一次带检查点的确认方案。'
+      : '使用当前资产复核。留空时读取最近一次未撤销的确认决定。'}</p>
     <label className="block">方案 ID
       <input className="ml-2 rounded border px-2" value={bundle} disabled={busy}
         onChange={event => { setBundle(event.target.value); setValue(null) }} />
@@ -68,7 +70,8 @@ export default function PortfolioReconciliation({ snapshotId, snapshotSha }:
     </details>
     <button type="button" disabled={busy} onClick={() => void run()}>{busy ? '复核中…' : '复核上次方案'}</button>
     {error && <p role="alert">{error}</p>}
-    {value && <>
+    {value?.decision_state === 'NO_REVIEW_OBJECT' && <p role="status">暂无可复核的组合决定。</p>}
+    {value && 'decision_revision_ref' in value && <>
       <p>{value.decision_revision_ref} · {value.decision_state} · 复核 {value.review_due_at}</p>
       {value.policy_changed && <p role="status">ACTIVE 政策已变化。请回到预览重新审议原计划。</p>}
       <p>当前合格可投资分母 {value.current_investable_denominator_cny ?? 'UNKNOWN'}</p>

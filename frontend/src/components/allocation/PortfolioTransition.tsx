@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import PortfolioGovernanceCard from './PortfolioGovernanceCard'
 import { fmtCny } from '@/lib/fmt'
+import type { HistoricalAllocationSource, PortfolioDecisionSource } from '@/lib/investment-policy'
 
 type Stage = {
   label: string
@@ -15,14 +16,13 @@ type Stage = {
   actions: { action_id: string; blocked_reason: string | null }[]
 }
 
-type Result = { basis: string; paths: { A: Stage[]; B?: Stage[] } }
+type Result = { basis: string; paths: { A: Stage[]; B?: Stage[] }; analysis_ref?: string }
 
 const money = (value: string | null | undefined) => value == null ? 'UNKNOWN' : fmtCny(Number(value))
 
-export default function PortfolioTransition({ snapshotId, snapshotSha, policySha }:
-  { snapshotId: string; snapshotSha: string; policySha: string }) {
+export default function PortfolioTransition({ source }: { source?: HistoricalAllocationSource }) {
   const [input, setInput] = useState('')
-  const [scenario, setScenario] = useState<object>()
+  const [decisionSource, setDecisionSource] = useState<PortfolioDecisionSource>()
   const [result, setResult] = useState<Result | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -45,20 +45,27 @@ export default function PortfolioTransition({ snapshotId, snapshotSha, policySha
     setBusy(true)
     setError('')
     setResult(null)
-    setScenario(undefined)
+    setDecisionSource(undefined)
     try {
       const plan = JSON.parse(input)
       if (!plan || typeof plan !== 'object' || Array.isArray(plan)) throw new Error('请填写方案对象')
-      const normalized = { ...plan, snapshot_id: snapshotId, snapshot_sha256: snapshotSha,
-        policy_bundle_sha256: policySha }
+      const normalized = { ...plan, ...source }
       const response = await fetch('/api/allocation/simulate-transition', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(normalized),
       })
       const body = await response.json()
       if (!response.ok) throw new Error(typeof body.detail === 'string' ? body.detail : '请检查方案字段与金额')
-      setResult(body as Result)
-      setScenario(normalized)
+      const result = body as Result
+      setResult(result)
+      if (result.analysis_ref) {
+        setDecisionSource({ analysis_ref: result.analysis_ref })
+      } else {
+        const { snapshot_id, snapshot_sha256, policy_bundle_sha256 } = normalized
+        if (snapshot_id && snapshot_sha256 && policy_bundle_sha256) {
+          setDecisionSource({ snapshot_id, snapshot_sha256, policy_bundle_sha256, scenario: normalized })
+        }
+      }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : '模拟不可用')
     } finally {
@@ -69,11 +76,11 @@ export default function PortfolioTransition({ snapshotId, snapshotSha, policySha
   return <>
   <details className="my-4">
     <summary>多阶段资产修复模拟</summary>
-    <p>使用同一冻结快照比较路径 A/B。所有动作、费用和到账结果均为情景假设。</p>
+    <p>使用同一资产基准比较路径 A/B。所有动作、费用和到账结果均为情景假设。</p>
     <button type="button" onClick={() => setInput(JSON.stringify(example, null, 2))}>载入可编辑的 A/B 示例</button>
     <label className="block">方案 JSON
       <textarea className="block w-full rounded border p-2 font-mono text-sm" rows={9} value={input}
-        onChange={event => { setInput(event.target.value); setResult(null); setScenario(undefined) }} disabled={busy} />
+        onChange={event => { setInput(event.target.value); setResult(null); setDecisionSource(undefined) }} disabled={busy} />
     </label>
     <button type="button" disabled={busy || !input.trim()} onClick={() => void run()}>
       {busy ? '计算中…' : '运行模拟'}
@@ -109,6 +116,6 @@ export default function PortfolioTransition({ snapshotId, snapshotSha, policySha
       </div>
     </>}
   </details>
-  <PortfolioGovernanceCard snapshotId={snapshotId} snapshotSha={snapshotSha} policySha={policySha} scenarioInput={scenario} />
+  <PortfolioGovernanceCard source={source} decisionSource={decisionSource} />
   </>
 }

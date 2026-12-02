@@ -17,12 +17,14 @@ interface AllocationResponse {
 }
 
 const isFrozenView = (value: FrozenView | undefined): value is FrozenView =>
-  Boolean(value?.snapshot_id && /^[a-f0-9]{64}$/.test(value.snapshot_sha256))
+  Boolean(value && /^asset-view:v1:[1-9][0-9]{0,17}$/.test(value.snapshot_id)
+    && /^[a-f0-9]{64}$/.test(value.snapshot_sha256))
 
-/** Preserve the private scenario and explicit confirmation workflow using an existing snapshot. */
-export default function ActiveAllocation({ policySha }: { policySha: string }) {
+export default function ActiveAllocation({ policySha, currentAssets }:
+  { policySha: string; currentAssets: boolean }) {
   const [view, setView] = useState<FrozenView | null>(null)
   useEffect(() => {
+    if (currentAssets) return
     const request = new AbortController()
     fetch('/api/allocation/snapshot', { signal: request.signal })
       .then(async response => {
@@ -40,8 +42,10 @@ export default function ActiveAllocation({ policySha }: { policySha: string }) {
       })
       .catch(() => {})
     return () => request.abort()
-  }, [policySha])
+  }, [currentAssets, policySha])
 
-  return view ? <PortfolioTransition key={view.snapshot_sha256} policySha={policySha}
-    snapshotId={view.snapshot_id} snapshotSha={view.snapshot_sha256} /> : <PortfolioGovernanceCard />
+  if (currentAssets) return <PortfolioTransition />
+  return view ? <PortfolioTransition key={view.snapshot_sha256}
+    source={{ snapshot_id: view.snapshot_id, snapshot_sha256: view.snapshot_sha256, policy_bundle_sha256: policySha }} />
+    : <PortfolioGovernanceCard readHistoryOnly />
 }

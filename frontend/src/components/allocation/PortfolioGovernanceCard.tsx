@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import PortfolioReconciliation from './PortfolioReconciliation'
+import type { HistoricalAllocationSource, PortfolioDecisionSource } from '@/lib/investment-policy'
 
 type Item = {
   item_id: string; kind: string; reason: string; review_due_at: string; expires_at: string; revoke_when: string
@@ -21,8 +22,8 @@ type Risk = { subject: string; rule: { rule_id: string; action: string }; trigge
 
 const route = '/api/allocation/governance'
 
-export default function PortfolioGovernanceCard({ snapshotId, snapshotSha, policySha, scenarioInput }:
-  { snapshotId?: string; snapshotSha?: string; policySha?: string; scenarioInput?: object }) {
+export default function PortfolioGovernanceCard({ source, decisionSource, readHistoryOnly = false }:
+  { source?: HistoricalAllocationSource; decisionSource?: PortfolioDecisionSource; readHistoryOnly?: boolean }) {
   const [records, setRecords] = useState<Records | null>(null)
   const [input, setInput] = useState('')
   const [risks, setRisks] = useState<Record<string, Risk> | null>(null)
@@ -32,7 +33,6 @@ export default function PortfolioGovernanceCard({ snapshotId, snapshotSha, polic
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const source = snapshotId && snapshotSha && policySha ? { snapshot_id: snapshotId, snapshot_sha256: snapshotSha, policy_bundle_sha256: policySha } : null
 
   useEffect(() => {
     const abort = new AbortController()
@@ -71,8 +71,8 @@ export default function PortfolioGovernanceCard({ snapshotId, snapshotSha, polic
     const bundle = 'portfolio-' + crypto.randomUUID()
     const next = new Date(Date.now() + 7 * 86400000).toISOString()
     const expiry = new Date(Date.now() + 14 * 86400000).toISOString()
-    if (scenarioInput) setInput(JSON.stringify({ bundle_id: bundle, request_id: bundle,
-      expected_revision: 0, scenario: scenarioInput, selected_path: 'A', items: [{
+    if (decisionSource) setInput(JSON.stringify({ bundle_id: bundle, request_id: bundle,
+      expected_revision: 0, ...decisionSource, selected_path: 'A', items: [{
         item_id: 'stage-hold', kind: 'PLANNED_TRANSITION_HOLD', reason: '填写决定理由', stage_index: 1,
         review_due_at: next, expires_at: expiry, revoke_when: '填写撤销或重新审议条件',
       }] }, null, 2))
@@ -106,10 +106,10 @@ export default function PortfolioGovernanceCard({ snapshotId, snapshotSha, polic
     {canConfirm
       ? <p>按选中事项保存人工判断。场景阶段和检查点用于后续复核。</p>
       : <p>{canPreview ? '可预览组合决定，保存权限未开启。' : '当前仅可读取组合决定和复核结果。'}</p>}
-    {!source && <p>暂无可用于当前配置复核的快照。历史决定仍可查看。</p>}
-    {source && <>
+    {readHistoryOnly && <p>暂无可用于当前配置复核的快照。历史决定仍可查看。</p>}
+    {!readHistoryOnly && <>
     <button type="button" disabled={busy} onClick={() => void perform(async () => {
-      const result = await request('/risk-preview', source)
+      const result = await request('/risk-preview', source ?? {})
       setRisks(result.actual_risk_candidates)
       if (result.qualification.status !== 'QUALIFIED') setMessage('资产资格 UNKNOWN，正式风险候选不可用。')
     })}>读取正式风险候选</button>
@@ -117,7 +117,7 @@ export default function PortfolioGovernanceCard({ snapshotId, snapshotSha, polic
       {risk.subject} · {risk.rule.rule_id} · {risk.rule.action} {risk.triggered_classes?.join('、')}
     </p>)}
     </>}
-    {canPreview && source && <>
+    {canPreview && !readHistoryOnly && <>
     <button type="button" disabled={busy} onClick={loadExample}>载入可编辑草案</button>
     <label className="block">决策草案 JSON
       <textarea className="block w-full rounded border p-2 font-mono text-sm" rows={8} value={input} disabled={busy}
@@ -126,10 +126,11 @@ export default function PortfolioGovernanceCard({ snapshotId, snapshotSha, polic
     <button type="button" disabled={busy || !input.trim()} onClick={() => void perform(async () => {
       setPreview(null); setChecked([])
       const draft = JSON.parse(input)
+      if (!draft || typeof draft !== 'object' || Array.isArray(draft)) throw new Error('请填写决策草案对象')
       setPreview(await request('/preview', { ...draft, ...source }) as Preview)
     })}>预览组合决定</button>
     </>}
-    {preview && canPreview && source && <section aria-label="组合决定预览">
+    {preview && canPreview && !readHistoryOnly && <section aria-label="组合决定预览">
       <h4>选择本次保存事项</h4>
       <p>政策 v{preview.payload.policy_reference.bundle_version} · 数据 {preview.payload.qualification.status}
         {' · '}预览到期 {preview.expires_at}</p>
@@ -168,7 +169,7 @@ export default function PortfolioGovernanceCard({ snapshotId, snapshotSha, polic
       })}>查看历史</button>
     </p>)}
     {history.map(row => <p key={row.bundle_id + row.revision}>{row.bundle_id} · 历史 v{row.revision} · {row.bundle_state}</p>)}
-    {snapshotId && snapshotSha && <PortfolioReconciliation key={snapshotSha} snapshotId={snapshotId} snapshotSha={snapshotSha} />}
+    {!readHistoryOnly && <PortfolioReconciliation source={source} />}
     <h4>到期复核</h4>
     {records.followups.map(row => <p key={row.decision_revision_ref}>{row.decision_revision_ref} · {row.review_due_at}</p>)}
   </details>
