@@ -13,7 +13,9 @@ from exchange_calendars import get_calendar
 from openpyxl import load_workbook
 
 from backend.services.investment_policy.contracts import canonical, digest
-from backend.services.investment_policy.etf_observation import ET, MAX_LAG, ETFObservation, disclosure_session, freshness, latest_completed_session
+from backend.services.investment_policy.etf_observation import (
+    ET, ETFObservation, disclosure_session, freshness, latest_completed_session, observation_freshness,
+)
 from backend.services.investment_policy.etf_release import AUTOMATED_SPY_PROOF, MAX_BYTES, read_owned, write_version
 
 from .etf_holdings import ETFHoldings, ETF_IDENTITIES
@@ -307,7 +309,8 @@ def refresh(root, key, portfolio_id, *, fetch=download, listings=None):
                     raise ValueError("ETF_HOLDINGS_CLOCK_UNVERIFIED")
                 phase = "identity"
                 mapped, unknown = map_weights(rows, day, listings)
-                lag = len(calendar.sessions_in_range(session, latest)) - 1
+                fetched_at = datetime.fromisoformat(receipt["fetched_at"])
+                lag_status, lag, _ = observation_freshness(symbol, day, fetched_at, fetched_at, latest)
                 diagnostic = {
                     "observed_as_of": day.isoformat(), "reference_session": session.isoformat(),
                     "lag_sessions": lag, "receipt": receipt,
@@ -324,7 +327,6 @@ def refresh(root, key, portfolio_id, *, fetch=download, listings=None):
                 same_observation = old_observation and (old_observation.source_sha256,
                     old_observation.parser_version, old_observation.issuer_version, old_observation.listing_sha256
                     ) == (receipt["sha256"], PARSER, ISSUER_VERSION, listing_sha)
-                lag_status = "STALE" if lag > MAX_LAG else "OBSERVED"
                 diagnostic["observation"] = lag_status
                 if not same_observation and lag_status == "OBSERVED":
                     phase = "observation_qualification"

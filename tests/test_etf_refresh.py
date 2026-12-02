@@ -137,7 +137,7 @@ def vanguard_disclosure(day=DAY):
     )
 
 
-def test_vanguard_month_end_does_not_extend_five_session_window():
+def test_vanguard_month_end_calendar_window_and_original_clock():
     from backend.services.investment_policy.etf_observation import ETFObservation, freshness
 
     day = date(2026, 10, 31)  # Saturday month-end, not a session.
@@ -152,9 +152,12 @@ def test_vanguard_month_end_does_not_extend_five_session_window():
         issuer_version="fixture", listing_sha256="2"*64, issuer_weights_pct=mapped,
         unmapped_equity_weight_pct=unknown, disclosure_rows=len(rows), disclosed_weight_pct="9.50",
     )
-    for day_of_month, expected in [(6, ("OBSERVED", 5)), (9, ("STALE", 6))]:
-        at = datetime(2026, 11, day_of_month, 22, tzinfo=timezone.utc)
-        assert freshness(record, at, at.date())[:2] == expected
+    expiry = datetime(2026, 12, 21, 5, tzinfo=timezone.utc)
+    last_eligible = expiry - timedelta(microseconds=1)
+    for at, expected in [(last_eligible, "OBSERVED"), (expiry, "STALE")]:
+        status, lag, actual_expiry = freshness(record, at, refresh.latest_completed_session(at))
+        assert status == expected and lag > 5 and actual_expiry == expiry
+    assert freshness(record, known - timedelta(seconds=1), date(2026, 10, 30))[0] == "UNVERIFIED"
 
 
 @pytest.mark.parametrize("problem", ["fund", "page", "count", "date"])
@@ -179,7 +182,7 @@ def synthetic_sources():
     rows.extend((ticker, ticker, cusip, "-", 1, "-", 100, "USD") for ticker, cusip in refresh.FORMAL_CUSIPS.items())
     fixtures = {refresh.SOURCES["SPY"]: workbook("holdings", rows),
                 refresh.SOURCES["QQQ"]: b'{"effectiveDate":"2026-11-25"}',
-                refresh.SOURCES["VOO"]: json.dumps(vanguard_disclosure()).encode(),
+                refresh.SOURCES["VOO"]: json.dumps(vanguard_disclosure(date(2026, 10, 31))).encode(),
                 refresh.SOURCES["SPMO"]: json.dumps(dict(cusip="46138E339", effectiveDate=DAY.isoformat(),
                     effectiveBusinessDate=DAY.isoformat(), totalNumberOfHoldings=1,
                     holdings=[dict(ticker="NVDA", cusip="67066G104", currency="USD", securityTypeCode="COM",
@@ -208,6 +211,8 @@ def test_refresh_positive_repeated_bytes_and_single_fund_error(channel, key, mon
     assert one["sources"]["SPMO"]["issuer_observed_weight_pct"] == {"SEC_CIK_0001045810": "8"}
     signed, manifest = release.read_release(channel, key.public_key().public_bytes_raw(), 7, AT_REFRESH)
     assert one["sources"]["VOO"]["formal"] == "COMPLEX_EXPOSURE_UNVERIFIED"
+    assert one["sources"]["VOO"]["lag_sessions"] > 5
+    assert one["sources"]["VOO"]["observation"] == "OBSERVED"
     voo = release.read_observations(channel, signed, key.public_key().public_bytes_raw())["VOO:US"]
     assert voo.unmapped_equity_weight_pct == Decimal("1.25")
     assert voo.issuer_weights_pct == {"SEC_CIK_0001045810": Decimal("8.25")}
@@ -387,6 +392,10 @@ def test_five_completed_sessions_boundary_and_rollback(channel, key):
     sixth = calendar.session_close(calendar.session_offset(DAY, 6)).to_pydatetime()
     assert freshness(value, fifth, refresh.latest_completed_session(fifth)) == ("OBSERVED", 5, sixth)
     assert freshness(value, sixth, refresh.latest_completed_session(sixth)) == ("STALE", 6, sixth)
+    for symbol in ("SPY:US", "QQQ:US"):
+        other = value.model_copy(update={"symbol": symbol, "source": refresh.SOURCES[symbol.split(":")[0]]})
+        assert freshness(other, fifth, refresh.latest_completed_session(fifth)) == ("OBSERVED", 5, sixth)
+        assert freshness(other, sixth, refresh.latest_completed_session(sixth)) == ("STALE", 6, sixth)
     rolled = release.publish(channel, key, 7, {}, sixth, rollback_receipt=rollback)
     assert rolled.sequence == 2 and not release.read_observations(channel, rolled, key.public_key().public_bytes_raw())
 
