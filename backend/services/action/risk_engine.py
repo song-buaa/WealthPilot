@@ -158,7 +158,15 @@ def _cached_fx_rate_to_cny(currency):
     legacy contract and accept serialized quotes without treating degraded or
     expired observations as quantified risk evidence.
     """
-    from app.fx_service import FXQuote, fx_service
+    from app.fx_service import FXQuote, configured_daily_path, fx_service
+    if configured_daily_path() is not None:
+        quote = fx_service.get_quote(currency, "CNY")
+        from datetime import datetime, timezone
+        try:
+            age = (datetime.now(timezone.utc) - datetime.fromisoformat(quote.fetched_at)).total_seconds()
+        except (TypeError, ValueError):
+            return None
+        return Decimal(str(quote.rate)) if quote.quality == "current" and quote.rate and 0 <= age < fx_service.ttl else None
     key = (currency, "CNY", "latest")
     with fx_service._lock:
         cached = fx_service._cache.get(key)

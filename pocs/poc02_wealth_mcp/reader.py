@@ -96,7 +96,7 @@ def _minor(value):
 
 def read_overview(path, portfolio_id, *, cash_configured=False, now=None, database_contract=None):
     from app.models import Portfolio, Position, WealthItem
-    from app.fx_service import fx_date_is_current
+    from app.fx_service import use_daily_valuation, fx_observation_date_valid
     now = now or datetime.now(timezone.utc)
     queried_at = now.isoformat()
     issues = []
@@ -105,7 +105,7 @@ def read_overview(path, portfolio_id, *, cash_configured=False, now=None, databa
     old_handlers = root.handlers[:]
     root.handlers = [probe]
     try:
-        with readonly_snapshot(path, database_contract) as connection, service_sessions(connection) as wealth:
+        with use_daily_valuation(), readonly_snapshot(path, database_contract) as connection, service_sessions(connection) as wealth:
             if database_contract:
                 from app.shared_sqlite import load_contract
                 if load_contract(database_contract)["portfolio_id"] != portfolio_id:
@@ -128,8 +128,6 @@ def read_overview(path, portfolio_id, *, cash_configured=False, now=None, databa
                     if item.included_in_net_worth or item.already_investment_accounted:
                         if item.value_as_of:
                             dates.append(item.value_as_of)
-                            if (now.date() - item.value_as_of).days > 30:
-                                stale += 1
                         else:
                             unknown += 1
                 tables = inspect(connection).get_table_names()
@@ -170,7 +168,7 @@ def read_overview(path, portfolio_id, *, cash_configured=False, now=None, databa
                 cash_status = "stored_native_cash" if has_cash else "not_synced" if cash_configured else "not_configured"
                 if cash_configured and not has_cash:
                     issues.append("TIGER_CASH_NOT_SYNCED")
-                if any(p.currency != "CNY" and not fx_date_is_current(p.fx_rate_date, now.date()) for p in positions):
+                if any(p.currency != "CNY" and not fx_observation_date_valid(p.fx_rate_date, now.date()) for p in positions):
                     issues.append("FX_STORED_VALUATION_UNVERIFIED")
                 amounts = {f"{name}_minor": _minor(totals[name])
                            for name in ("total_assets", "total_liabilities", "net_worth")}
@@ -187,6 +185,7 @@ def read_overview(path, portfolio_id, *, cash_configured=False, now=None, databa
                     "oldest_component_date": min(dates).isoformat() if dates else None,
                     "status": "unavailable" if missing_cash else "partial" if issues else "ok",
                     "issues": sorted(set(issues)),
+                    "investment_valuation_basis": totals["investment_valuation_basis"],
                     "sources": {"stored_positions": "read", "manual_wealth_items": "read",
                                 "tiger_cash": cash_status},
                     "scope": "Existing WealthOverview core net-worth scope, including existing pension exclusions and linked-investment adjustments.",

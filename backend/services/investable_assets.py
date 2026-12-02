@@ -10,7 +10,7 @@ from typing import Literal
 
 from pydantic import Field, ValidationError
 
-from app.asset_views import VIEW_TTL, decode, dumps, snapshot_number, _source_current, _manual_date_current, _stored_fx_current
+from app.asset_views import VIEW_TTL, decode, dumps, snapshot_number, _source_current, manual_quality_issues, _stored_fx_current
 from backend.services.investment_policy.contracts import Contract, digest
 from backend.services.investment_policy.runtime import PolicyAssets
 
@@ -275,7 +275,7 @@ def project_investable_assets(view, *, portfolio_id, snapshot_id, snapshot_sha25
             if amount is None:
                 row_issues.append('ASSET_VALUE_UNVERIFIED')
             currency = row.get('original_currency') or row.get('currency')
-            fx_valid = currency == 'CNY' or bool(currency and (kind == 'wealth' or row.get('fx_quality') == 'current')
+            fx_valid = currency == 'CNY' or bool(currency and (kind == 'wealth' or row.get('fx_quality') in {'current', 'stale'})
                                                and _stored_fx_current(row, at))
             if not fx_valid:
                 row_issues.append('FX_STORED_VALUATION_UNVERIFIED')
@@ -307,9 +307,8 @@ def project_investable_assets(view, *, portfolio_id, snapshot_id, snapshot_sha25
                         row_issues.append('PRICE_TIME_UNKNOWN_OR_STALE')
                     elif price.get('valid_until'):
                         limits.append(price['valid_until'])
-            elif (not _manual_date_current(row.get('value_as_of'), at)
-                  or not _manual_date_current(row.get('last_verified_at'), at) or row.get('quality_issues')):
-                row_issues.append('MANUAL_ASSET_VALUE_UNVERIFIED_OR_STALE')
+            elif manual_quality_issues(row):
+                row_issues.append('MANUAL_ASSET_VALUE_UNVERIFIED')
         if row_issues:
             state = 'UNKNOWN'
             issues.extend(f'{key}:{code}' for code in row_issues)
@@ -322,10 +321,7 @@ def project_investable_assets(view, *, portfolio_id, snapshot_id, snapshot_sha25
         issues.append('INVESTABLE_POSITIVE_DENOMINATOR_UNVERIFIED')
     totals = source.get('totals', {})
     assets, debt = _amount(totals.get('total_assets')), _amount(totals.get('total_liabilities'))
-    # Debt freshness affects wealth/net-worth, not investment-only qualification.
-    wealth_ok = all(not row.get('quality_issues') and _manual_date_current(row.get('value_as_of'), at)
-                    and _manual_date_current(row.get('last_verified_at'), at)
-                    for row in manual)
+    wealth_ok = all(not manual_quality_issues(row) for row in manual)
     net = assets-debt if assets is not None and debt is not None and wealth_ok else None
     qualified = not issues
     receipt = PolicyAssets(portfolio_id=portfolio_id, snapshot_id=snapshot_id, as_of=source['captured_at'],

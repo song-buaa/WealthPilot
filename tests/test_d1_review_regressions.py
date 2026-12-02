@@ -29,7 +29,7 @@ def codes(level):
     return {b['code'] for b in level['blockers']}
 
 
-def test_r01_p01_original_prepare_keeps_last_good_but_not_amount_permission(context):
+def test_r01_p01_original_prepare_keeps_last_good_for_approximate_planning(context):
     from app.asset_views import load_view, public_view
     from backend.services.asset_analysis import AssetAnalysisPreparation
     from backend.services.restricted_sync import SyncExecutor
@@ -61,8 +61,8 @@ def test_r01_p01_original_prepare_keeps_last_good_but_not_amount_permission(cont
     stored = json.dumps(first, sort_keys=True)
     q = public_view(first)['data_quality']
     assert q['analysis_eligibility']['A']['allowed']
-    assert not q['analysis_eligibility']['B']['allowed']
-    assert 'CASH_SOURCE_TIME_UNVERIFIED_OR_STALE_FOR_PLANNING' in codes(q['analysis_eligibility']['B'])
+    assert q['analysis_eligibility']['B']['allowed']
+    assert 'CASH_TIME_UNKNOWN_OR_STALE' in q['issues']
     with c.sessions() as db:
         db.query(c.Run).filter_by(status='success').update({'finished_at':datetime.now(timezone.utc)-timedelta(days=10)})
         db.commit()
@@ -71,16 +71,15 @@ def test_r01_p01_original_prepare_keeps_last_good_but_not_amount_permission(cont
     q = public_view(failed)['data_quality']
     assert q['accounts'][0]['last_attempt_status'] == 'failed'
     assert q['analysis_eligibility']['A']['allowed']
-    assert not q['analysis_eligibility']['B']['allowed']
-    assert 'CASH_REFRESH_NOT_SUCCESSFUL_FOR_PLANNING' in codes(q['analysis_eligibility']['B'])
-    assert 'CASH_SUCCESSFUL_SYNC_UNVERIFIED_OR_STALE_FOR_PLANNING' in codes(q['analysis_eligibility']['B'])
+    assert q['analysis_eligibility']['B']['allowed']
+    assert 'LATEST_SYNC_NOT_SUCCESSFUL' in codes(q['analysis_eligibility']['C'])
     assert failed['totals']['investment_assets'] == 1000
     calls = state.calls
     repeated, claim = service.request('failed-refresh')
     assert claim is None and repeated['snapshot_id'] == failed['snapshot_id'] and state.calls == calls
     next_view = prepare('new-local-capture')
     assert next_view['snapshot_id'] != failed['snapshot_id']
-    assert not public_view(next_view)['data_quality']['analysis_eligibility']['B']['allowed']
+    assert public_view(next_view)['data_quality']['analysis_eligibility']['B']['allowed']
     assert next_view['totals']['investment_assets'] == 1000
     assert json.dumps(load_view(c.db, 7, first['snapshot_id']), sort_keys=True) == stored
     # A genuine successful read with current source evidence can recover B.
@@ -96,13 +95,13 @@ def test_r01_p01_original_prepare_keeps_last_good_but_not_amount_permission(cont
 @pytest.mark.parametrize('source_age,read_age,failed,allowed', [
     (7200, 7200, False, True),  # B is not C's 300-second policy.
     (86400, 86400, False, True),
-    (86401, 0, False, False),  # New local publication cannot rejuvenate source.
-    (86401, 86401, True, False),
+    (86401, 0, False, True),  # Source date remains old, even though planning can use the amount.
+    (86401, 86401, True, True),
     (None, 7200, False, True),  # Natural UNKNOWN remains disclosed.
-    (None, 86401, True, False),
+    (None, 86401, True, True),
     (-1, 0, False, False),  # Future/invalid known evidence is not UNKNOWN support.
 ])
-def test_r01_important_cash_has_bounded_amount_policy(source_age, read_age, failed, allowed):
+def test_r01_important_cash_uses_last_good_without_source_age_gate(source_age, read_age, failed, allowed):
     from tests.test_d1_asset_quality import AT
     v = view();q = v['data_quality'];cash = q['security_inputs'][1]
     q['security_inputs'] = [cash]
@@ -111,7 +110,7 @@ def test_r01_important_cash_has_bounded_amount_policy(source_age, read_age, fail
         last_attempt_status='failed' if failed else 'success')
     levels = qualify(v)
     assert levels['A']['allowed'] and levels['B']['allowed'] is allowed
-    assert v['data_quality']['cash_planning_policy']['max_age_seconds'] == 86400
+    assert 'max_age_seconds' not in v['data_quality']['cash_planning_policy']
     if source_age is None:
         assert 'CASH_TIME_UNKNOWN_OR_STALE' in q['issues']
 
@@ -147,7 +146,7 @@ def test_i01_p03_unrelated_currency_is_disclosed_without_vetoing_usd():
     v['data_quality']['security_inputs'].append(extra)
     assert qualify(v, symbol='LI:US')['C']['allowed']
     assert 'CASH_TIME_UNKNOWN_OR_STALE' in v['data_quality']['issues']
-    assert not qualify(v)['C']['allowed']  # Whole portfolio still includes HKD.
+    assert qualify(v)['C']['allowed']  # Known HKD amount remains usable despite its age.
 
 
 def test_i01_other_account_cash_cannot_grant_target_account_permission():

@@ -41,7 +41,9 @@ def get_summary(snapshot_id: str | None = None):
     if snapshot_id:
         from backend.api.asset_analysis import fixed_projection
         return fixed_projection(snapshot_id,"portfolio_summary")
-    result = svc.get_summary(_pid())
+    from app.fx_service import use_daily_valuation
+    with use_daily_valuation():
+        result = svc.get_summary(_pid())
     if "error" in result:
         raise HTTPException(status_code=404, detail=result["error"])
     return result
@@ -55,7 +57,9 @@ def get_positions(segment: Optional[str] = Query(default=None, description="è¿‡æ
         result = fixed_projection(snapshot_id,"positions")
         items = [i for i in result["items"] if not segment or i["segment"] == segment]
         return {**result,"items":items,"total":len(items)}
-    return svc.get_positions(_pid(), segment=segment)
+    from app.fx_service import use_daily_valuation
+    with use_daily_valuation():
+        return svc.get_positions(_pid(), segment=segment)
 
 
 @router.get("/liabilities")

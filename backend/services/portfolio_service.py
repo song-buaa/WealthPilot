@@ -270,6 +270,12 @@ def _position_to_dict(p: Position) -> dict:
     )
 
     security, security_currency = position_security_identity(p.symbol, p.broker, p.broker_security_type, p.currency)
+    from app.fx_service import projected_valuation
+    currency = p.original_currency or p.currency
+    if p.broker == "binance" and currency == "USDT":
+        currency = "USD"
+    market_value, reference_fx = projected_valuation(p.market_value_cny, p.original_value,
+                                                       currency, p.fx_rate_to_cny)
     return {
         "id":                  p.id,
         "name":                p.name,
@@ -300,11 +306,13 @@ def _position_to_dict(p: Position) -> dict:
         "price_basis":         "BROKER_CNY_VALUE_PER_UNIT" if p.broker == "guojin"
                                and p.broker_security_type == "QNX_NATIVE_POSITION" else None,
         "current_price":       p.current_price,
-        "market_value_cny":    p.market_value_cny,
+        "market_value_cny":    market_value,
+        **({"stored_market_value_cny": p.market_value_cny, "valuation_fx": reference_fx.to_dict()}
+           if reference_fx else {}),
         "original_currency":   p.original_currency,
         "original_value":      p.original_value,
-        "fx_rate_to_cny":      p.fx_rate_to_cny,
-        "fx_rate_date":        p.fx_rate_date,
+        "fx_rate_to_cny":      reference_fx.rate if reference_fx else p.fx_rate_to_cny,
+        "fx_rate_date":        reference_fx.rate_date if reference_fx else p.fx_rate_date,
         "profit_loss_value":   p.profit_loss_value,
         "profit_loss_rate":    p.profit_loss_rate,
         "segment":             p.segment,

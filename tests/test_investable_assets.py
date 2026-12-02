@@ -192,7 +192,10 @@ def test_fx_source_quality_and_native_currency_are_not_assumed(view):
     assert project(view).status == 'UNKNOWN'
     row['fx_quality'] = 'current'
     assert project(view).status == 'QUALIFIED'
-    row['fx_rate_date'] = '2020-01-01'
+    # A known previous fixing remains usable, including during provider outages.
+    row.update(fx_rate_date='2020-01-01', fx_quality='stale')
+    assert project(view).status == 'QUALIFIED'
+    row['fx_rate_date'] = '2099-01-01'
     assert project(view).status == 'UNKNOWN'
 
 
@@ -205,12 +208,15 @@ def test_decimal_addition_preserves_source_precision(view):
     assert project(view).policy_assets.denominator_cny == Decimal('0.3')
 
 
-def test_stale_debt_invalidates_net_worth_not_investment_denominator(view):
+def test_manual_debt_age_does_not_replace_real_net_worth_quality_checks(view):
     view['views']['get_manual_wealth_items']['items'].append(dict(id=20, kind='liability',
         current_value=2000, currency='CNY', value_as_of='2020-01-01', quality_issues=['MANUAL_VALUE_STALE']))
     result = project(view)
     assert result.status == 'QUALIFIED' and result.policy_assets.denominator_cny == 1000
-    assert result.net_assets_cny is None and result.wealth_totals_status == 'UNKNOWN'
+    assert result.net_assets_cny == -500 and result.wealth_totals_status == 'OBSERVED'
+    view['views']['get_manual_wealth_items']['items'][-1]['quality_issues'] = ['MANUAL_FX_UNVERIFIED']
+    assert project(view).net_assets_cny is None
+    assert project(view).policy_assets.denominator_cny == 1000
 
 
 def test_missing_purpose_or_empty_evidence_stays_unknown(view):
@@ -234,10 +240,9 @@ def test_manual_free_asset_and_restricted_pension_use_original_wealth_values(vie
     e['dispositions']['wealth:10'] = dict(state='INCLUDED', reason='FREE_INVESTMENT', evidence_refs=['fixture:bank'])
     e['dispositions']['wealth:11'] = dict(state='EXCLUDED', reason='PENSION', evidence_refs=['fixture:pension'])
     assert project(view).policy_assets.denominator_cny == Decimal('1012.34')
-    manual[0]['value_as_of'] = '2020-01-01'
-    assert project(view).policy_assets.denominator_cny is None
-    manual[0]['value_as_of'] = '2026-11-02'
-    manual[0]['last_verified_at'] = '2020-01-01'
+    manual[0].update(value_as_of='2020-01-01', last_verified_at='2020-01-01', quality_issues=['MANUAL_VALUE_STALE'])
+    assert project(view).policy_assets.denominator_cny == Decimal('1012.34')
+    manual[0]['current_value'] = None
     assert project(view).policy_assets.denominator_cny is None
 
 

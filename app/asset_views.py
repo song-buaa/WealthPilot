@@ -17,7 +17,6 @@ import uuid
 VERSION = "wealthpilot.asset-view.v1"
 PIPELINE = "u1.1"
 VIEW_TTL = 1800
-B_CASH_MAX_AGE = 24 * 60 * 60  # Approximate amounts, not the 300s precision gate.
 MAX_PAYLOAD = 4 * 1024 * 1024
 MAX_DATABASE = 256 * 1024 * 1024
 MAX_COPIES = 8
@@ -133,15 +132,24 @@ def _source_current(value, at, seconds=300):
         return False
 
 
+
+def _source_in_future(value, at):
+    try:
+        stamp = datetime.fromisoformat(value)
+        return stamp.tzinfo is not None and stamp > at
+    except (TypeError, ValueError):
+        return False
+
+
 def _stored_fx_current(item, at):
-    from app.fx_service import fx_date_is_current
+    from app.fx_service import fx_observation_date_valid
     import math
     if (item.get("original_currency") or item.get("currency")) == "CNY":
         return True
     try:
         return (math.isfinite(float(item["fx_rate_to_cny"])) and float(item["fx_rate_to_cny"]) > 0
-                and fx_date_is_current(item.get("fx_rate_date"), at.date())
-                and item.get("fx_quality", "current") == "current")
+                and fx_observation_date_valid(item.get("fx_rate_date"), at.date())
+                and item.get("fx_quality", "current") in {"current", "stale"})
     except (TypeError, ValueError, KeyError):
         return False
 
@@ -154,7 +162,6 @@ def qualify_view(view, *, at, symbol=None, analysis_scope="investments"):
     authorization. Material means >=1% of gross selected investment value.
     """
     from backend.services.execution_plan.market_hours import valuation_quality
-    from app.fx_service import fx_date_is_current
     import math
     quality = view["data_quality"]
     inputs = quality.get("security_inputs", [])
@@ -177,6 +184,8 @@ def qualify_view(view, *, at, symbol=None, analysis_scope="investments"):
     gross = sum(abs(amount(i) or 0) for i in selected)
     if not selected or gross == 0:
         block("ABC", "NO_RELEVANT_ASSET_VALUES")
+    if not symbol and any(account.get("publication_status") == "diverged" for account in accounts.values()):
+        block("ABC", "SYNC_PUBLICATION_DIVERGED")
     expired = not view.get("context_current", True)
     if expired:
         block("BC", "ANALYSIS_CONTEXT_EXPIRED")
@@ -210,9 +219,25 @@ def qualify_view(view, *, at, symbol=None, analysis_scope="investments"):
             block("ABC", "ASSET_AMOUNT_UNVERIFIED", item)
         if a.get("publication_status") == "diverged":
             block("ABC", "SYNC_PUBLICATION_DIVERGED", item)
-        if a.get("publication_status") != "matched" or not a.get("complete"):
+        elif a and a.get("publication_status") != "matched":
             block("C", "SYNC_PUBLICATION_UNVERIFIED", item)
+        if (_source_in_future(item.get("cash_as_of" if cash else "positions_as_of"), at)
+                or _source_in_future(a.get("account_synced_at"), at)):
+            block("BC", "SOURCE_TIME_FUTURE", item)
+        # Missing optional coverage metadata is compatible with a successful Run.
+        # Explicit partial publication still cannot support precise planning.
+        if item.get("broker") and item.get("account_ref") and not a.get("last_good_run_id") and not a.get("account_synced_at"):
+            block("C", "NO_SUCCESSFUL_SYNC", item)
             if material:
+                block("B", "NO_SUCCESSFUL_SYNC", item)
+        if a.get("complete") is False:
+            block("C", "SYNC_PUBLICATION_UNVERIFIED", item)
+            # Native exports with a verified batch and an unknown source counter
+            # retain last-good rows. A missing full-coverage assertion is not a
+            # known omission in a labeled estimate.
+            missing_attestation = (a.get("source_completeness") == "UNKNOWN"
+                                   and a.get("publication_mode") == "observed_rows")
+            if material and not missing_attestation:
                 block("B", "SYNC_PUBLICATION_UNVERIFIED", item)
         if item.get("economic_asset_class") in (None, "UNKNOWN"):
             block("C", "UNCLASSIFIED_HOLDING", item)
@@ -222,15 +247,13 @@ def qualify_view(view, *, at, symbol=None, analysis_scope="investments"):
             block("C", "FX_STORED_VALUATION_UNVERIFIED", item)
             if material:
                 block("B", "FX_STORED_VALUATION_UNVERIFIED", item)
-        if not cash and price["status"] not in {"intraday","recent_close"}:
-            block("C", price["reason_code"], item)
-            if material:
-                block("B", price["reason_code"], item)
-        if not cash and price["status"] == "recent_close":
-            block("C", "CLOSE_VALUATION_NOT_EXECUTABLE_QUOTE", item)
-        if not cash and not position_current:
-            block("C", "POSITION_TIME_UNKNOWN_OR_STALE", item)
         if not cash:
+            planning_price = valuation_quality(item.get("price_as_of"), market, at=at,
+                                               basis=item.get("price_time_basis"), for_allocation=True)
+            if planning_price["status"] not in {"intraday", "recent_close"}:
+                block("C", planning_price["reason_code"], item)
+                if material and planning_price["reason_code"] == "PRICE_TIME_FUTURE":
+                    block("B", planning_price["reason_code"], item)
             if item.get("price_basis") == "BROKER_CNY_VALUE_PER_UNIT":
                 block("C", "VALUATION_UNIT_VALUE_NOT_EXECUTABLE_QUOTE", item)
             try:
@@ -240,24 +263,9 @@ def qualify_view(view, *, at, symbol=None, analysis_scope="investments"):
                 price_valid = quantity_valid = False
             if not price_valid or not quantity_valid:
                 block("C", "SECURITY_PRICE_OR_QUANTITY_UNVERIFIED", item)
-        if cash and not cash_current:
-            block("C", "CASH_TIME_UNKNOWN_OR_STALE", item)
-        if cash and material:
-            # Unknown source time can use a bounded successful broker read for
-            # approximate planning, with the UNKNOWN warning preserved. A known
-            # old source time is never rejuvenated by a new Run or captured_at.
-            source_time = item.get("cash_as_of")
-            source_ok = _source_current(source_time, at, B_CASH_MAX_AGE)
-            read_ok = _source_current(a.get("account_synced_at"), at, B_CASH_MAX_AGE)
-            if source_time and not source_ok:
-                block("B", "CASH_SOURCE_TIME_UNVERIFIED_OR_STALE_FOR_PLANNING", item)
-            if not read_ok:
-                block("B", "CASH_SUCCESSFUL_SYNC_UNVERIFIED_OR_STALE_FOR_PLANNING", item)
-            if (source_time and not source_ok or not read_ok) and a.get("last_attempt_status") != "success":
-                block("B", "CASH_REFRESH_NOT_SUCCESSFUL_FOR_PLANNING", item)
-        if not _source_current(a.get("account_synced_at"), at):
-            block("C", "STALE_ACCOUNT_SYNC", item)
-        if a.get("last_attempt_status") != "success":
+        if a.get("last_attempt_status") == "failed":
+            # Last-good is available for approximate planning, with the failed
+            # attempt disclosed. Precise planning needs an uncontested position.
             block("C", "LATEST_SYNC_NOT_SUCCESSFUL", item)
         if a.get("fill_sync_pending"):
             block("BC", "FILL_SYNC_PENDING_OR_UNVERIFIED", item)
@@ -281,8 +289,8 @@ def qualify_view(view, *, at, symbol=None, analysis_scope="investments"):
         for cash in cash_rows:
             if amount(cash) is None:
                 block("C", "CASH_AMOUNT_UNVERIFIED", {**cash, **dependency})
-            if not _source_current(cash.get("cash_as_of"), at):
-                block("C", "CASH_TIME_UNKNOWN_OR_STALE", {**cash, **dependency})
+            if _source_in_future(cash.get("cash_as_of"), at):
+                block("C", "SOURCE_TIME_FUTURE", {**cash, **dependency})
             if not _stored_fx_current(cash, at):
                 block("C", "FX_STORED_VALUATION_UNVERIFIED", {**cash, **dependency})
     if not symbol:
@@ -291,10 +299,8 @@ def qualify_view(view, *, at, symbol=None, analysis_scope="investments"):
                 block("B", "MATERIAL_ISSUER_MAPPING_INCOMPLETE", member)
     tasks = []
     for item in view["views"]["get_manual_wealth_items"]["items"]:
-        codes = list(item.get("quality_issues", []))
-        if not _manual_date_current(item.get("value_as_of"), at):
-            codes.append("MANUAL_VALUE_STALE")
-        if item.get("currency") != "CNY" and not fx_date_is_current(item.get("fx_rate_date"), at.date()):
+        codes = manual_quality_issues(item)
+        if item.get("currency") != "CNY" and not _stored_fx_current(item, at):
             codes.append("MANUAL_FX_UNVERIFIED")
         if item.get("already_investment_accounted"):
             codes.append("PENSION_HOLDING_LINK_UNVERIFIED")
@@ -318,7 +324,7 @@ def qualify_view(view, *, at, symbol=None, analysis_scope="investments"):
         account["time_quality"]["price_as_of"] = next((s for s in ("unknown","stale","recent_close","intraday") if s in prices),"not_applicable")
     warnings = {code for i in qualified_inputs for code in i["quality_issues"]}
     warnings.update(code for task in tasks for code in task["reason_codes"])
-    quality["issues"] = sorted(set(quality["issues"]) | warnings)
+    quality["issues"] = sorted(set(quality["issues"]) - MANUAL_AGE_CODES | warnings)
     if quality["issues"] or not levels["C"]["allowed"]:
         quality["status"] = "partial"
     quality.update(security_inputs=qualified_inputs, manual_review_required=tasks,
@@ -326,17 +332,21 @@ def qualify_view(view, *, at, symbol=None, analysis_scope="investments"):
             "cash_requirements":[{"account_ref":ref,"currency":currency} for ref,currency in sorted(cash_requirements)],
             "cash_purpose":"Unspecified buy/sell: same-currency evidence required; no FX conversion or margin assumed"},
         analysis_eligibility=levels, can_propose_rebalance=levels["C"]["allowed"],
-        cash_planning_policy={"max_age_seconds":B_CASH_MAX_AGE,"materiality":"1% of gross selected investment value",
-            "unknown_source_time":"Disclosed UNKNOWN; bounded last successful broker read required"},
+        cash_planning_policy={"materiality":"1% of gross selected investment value",
+            "unknown_source_time":"Disclosed UNKNOWN; use the latest successful stored broker inventory"},
         materiality_policy="1% of gross selected investment CNY value; all unknowns disclosed; no exemption for target precision",
         execution_boundary="Analysis eligibility never replaces live quote TTL, WhatIf, funds/risk checks or final Web authorization.")
 
 
-def _manual_date_current(value, at):
-    try:
-        return 0 <= (at.date()-datetime.fromisoformat(value).date()).days <= 30
-    except (ValueError, TypeError):
-        return False
+MANUAL_AGE_CODES = {"MANUAL_VALUE_STALE", "MANUAL_CONFIRMATION_STALE"}
+
+
+def manual_quality_issues(item):
+    """Read historical quality without treating an unchanged manual fact as expired."""
+    issues = [code for code in item.get("quality_issues", []) if code not in MANUAL_AGE_CODES]
+    if item.get("current_value") is None:
+        issues.append("MANUAL_VALUE_UNVERIFIED")
+    return issues
 
 
 def frozen_result(payload, operation, arguments):
@@ -356,8 +366,11 @@ def frozen_result(payload, operation, arguments):
                            and (not symbol or symbol in (i["symbol"], i["ticker"], i.get("security_symbol")))]
         if ref:
             result["accounts"] = [i for i in result["accounts"] if i["account_ref"] == ref]
+    if operation == "get_manual_wealth_items":
+        for item in result["items"]:
+            item["quality_issues"] = manual_quality_issues(item)
     result.update(snapshot_id=view["snapshot_id"], data_quality=view["data_quality"])
-    result["issues"] = sorted(set(result["issues"] + view["data_quality"]["issues"]))
+    result["issues"] = sorted(set(result["issues"] + view["data_quality"]["issues"]) - MANUAL_AGE_CODES)
     if result["status"] == "ok" and result["issues"]:
         result["status"] = "partial"
     if operation == "get_investment_details":

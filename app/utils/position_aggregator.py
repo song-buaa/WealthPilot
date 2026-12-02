@@ -107,7 +107,7 @@ def stored_cost_value_cny(position: Position) -> Optional[float]:
     return (position.market_value_cny or 0.0) - (position.profit_loss_value or 0.0)
 
 
-def load_raw_positions(pid: int, segment: str = "投资") -> list[dict]:
+def load_raw_positions(pid: int, segment: str = "投资", *, market_values=None) -> list[dict]:
     """
     从数据库加载原始持仓记录，返回序列化 dict 列表。
 
@@ -132,7 +132,7 @@ def load_raw_positions(pid: int, segment: str = "投资") -> list[dict]:
                 "economic_asset_class": (
                     getattr(p, "economic_asset_class", None) or "UNKNOWN"
                 ),
-                "market_value_cny": p.market_value_cny or 0.0,
+                "market_value_cny": ((market_values or {}).get(p.id, p.market_value_cny) or 0.0),
                 "profit_loss_rate": p.profit_loss_rate if p.broker == "binance" else p.profit_loss_rate or 0.0,
                 "profit_loss_value": p.profit_loss_value if p.broker == "binance" else p.profit_loss_value or 0.0,
                 "cost_price": p.cost_price if p.broker == "binance" else p.cost_price or 0.0,

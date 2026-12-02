@@ -123,7 +123,8 @@ def estimate_allocation(view, *, snapshot_id=None):
     quality = view["data_quality"]
     accounts = quality.get("investable_accounts", quality.get("accounts", []))
     at = now()
-    issues = set(quality.get("issues") or []) - {"STALE_ACCOUNT_SYNC", "STALE_ANALYSIS_VIEW"}
+    issues = set(quality.get("issues") or []) - {"STALE_ACCOUNT_SYNC", "STALE_ANALYSIS_VIEW",
+                                               "MANUAL_VALUE_STALE", "MANUAL_CONFIRMATION_STALE"}
     if not _source_current(view["captured_at"], at, VIEW_TTL):
         issues.add("ANALYSIS_CONTEXT_EXPIRED")
     if any(not _source_current(row.get("account_synced_at"), at, ACCOUNT_INVENTORY_MAX_AGE)
@@ -142,13 +143,19 @@ def estimate_allocation(view, *, snapshot_id=None):
     identities = Counter(ref for ref, _ in rows)
     holdings = Counter((row.get("account_ref"), row.get("symbol")) for ref, row in rows
                        if ref.startswith("position:") and row.get("account_ref") and row.get("symbol"))
+    conflicted_accounts = {account.get("account_ref") for account in accounts
+                           if account.get("publication_status") == "diverged" or account.get("fill_sync_pending")}
     unpriced = {(account.get("account_ref"), item.get("symbol"))
                 for account in accounts
                 for item in account.get("unvalued_assets") or []}
     amounts = Counter()
     omitted = Counter()
+    valued_from_market = 0
     for ref, row in rows:
         position = ref.startswith("position:")
+        if position and row.get("account_ref") in conflicted_accounts:
+            omitted["ACCOUNT_DATA_CONFLICT"] += 1
+            continue
         disposition = dispositions.get(ref)
         holding = (row.get("account_ref"), row.get("symbol"))
         if identities[ref] != 1 or (position and holdings[holding] > 1):
@@ -185,6 +192,12 @@ def estimate_allocation(view, *, snapshot_id=None):
         if not category:
             omitted["CLASSIFICATION_UNVERIFIED"] += 1
             continue
+        if position:
+            reference = row.get("market_valuation") or {}
+            reference_amount = _amount(reference.get("reference_value_cny"))
+            if reference_amount is not None:
+                amount = reference_amount
+                valued_from_market += 1
         amounts[category.value] += amount
     total = sum(amounts.values(), Decimal(0))
     if total <= 0:
@@ -197,6 +210,7 @@ def estimate_allocation(view, *, snapshot_id=None):
         "by_class": {key: {"amount": float(amount), "ratio": float(amount / total)}
                      for key, amount in sorted(amounts.items())},
         "omitted_rows_by_reason": dict(omitted), "candidate_rows": len(rows),
+        "market_reference_rows": valued_from_market,
         "manual_baseline_confirmed_on": owner.get("manual_baseline_confirmed_on"),
         "source_observations": [{key: account.get(key) for key in ("broker", "last_attempt_status",
             "last_good_run_id", "account_synced_at", "positions_as_of", "cash_as_of", "price_as_of")}
@@ -585,7 +599,7 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
     from backend.services.allocation_scenarios import CashLot, ScenarioHolding, TransitionRejected, simulate_transition
     from backend.services.instruments.issuers import IDENTITIES, ISSUERS
     from backend.services.execution_batch.trusted_instruments import TRUSTED_INSTRUMENTS
-    from backend.services.investable_assets import ScopeEvidence, _amount, _manual_date_current, _source_current, project_investable_assets
+    from backend.services.investable_assets import ScopeEvidence, _amount, manual_quality_issues, _source_current, project_investable_assets
     from backend.services.investment_policy.allocation_hierarchy import US_EQUITY_ETFS, _identity, build_hierarchy, formal_strategic_review
     from backend.services.investment_policy.concentration import analyze_scenario_concentration, _canonical, _pinned_policy
     from backend.services.investment_policy.concentration_adapter import _read_etf_evidence
@@ -650,11 +664,9 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
 
     holdings, cash, cash_sources, loans = {}, {}, {}, {}
     manual_classes = (owner or {}).get("manual_classes", {})
-    def currency_unverified_reserve(row, evaluated_at):
-        return (row.get("currency") != "CNY" or row.get("quality_issues")
-                or not row.get("effective_included_in_net_worth", row.get("included_in_net_worth"))
-                or not _manual_date_current(row.get("value_as_of"), evaluated_at)
-                or not _manual_date_current(row.get("last_verified_at"), evaluated_at))
+    def currency_unverified_reserve(row):
+        return (row.get("currency") != "CNY" or manual_quality_issues(row)
+                or not row.get("effective_included_in_net_worth", row.get("included_in_net_worth")))
 
     assumed_refs = set(request.assumed_amounts_cny)
     denomination_current = timedelta(0) <= at - clock(view["captured_at"]) <= timedelta(minutes=5)
@@ -678,7 +690,7 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
             reserve = (item.state == "EXCLUDED" and item.reason == "DEBT_RESERVE"
                        and (is_manual_cash or economic == "CASH"))
             if reserve:
-                reserve = (not currency_unverified_reserve(row, at) if is_manual_cash else
+                reserve = (not currency_unverified_reserve(row) if is_manual_cash else
                            row.get("currency") == "CNY" and row.get("account_ref") in accounts
                            and _source_current(row.get("cash_as_of"), at) and denomination_current)
             if not included and not reserve:
@@ -711,8 +723,7 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
         if (str(row.get("kind", "")).lower() != "liability" or row.get("currency") != "CNY"
                 or not row.get("effective_included_in_net_worth", row.get("included_in_net_worth"))):
             continue
-        known = (not row.get("quality_issues") and _manual_date_current(row.get("value_as_of"), at)
-                 and _manual_date_current(row.get("last_verified_at"), at))
+        known = not manual_quality_issues(row)
         principal = _amount(row.get("current_value")) if known else None
         if ref in unresolved_loans:
             if principal is not None:

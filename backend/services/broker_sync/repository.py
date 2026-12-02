@@ -239,7 +239,7 @@ class PositionSnapshotRepository:
     def synchronize(self, broker, account_id, fetch, *, triggered_by="manual", metadata=None,
                     reconcile=None, retries=2, retry_delay=5, observed_rows_only=False):
         """Reuse original Snapshot+Upsert commit for every sync entrypoint."""
-        from app.fx_service import fx_service, FXRateUnavailable
+        from app.fx_service import fx_service, FXRateUnavailable, use_daily_valuation
         from services.broker_sync.position_upsert_service import PositionUpsertService
         run_id = self.create_run(broker, account_id, triggered_by=triggered_by).id
         for attempt in range(retries+1):
@@ -258,8 +258,9 @@ class PositionSnapshotRepository:
                            and info.get("publication_mode") == "observed_rows" and info.get("complete") is False)
                 if info.get("complete") is False and not partial:
                     raise ValueError("INCOMPLETE_SOURCE")
-                quotes = {ccy:fx_service.get_quote("USD" if broker == "binance" and ccy == "USDT" else ccy,
-                    "CNY").to_dict() for ccy in {p.currency for p in positions}}
+                with use_daily_valuation():
+                    quotes = {ccy:fx_service.get_quote("USD" if broker == "binance" and ccy == "USDT" else ccy,
+                        "CNY").to_dict() for ccy in {p.currency for p in positions}}
                 if broker == "binance" and "USDT" in quotes:
                     quotes["USDT"].update(valuation_currency="USD", convention="USDT_USD_PARITY_APPROVED")
                 if any(quotes[p.currency]["rate"] is None and

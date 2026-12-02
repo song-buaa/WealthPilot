@@ -25,12 +25,20 @@ def worker_call(database, portfolio_id, operation, arguments, *, frozen=False, c
     allowed = {"PATH", "HOME", "LANG", "TMPDIR", "WEALTHPILOT_ANALYSIS_CACHE_DIR",
                "WEALTHPILOT_OPENAI_API_KEY", "PERPLEXITY_API_KEY", "ALPHA_VANTAGE_API_KEY",
                "ALPHAVANTAGE_API_KEY", "AV_API_KEY", "AV_API_KEY_1", "AV_API_KEY_2", "AV_API_KEY_3", "AV_API_KEY_4",
-               "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"}
+               "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "WEALTHPILOT_FX_DAILY_CACHE"}
+    if operation == "capture_asset_view" and arguments.get("market_valuation") and not synthetic:
+        # Same existing Tiger quote identity as the read-only MCP adapter.
+        # No broker account ID or order credential settings are needed.
+        allowed.update({"TIGER_ID", "TIGER_PRIVATE_KEY_PATH"})
     env = {k:v for k,v in os.environ.items() if k in allowed}
     env.update(PYTHON_DOTENV_DISABLED="1", IBKR_READ_ONLY_MODE="true", ENABLE_IBKR_LIVE_TRADING="false",
                ENABLE_TIGER_LIVE_TRADING="false", FUTU_READ_ONLY_MODE="true", BROKER_MODE="mock",
                PUBLIC_DEMO_MODE="true" if synthetic else "false", DEMO_ACCESS_PASSWORD="isolated-asset-view",
                DEMO_ALLOW_MARKET_DATA="false" if synthetic else "true", AV_DEV_MOCK="1" if synthetic else "0")
+    if frozen and "WEALTHPILOT_FX_DAILY_CACHE" not in env:
+        from app.fx_service import configured_daily_path
+        if fx_path := configured_daily_path():
+            env["WEALTHPILOT_FX_DAILY_CACHE"] = str(fx_path)
     command = [sys.executable, str(ROOT / "pocs/chatgpt_skills/worker.py"),
                "--frozen-database" if frozen else "--asset-view-source", str(database),
                "--portfolio-id", str(portfolio_id)]
@@ -136,7 +144,7 @@ class AssetAnalysisPreparation:
                     internal.setdefault("prepare_issues", []).append(str(exc) if str(exc) in SAFE_SYNC_CODES else "SYNC_SCOPE_REJECTED")
             copy_info, path = create_frozen_copy(self.database, self.contract)
             internal = {**internal, **copy_info}
-            captured = self.capture(path, self.portfolio_id, "capture_asset_view", {"internal":internal},
+            captured = self.capture(path, self.portfolio_id, "capture_asset_view", {"internal":internal, "market_valuation":bool(self.contract)},
                 frozen=True, synthetic=self.synthetic)
             captured.update(snapshot_id=f"asset-view:v1:{row_id}", internal=internal)
             from backend.services.wealth_service import freeze_investable_scope
