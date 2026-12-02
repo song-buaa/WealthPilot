@@ -261,3 +261,89 @@ def test_apple_to_alphabet_and_malformed_scope_remains_research(oracle):
                   assumed_amounts_cny={"position:7": "288318.80"})["paths"]["A"][-1]
     assert unknown["allocation"]["status"] == "PARTIAL"
     assert unknown["concentration"]["status"] == "CONDITIONAL_RISK"
+
+
+@pytest.fixture
+def dynamic_etf_oracle(oracle):
+    from datetime import timedelta
+    from backend.services.investment_policy.configuration import (
+        TargetConfig, compile_config, from_snapshot, target_bindings,
+    )
+    from tests.test_policy_btc_governance import btc_baseline
+    from tests.test_policy_dynamic_etfs import owner_fixtures
+    from tests.test_policy_v3_targets import parse
+
+    source, session, paths = oracle
+    raw = btc_baseline()
+    base = parse(raw)
+    config = from_snapshot(base).model_dump(mode="json")
+    config["etf_internal"]["VOO"] = config["etf_internal"].pop("SPY")
+    targets = TargetConfig.model_validate(config)
+    listings = [row | {"valid_from":(AT.date()-timedelta(days=1)).isoformat(),
+                       "valid_until":(AT.date()+timedelta(days=1)).isoformat()}
+                for row in owner_fixtures()]
+    _, snapshot = compile_config(base, raw["philosophy"], raw["policy"], targets, [],
+        version=4, created_at=STAMP, bindings=target_bindings(base,targets,{}), etf_listing_values=listings)
+    session.context["snapshot"] = snapshot.model_dump(mode="json")
+    session.context["policy_reference"].update(bundle_version=4, structured_sha256=digest(snapshot))
+    paths.pop("B")
+    return source, session, paths
+
+
+@pytest.mark.parametrize("symbol", ["VOO:US", "VTI:US"])
+def test_dynamic_etf_purchase_uses_frozen_identity_and_keeps_lookthrough_unknown(dynamic_etf_oracle, symbol):
+    from hashlib import sha256
+    from pathlib import Path
+
+    source, session, paths = dynamic_etf_oracle
+    paths["A"][0]["actions"][1]["symbol"] = symbol
+    view_before = deepcopy(source)
+    snapshot_before = deepcopy(session.context)
+    request = TransitionRequest.model_validate(dict(paths=paths, snapshot_id=source["snapshot_id"],
+        snapshot_sha256=digest(source), policy_bundle_sha256="a"*64))
+    result = project_frozen_transition(7, source, request, session=session, at=AT,
+        freeze_evidence=True, etf_inputs=({}, {}, "ETF_OWNER_EVIDENCE_UNAVAILABLE", {}, {}))
+    after = result["paths"]["A"][1]
+    assert after["actions"][1]["cash_state"] == "APPLIED_TO_PURCHASE"
+    assert after["cash_flow_conservation_verified"]
+    assert result["policy_reference"] == session.context["policy_reference"]
+    assert result["snapshot_sha256"] == digest(source)
+    assert not result["execution_authorized"] and not result["order_created"]
+    identity = session.context["snapshot"]["etf_listings"][symbol]
+    assert after["allocation"]["classified_assets"]["action:buy"]["product"] == symbol.removesuffix(":US")
+    etfs = after["concentration"]["etfs"]
+    assert etfs["action:buy"]["freshness_status"] == "UNAVAILABLE"
+    assert after["concentration"]["issuers"][TESLA]["proven_upper_bound_pct"] is None
+    spy = next(row for row in etfs.values() if row["symbol"] == "SPY:US")
+    assert D(spy["amount_cny"]) == D("60914.50")
+    residual = after["allocation"]["etf"]["other_etf_amount_cny"]
+    assert D(residual) == (D("138314.50") if symbol == "VTI:US" else D("60914.50"))
+    evidence_file = Path(__file__).resolve().parents[1] / "backend/services/instruments/etf_listings.py"
+    archive = result["evidence_archive"]
+    assert archive["method"] == "wealthpilot.portfolio-transition.v1"
+    assert archive["code_sha256"]["instruments/etf_listings.py"] == sha256(evidence_file.read_bytes()).hexdigest()
+    assert identity["isin"].startswith("US")
+    assert source == view_before and session.context == snapshot_before
+
+
+@pytest.mark.parametrize("reason", ["unadmitted", "identity_conflict", "frozen_conflict", "expired"])
+def test_frozen_dynamic_etf_buy_rejects_unqualified_identity(dynamic_etf_oracle, reason, monkeypatch):
+    _, session, paths = dynamic_etf_oracle
+    paths["A"][0]["actions"][1]["symbol"] = "VOO:US"
+    frozen = session.context["snapshot"]
+    if reason == "unadmitted":
+        paths["A"][0]["actions"][1]["symbol"] = "UNVERIFIED:US"
+    elif reason == "identity_conflict":
+        from backend.services.instruments.etf_holdings import ETF_IDENTITIES
+        monkeypatch.setitem(ETF_IDENTITIES,"VOO:US","US9229087690")
+    elif reason == "frozen_conflict":
+        frozen["etf_listings"]["OTHER:US"] = frozen["etf_listings"].pop("VOO:US")
+    else:
+        from datetime import timedelta
+        listing = frozen["etf_listings"]["VOO:US"]
+        listing["valid_until"] = (AT.date()-timedelta(days=1)).isoformat()
+    if reason in {"frozen_conflict", "expired"}:
+        from backend.services.investment_policy.contracts import parse_snapshot
+        session.context["policy_reference"]["structured_sha256"] = digest(parse_snapshot(frozen))
+    with pytest.raises(TransitionRejected, match="SCENARIO_BUY_IDENTITY_OR_CASH_INVALID"):
+        run(dynamic_etf_oracle)
