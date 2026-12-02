@@ -13,7 +13,7 @@ from exchange_calendars import get_calendar
 from openpyxl import load_workbook
 
 from backend.services.investment_policy.contracts import canonical, digest
-from backend.services.investment_policy.etf_observation import ET, MAX_LAG, ETFObservation, freshness, latest_completed_session
+from backend.services.investment_policy.etf_observation import ET, MAX_LAG, ETFObservation, disclosure_session, freshness, latest_completed_session
 from backend.services.investment_policy.etf_release import AUTOMATED_SPY_PROOF, MAX_BYTES, read_owned, write_version
 
 from .etf_holdings import ETFHoldings, ETF_IDENTITIES
@@ -23,6 +23,7 @@ SOURCES = {
     "SPY": "https://www.ssga.com/library-content/products/fund-data/etfs/us/holdings-daily-us-en-spy.xlsx",
     "QQQ": "https://dng-api.invesco.com/cache/v1/accounts/en_US/shareclasses/QQQ/holdings/fund?idType=ticker&productType=ETF",
     "SPMO": "https://dng-api.invesco.com/cache/v1/accounts/en_US/shareclasses/46138E339/holdings/fund?idType=cusip&productType=ETF",
+    "VOO": "https://investor.vanguard.com/vmf/api/VOO/portfolio-holding/stock?start=1&count=1000",
 }
 NAV_SOURCE = "https://www.ssga.com/library-content/products/fund-data/etfs/us/navhist-us-en-spy.xlsx"
 PARSER = "etf-disclosure-observation.v2"
@@ -97,6 +98,28 @@ def observation(ticker, raw):
                 continue
             details.append((symbol, cusip, currency, "CASH" if symbol == "-" else "EQUITY_UNTYPED",
                             weight, units, None, name))
+    elif ticker == "VOO":
+        value = json.loads(raw, parse_float=D)
+        stamp = datetime.fromisoformat(value["asOfDate"])
+        rows = value["fund"]["entity"]
+        if (stamp.utcoffset() is None
+                or value["self"]["href"] != ("http://api.vanguard.com/rs/ire/01/ind/fund/VOO/"
+                                              "portfolio-holding/stock?start=1&count=1000")
+                or value.get("next") or not isinstance(rows, list)
+                or type(value["size"]) is not int or value["size"] != len(rows)):
+            raise ValueError("ETF_SOURCE_IDENTITY_INVALID")
+        day = stamp.astimezone(ET).date()
+        details = []
+        for row in rows:
+            if (row["type"] != "portfolioHolding" or row["asOfDate"] != value["asOfDate"]
+                    or not re.fullmatch(r"[A-Z]{2}[A-Z0-9]{9}[0-9]", row["isin"])
+                    or not re.fullmatch(r"[A-Z0-9]{9}", row["cusip"])):
+                raise ValueError("ETF_SOURCE_ROW_INVALID")
+            # Vanguard's US stock holdings table reports fund values in USD.
+            # CUSIP + existing issuer mapping independently bind US listings.
+            details.append((row["ticker"], row["cusip"], "USD", "EQUITY_UNTYPED",
+                            finite(row["percentWeight"], minimum=D(0)),
+                            finite(row["sharesHeld"], minimum=D(0)), row["marketValue"], row["longName"]))
     else:
         value = json.loads(raw, parse_float=D)
         day = date.fromisoformat(value["effectiveDate"])
@@ -255,9 +278,11 @@ def refresh(root, key, portfolio_id, *, fetch=download, listings=None):
             previous_observations = read_observations(root, prior_receipt, pub)
             previous = {record.symbol: record for record in manifest.records}
         diagnostics, updates, caps, observations = {}, {}, {}, {}
+        calendar = get_calendar("XNYS")
         for ticker, url in SOURCES.items():
             phase = "capture"
             try:
+                symbol = ticker + ":US"
                 raw, receipt = capture(root, url, fetch)
                 name = f"observation-{PARSER}-{ticker}-{receipt['sha256']}.json"
                 phase = "observation"
@@ -266,7 +291,7 @@ def refresh(root, key, portfolio_id, *, fetch=download, listings=None):
                     cached = True
                 except FileNotFoundError:
                     day, rows = observation(ticker, raw)
-                    if day > latest or not get_calendar("XNYS").is_session(day):
+                    if disclosure_session(calendar, symbol, day) > latest or day > started.astimezone(ET).date():
                         raise ValueError("ETF_HOLDINGS_CLOCK_UNVERIFIED")
                     saved = {"schema": PARSER, "ticker": ticker, "holdings_as_of": day.isoformat(),
                              "source": receipt, "rows": rows}
@@ -277,13 +302,15 @@ def refresh(root, key, portfolio_id, *, fetch=download, listings=None):
                     raise ValueError("ETF_OBSERVATION_CACHE_BINDING_INVALID")
                 day = date.fromisoformat(saved["holdings_as_of"])
                 rows = saved["rows"]
-                if day > latest or not get_calendar("XNYS").is_session(day):
+                session = disclosure_session(calendar, symbol, day)
+                if session > latest or day > started.astimezone(ET).date():
                     raise ValueError("ETF_HOLDINGS_CLOCK_UNVERIFIED")
                 phase = "identity"
                 mapped, unknown = map_weights(rows, day, listings)
-                lag = len(get_calendar("XNYS").sessions_in_range(day, latest)) - 1
+                lag = len(calendar.sessions_in_range(session, latest)) - 1
                 diagnostic = {
-                    "observed_as_of": day.isoformat(), "lag_sessions": lag, "receipt": receipt,
+                    "observed_as_of": day.isoformat(), "reference_session": session.isoformat(),
+                    "lag_sessions": lag, "receipt": receipt,
                     "first_observed": saved["source"], "parser_version": PARSER, "issuer_version": ISSUER_VERSION,
                     "rows": len(rows), "parsed": not cached,
                     "observed_weight_sum_pct": str(sum(D(r["observed_weight_pct"] or "0") for r in rows)),
@@ -293,7 +320,6 @@ def refresh(root, key, portfolio_id, *, fetch=download, listings=None):
                     "complex_rows": [row for row in rows if row["type"] not in {"COM", "EQUITY_UNTYPED"}],
                 }
                 diagnostics[ticker] = diagnostic
-                symbol = ticker + ":US"
                 old_observation = previous_observations.get(symbol)
                 same_observation = old_observation and (old_observation.source_sha256,
                     old_observation.parser_version, old_observation.issuer_version, old_observation.listing_sha256

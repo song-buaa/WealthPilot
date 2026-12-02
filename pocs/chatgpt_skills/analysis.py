@@ -378,12 +378,29 @@ async def _analyze_owned(path, portfolio_id, scenario, arguments, *, contract=No
     if request.snapshot_id and asset_view is None:
         from app.asset_views import load_view, frozen_input, public_view
         view = load_view(path, portfolio_id, request.snapshot_id, contract)
-        with frozen_input(view) as fixed_path:
-            return await analyze(fixed_path, portfolio_id, scenario, arguments, synthetic=synthetic,
-                                 worker_process=worker_process, asset_view=public_view(view,
-                                     symbol=request.symbol if scenario == 'analyze_position' else None,
-                                     analysis_scope=request.analysis_scope),async_l1=async_l1,deadline_monotonic=deadline_monotonic,
-                                 research_delivery=research_delivery)
+        try:
+            with frozen_input(view, advisory=True) as fixed_path:
+                return await analyze(fixed_path, portfolio_id, scenario, arguments, synthetic=synthetic,
+                                     worker_process=worker_process, asset_view=public_view(view,
+                                         symbol=request.symbol if scenario == 'analyze_position' else None,
+                                         analysis_scope=request.analysis_scope),async_l1=async_l1,deadline_monotonic=deadline_monotonic,
+                                     research_delivery=research_delivery)
+        except ValueError as error:
+            if str(error) != "ANALYSIS_COPY_UNAVAILABLE":
+                raise
+            from backend.services.allocation_scenarios import saved_view_analysis
+            facts = saved_view_analysis(view, legs=request.scenario_legs,
+                                        symbol=request.symbol if scenario == 'analyze_position' else None,
+                                        analysis_scope=request.analysis_scope)
+            return AnalysisResult(
+                synthetic=synthetic, scenario=scenario, status="partial", issues=facts["issues"],
+                snapshot_id=request.snapshot_id, queried_at=datetime.now(timezone.utc).isoformat(),
+                conclusion="以下沿用原捕获时间的固定事实，可作一般分析或条件推演。完整专业分析所需的临时数据副本已清理。",
+                evidence=facts, limitations=["不提供精确交易计划。"],
+                data_quality={"context_current": public_view(view)["context_current"],
+                              "asset_view": {"status": "partial", **{key: facts[key] for key in
+                                  ("analysis_eligibility", "qualification_scope", "issues", "can_propose_rebalance")}}},
+            ).model_dump(mode="json")
     conversation='mcp-analysis-'+uuid.uuid4().hex
     result=AnalysisResult(synthetic=synthetic,scenario=scenario,status='unavailable',issues=[],
                           queried_at=datetime.now(timezone.utc).isoformat(),conclusion='')
@@ -585,7 +602,7 @@ async def _analyze_owned(path, portfolio_id, scenario, arguments, *, contract=No
             if not asset_view['data_quality']['can_propose_rebalance']:
                 result.conclusion = '数据存在过期或未知项；以下仅作一般分析，不构成可直接执行的精确调仓方案。\n'+result.conclusion
                 result.limitations.append('Precise rebalancing requires a new qualified asset view; source, security price and FX times are separate.')
-            if not asset_view['context_current']:
+            if not asset_view.get('advisory_context_usable', asset_view['context_current']):
                 result.status = 'unavailable'
                 result.professional_result = {}
                 result.issues = sorted(set(result.issues + ['ANALYSIS_CONTEXT_EXPIRED']))
@@ -594,7 +611,7 @@ async def _analyze_owned(path, portfolio_id, scenario, arguments, *, contract=No
                     result.status = 'partial'
                     result.conclusion = '专业分析的固定上下文已到期。现仅返回已存投资子集估算，正式分母和风险资格为 UNKNOWN。'
         if (scenario == 'review_portfolio' and policy_current(portfolio_id).mode=='LEGACY' and result.status != 'unavailable'
-                and (not asset_view or asset_view['context_current'])):
+                and (not asset_view or asset_view.get('advisory_context_usable', asset_view['context_current']))):
             # D1 precision is a holdings-quality gate, not L3 research/technical
             # qualification. Missing snapshots and a true D1 C flag must never
             # allow free model text or nested numerical trade instructions.

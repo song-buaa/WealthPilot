@@ -69,7 +69,7 @@ def _current(context, at):
             initial_quality = view.get("data_quality", {})
             view = _final_analysis_view(view)
             current_quality = view.get("data_quality", {})
-            if (not view.get("context_current")
+            if (not view.get("advisory_context_usable", view.get("context_current", False))
                     or (initial_quality.get("can_propose_rebalance") and not current_quality.get("can_propose_rebalance"))
                     or (initial_quality.get("analysis_eligibility", {}).get("B", {}).get("allowed")
                         and not current_quality.get("analysis_eligibility", {}).get("B", {}).get("allowed"))):

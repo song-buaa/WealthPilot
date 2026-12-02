@@ -155,13 +155,34 @@ def test_peer_requalifies_at_output_without_replacing_frozen_input(context,peer,
     assert result['data_quality']['asset_view']['can_propose_rebalance'] is False
     assert 'STALE_ANALYSIS_VIEW' in result['issues']
     assert result['data_quality']['context_current'] is (not expired)
+    assert result['status']=='partial' and '仅作一般分析' in result['conclusion']
+    assert result['professional_result']['analysis_result']['execution_authorized'] is False
     if expired:
-        assert result['status']=='unavailable' and result['professional_result']=={}
-        assert 'ANALYSIS_CONTEXT_EXPIRED' in result['issues'] and '上下文已到期' in result['conclusion']
-    else:
-        assert result['status']=='partial' and '仅作一般分析' in result['conclusion']
+        assert 'ANALYSIS_CONTEXT_EXPIRED' in result['issues']
     assert result['evidence']['asset_view']['wealth_summary']['total_assets']==1000
     assert_old_view(c,view)
+
+
+def test_advice_after_copy_cleanup_reuses_only_saved_facts(context, monkeypatch):
+    from app import asset_views
+    from pocs.chatgpt_skills.analysis import analyze
+
+    c = context
+    view = ready(c)
+    captured = datetime.fromisoformat(view["captured_at"])
+    monkeypatch.setattr(asset_views, "now", lambda: captured + timedelta(hours=2))
+    (asset_views.cache_root() / (view["internal"]["cache_key"] + ".sqlite")).unlink()
+
+    result = asyncio.run(analyze(c.db, 7, "review_portfolio", {
+        "question": "review", "snapshot_id": view["snapshot_id"],
+    }, synthetic=True))
+    assert result["status"] == "partial" and "ANALYSIS_COPY_UNAVAILABLE" in result["issues"]
+    assert result["evidence"]["captured_at"] == view["captured_at"]
+    assert result["evidence"]["snapshot_id"] == view["snapshot_id"]
+    assert result["evidence"]["portfolio_summary"] == view["views"]["portfolio_summary"]
+    assert result["execution_authorized"] is False and result["evidence"]["can_propose_rebalance"] is False
+    assert c.state.calls == 1
+    assert_old_view(c, view)
 
 
 @pytest.mark.parametrize('reason',['SYNC_SOURCE_FAILED','FX_RATE_UNAVAILABLE','SOURCE_ACCOUNT_UNPROVEN','sensitive account=DO_NOT_EXPOSE'])

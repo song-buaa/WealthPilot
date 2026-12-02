@@ -1,7 +1,7 @@
 """Research-only projection. These weights never enter the concentration rules."""
+from calendar import monthrange
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Literal
 from zoneinfo import ZoneInfo
 
 from exchange_calendars import get_calendar
@@ -25,7 +25,7 @@ def latest_completed_session(at):
 
 
 class ETFObservation(Contract):
-    symbol: Literal["SPY:US", "QQQ:US", "SPMO:US"]
+    symbol: str
     holdings_as_of: date
     known_at: datetime
     source: str = Field(pattern=r"^https://[^\s]+$")
@@ -41,7 +41,7 @@ class ETFObservation(Contract):
 
     @model_validator(mode="after")
     def valid(self):
-        if (self.known_at.utcoffset() is None or self.holdings_as_of > self.known_at.astimezone(ET).date()
+        if (self.symbol not in ETF_IDENTITIES or self.known_at.utcoffset() is None or self.holdings_as_of > self.known_at.astimezone(ET).date()
                 or any(key not in ISSUERS and not (key.startswith("SEC_CIK_")
                        and len(key) == 18 and key[8:].isascii() and key[8:].isdigit())
                        for key in self.issuer_weights_pct)
@@ -52,17 +52,30 @@ class ETFObservation(Contract):
         return self
 
 
+def disclosure_session(calendar, symbol, day):
+    """Vanguard can date its monthly disclosure on a non-trading month end."""
+    if calendar.is_session(day):
+        return day
+    if symbol == "VOO:US" and day.day == monthrange(day.year, day.month)[1]:
+        return calendar.date_to_session(day, direction="previous").date()
+    raise ValueError("ETF_HOLDINGS_CLOCK_UNVERIFIED")
+
+
 def freshness(record, at, latest):
     calendar = get_calendar("XNYS")
     day = record.holdings_as_of
     # Old or unsupported calendar dates must not invalidate formal C.
     if day < calendar.first_session.date():
         return "STALE", None, None
-    if (day > latest or not calendar.is_session(day) or record.known_at > at
-            or record.known_at < calendar.session_close(day)):
+    try:
+        session = disclosure_session(calendar, record.symbol, day)
+    except ValueError:
         return "UNVERIFIED", None, None
-    lag = len(calendar.sessions_in_range(day, latest)) - 1
-    expiry_index = calendar.sessions.get_loc(calendar.date_to_session(day)) + MAX_LAG + 1
+    if (session > latest or day > at.astimezone(ET).date() or record.known_at > at
+            or record.known_at < calendar.session_close(session)):
+        return "UNVERIFIED", None, None
+    lag = len(calendar.sessions_in_range(session, latest)) - 1
+    expiry_index = calendar.sessions.get_loc(calendar.date_to_session(session)) + MAX_LAG + 1
     if expiry_index >= len(calendar.sessions):
         return "UNVERIFIED", lag, None
     expiry = calendar.session_close(calendar.sessions[expiry_index]).to_pydatetime()

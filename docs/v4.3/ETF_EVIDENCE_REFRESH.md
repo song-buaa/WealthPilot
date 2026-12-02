@@ -6,6 +6,7 @@ ETF Data Owner 负责公开源原件、解析及证据签发。C 通过原 Alloc
 | --- | --- |
 | SPY 日持仓、同日总净资产、ETF 与成分独立收盘 | 仅对已验 CUSIP 的 AAPL、GOOG、GOOGL、NVDA 尝试签发部分下限，未证明的尾部保留未知。 |
 | QQQ、SPMO 官方完整日持仓 | 归档观察权重、来源时间、发行人和复杂头寸。当前日表缺期货账面冲抵、抵押和净敞口闭合证据，保持观察。 |
+| VOO 官方股票成分 | 复用已准入的 VOO 身份（ISIN US9229083632）和现有签发路径。Vanguard 披露日和原始权重保留。若月末为休市日，从最近已完成交易日计算成分滞后，原披露日不变。申赎篮子不作基金持仓权重，未映射成分和正式风险资格仍未知。 |
 | 原固定 SHA 配置 | 继续校验 `WEALTHPILOT_ETF_EVIDENCE_FILE` 和 `WEALTHPILOT_ETF_EVIDENCE_SHA256`。 |
 | 新签名发布配置 | 从受控目录读取签名回执和独立字节 SHA 对应的不可变 manifest。所用公钥来自消费者的可信配置。 |
 
@@ -22,7 +23,7 @@ python -m scripts.refresh_etf_evidence \
   --portfolio-id 7
 ```
 
-命令取得三个固定发行人来源。SPY 合格时另取固定 State Street NAV 及 Nasdaq 收盘。连接上限 20 秒，拒绝跨 URL 跳转。原件按 SHA 保存，解析结果按 parser 版本和来源 SHA 保存。单只来源不可用时继续其余来源。重复字节复用观察解析，保留最初观察日期和正式证据时钟。未获证的 SPY 若仍在合格日，可按需重试证明。合格观察可独立发布。分别报告 `current_release_sequence` 与本次 `published_event`。发布前先写好签名观察副本，其回执绑定正式签名收据 SHA 及观察副本 SHA。正式 `current.json` 字段保持兼容，完成全部写入后一次原子切换。回滚以新发布序列选取已验历史收据，原证据时钟保留，到期记录被略过。不要用系统命令覆盖 `current.json`。
+命令从四只 ETF 的固定官方披露入口获取持仓。SPY 合格时另取固定 State Street NAV 及 Nasdaq 收盘。连接上限 20 秒，拒绝跨 URL 跳转。原件按 SHA 保存，解析结果按 parser 版本和来源 SHA 保存。单只来源不可用时继续其余来源。重复字节复用观察解析，保留最初观察日期和正式证据时钟。未获证的 SPY 若仍在合格日，可按需重试证明。合格观察可独立发布。分别报告 `current_release_sequence` 与本次 `published_event`。发布前先写好签名观察副本，其回执绑定正式签名收据 SHA 及观察副本 SHA。正式 `current.json` 字段保持兼容，完成全部写入后一次原子切换。回滚以新发布序列选取已验历史收据，原证据时钟保留，到期记录被略过。不要用系统命令覆盖 `current.json`。
 
 按需使用相同命令。加 `--watch` 可在专属 Owner 进程复用项目 APScheduler。美东 06:00 仅在前一日为 XNYS 交易日时检查，包括星期六检查周五披露。周末和节假日通过交易日历处理。4.1 负责确认获授权的作业承载与日志保留。应用主进程不持有 ETF 签名 seed。可通过 `--listing-file` 和独立 `--listing-sha256` 消费 4.3 Owner 导出的上市证券记录。上市日期区间和 CUSIP 必须一致。原 C 仍使用当前 PolicySession 内的原上市映射。
 

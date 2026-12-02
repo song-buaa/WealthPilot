@@ -198,7 +198,7 @@ def simulate(view, legs, *, amount_qualified=False, target=None):
             raise ValueError("NONFINITE_SCENARIO_INPUT")
         return result
     qualified=qualification_view(view,legs)
-    amount_qualified = (amount_qualified and qualified.get("context_current",False)
+    amount_qualified = (amount_qualified and qualified.get("advisory_context_usable", qualified.get("context_current", False))
         and qualified.get("data_quality",{}).get("analysis_eligibility",{}).get("B",{}).get("allowed",False))
     exposure = view["issuer_exposure"]
     registered = registered_scenario_inputs(view)
@@ -319,6 +319,55 @@ def simulate(view, legs, *, amount_qualified=False, target=None):
         unit="CNY major",before=before,steps=rows,order_created=False,execution_authorized=False,
         limitations=["Static marked-value assumptions, not future returns or a trade instruction.",
                      "FX, fees, taxes, transfer eligibility and timing are explicit user assumptions, not verified execution facts."]))
+
+
+def saved_view_analysis(view, *, legs=(), symbol=None, analysis_scope="investments"):
+    """Read only the persisted inputs when the temporary SQLite copy is gone."""
+    from app.asset_views import public_view
+    from backend.services.allocation_service import estimate_allocation
+    from backend.services.investment_policy.runtime import current
+
+    public = public_view(view, symbol=symbol, analysis_scope=analysis_scope)
+    if not public["advisory_context_usable"]:
+        raise ValueError("ANALYSIS_CONTEXT_EXPIRED")
+    scoped = qualification_view(public, legs) if legs else public
+    quality = scoped["data_quality"]
+    levels = quality.get("analysis_eligibility", {})
+    result = {
+        "mode": "saved_view_analysis",
+        "snapshot_id": view["snapshot_id"],
+        "captured_at": view["captured_at"],
+        "analysis_eligibility": levels,
+        "qualification_scope": quality.get("qualification_scope", {}),
+        "issues": sorted(set(quality["issues"]) | {"ANALYSIS_COPY_UNAVAILABLE"}),
+        "can_propose_rebalance": False,
+        "execution_authorized": False,
+    }
+    if levels.get("A", {}).get("allowed"):
+        if symbol:
+            fields = ("security_symbol", "symbol", "quantity", "market_value_cny", "positions_as_of",
+                      "price_as_of", "quality_issues")
+            result["positions"] = [
+                {field: row.get(field) for field in fields}
+                for row in quality.get("security_inputs", [])
+                if symbol in (row.get("symbol"), row.get("security_symbol"), row.get("ticker"))
+            ]
+        else:
+            session = current(view["portfolio_id"])
+            result["portfolio_summary"] = view["views"]["portfolio_summary"]
+            estimate = estimate_allocation(view, snapshot_id=view["snapshot_id"], registered=session.registered_assets)
+            if estimate is not None:
+                result["allocation"] = estimate
+    if legs and levels.get("B", {}).get("allowed"):
+        try:
+            result["allocation_scenarios"] = simulate(scoped, legs)
+        except ValueError as error:
+            reason = str(error)
+            result["scenario_issue"] = (reason if reason.isascii() and reason.replace("_", "").isupper()
+                                        else "SCENARIO_INPUT_UNVERIFIED")
+        except ArithmeticError:
+            result["scenario_issue"] = "SCENARIO_INPUT_UNVERIFIED"
+    return result
 
 
 # V2 consumes derived scenario balances. ScenarioLeg and its callers retain V1.

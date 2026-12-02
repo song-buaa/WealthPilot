@@ -149,7 +149,7 @@ def _projection_current(projected, view, options, portfolio_id, *, amount_scope=
         qualified |= amount_scope["allowed"]
     if qualified:
         scoped = qualification_view(view, legs, at=at) if at is not None else qualification_view(view, legs)
-        return bool(scoped.get("context_current") and scoped.get("data_quality", {}).get("analysis_eligibility", {}).get("B", {}).get("allowed"))
+        return bool(scoped.get("advisory_context_usable", scoped.get("context_current", False)) and scoped.get("data_quality", {}).get("analysis_eligibility", {}).get("B", {}).get("allowed"))
     return True
 
 
@@ -184,8 +184,8 @@ async def _stream_snapshot_chat_owned(message, conversation_id, portfolio_id, vi
     payload["analysis_run_id"] = run_id()
     started = time.monotonic()
     initial = _final_analysis_view(view)
-    if initial.get("portfolio_id") != portfolio_id or not initial.get("context_current"):
-        yield _sse("error", {"code":"ANALYSIS_CONTEXT_EXPIRED", "message":"固定资产视图无效或已过期，请重新准备。"})
+    if initial.get("portfolio_id") != portfolio_id or not initial.get("advisory_context_usable", initial.get("context_current", False)):
+        yield _sse("error", {"code":"ANALYSIS_CONTEXT_EXPIRED", "message":"固定资产视图无效或无法读取，请核对快照。"})
         return
     yield _sse("stage", {"stage":"loading", "label":"在固定资产快照上进行只读分析…"})
     try:
@@ -214,7 +214,7 @@ async def _stream_snapshot_chat_owned(message, conversation_id, portfolio_id, vi
             and not final["data_quality"].get("can_propose_rebalance"))
         amount_expired = (initial["data_quality"].get("analysis_eligibility", {}).get("B", {}).get("allowed")
             and not final["data_quality"].get("analysis_eligibility", {}).get("B", {}).get("allowed"))
-        if (not final.get("context_current") or precision_expired or amount_expired
+        if (not final.get("advisory_context_usable", final.get("context_current", False)) or precision_expired or amount_expired
                 or not _owner_evidence_current(result.get("owner_assessments"), portfolio_id)):
             yield _sse("error", {"code":"ANALYSIS_CONTEXT_EXPIRED", "message":"分析期间资产证据到期，请重新准备后复核。"})
             return
@@ -304,7 +304,7 @@ async def _run_frozen_chat_owned(payload):
     from backend.services import decision_service
     from backend.services.position_analysis import prepare, prepare_portfolio
     from backend.services.market_data.output_policy import enforce, enforce_portfolio
-    from backend.services.allocation_scenarios import ScenarioLeg, StageTargets
+    from backend.services.allocation_scenarios import ScenarioLeg, StageTargets, saved_view_analysis
     from app.database import get_session
     from app.models import Portfolio
     from sqlalchemy import select
@@ -339,7 +339,17 @@ async def _run_frozen_chat_owned(payload):
     errors = []
     def capture(plan, executed, expressed, reviewed):
         captured.update(plan=plan, executed=executed, expressed=expressed)
-    with frozen_input(view) as fixed_path:
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        try:
+            fixed_path = stack.enter_context(frozen_input(view, advisory=True))
+        except ValueError as error:
+            if str(error) != "ANALYSIS_COPY_UNAVAILABLE":
+                raise
+            projected = saved_view_analysis(view, legs=options.get("scenario_legs", []))
+            return dict(snapshot_id=view["snapshot_id"], portfolio_id=pid,
+                        answer="临时数据副本已清理。以下仍可依原捕获时间的固定事实作一般分析或条件推演。",
+                        analysis_result=projected, owner_assessments=[], intent={"primary_intent": "PortfolioReview"})
         with readonly_business_database(fixed_path, worker_process=True):
             with get_session() as session:
                 if session.scalar(select(Portfolio.id).where(Portfolio.id == pid)) is None:
@@ -358,7 +368,7 @@ async def _run_frozen_chat_owned(payload):
             if errors:
                 raise ValueError("SNAPSHOT_ANALYSIS_UNAVAILABLE")
             final_view = _final_analysis_view(view)
-            if not final_view["context_current"]:
+            if not final_view.get("advisory_context_usable", final_view.get("context_current", False)):
                 raise ValueError("ANALYSIS_CONTEXT_EXPIRED")
             # The same final owner policies as MCP; no model or provider re-run.
             owner_assessments = []

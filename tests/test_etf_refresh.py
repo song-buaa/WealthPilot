@@ -123,6 +123,55 @@ def workbook(sheet, rows):
     return raw.getvalue()
 
 
+def vanguard_disclosure(day=DAY):
+    stamp = f"{day}T00:00:00-05:00"
+    return dict(
+        asOfDate=stamp, size=2,
+        self={"href": "http://api.vanguard.com/rs/ire/01/ind/fund/VOO/portfolio-holding/stock?start=1&count=1000"},
+        fund={"entity": [
+            dict(asOfDate=stamp, type="portfolioHolding", ticker="NVDA", cusip="67066G104", isin="US67066G1040",
+                 longName="NVIDIA", sharesHeld="101", marketValue="10000", percentWeight="8.25"),
+            dict(asOfDate=stamp, type="portfolioHolding", ticker="ZZZZ", cusip="012345678", isin="US0123456789",
+                 longName="Unmapped equity", sharesHeld="20", marketValue="2000", percentWeight="1.25"),
+        ]},
+    )
+
+
+def test_vanguard_month_end_does_not_extend_five_session_window():
+    from backend.services.investment_policy.etf_observation import ETFObservation, freshness
+
+    day = date(2026, 10, 31)  # Saturday month-end, not a session.
+    retained, rows = refresh.observation("VOO", json.dumps(vanguard_disclosure(day)).encode())
+    assert retained == day
+    mapped, unknown = refresh.map_weights(rows, day, {})
+    assert unknown == Decimal("1.25")
+    known = datetime(2026, 11, 2, 12, tzinfo=timezone.utc)
+    record = ETFObservation(
+        symbol="VOO:US", holdings_as_of=retained, known_at=known,
+        source=refresh.SOURCES["VOO"], source_sha256="1"*64, parser_version=refresh.PARSER,
+        issuer_version="fixture", listing_sha256="2"*64, issuer_weights_pct=mapped,
+        unmapped_equity_weight_pct=unknown, disclosure_rows=len(rows), disclosed_weight_pct="9.50",
+    )
+    for day_of_month, expected in [(6, ("OBSERVED", 5)), (9, ("STALE", 6))]:
+        at = datetime(2026, 11, day_of_month, 22, tzinfo=timezone.utc)
+        assert freshness(record, at, at.date())[:2] == expected
+
+
+@pytest.mark.parametrize("problem", ["fund", "page", "count", "date"])
+def test_vanguard_rejects_mismatched_or_partial_disclosures(problem):
+    payload = vanguard_disclosure()
+    if problem == "fund":
+        payload["self"]["href"] = payload["self"]["href"].replace("/VOO/", "/VTI/")
+    elif problem == "page":
+        payload["next"] = {"href": "not consumed"}
+    elif problem == "count":
+        payload["size"] += 1
+    else:
+        payload["fund"]["entity"][0]["asOfDate"] = "2026-11-20T00:00:00-05:00"
+    with pytest.raises(ValueError, match="ETF_SOURCE_(IDENTITY|ROW)_INVALID"):
+        refresh.observation("VOO", json.dumps(payload).encode())
+
+
 def synthetic_sources():
     rows = [("Fund Name:", "SPDR S&P 500® ETF Trust"), ("Ticker Symbol:", "SPY"),
             ("Holdings:", "As of 25-Nov-2026"), (None,) * 8,
@@ -130,6 +179,7 @@ def synthetic_sources():
     rows.extend((ticker, ticker, cusip, "-", 1, "-", 100, "USD") for ticker, cusip in refresh.FORMAL_CUSIPS.items())
     fixtures = {refresh.SOURCES["SPY"]: workbook("holdings", rows),
                 refresh.SOURCES["QQQ"]: b'{"effectiveDate":"2026-11-25"}',
+                refresh.SOURCES["VOO"]: json.dumps(vanguard_disclosure()).encode(),
                 refresh.SOURCES["SPMO"]: json.dumps(dict(cusip="46138E339", effectiveDate=DAY.isoformat(),
                     effectiveBusinessDate=DAY.isoformat(), totalNumberOfHoldings=1,
                     holdings=[dict(ticker="NVDA", cusip="67066G104", currency="USD", securityTypeCode="COM",
@@ -157,6 +207,10 @@ def test_refresh_positive_repeated_bytes_and_single_fund_error(channel, key, mon
     assert one["sources"]["QQQ"]["failure"]["stage"] == "observation"
     assert one["sources"]["SPMO"]["issuer_observed_weight_pct"] == {"SEC_CIK_0001045810": "8"}
     signed, manifest = release.read_release(channel, key.public_key().public_bytes_raw(), 7, AT_REFRESH)
+    assert one["sources"]["VOO"]["formal"] == "COMPLEX_EXPOSURE_UNVERIFIED"
+    voo = release.read_observations(channel, signed, key.public_key().public_bytes_raw())["VOO:US"]
+    assert voo.unmapped_equity_weight_pct == Decimal("1.25")
+    assert voo.issuer_weights_pct == {"SEC_CIK_0001045810": Decimal("8.25")}
     assert signed.close_caps_usd == {"SPY:US": Decimal("102.005")}
     assert len(manifest.records[0].rows) == 4 and manifest.records[0].valid_until.date() == date(2026, 11, 27)
     assert manifest.records[0].coverage < Decimal(".04")  # ETF premium handled conservatively.
@@ -266,7 +320,7 @@ def test_observation_only_release_legacy_read_and_observation_tamper_isolated(ch
     assert "SPY:US" in records and issue == "ETF_OBSERVATION_UNAVAILABLE" and not observations
 
 
-def test_observations_aggregate_all_three_and_leave_formal_rules_unchanged(channel, key, monkeypatch, frozen, active):
+def test_observations_aggregate_all_four_and_leave_formal_rules_unchanged(channel, key, monkeypatch, frozen, active):
     from backend.services.investment_policy.etf_observation import ETFObservation
 
     monkeypatch.setenv("WEALTHPILOT_ETF_RELEASE_DIRECTORY", str(channel))
@@ -300,12 +354,14 @@ def test_observations_aggregate_all_three_and_leave_formal_rules_unchanged(chann
     assert result == original and result["issuers"][ALPHABET]["risk_status"] != "HUMAN_REVIEW"
     row = obs["issuers"][ALPHABET]
     assert row["direct_cny"] == "70"
-    assert list(map(Decimal, row["indirect_observed_cny"].values())) == [10, 11, 12]
-    assert Decimal(row["available_observed_cny"]) == 103 and row["coverage"] == "PARTIAL"
+    assert {symbol: Decimal(amount) for symbol, amount in row["indirect_observed_cny"].items()} == {
+        "SPY:US": 10, "QQQ:US": 11, "SPMO:US": 12, "VOO:US": 13,
+    }
+    assert Decimal(row["available_observed_cny"]) == 116 and row["coverage"] == "PARTIAL"
     next_receipt, changed = release.publish(channel, key, 7, {}, AT, observations={"QQQ:US": observed("QQQ","15","b")},
                                             with_event=True)
     assert next_receipt.sequence == 3 and changed
-    assert Decimal(calculate()["etf_observation"]["issuers"][ALPHABET]["available_observed_cny"]) == 107
+    assert Decimal(calculate()["etf_observation"]["issuers"][ALPHABET]["available_observed_cny"]) == 120
     frozen["data_quality"].pop("investable_owner_evidence")
     conditional = calculate()
     assert conditional["status"] == "CONDITIONAL_RISK" and conditional["etf_observation"]["status"] == "CONDITIONAL"

@@ -26,7 +26,7 @@
 用 SQLite Backup API 获取一致版本，先释放生产读事务，再计算/等待模型。原 worker 在该副本的 `mode=ro` / `query_only` / authorizer 下运行，包含 DataLoader、AllocationService 和 `asyncio.to_thread`；不在完整 backend 中替换全局 engine，不长时间占用生产 WAL。捕获阶段固有禁止网络连接，不重新请求现金、FX 或模型。
 
 - 任务输入是短期私有文件，不是长期账户库：目录 0700、文件 0600、服务器随机文件名，文件 hash 绑定 payload；客户端不能传文件路径。单份 256 MiB、同 UID 最多 8 份，Backup 有界；满额失败可见。
-- 输入上下文最多 30 分钟；分析持共享文件锁，清理不删除正在使用的副本。复用原 Backend scheduler 在启用 prepare 时每 5 分钟清理到期副本，并在启动清理；停止进程期间不承诺准点物理删除，访问期限仍严格检查。副本缺失/到期/篡改拒绝专业分析，不能悄悄换当前 DB。后续请求也清理过期文件。
+- 临时数据库副本按 30 分钟清理；正在运行的分析持共享文件锁，清理不删除正在使用的副本。复用原 Backend scheduler 在启用 prepare 时每 5 分钟清理到期副本，并在启动清理；停止进程期间不承诺准点物理删除。精确上下文仍校验访问期限。副本已清理时仍按原捕获时间返回已存事实和可计算的条件情景。副本完整性校验失败时拒绝分析，不切换到当前 DB。后续请求也清理过期文件。
 - payload 保存固定 overview、手工项、持仓/账户、Portfolio/Wealth 结果、原汇总数、来源 run 向量、质量、issuer 映射结果/版本；内部 owner/claim/cache 证据不向 MCP/Web 返回。原账号/备注/凭证/原始 SDK 回包不进入外部投影。
 - `GET /api/asset-analysis/views/{snapshot_id}` 返回持久 payload；旧副本到期后历史资产核对仍可读。`/api/wealth/summary`、`/api/portfolio/summary`、`/api/portfolio/positions` 增加可选 snapshot_id，提供后严格按同 ID，未提供沿原行为。
 - Web `/#/asset-view/<snapshot_id>` 展示本次固定财富、证券、时间/质量和公司敞口；其组合评估调用原单次只读 worker/PEER，传同一 ID。MCP 同 ID 的详情/汇总从 payload 读取，PEER 从 hash 验证的同一副本读取。财富分母、投资持仓分母与 Allocation 正值已分类分母仍不同，不混用。
@@ -51,7 +51,7 @@
 `account_synced_at`、`positions_as_of`、`cash_as_of`、`price_as_of`、`fx.rate_date/fetched_at`、手工 `value_as_of/last_verified_at`、`captured_at` 分别保留。时间缺失为 unknown，不填今天；同步完成不充当估值日期。
 
 - 账户读取按 300 秒；持仓/现金实际时间缺失、无时区、过期均提示；证券价格按最多 24 小时（纯日期按 1 个日历日，未接交易日历，节假日保守 partial）。未来日期不算新鲜。FX 沿原 4 日及 TTL/Last-good 合同，手工估值按原 30 日建议核实，绝不标为实时 API 资产。
-- 固定视图超过 300 秒即撤销精确调仓资格，30 分钟内仍可一般分析；历史 payload 金额不修改。关键未知/失败/过期、分类或 issuer 缺口、养老金未核实链接均 `can_propose_rebalance=false`。这也不赋予任何交易授权。
+- 固定视图超过 300 秒即撤销精确调仓资格，仍可根据已存事实做一般分析；历史 payload 金额不修改。关键未知/失败/过期、分类或 issuer 缺口、养老金未核实链接均 `can_propose_rebalance=false`。这也不赋予任何交易授权。
 - 专业分析输入明确加降级限制，响应/conclusion/quality 明确披露，不能将 partial 专业输出当可直接执行的数量、价格或目标方案。原单次模型失败/研究 fallback/市场证据警告照常保留。
 - 手工资产、贷款、养老金及原币现金金额仍由原 Wealth/Portfolio 规则处理；`included_in_net_worth`、`already_investment_accounted` 和金额级养老金链接限制不改，不靠名称制造持仓链接。
 
@@ -92,7 +92,7 @@
 - **R01 发布事实一致性**：原 Repository `synchronize` 在原 Snapshot/Upsert 发布事务中 flush 后，将实际 scoped Position 投影的 `version/count/sha256` 写入同一 Run 的 `context_json.published_positions`，与 success 一起 commit。没有新列/索引/表，没有第二份金额计算。指纹覆盖账户/来源、证券身份、数量、成本、原币/CNY 金额、FX、分类和 segment；不覆盖展示名称、行 ID 或创建时间。
 - 分析 freshness 在原账户 claim 短事务内还要求该发布指纹匹配当前行。缺失证据或行变化（包括同数量内容不同）须走原同步；不伪造历史指纹。旧 U0 run 没有该证据时，首次分析可能多做一次已授权只读同步。冻结后在同一副本上再核对，覆盖 claim 检查与 Backup 之间的其他连接写入；不一致/不能刷新则 `SYNC_PUBLICATION_DIVERGED/UNVERIFIED`、partial、不可精确调仓。合法且有发布证明的空仓指纹可复用；清空/CSV/平台导入功能保持，未知导入现金的原碰撞保护不得放宽。
 - 旧固定 payload 金额/ID 不改写；没有新发布校验证据的历史视图仍可核对，但读取时撤销精确资格。原手动及 22:00 发布自然产生新证据，未引入重试队列或额外同步进程。
-- **I01 输出时效**：原 PEER 输出前，对同一不可变视图再执行 `public_view`；不查活动持仓、不刷新、不换 ID。来源/视图过期则更新 issues/资格并提示一般分析；运行中超过 30 分钟上下文则返回 unavailable、`ANALYSIS_CONTEXT_EXPIRED`，不提供原专业结构化方案。响应 `data_quality.asset_view` 和 `context_current` 是最终状态，Web 使用它更新提示和按钮。
+- **I01 输出时效**：原 PEER 输出前，对同一不可变视图再执行 `public_view`；不查活动持仓、不刷新、不换 ID。来源/视图过期则更新 issues/资格并提示一般分析；超过 30 分钟的普通分析继续按同一视图的 A/B 资格输出，实际精确方案继续受 C 和执行门限制。临时副本已清理时，以原冻结事实作必要降级。响应 `data_quality.asset_view` 和 `context_current` 是最终状态，Web 使用它更新提示和按钮。
 - **I02 最近尝试与 Last-good**：原 broker_sync API 共用 `safe_sync_reason/public_sync_attempt`，投影 `last_attempt_time/status/reason_code`；last-good run、成功时间、`last_good_quality`、FX/证券时间保持独立。只有原 `SAFE_SYNC_CODES` 可直接返回，原始 SDK/账户/连接异常统一为 `SYNC_SOURCE_FAILED`；外部投影不含发布 hash 或原始异常。
 - 正式安全回归：[评审回归](../tests/test_u1_review_regressions.py) 覆盖 Web clear、CSV/平台替换、同条数的身份/数量/金额变化、跨连接冻结竞态、旧 run/旧 view、合法空仓、模型运行跨期、失败原因及敏感文本；[浏览器](../frontend/tests/e2e/asset-view.spec.ts) 验证最终质量替换初始资格，金额与 ID 保持固定。真实 ChatGPT 自然语言工具规划仍须发布后单独验收，测试客户端显式传 ID 不替代它。
 
