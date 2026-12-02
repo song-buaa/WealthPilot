@@ -5,6 +5,7 @@ Installation does not switch the active version or start launchd services.
 """
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import tempfile
@@ -45,6 +46,47 @@ def ci_evidence(revision, fetch=get_json):
                 for name in CHECKS), "EXACT_COMMIT_CI_NOT_GREEN")
     return {"revision": revision, "checks": {name: {"id": latest[name]["id"], "url": latest[name]["html_url"],
                                                     "conclusion": "success"} for name in CHECKS}}
+
+
+def release_validation_evidence(revision, tree, fetch=get_json):
+    require(re.fullmatch(r"[0-9a-f]{40}", revision) is not None, "FULL_GIT_SHA_REQUIRED")
+    require(re.fullmatch(r"[0-9a-f]{40}", tree) is not None, "FULL_GIT_TREE_REQUIRED")
+    api = f"https://api.github.com/repos/{REPOSITORY}"
+    associated = fetch(f"{api}/commits/{revision}/pulls?per_page=100")
+    require(len(associated) < 100, "RELEASE_PR_PAGINATION_LIMIT")
+    matches = [pr for pr in associated if pr.get("merge_commit_sha") == revision
+               and pr.get("merged_at") and pr.get("base", {}).get("ref") == "main"
+               and (pr.get("base", {}).get("repo") or {}).get("full_name") == REPOSITORY
+               and (pr.get("head", {}).get("repo") or {}).get("full_name") == REPOSITORY]
+    require(len(matches) == 1, "UNIQUE_MERGED_RELEASE_PR_REQUIRED")
+    pr = matches[0]
+    candidate = pr["head"]["sha"]
+    require(re.fullmatch(r"[0-9a-f]{40}", candidate) is not None, "FULL_GIT_SHA_REQUIRED")
+    runs = fetch(f"{api}/actions/workflows/ci.yml/runs?event=pull_request&head_sha={candidate}&per_page=100")
+    require(runs["total_count"] <= 100, "RELEASE_RUN_PAGINATION_LIMIT")
+    matches = [run for run in runs["workflow_runs"] if run.get("event") == "pull_request"
+               and run.get("head_sha") == candidate and run.get("path") == ".github/workflows/ci.yml"
+               and (run.get("repository") or {}).get("full_name") == REPOSITORY
+               and (run.get("head_repository") or {}).get("full_name") == REPOSITORY
+               and (not run.get("pull_requests") or any(p.get("number") == pr["number"] for p in run["pull_requests"]))]
+    require(bool(matches), "RELEASE_VALIDATION_RUN_MISSING")
+    latest = max(matches, key=lambda run: run["id"])
+    require(latest.get("status") == "completed" and latest.get("conclusion") == "success",
+            "RELEASE_VALIDATION_NOT_GREEN")
+    run_id, attempt = latest["id"], latest["run_attempt"]
+    jobs = fetch(f"{api}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+    require(jobs["total_count"] <= 100, "RELEASE_JOB_PAGINATION_LIMIT")
+    checks = [job for job in jobs["jobs"] if job.get("name") == "Release validation"]
+    require(len(checks) == 1 and checks[0].get("status") == "completed"
+            and checks[0].get("conclusion") == "success", "RELEASE_VALIDATION_JOB_NOT_GREEN")
+    check = checks[0]
+    markers = [step for step in check.get("steps", []) if step.get("name", "").startswith("Validated ")]
+    require(len(markers) == 1 and markers[0].get("status") == "completed"
+            and markers[0].get("conclusion") == "success"
+            and markers[0]["name"] == f"Validated {candidate} tree {tree}", "RELEASE_VALIDATED_TREE_MISMATCH")
+    return {"revision": revision, "tree": tree, "candidate": candidate, "pr": pr["number"],
+            "run_id": run_id, "run_attempt": attempt, "url": latest["html_url"],
+            "check_id": check["id"], "conclusion": "success"}
 
 
 def download(url, destination, sha):
