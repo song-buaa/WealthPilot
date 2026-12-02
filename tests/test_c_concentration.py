@@ -330,3 +330,10 @@ def test_original_currency_still_identifies_translated_legacy_row():
     row = dict(symbol="LI:US", security_symbol="LI:US", currency="CNY", original_currency="USD",
                security_currency="CNY", vehicle_type="ADR", economic_asset_class="EQUITY")
     assert direct_issuer(row) == "LI_AUTO"
+
+
+def test_policy_etf_without_owner_constituents_keeps_issuer_coverage_unknown(frozen, active):
+    position(frozen, "VOO:US", 80, vehicle="ETF")
+    result = run(frozen, active)
+    row = next(value for value in result["etfs"].values() if value["symbol"] == "VOO:US")
+    assert row["freshness_status"] == "UNAVAILABLE"

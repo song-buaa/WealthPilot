@@ -5,11 +5,13 @@ import hashlib
 import re
 from typing import ClassVar, Literal
 
-from pydantic import Field, field_serializer, field_validator, model_validator
+from pydantic import Field, field_serializer, field_validator, model_serializer, model_validator
 
 from backend.services.instruments.issuers import IDENTITIES, policy_target_identity
 
 from .btc_governance import BtcGovernance, SECTIONS, verify_btc_scope
+from backend.services.instruments.etf_listings import ETFListing, owner_etf_listings, qualify_etf_targets
+
 from .contracts import Allocation, Contract, Rule, SnapshotV2, StrategicReviewScope, digest
 from .parser import Document, PolicyError
 from .store import clock
@@ -135,6 +137,14 @@ class ConfiguredSnapshot(SnapshotV2):
     listings: dict[str, Listing]
     target_issuers: dict[str, str]
     target_symbols: dict[str, str]
+    etf_listings: dict[str, ETFListing] = Field(default_factory=dict)
+
+    @model_serializer(mode="wrap")
+    def legacy_empty_etf_shape(self, serialize):
+        payload = serialize(self)
+        if not self.etf_listings:
+            payload.pop("etf_listings", None)
+        return payload
 
     @property
     def content_status(self):
@@ -316,7 +326,7 @@ def inherited_policy(base):
     return inputs
 
 
-def compile_config(base, philosophy, template, config, listing_values, *, version, created_at, bindings):
+def compile_config(base, philosophy, template, config, listing_values, *, version, created_at, bindings, etf_listing_values=None):
     if not isinstance(base, SnapshotV2) or (base.schema_version != "wp.policy.external.v1" and
             (isinstance(base, ConfiguredSnapshot) or base.content_status != "APPROVED_CONTENT")):
         raise PolicyError("APPROVED_MARKDOWN_POLICY_BASE_REQUIRED")
@@ -328,8 +338,17 @@ def compile_config(base, philosophy, template, config, listing_values, *, versio
             or set(symbols.values()) != set(labels.values())
             or any(symbol in admitted and admitted[symbol].issuer_id != issuer for symbol, issuer in symbols.items())):
         raise PolicyError("INVALID_FROZEN_TARGET_BINDINGS")
-    if set(base.allocation.neutral) != set(config.neutral) or set(base.allocation.etf_internal) != set(config.etf_internal):
+    if set(base.allocation.neutral) != set(config.neutral):
         raise PolicyError("L3_ASSET_CAPABILITY_CHANGE")
+    etf_listings = {}
+    if etf_listing_values is None:
+        if getattr(base, "etf_listings", {}) or set(base.allocation.etf_internal) != set(config.etf_internal):
+            raise PolicyError("L3_ASSET_CAPABILITY_CHANGE")
+    else:
+        etf_listings = owner_etf_listings(etf_listing_values, clock(created_at).date())
+        if set(etf_listings) & (set(symbols) | set(admitted)):
+            raise PolicyError("ETF_AND_DIRECT_LISTING_CONFLICT")
+        qualify_etf_targets(config.etf_internal, etf_listings)
     if config.neutral["btc"] != base.allocation.neutral["btc"]:
         raise PolicyError("L2_BTC_STRATEGIC_TARGET_REQUIRES_SEPARATE_APPROVAL")
     if config.neutral["cash"] != base.allocation.neutral["cash"]:
@@ -357,7 +376,7 @@ def compile_config(base, philosophy, template, config, listing_values, *, versio
     fields = dict(policy_version=version, allocation=allocation, rules=rules,
         content_approved_on=base.content_approved_on or base.inherited_content_approval_date,
         source_hashes={"policy":source_hash, "philosophy":hashlib.sha256(philosophy).hexdigest()},
-        contextual_clauses=refs, strategic_review_scope=scope, listings=admitted, target_issuers=labels, target_symbols=symbols)
+        contextual_clauses=refs, strategic_review_scope=scope, listings=admitted, target_issuers=labels, target_symbols=symbols, etf_listings=etf_listings)
     if hasattr(base, "btc_governance"):
         governance = base.btc_governance.model_dump() | {"source_clauses":{key:refs[key] for key in SECTIONS}}
         if any(refs[key].text != base.contextual_clauses[key].text for key in SECTIONS):

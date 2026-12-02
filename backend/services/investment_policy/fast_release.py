@@ -7,6 +7,8 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from pydantic import Field
 
+from backend.services.instruments.etf_listings import etf_owner_inputs
+
 from .configuration import TargetConfig, compile_config, from_snapshot, inherited_policy, owner_listings, target_bindings
 from .contracts import Contract, canonical, digest, parse_snapshot
 from .formal_publisher import CONSUMERS, store_identity
@@ -65,7 +67,7 @@ def _make_bundle(store, db, scope, inputs, request_id, head, at):
     if inputs["inherited_policy"] != inherited_policy(base):
         raise PolicyError("L2_INHERITED_POLICY_CHANGE")
     markdown, snapshot = compile_config(base, ph, template, config, inputs["listings"], version=head+1,
-                                        created_at=at, bindings=inputs["target_bindings"])
+                                        created_at=at, bindings=inputs["target_bindings"], etf_listing_values=inputs.get("etf_listings"))
     bundle_id = "policy-" + digest(dict(scope=scope, version=head+1, request_id=request_id, input=inputs, at=at))[:24]
     value = dict(scope=scope, bundle_id=bundle_id, bundle_version=head+1, predecessor_version=head,
                  source_hashes=snapshot.source_hashes, source_files={"philosophy":"philosophy.md", "policy":"policy.md"},
@@ -122,7 +124,7 @@ def _identity_keys(candidate):
     return {k: candidate[k] for k in ("environment", "scope", "store_identity")}
 
 
-def preview(publisher, scope, config, listings, *, code_sha, rollback_to=None):
+def preview(publisher, scope, config, listings, *, code_sha, rollback_to=None, etf_listings=()):
     """Read a single SQLite snapshot and return frozen artifacts in memory."""
     store = publisher.store
     at = publisher.now()
@@ -151,6 +153,8 @@ def preview(publisher, scope, config, listings, *, code_sha, rollback_to=None):
         inputs = dict(base_id=base_id, config=normalized.model_dump(mode="json"),
                       inherited_policy=inherited_policy(base), target_bindings=target_bindings(base, normalized, admitted),
                       listings=[admitted[key].model_dump(mode="json") for key in sorted(admitted)])
+        if etf_listings or getattr(base, "etf_listings", {}) or set(base.allocation.etf_internal) != set(normalized.etf_internal):
+            inputs["etf_listings"] = etf_owner_inputs(etf_listings, clock(at).date())
         candidate |= dict(operation="PUBLISH_L1", inputs=inputs, change_level="L1", changes=changes)
         request_id = "config-" + digest(candidate)
         bundle, ph, markdown = _make_bundle(store, db, scope, inputs, request_id, head, at)
@@ -328,6 +332,9 @@ def publish(publisher, candidate, approval, signature, trust, *, check_candidate
             admitted = owner_listings(trust["listings"], effective_date, verify_owner=True)
             if candidate["inputs"]["listings"] != [admitted[k].model_dump(mode="json") for k in sorted(admitted)]:
                 raise PolicyError("LISTING_OWNER_DATA_CHANGED")
+            if "etf_listings" in candidate["inputs"] and candidate["inputs"]["etf_listings"] != etf_owner_inputs(
+                    trust.get("etf_listings", ()), effective_date):
+                raise PolicyError("ETF_LISTING_OWNER_DATA_CHANGED")
             with store.connection() as db:
                 inputs = candidate["inputs"]
                 base, _, _ = _base(store, db, scope, inputs["base_id"])
@@ -381,6 +388,8 @@ def _commit(publisher, db, candidate, auth, key, signature, evidence, backup_rec
     if candidate["operation"] == "PUBLISH_L1":
         request_id = candidate["request_id"]
         owner_listings(candidate["inputs"]["listings"], clock(at).date(), verify_owner=True)
+        if "etf_listings" in candidate["inputs"]:
+            etf_owner_inputs(candidate["inputs"]["etf_listings"], clock(at).date())
         bundle, ph, policy = _make_bundle(store, db, scope, candidate["inputs"], request_id, head, candidate["created_at"])
         if (candidate["target"] != _reference(bundle) or bundle["source_hashes"] != candidate["source_hashes"]
                 or candidate["config_sha256"] != digest(candidate["inputs"])
