@@ -249,3 +249,30 @@ def test_fallback_keeps_valid_symbol_when_another_is_denied(monkeypatch):
     assert bad["reasons"] == ["TIGER_NETWORK_TIMEOUT", "AV_DELAYED_ENTITLEMENT_DENIED",
                               "NO_QUALIFIED_SOURCE"]
     _cache.clear()
+
+
+def test_lse_does_not_compete_with_an_in_flight_us_av_fallback(monkeypatch):
+    _cache.clear()
+    calls = []
+    monkeypatch.setattr(svc, "_tiger", lambda *args: ({}, "TIGER_NETWORK_TIMEOUT"))
+    monkeypatch.setattr(svc, "_lse_cache_path", lambda symbol: None)
+
+    def us_av(symbol, deadline):
+        calls.append(("start", symbol))
+        time.sleep(.06)
+        calls.append(("done", symbol))
+        return {symbol: _delayed_fixture(symbol, "alphavantage")}, ""
+
+    def london_av(symbol, deadline):
+        calls.append(("start", symbol))
+        return {}, "LSE_TEST_NO_CLOSE"
+
+    import time
+    monkeypatch.setattr(svc, "_av", us_av)
+    monkeypatch.setattr(svc, "_lse_close", london_av)
+    try:
+        result = svc.market_quotes(["AAPL:US", "CBU3:LSE"], allow_network=True)
+        assert result["status"] == "PARTIAL"
+        assert calls == [("start", "AAPL:US"), ("done", "AAPL:US"), ("start", "CBU3:LSE")]
+    finally:
+        _cache.clear()

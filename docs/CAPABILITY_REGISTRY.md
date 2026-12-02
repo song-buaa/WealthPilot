@@ -349,7 +349,7 @@ L1 v2 单标条件估值沿[原 4.2 研究准备](../backend/services/position_a
 
 - `get_market_quote` 复用[市场数据 QuoteData 与缓存](../backend/services/market_data/schema.py)、[Tiger／富途／AV／Binance 只读报价适配](../backend/services/market_data/quote_service.py)及[现有 MCP worker](../pocs/chatgpt_skills/worker.py)，支持 1–20 个明确市场的标的、逐项失败和有界备用来源。普通报价和涨跌幅优先使用该工具。
 - 默认使用证券常规时段，日期级收盘保留日期精度，BTCUSDT 以 USDT 报价并单列滚动 24 小时统计。按证据返回延迟、收盘、陈旧或未知时效，缓存命中保留原时间。没有合格来源时返回不可用，无 Seed 或实际交易资格。
-- 不启动 PEER、资产同步、prepare 或交易，不创建持久资产视图。伦敦 ETF 在线行情及其他会话按实际来源资格判定。
+- 不启动 PEER、资产同步、prepare 或交易，不创建持久资产视图。伦敦仅支持已核实的 IB01、CBU3 美元上市份额的 AV 原始已完成日收盘，与日 K 线共用来源，沿用原请求截止时间及 AV 节奏。最近收盘按 XLON 交易日复用；更早缓存标记陈旧。
 
 - P0.1 使用经实际响应证明的 AV 15 分钟延迟报价与分钟线。日期级 Snapshot 保留日期精度，分钟线参考价标注为已完成 K 线收盘；港股在原快照失败时尝试 Tiger 原始 5 分钟参考价。按交易日历过滤半日市及非正常时段，行情授权与实时资格独立。
 - `get_market_kline` 复用 [原 KlineProvider Registry](../backend/services/execution_plan/kline_provider.py) 的[行情读取配置](../backend/services/market_data/public_kline.py)。支持单证券最多 500 根，明确实际周期、价格口径、时区、日期范围及完成状态。可选 US 日线列出单独的 adjusted close，OHLC 仍是原始价格。显式区间的覆盖按可核验的交易日日历判定，无法确认完整性时仅报告已观察范围。不启动专业研究，不进入交易或严格 PIT 合同。

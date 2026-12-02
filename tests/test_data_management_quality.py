@@ -158,3 +158,95 @@ def test_current_read_pins_same_fx_generation_and_leaves_stored_amounts(monkeypa
         assert module.projected_valuation(700, 100, "USD", 7)[0] == 720
         assert module.projected_valuation(700, 99, "USD", 7) == (700, None)
     assert module.projected_valuation(700, 100, "USD", 7) == (700, None)
+
+
+def test_stock_connect_reference_valuation_and_gross_coverage(monkeypatch, tmp_path):
+    from app import fx_service
+    from backend.services.market_data import quote_service
+    from pocs.chatgpt_skills import asset_view
+
+    base = dict(account_ref="test", vehicle_type="COMMON_STOCK", broker="guojin",
+                broker_security_type="QNX_NATIVE_POSITION", currency="CNY", original_currency="CNY",
+                current_price=40, quantity=10, price_basis="BROKER_CNY_VALUE_PER_UNIT",
+                security_symbol="2015:HK", security_currency="HKD", market_value_cny=410,
+                stored_market_value_cny=400)
+    rows = [
+        dict(base, id=1, symbol="2015.HGT:HK"),
+        dict(base, id=2, symbol="2015.SGT:HK", account_ref="another_account",
+             quantity=5, market_value_cny=201, stored_market_value_cny=200),
+        dict(base, id=3, symbol="3690.HGT:HK", security_symbol="3690:HK"),
+        dict(id=4, account_ref="test", symbol="510310:SH", vehicle_type="ETF", market_value_cny=50),
+        dict(id=5, account_ref="test", symbol="BTC:SPOT", vehicle_type="CRYPTO", market_value_cny=999),
+        dict(id=6, account_ref="test", symbol="X:INVALID", vehicle_type="ETF", market_value_cny=10),
+        dict(base, id=7, symbol="2015.HGT:HK", security_symbol="5555:HK", stored_market_value_cny=20),
+    ]
+    view = dict(data_quality=dict(security_inputs=rows, investable_security_inputs=[r.copy() for r in rows]),
+                views=dict(get_investment_details=dict(items=[r.copy() for r in rows])))
+    monkeypatch.setattr(asset_view, "now", lambda: AT)
+    monkeypatch.setenv("WEALTHPILOT_FX_DAILY_CACHE", str(tmp_path / "fx-daily.json"))
+    daily = dict(rates={"HKD": fx_service.FXQuote(0.85, "2026-12-01", STAMP, "provider:test", "current").to_dict()})
+    monkeypatch.setattr(fx_service.fx_service, "_read_daily", lambda path: daily)
+    request = []
+
+    def quote(symbols, *, allow_network):
+        request.append(symbols)
+        return {"quotes": [
+            dict(symbol="2015:HK", price=46.32, currency="HKD", provider="tiger",
+                 status="AVAILABLE", freshness="RECENT_CLOSE", trading_date="2026-12-02", price_type="CLOSE"),
+            dict(symbol="3690:HK", price=66.50, currency="CNY", provider="tiger",
+                 status="AVAILABLE", freshness="RECENT_CLOSE", trading_date="2026-12-02", price_type="CLOSE"),
+        ]}
+
+    monkeypatch.setattr(quote_service, "market_quotes", quote)
+    with fx_service.use_daily_valuation():
+        asset_view.attach_market_valuations(view)
+    assert request == [["2015:HK", "3690:HK"]]
+    assert rows[0]["market_valuation"]["reference_value_cny"] == pytest.approx(10 * 46.32 * 0.85)
+    assert rows[1]["market_valuation"]["reference_value_cny"] == pytest.approx(5 * 46.32 * 0.85)
+    assert rows[0]["market_value_cny"] == 410 and rows[0]["original_currency"] == "CNY"
+    assert rows[0]["market_valuation"]["valuation_fx"]["rate_date"] == "2026-12-01"
+    assert not any(row.get("market_valuation") for row in rows[2:])
+    coverage = view["data_quality"]["market_valuation_coverage"]
+    assert (coverage["eligible_symbols"], coverage["requested_symbols"], coverage["valued_symbols"],
+            coverage["valued_rows"]) == (5, 2, 1, 2)
+    assert coverage["covered_original_value_cny"] == 600
+    assert coverage["uncovered_original_value_cny"] == 480
+    assert coverage["value_coverage_ratio"] == pytest.approx(600 / 1080)
+    assert coverage["uncovered_rows_by_reason"] == {
+        "QUOTE_CURRENCY_MISMATCH": 1, "MARKET_UNSUPPORTED": 1, "SECURITY_IDENTITY_UNVERIFIED": 2,
+    }
+
+    for row in rows:
+        row.pop("market_valuation", None)
+    daily["rates"]["HKD"]["rate_date"] = "2026-12-03"
+    with fx_service.use_daily_valuation():
+        asset_view.attach_market_valuations(view)
+    assert not any(row.get("market_valuation") for row in rows)
+    assert view["data_quality"]["market_valuation_coverage"]["uncovered_rows_by_reason"]["FX_UNAVAILABLE"] == 2
+
+
+def test_daily_fx_includes_hkd_from_cny_stock_connect_inventory(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app import database, fx_service
+    from app.models import Portfolio, Position, WealthItem
+
+    engine = create_engine("sqlite://")
+    Portfolio.metadata.create_all(engine, tables=[Portfolio.__table__, Position.__table__, WealthItem.__table__])
+    with Session(engine) as session:
+        session.add(Portfolio(id=1, name="test"))
+        session.add(Position(portfolio_id=1, symbol="2015.SGT:HK", name="native", asset_class="股票",
+                             platform="test", broker="guojin", currency="CNY", original_currency="CNY",
+                             broker_security_type="QNX_NATIVE_POSITION"))
+        session.commit()
+    refreshed = []
+    monkeypatch.setattr(database, "get_session", lambda: Session(engine))
+
+    def refresh(currencies):
+        refreshed.append(currencies)
+        return {"attempt_day": "2026-12-02", "failed_currencies": []}
+
+    monkeypatch.setattr(fx_service.fx_service, "refresh_daily", refresh)
+    fx_service.refresh_configured_rates()
+    assert refreshed == [{"USD", "CNY", "HKD"}]
+    engine.dispose()

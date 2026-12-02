@@ -178,66 +178,132 @@ def capture(path, portfolio_id, internal, *, synthetic=False):
         return result
 
 def attach_market_valuations(view):
-    """Add current reference values to a new U1 without replacing broker facts."""
+    """Add reference valuations and measure coverage on the original CNY basis."""
+    from collections import Counter, defaultdict
+    from decimal import Decimal
     from math import isfinite
 
     from app.asset_views import _stored_fx_current
+    from app.fx_service import configured_daily_path, fx_observation_date_valid, fx_service
     from backend.services.market_data.quote_service import market_quotes, quote_symbol
+    from backend.utils.symbol import parse_symbol, position_security_identity
+
+    def finite(value):
+        return type(value) in (int, float) and isfinite(value)
+
+    def original_exposure(row):
+        stored = row.get("stored_market_value_cny")
+        value = row.get("market_value_cny") if stored is None else stored
+        return abs(Decimal(str(value))) if finite(value) else None
 
     quality = view["data_quality"]
-    groups = {}
+    supported = defaultdict(list)
+    eligible, reasons, refs = {}, {}, {}
     for row in quality["security_inputs"]:
-        if row.get("vehicle_type") not in {"COMMON_STOCK", "STOCK", "EQUITY", "ETF", "ADR"}:
+        if row.get("vehicle_type") not in {"COMMON_STOCK", "STOCK", "EQUITY", "ETF", "ADR", "ETN", "REIT"}:
             continue
         if not row.get("account_ref"):
             continue
+        holding = row.get("symbol")
+        identity = row.get("security_symbol") or holding
+        rid = row["id"]
+        eligible[rid] = (identity or holding or f"unknown:{rid}", original_exposure(row))
+        native = row.get("broker") == "guojin" and row.get("broker_security_type") == "QNX_NATIVE_POSITION"
+        if native:
+            security, currency = position_security_identity(holding, row.get("broker"),
+                row.get("broker_security_type"), row.get("original_currency") or row.get("currency"))
+            if security != identity or currency != row.get("security_currency"):
+                reasons[rid] = "SECURITY_IDENTITY_UNVERIFIED"
+                continue
+        market = None
         try:
-            symbol, _ = quote_symbol(row.get("security_symbol") or row.get("symbol") or "")
-        except ValueError:
+            _, market = parse_symbol(identity or "")
+            symbol, _ = quote_symbol(identity or "")
+        except (ValueError, AttributeError):
+            reasons[rid] = "MARKET_UNSUPPORTED" if market in {"SH", "SZ", "CN"} else "SECURITY_IDENTITY_UNVERIFIED"
             continue
-        groups.setdefault(symbol, []).append(row)
-    if not groups:
-        return
-    # One allocation-sized batch, with the existing quote budget and provider admission.
+        eligible[rid] = (symbol, eligible[rid][1])
+        supported[symbol].append(row)
+
     def exposure(symbol):
-        return sum(abs(row["market_value_cny"]) for row in groups[symbol]
-                   if isinstance(row.get("market_value_cny"), (int, float)) and isfinite(row["market_value_cny"]))
-    symbols = sorted(groups, key=lambda symbol: (-exposure(symbol), symbol))[:20]
-    result = market_quotes(symbols, allow_network=True)
-    quotes = result["quotes"]
+        return sum((eligible[row["id"]][1] or Decimal(0)) for row in supported[symbol])
+
+    symbols = sorted(supported, key=lambda symbol: (-exposure(symbol), symbol))[:20]
+    try:
+        quotes = {row.get("symbol"): row for row in market_quotes(symbols, allow_network=True)["quotes"]} if symbols else {}
+    except (OSError, ValueError, RuntimeError, ImportError):
+        quotes = {}
     observed = now()
-    refs = {}
-    for quote in quotes:
-        if quote["status"] != "AVAILABLE" or quote.get("freshness") not in {"REALTIME", "DELAYED", "RECENT_CLOSE"}:
-            continue
-        stamp = quote.get("quote_time")
-        if not stamp and quote.get("freshness") == "RECENT_CLOSE":
-            stamp = quote.get("trading_date")
+    admitted = set()
+    hkd = fx_service.get_quote("HKD") if "HKD" in {
+        row.get("security_currency") for rows in supported.values() for row in rows if row.get("broker") == "guojin"
+    } and configured_daily_path() is not None else None
+    for symbol, rows in supported.items():
+        quote = quotes.get(symbol, {})
+        stamp = quote.get("quote_time") or (quote.get("trading_date") if quote.get("freshness") == "RECENT_CLOSE" else None)
         price = quote.get("price")
-        if not stamp or not isinstance(price, (int, float)) or not isfinite(price) or price <= 0:
-            continue
-        for row in groups[quote["symbol"]]:
+        qualified = (quote.get("status") == "AVAILABLE" and quote.get("freshness") in {"REALTIME", "DELAYED", "RECENT_CLOSE"}
+                     and stamp and finite(price) and price > 0)
+        for row in rows:
+            rid = row["id"]
+            if not qualified:
+                reasons[rid] = "REQUEST_LIMIT" if symbol not in symbols else "SOURCE_NO_QUALIFIED_QUOTE"
+                continue
             currency = row.get("security_currency") or row.get("original_currency") or row.get("currency")
-            stored_fx_currency = row.get("original_currency") or row.get("currency")
-            if (not currency or currency != quote.get("currency") or currency != stored_fx_currency
-                    or not _stored_fx_current(row, observed)):
+            original = row.get("original_currency") or row.get("currency")
+            if not currency or currency != quote.get("currency"):
+                reasons[rid] = "QUOTE_CURRENCY_MISMATCH"
                 continue
+            admitted.add(symbol)
+            cross = (currency == "HKD" and original == "CNY" and row.get("broker") == "guojin"
+                     and row.get("broker_security_type") == "QNX_NATIVE_POSITION" and row.get("symbol") != symbol
+                     and row.get("price_basis") == "BROKER_CNY_VALUE_PER_UNIT")
+            if currency != original and not cross:
+                reasons[rid] = "VALUATION_CURRENCY_UNVERIFIED"
+                continue
+            if cross:
+                if (hkd is None or not finite(hkd.rate) or hkd.rate <= 0
+                        or hkd.quality not in {"current", "stale"} or not hkd.source.startswith("provider")
+                        or not fx_observation_date_valid(hkd.rate_date, observed.date())):
+                    reasons[rid] = "FX_UNAVAILABLE"
+                    continue
+                rate, fx_date = hkd.rate, hkd.rate_date
+            elif not _stored_fx_current(row, observed):
+                reasons[rid] = "FX_UNAVAILABLE"
+                continue
+            else:
+                rate, fx_date = (1 if currency == "CNY" else row["fx_rate_to_cny"]), row.get("fx_rate_date")
             quantity = row.get("quantity")
-            if not isinstance(quantity, (int, float)) or not isfinite(quantity):
+            if not finite(quantity):
+                reasons[rid] = "QUANTITY_UNVERIFIED"
                 continue
-            rate = 1 if currency == "CNY" else row["fx_rate_to_cny"]
             converted = quantity * price * float(rate)
-            if isfinite(converted):
-                refs[row["id"]] = dict(reference_value_cny=converted, price=price, currency=currency,
-                    price_as_of=stamp, source=quote["provider"], fetched_at=quote.get("fetched_at"),
-                    time_precision=quote.get("time_precision"), price_type=quote["price_type"],
-                    freshness=quote["freshness"], fx_rate_date=row.get("fx_rate_date"),
-                    original_value_basis="FROZEN_QUANTITY")
+            if not isfinite(converted):
+                reasons[rid] = "VALUATION_INVALID"
+                continue
+            refs[rid] = dict(reference_value_cny=converted, price=price, currency=currency,
+                price_as_of=stamp, source=quote["provider"], fetched_at=quote.get("fetched_at"),
+                time_precision=quote.get("time_precision"), price_type=quote["price_type"],
+                freshness=quote["freshness"], fx_rate_date=fx_date, fx_rate_to_cny=rate,
+                original_value_basis="FROZEN_QUANTITY",
+                **({"valuation_fx": hkd.to_dict(), "broker_valuation_currency": original,
+                    "broker_market_value_cny": row.get("market_value_cny"),
+                    "broker_current_price": row.get("current_price")} if cross else {}))
+
     for row in (*quality["security_inputs"], *quality["investable_security_inputs"],
                 *view["views"]["get_investment_details"]["items"]):
         if row["id"] in refs:
             row["market_valuation"] = refs[row["id"]]
-    quality["market_valuation_coverage"] = dict(requested_symbols=len(symbols), eligible_symbols=len(groups),
-        valued_rows=len(refs), observed_at=observed.isoformat(), scope="REFERENCE_ONLY",
-        status="AVAILABLE" if set(refs) == {row["id"] for rows in groups.values() for row in rows}
-        else "PARTIAL" if refs else "UNAVAILABLE")
+    covered = sum((amount or Decimal(0) for rid, (_, amount) in eligible.items() if rid in refs), Decimal(0))
+    uncovered = sum((amount or Decimal(0) for rid, (_, amount) in eligible.items() if rid not in refs), Decimal(0))
+    unknown_amounts = sum(amount is None for _, amount in eligible.values())
+    quality["market_valuation_coverage"] = dict(
+        eligible_symbols=len({symbol for symbol, _ in eligible.values()}), requested_symbols=len(symbols),
+        qualified_quote_symbols=len(admitted), valued_symbols=len({eligible[rid][0] for rid in refs}),
+        valued_rows=len(refs), eligible_rows=len(eligible), observed_at=observed.isoformat(), scope="REFERENCE_ONLY",
+        covered_original_value_cny=float(covered), uncovered_original_value_cny=float(uncovered),
+        original_value_basis="GROSS_FROZEN_BROKER_CNY", original_value_unknown_rows=unknown_amounts,
+        value_coverage_ratio=float(covered / (covered + uncovered)) if covered + uncovered and not unknown_amounts else None,
+        uncovered_rows_by_reason=dict(Counter(reasons.values())),
+        crypto_scope="EXCLUDED_USE_EXISTING_NATIVE_SPOT_VALUATION",
+        status="AVAILABLE" if refs and len(refs) == len(eligible) else "PARTIAL" if refs else "UNAVAILABLE")

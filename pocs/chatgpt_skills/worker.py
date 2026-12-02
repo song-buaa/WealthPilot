@@ -320,22 +320,24 @@ def main():
                             TransitionRequest.model_validate(a), config.get("database_contract_path"))
                     elif operation == "capture_asset_view" and args.frozen_database:
                         from pocs.chatgpt_skills.asset_view import capture, attach_market_valuations
-                        import socket
-                        previous_connect = socket.socket.connect
-                        def no_network(*_):
-                            raise RuntimeError("FROZEN_CAPTURE_NETWORK_FORBIDDEN")
-                        socket.socket.connect = no_network
-                        try:
-                            result = capture(config["database_path"], args.portfolio_id, a["internal"], synthetic=args.synthetic_input)
-                        finally:
-                            socket.socket.connect = previous_connect
-                        if a.get("market_valuation") is True and not args.synthetic_input:
+                        from app.fx_service import use_daily_valuation
+                        with use_daily_valuation():
+                            import socket
+                            previous_connect = socket.socket.connect
+                            def no_network(*_):
+                                raise RuntimeError("FROZEN_CAPTURE_NETWORK_FORBIDDEN")
+                            socket.socket.connect = no_network
                             try:
-                                attach_market_valuations(result)
-                            except (OSError, ValueError, RuntimeError, ImportError):
-                                result["data_quality"]["market_valuation_coverage"] = {
-                                    "scope": "REFERENCE_ONLY", "status": "UNAVAILABLE"
-                                }
+                                result = capture(config["database_path"], args.portfolio_id, a["internal"], synthetic=args.synthetic_input)
+                            finally:
+                                socket.socket.connect = previous_connect
+                            if a.get("market_valuation") is True and not args.synthetic_input:
+                                try:
+                                    attach_market_valuations(result)
+                                except (OSError, ValueError, RuntimeError, ImportError):
+                                    result["data_quality"]["market_valuation_coverage"] = {
+                                        "scope": "REFERENCE_ONLY", "status": "UNAVAILABLE"
+                                    }
                     elif a.get("snapshot_id") and operation in ("get_wealth_overview", "get_manual_wealth_items", "get_investment_details"):
                         from app.asset_views import load_view, frozen_result
                         view = load_view(config["database_path"] if config else path,
