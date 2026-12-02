@@ -2,6 +2,7 @@
 
 Not an asset/loan ledger or trading planner. Nothing is persisted or synchronized.
 """
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal, localcontext
@@ -551,12 +552,17 @@ def _simulate_transition(request, holdings, cash, loans, total_debt, net_assets,
         raise TransitionRejected("SCENARIO_ASSUMED_DENOMINATOR_INVALID")
     baseline = denominator if denominator is not None else assumed
     paths = {}
+    baseline_stage, baseline_hits = None, {}
     for name, stages in request.paths.items():
         securities, balances, debts = dict(holdings), dict(cash), dict(loans)
         debt, nw, costs, fx = total_debt, net_assets, ZERO, ZERO
         prior_hits = {}
         output = []
         for stage in [None, *stages]:
+            if stage is None and baseline_stage is not None:
+                output.append(deepcopy(baseline_stage))
+                prior_hits = baseline_hits
+                continue
             events = []
             opening = investable(securities, balances)
             for action in stage.actions if stage else ():
@@ -595,6 +601,8 @@ def _simulate_transition(request, holdings, cash, loans, total_debt, net_assets,
                      "currency": row.currency, "amount_cny": row.amount_cny, "identity_evidence": row.evidence}
                     for ref, row in securities.items() if row.amount_cny
                 ]
+            if stage is None:
+                baseline_stage, baseline_hits = output[-1], hits
             prior_hits = hits
         paths[name] = output
     return paths

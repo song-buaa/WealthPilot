@@ -85,11 +85,23 @@ def run(oracle, **options):
     return project_frozen_transition(7, source, value, session=policy, at=AT)
 
 
-def test_prd_exact_s0_through_s3_with_actual_b3_and_c(oracle):
+def test_prd_exact_s0_through_s3_with_actual_b3_and_c(oracle, monkeypatch):
+    from backend.services.investment_policy import concentration
+
     before = deepcopy(oracle[0])
+    calculate = concentration.analyze_scenario_concentration
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return calculate(*args, **kwargs)
+
+    monkeypatch.setattr(concentration, "analyze_scenario_concentration", counted)
     value = run(oracle)
+    assert len(calls) == 7  # One S0 and three distinct stages per path.
     assert value["basis"] == "QUALIFIED_BASELINE_SCENARIO", value["baseline_issues"]
     a, b = value["paths"]["A"], value["paths"]["B"]
+    assert a[0] == b[0]
     for index, (i, loan, fixed) in enumerate([
         ("1191400", "1699000", "228000"), ("1191400", "1699000", "305400"),
         ("1039750", "1547350", "305400"), ("986800", "1494400", "305400"),
