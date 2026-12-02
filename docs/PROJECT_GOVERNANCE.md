@@ -23,7 +23,7 @@ Product Owner 明确要求效率优先、实用优先、维护成本优先。适
 
 ### 个人 Mac Mini 连接
 
-WealthPilot 是个人项目；个人生产 Mini 只沿既有 **Tailscale + macOS 原生 SSH + 本人交互密码建立 ControlMaster** 连接。固定 alias `wealthpilot-poc03-mini`，目标 `songbin@100.97.137.119:22`，ControlPath `~/.ssh/wpmini-poc03/c.sock`，空闲保留15分钟。先执行 `ssh -O check wealthpilot-poc03-mini`；有效则复用，过期只由本人在 MacBook Terminal 按 SOP 续期，Codex 不索取密码或尝试替代身份。
+WealthPilot 是个人项目；个人生产 Mini 只沿既有 **Tailscale + macOS 原生 SSH + 本人交互密码建立 ControlMaster** 连接。固定 alias `wealthpilot-poc03-mini`，目标 `songbin@100.97.137.119:22`，ControlPath `~/.ssh/wpmini-poc03/c.sock`，使用 `ControlPersist yes`，无空闲超时。每次先执行 `ssh -O check wealthpilot-poc03-mini`，有效时直接复用。连接主动关闭、设备重启或网络连接实际失效后，由本人在 MacBook Terminal 按 SOP 重新认证。首次建立命令继承别名配置，省略命令行的时长覆盖。现有 master 沿用启动时的设置，更新从下次建立时生效。Codex 不索取密码或尝试替代身份。
 
 **禁止在 WealthPilot 使用公司的 `sshm` Skill、公司 SSH Agent 或公司公钥。** 严格主机校验及原 SOP 固定指纹继续生效；主机记录缺失不等于密码问题，不关闭校验、不接受新指纹、不擅改 SSH/生产配置。连接成功不扩大当前任务的生产权限。
 
