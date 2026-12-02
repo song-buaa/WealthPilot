@@ -13,7 +13,7 @@ import sqlite3
 from app.shared_sqlite import STABLE_SCHEMA, load_contract, check_file, schema_digest
 from .contracts import digest
 from .parser import PolicyError
-from .store import PolicyStore, SCHEMA
+from .store import POLICY_SOURCE_QUERY, PolicyStore, SCHEMA
 
 TABLES = {"policy_bundles", "policy_events", "policy_releases"}
 TRIGGERS = {f"{t}_no_{op}" for t in TABLES for op in ("update", "delete", "replace")}
@@ -31,7 +31,7 @@ QUERIES = (
     "SELECT * FROM policy_releases WHERE scope=? ORDER BY sequence",
     "SELECT * FROM policy_releases WHERE scope=? ORDER BY sequence DESC",
     "SELECT * FROM policy_releases WHERE scope=? AND sequence<=? ORDER BY sequence",
-    "SELECT philosophy,policy FROM policy_bundles WHERE scope=? AND bundle_id=?",
+    POLICY_SOURCE_QUERY,
     "INSERT INTO policy_bundles VALUES(?,?,?,?,?,?,?,?,?)",
     "INSERT INTO policy_events VALUES(?,?,?,?,?,?,?)",
     "INSERT INTO policy_releases VALUES(?,?,?,?,?)",

@@ -46,6 +46,16 @@ for _table in ("policy_bundles", "policy_events", "policy_releases"):
     SCHEMA += f"CREATE TRIGGER {_table}_no_replace BEFORE INSERT ON {_table} WHEN EXISTS (SELECT 1 FROM {_table} WHERE scope=NEW.scope AND ({_collision})) BEGIN SELECT RAISE(ABORT,'POLICY_IMMUTABLE'); END;\n"
 
 
+POLICY_SOURCE_QUERY = "SELECT philosophy,policy FROM policy_bundles WHERE scope=? AND bundle_id=?"
+
+
+def read_policy_sources(db, scope, bundle_id):
+    row = db.execute(POLICY_SOURCE_QUERY, (scope, bundle_id)).fetchone()
+    if row is None:
+        raise PolicyError("POLICY_RECORD_NOT_FOUND")
+    return row
+
+
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
