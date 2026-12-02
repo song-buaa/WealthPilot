@@ -44,7 +44,7 @@ def _binance_btc(row):
             and row.get("original_currency") == "USDT")
 
 
-def _identity(ref, row, economic, coverage, direct_symbols, listings, etf_listings):
+def _identity(ref, row, economic, coverage, direct_symbols, listings, etf_listings=None):
     """Return (policy bucket, optional ETF product, identity evidence)."""
     manual = ref.startswith('wealth:')
     vehicle = row.get('vehicle_type')
@@ -89,7 +89,7 @@ def _identity(ref, row, economic, coverage, direct_symbols, listings, etf_listin
 
     if vehicle == 'ETF' and currency == 'USD':
         if economic == 'EQUITY' and market == 'US':
-            listing = etf_listings.get(symbol)
+            listing = (etf_listings or {}).get(symbol)
             if listing is not None:
                 if (row.get("cusip") not in (None, listing.cusip)
                         or row.get("isin") not in (None, listing.isin)):
