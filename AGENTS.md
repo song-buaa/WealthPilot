@@ -1,10 +1,10 @@
 # AGENTS.md
 
-WealthPilot 的 Codex 默认规则入口。开发基线为 `origin/main`；4.1 已 RELEASED，交付证据及持续观察边界见[结项记录](docs/releases/v4.1.md)。4.2 PR #39 已合并，用户报告已部署 b6b5a17；首轮真实投研验收未通过，修复沿短期独立分支实施，生产操作仍须单独授权；发布状态不代表每个数据源或自然场景全面验证。详细架构、流程和能力索引各自维护，职责分工见[治理文档第 8 节](docs/PROJECT_GOVERNANCE.md#8-文档权威与仓库卫生)。
+WealthPilot 是 AI 驱动的个人全生命周期财富管理平台（Personal Wealth Management Platform），产品入口为 ChatGPT + MCP + Web。本文件是 Codex 默认规则入口，开发以 `origin/main` 为基线。任务使用[正式 4.0—4.9 模块名称](docs/ARCHITECTURE_CURRENT.md#4x-正式产品模块)，说明牵头业务 Owner、涉及的实现 Owner 与已有能力复用关系。
 
 ## 全局研发原则（2026-11-27，Product Owner）
 
-效率优先、实用优先、维护成本优先是硬性产品要求。WealthPilot 是个人投资管理系统；以最小可验证闭环解决真实问题，不默认引入机构级治理、重复审核或额外角色交接。真实数据优先：既有授权、只读权限及成本范围内的 API、模型、日志和数据读取默认可用，尽早用真实响应复现；Mock/合成数据用于回归、边界和异常，不替代真实验收。允许在个人 Mini 原运行环境做不写入的诊断和真实数据测试。自动化 CI 仍隔离，不接生产库或真实凭据。
+效率优先、实用优先、维护成本优先是硬性产品要求。以最小可验证闭环解决真实问题，不默认引入机构级治理、重复审核或额外角色交接。真实数据优先：既有授权、只读权限及成本范围内的 API、模型、日志和数据读取默认可用，尽早用真实响应复现；Mock/合成数据用于回归、边界和异常，不替代真实验收。允许在个人 Mini 原运行环境做不写入的诊断和真实数据测试。自动化 CI 仍隔离，不接生产库或真实凭据。
 
 普通修复做必要定向测试和正常 CI；不默认重跑完整本地 Gate 或安排独立专项审计。当前执行者可完成的工作直接做，Chat 优先使用 GitHub，Codex 处理本地研发和生产环境；一次任务级明确授权可覆盖所列合并、部署、迁移、正式同步、调度及验收，已授权步骤连续执行，不逐次审批。真实交易、资金划转/提现、正式投资政策变更、实盘自动交易启用及不可逆删除仍独立明确授权。任务明确限制、凭据、账户身份、精度、UNKNOWN/partial/Last-good 保护及分支保护不得绕过。详细规则以[治理文档](docs/PROJECT_GOVERNANCE.md)为准；本次原则从后续任务生效，不自动解除既有专项明确停止条件或扩大工具权限。
 
@@ -25,7 +25,7 @@ WealthPilot 的 Codex 默认规则入口。开发基线为 `origin/main`；4.1 �
 - **No Parallel System**：新增平行交易、持仓、收益服务/模型/流程前，必须在 PR 或现有设计文档中记录无法复用的原因、权威归属、迁移/退出方案，并取得人工明确批准后才实施。不得以新入口需求绕开原确认、风控或券商适配器。
 - PEER 是唯一决策主链路；禁止恢复 `USE_V3_AGENTS` 等双轨开关。不得直接修改 `decision_engine/` 核心引擎；新增能力沿用 Skill + Tool / `invoke_skill()`，不在 ExecutingAgent 堆业务 if-else。不改内部 SKILL.md 的 `type` / `entry_point` / `tool_name` 契约。
 - 五层投资决策架构（政策约束、共享证据、分析Skills、综合决策、授权执行与复盘）是业务职责视图，继续由原PEER跨层编排，不新增Agent Runtime；当前实现与目标缺口分别见[当前架构](docs/ARCHITECTURE_CURRENT.md)和[统一架构](docs/v4.3/UNIFIED_INVESTMENT_DECISION_ARCHITECTURE.md)。
-- Skill封装可复用能力及其输入/输出、证据、适用范围与成熟度；Strategy组合能力与研究方法，不直接等于Skill。优先复用原Tool/Service和数据Owner；投资理念、投资纪律、长期资产配置三类政策由用户批准的理念/投资政策两份私有Markdown承载。内容批准不等于系统ACTIVE；[Policy Bundle P1](docs/v4.3/INVESTMENT_POLICY_P1.md)及[P2消费者接入](docs/v4.3/INVESTMENT_POLICY_P2.md)仍为本地候选（默认LEGACY，ACTIVE仅合成验收），JSON/索引不得成为第三套人工权威，不擅改批准原文或激活政策。
+- Skill封装可复用能力及其输入/输出、证据、适用范围与成熟度；Strategy组合能力与研究方法，不直接等于Skill。优先复用原Tool/Service和数据Owner；投资理念、投资纪律、长期资产配置三类政策由用户批准的理念/投资政策两份私有Markdown承载。内容批准不等于系统ACTIVE；原 [Policy Bundle](docs/v4.3/INVESTMENT_POLICY_P1.md) 与[消费者接入](docs/v4.3/INVESTMENT_POLICY_P2.md)继续使用正式 PolicyReference，JSON/索引不得成为第三套人工权威，不擅改批准原文或激活政策。
 - 研究结果、工程接通、生产验收及策略获批资格分别留证；未经验证的策略仅作研究参考。综合决策须解释冲突和未知，不能用投票或分数相加替代判断；建议、E1保存确认与具体交易授权分开，执行必须经过原用户确认和风控。
 - 外部依赖 optional：分析缺源应显式降级；交易安全校验缺合约、报价、费用或资金证据时 fail closed。失败不得伪装空账户/空订单/零费用；不得把所有业务失败一律吞掉。
 - **Documentation as Code**：先更新原文档，避免第二份权威说明；Registry 的新增/入口或职责变更/废弃迁移合并检查及无变化豁免统一按[治理规则](docs/PROJECT_GOVERNANCE.md#registry-维护检查)执行。

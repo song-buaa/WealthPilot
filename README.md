@@ -1,76 +1,29 @@
-# WealthPilot 4.1
+# WealthPilot
 
-**RELEASED — 已完成生产交付，少量数据覆盖及自然运行观察项持续跟踪。**
+WealthPilot 是 AI 驱动的个人全生命周期财富管理平台（Personal Wealth Management Platform），以 ChatGPT + MCP + Web 为产品入口及交互体系。
 
-4.1已验收生产代码：`e0df7211f462f07ec0147f40e84f65321d0f6b50`（2026-10-22）。
-正式交付、PR/实现入口、证据与遗留事项统一见[4.1版本结项](docs/releases/v4.1.md)。本次仅文档更新，后续main文档提交不是新的生产代码版本，也不触发部署或创建发布Tag。
+## 4.x 产品蓝图
 
-私人财富管理与投资决策工作台：**ChatGPT对话入口 + MCP适配 + 原PEER/Skills专业分析 + React Web最终人工交易确认**。
+| 领域 | 正式业务模块 | 核心能力 |
+| --- | --- | --- |
+| 基础设施 | 4.0 MCP 架构 | 公共协议、工具发现、权限及运行架构 |
+| 基础设施 | 4.1 Data Center | 统一接入、资产账本、行情、财务及数据质量 |
+| 投资管理 | 4.2 单标决策 | 单一资产研究、价值判断与执行建议 |
+| 投资管理 | 4.3 资产配置 | 战略目标、投资理念、正式 Policy 与风险纪律 |
+| 投资管理 | 4.4 量化策略 | 策略研究、S3 企业质量与估值、专业方法及研究验收 |
+| 投资管理 | 4.5 组合评估 | 实际投资组合的配置、风险、调整模拟、决策记录及复盘 |
+| 投资管理 | 4.6 IPO 申购 | IPO 机会、上市前研究、发行估值及申购决策 |
+| 个人财务管理 | 4.7 消费分析 | 账单处理、消费分类统计及支出管理 |
+| 个人财务管理 | 4.8 养老规划 | 养老资产权益、退休收入及资金缺口规划 |
+| 个人财务管理 | 4.9 综合财务管理 | 整体资产负债、收入现金流、偿债、财富增长及财务健康 |
 
-## 4.1交付与下一阶段
+模块编号表示长期业务归属。详细职责、数据权威与复用边界见[正式模块定义](docs/ARCHITECTURE_CURRENT.md#4x-正式产品模块)。现有 Web「财富总览」归入 4.9 综合财务管理，页面名称留待统一 Web UI 设计调整。阶段性进展见[版本历史](#版本历史)、[4.1 结项记录](docs/releases/v4.1.md)及[4.2 实施记录](docs/V42_IMPLEMENTATION.md)。
 
-| 批次 | 已交付能力 | 实现与边界 |
-|---|---|---|
-| B0 | 持久化提交、幂等、状态归并、跨重启恢复及账户隔离 | [交易安全](docs/B0_IMPLEMENTATION.md)；UNKNOWN不自动补单 |
-| U0 | 原同步执行器、claim/fence、原币现金、FX与Last-good | [统一同步](docs/U0_IMPLEMENTATION.md) |
-| U1 | 显式分析前prepare、固定资产视图及Web/MCP/PEER一致输入 | [固定视图](docs/U1_IMPLEMENTATION.md)；旧视图不可变 |
-| U2 | 成交水位驱动同步、有限重试、交易与同步状态分别查询 | [成交同步](docs/U2_IMPLEMENTATION.md)；覆盖未证实不冒充SYNCED |
-| D1 | 发行主体与分类、来源时间、手工财富核对及A/B/C分析资格 | [数据质量](docs/D1_IMPLEMENTATION.md) |
-| B2 | 逐笔execution、实际费用及覆盖证据、移动平均成本和条件历史归因 | [历史归因](docs/B2_IMPLEMENTATION.md)；真实补源仍不完整 |
-| B3 | 原Web交易确认、报价重核、预算/现金展示与账户可交易性三态 | [交易体验](docs/B3_IMPLEMENTATION.md)；缺权限证据UNKNOWN |
-| 国金 | Windows原生三文件自动导出、来源验证、WARNING、原Executor受控发布与双次/按需触发 | [原生同步及运维](docs/GUOJIN_NATIVE_SYNC.md) |
+## 使用入口
 
-国金双次任务已启用并加载：适用交易日北京时间11:45和17:30，窗口11:45–12:15、17:30–18:00分别去重。任务加载PASS与自然执行/长期稳定性分开；来源时间、完整性未知仍partial，不由缺失行推断清仓或以来源现金0覆盖Last-good。
-
-**4.2 单标的决策优化：PR #39 已合并；用户提供的生产 SHA 为 `b6b5a17bb589b8e82d1d655880c45f0675cef984`。2026-10-23 首轮 LI、PDD、美团真实投研验收未通过，数据链路修复 PR #40 已 fast-forward 合并 main（`5437da0ad962ac7dc49c68b589b39a31ee5bc3e4`），合并后四项 CI 全绿，尚未部署。** 正式目标仍待用户确认，工程检查不代表真实业务验收通过。本轮仅代码修复/隔离测试/PR，不部署、不修改生产数据或配置；范围、来源限制及复验建议见[4.2开发记录](docs/V42_IMPLEMENTATION.md#首轮真实投研验收修复2026-10-23)。原私有 PRD v1.0 及既有权限边界不变。
-
-模型升级与观测 PR #41/#42 已合并；用户报告生产38c3faf部署PASS，完整三标PEER仍BLOCKED、模型请求0次。主模型Sol medium、轻量Luna none/low沿原PEER；本轮仅沿独立分支修复来源合格的国金渠道市场身份及验收专用预算，固定视图只给执行方案，不操作生产。模型记录见[升级记录](docs/GPT6_MODEL_UPGRADE.md)，最新阻断收口与边界见[4.2记录](docs/V42_IMPLEMENTATION.md#最终真实验收阻断定点收口2026-10-23独立-pr-候选)。
-
-## ChatGPT与Web入口
-
-原财富总览、手工资产/负债、投资明细、单标分析、组合评估、当前收益分析及交易预填链接保留；4.1补充只读`get_trade_and_sync_status`、`get_trade_history`、`get_instrument_tradability`。显式`prepare_asset_analysis`使用独立鉴权触发只读券商同步及本地视图更新，不能当成原读取工具的隐式写权限。工具注册/权限以[MCP 工具清单](docs/CAPABILITY_REGISTRY.md#mcp-工具清单)及原server为准。
-
-交易仍复用ActionDraft、Typed Intent、ExecutionBatch和OrderManager；原30秒报价TTL、WhatIf、新鲜原币现金、风险、确认版本/哈希及Web最终人工授权全部保留。UNKNOWN不重发，SYNC_UNVERIFIED不等于交易失败；合约存在、历史成交或WhatIf成功均不能直接证明当前账户可交易。
-
-正常 ChatGPT 单标长研究的入口为 `start_position_analysis` → `get_position_analysis_result`：一次启动、复用同一 job_id 取回原 PEER 报告，断线或轮询不会重新分析。原 `analyze_position` 保留同步兼容；不以延长内部超时绕过 Tunnel 的单请求期限。异步入口已合入当前代码；本轮未重新核验生产部署或真实案例资格。使用、幂等与重启边界见[4.2 异步取回说明](docs/V42_IMPLEMENTATION.md#正常-mcp-长研究异步取回2026-10-27待合并候选)。
-
-## WealthPilot 4.3 量化策略实现（独立开发）
-
-个人 AV × LEAN 历史研究模块见[能力与来源边界](docs/v4.3/AV_LEAN_RESEARCH_INFRA.md)。五ETF3598日研究设施已验收；严格分红金额/支付日结算仍PARTIAL，严格模式启动前拒绝。模块离线消费冻结响应，无独立行情客户端，不接生产/账户/订单；GitHub集成不代表部署或交易资格。
-
-E1 投资假设与决策复核的 B0/B1/B2/B3 是 **4.3 内部实施阶段**。B1 提供不可覆盖假设版本、双向证据、人工 Review、条件性直接敞口及 CLI 显式保存/可选 MCP 查询；复用原 PEER/U1，不扩交易权限。命令、合成示例和集成安排见 [4.3 E1 开发记录](docs/v4.3/E1_B1_IMPLEMENTATION.md)。
-
-B3-1 的 E1 研究预览/确认保存桥接仅在显式私人库和研究写开关下注册，保存前须展示预览并等待本次人类确认。E1-I1 已于2026-10-29完成私人 ChatGPT 线上真人保存与重启读回验收；这不扩大交易、账户或自动保存权限。B3-2 提供明确 opt-in 的到期/正式事件待复核发现和持久化去重；N1 已发布首次水位、低频有界自然扫描和第三项 E1 只读待办工具，私人 Scheduled task 真实调用与 TEST ONLY 提醒通过。自动扫描仍为 OFF，WealthPilot 自建通知仍为 `NOT_WIRED`；SEC 首水位因抓取完成时钟被误作 PIT 截止而阻断，定点修复候选已补回归但尚未合并/部署/真实复验。日常保存契约见 [研究保存说明](docs/v4.3/E1_B31_RESEARCH_SAVE.md)，本地复核发现边界见 [B3-2](docs/v4.3/E1_B32_REVIEW_MONITORING.md)，N1 边界和一次性发布计划见 [自然复核收口](docs/v4.3/E1_N1_NATURAL_REVIEW.md)。
-
-## 当前架构与运行边界
-
-**MacBook = Dev，Mac mini = Prod。** 原完整FastAPI/React、MCP/Tunnel、业务worker与共享SQLite沿用现有分层。同步发布更新当前Position；新U1视图冻结同一版本的Portfolio/Wealth及质量输入；已有视图不被后续同步改写。PEER、Skills及decision_engine原权威不替换。
-
-开发入口：[AGENTS](AGENTS.md)、[当前架构](docs/ARCHITECTURE_CURRENT.md)、[工程治理](docs/PROJECT_GOVERNANCE.md)、[能力索引](docs/CAPABILITY_REGISTRY.md)、[隔离开发](docs/dev_setup.md)。历史PRD、PoC和各批实现说明保留当时事实，当前发布状态以[4.1结项记录](docs/releases/v4.1.md)为准。
-
-## 非阻断数据与运行观察项
-
-- B2能力已交付；真实IBKR Flex历史、实际佣金/现金流/历史FX及独立覆盖证据仍需补齐，缺证结论保持UNKNOWN/partial，不输出虚假完整收益。未建设全组合TWR/MWR。
-- U2由自然发生的真实成交继续验证端到端触发和覆盖，不为结项制造订单。
-- 国金任务启用不代表每次自然运行成功，持续观察Windows/券商会话、休眠/重启及双窗口收据；不为观察新增开发阶段。
-- 国金来源查询/估值/完整性UNKNOWN不升级；手工资产负债/养老金关联仍按原合同提示核实，不自动改余额。
-- IBKR/Tiger合约、当前账户权限及费用/限制证据分别表达；缺证不承诺所有产品可买。研究、行情和原则缺源的降级不包装为实时决策事实。
-
-## 项目简介
-
-个人投资者在真实投资过程中，普遍面临一个核心问题：**信息、认知与执行是割裂的。** 持仓分散在多个平台看不清全貌，投研信息很多却难以直接作用于具体持仓，明知投资纪律却在关键时刻难以执行。
-
-WealthPilot 围绕这一问题，构建了一个完整的投资决策闭环：以统一持仓视图作为决策上下文，通过 AI 对话将用户问题转化为结构化的决策过程，并以规则引擎持续约束投资行为。与一般投资问答工具不同，它不是脱离用户资产状态给出泛泛建议，而是把投资问题转化为一个有上下文、有约束、有完整推理链路的辅助决策过程。
-
-## 设计理念
-
-WealthPilot 不是一个"直接给结论"的投资问答工具，而是强调三个核心原则：
-
-- **基于真实持仓**：所有决策建立在用户当前资产状态之上，而不是脱离持仓的泛泛建议
-- **过程可解释**：完整展示从意图识别到最终结论的决策链路，而不是黑盒输出
-- **受纪律约束**：通过规则引擎在决策链路中前置校验投资纪律
-
-本质上，它是一个 **LLM 负责推理、持仓状态提供上下文、投资规则提供约束** 的决策系统。
+- **ChatGPT + MCP**：查看已登记的财富、持仓、行情及政策，按需调用单标决策、组合评估、公司池研究与消费分析。单标长研究通过 `start_position_analysis` 启动，用同一 `job_id` 在 `get_position_analysis_result` 取回。注册条件、权限及读写边界见 [MCP 工具清单](docs/CAPABILITY_REGISTRY.md#mcp-工具清单)。
+- **Web**：按原入口管理资产负债、投资账户、消费及投资行动。交易继续经原风控、确认版本及 Web 人工最终确认。
+- **开发**：MacBook 开发、Mac mini 生产。使用 [AGENTS](AGENTS.md)、[当前架构](docs/ARCHITECTURE_CURRENT.md)、[工程治理](docs/PROJECT_GOVERNANCE.md)、[能力索引](docs/CAPABILITY_REGISTRY.md)及[隔离开发](docs/dev_setup.md)。
 
 ## 运行模式
 
@@ -80,23 +33,6 @@ WealthPilot 维护两种明确隔离的本地运行模式：
 - **Self-use / Private Full Mode**：使用用户本地数据库与 ignored 环境配置，可按需启用真实 LLM、行情和券商只读能力；任何真实交易能力都必须单独、显式放行。
 
 两种模式不得共用数据库或凭证配置。IBKR 的稳定验收基线保持 Gateway Read-Only API、`IBKR_READ_ONLY_MODE=true` 与 `ENABLE_IBKR_LIVE_TRADING=false` 三重护栏；读取账户、持仓和已有订单不等于授权下单。
-
-## 核心功能
-
-以投资决策为核心，围绕"看清持仓、做出决策、执行纪律"构建完整闭环：
-
-| 模块        | 解决的问题                                               | 状态     |
-| --------- | --------------------------------------------------- | ------ |
-| 财富总览 | 原投资汇总与手工资产/负债的核心净资产口径、结构展示和刷新一致性；养老金金额级去重边界保留 | 已实现，见 WealthOverview / wealth_service |
-| 消费分析 | 本地账单导入、经济事件/分类/重复来源处理及明细分析；数据源有各自覆盖边界 | 已实现，见 Consumption / consumption services |
-| 技术形态证据 | canonical TA-Lib 指标、形态事实及证据治理；不等于自动生成交易数值或交易授权 | 部分实现，见 technical_patterns / pattern_data |
-| 投资决策      | 针对具体持仓给出有依据的买卖建议，而不是泛泛的市场观点；支持多轮追问、宏观问题分析、多标横向对比    | ✅ v3.0 |
-| 投资行动      | 决策 → 分批执行计划 → 盘中触发评估 → 人工确认下单（老虎 / 盈透 IBKR）；规则引擎确定性产出价格与数量，AI 只写解释 | ✅ v3.11 |
-| 投资账户总览    | 持仓分散在多个券商看不清全貌；支持老虎 / 富途 / 盈透 / 国金持仓自动同步，统一展示资产分布与盈亏     | ✅ v3.0 |
-| 投研观点      | 长期价值判断入库沉淀，短期信号决策时取用即弃；在决策时直接调取对应标的的研究观点，支持美股 / 港股 / A 股 | ✅ v3.12 |
-| 资产配置      | 不知道自己的资产结构是否合理；基于五大资产类别给出配置方案，并校验是否符合自己的投资纪律        | ✅ v2.3 |
-| 投资纪律      | 明知纪律却在关键时刻难以执行；将个人投资规则写入系统，每次决策时自动前置校验              | ✅ v2.0 |
-| 用户画像与投资目标 | 系统需要理解你的风险偏好和目标，才能给出匹配的建议；支持问卷填写和截图解析两种方式           | ✅ v2.1 |
 
 ## 技术栈
 
@@ -124,15 +60,21 @@ WealthPilot 维护两种明确隔离的本地运行模式：
 - **Tiger OpenAPI SDK / Futu OpenD / 盈透 API / 国金 QMT API**（券商持仓同步）
 - **ib_async**（IBKR 受合约身份、路由和人工授权护栏约束；包含已验证的 LSE USD 上市身份 / SMART 执行路径）
 
-## 架构说明
+## 架构概览
 
-### 系统架构图
+```mermaid
+flowchart LR
+    Chat["ChatGPT"] --> MCP["4.0 MCP 架构"]
+    Web["Web"] --> Core["现有业务服务 / PEER"]
+    MCP --> Core
+    Core --> Invest["投资管理 4.2–4.6"]
+    Core --> Finance["个人财务管理 4.7–4.9"]
+    Invest --> Data["4.1 Data Center"]
+    Finance --> Data
+    Invest -. 合格分析结果 .-> Finance
+```
 
-![WealthPilot 历史 v3.6 架构图](./docs/wealthpilot_v36_arch.svg)
-
-该图是历史说明；当前4.1生产调用边界以 [ARCHITECTURE_CURRENT.md](docs/ARCHITECTURE_CURRENT.md) 为准。
-
-详细分层、PEER / 内部 Skills、数据权威和交易边界统一维护在[当前架构](docs/ARCHITECTURE_CURRENT.md)，服务、接口及测试入口见[能力索引](docs/CAPABILITY_REGISTRY.md)。README 保留产品与上手说明，避免重复维护架构及模型清单；模型和 Provider 配置以代码与任务环境为准。
+详细运行拓扑见[当前架构](docs/ARCHITECTURE_CURRENT.md)。
 
 ## 目录结构
 
@@ -301,7 +243,3 @@ python scripts/m5_e2e_18_cases.py --mode offline
 ## License
 
 本项目基于 Apache License 2.0 开源，详见 [LICENSE](LICENSE) 文件。
-
-B3交易体验/产品查询已随4.1交付：原批次恢复、最终确认及U2状态呈现，账户权限缺证据保持UNKNOWN。B3无Schema迁移，详见[实现与验收合同](docs/B3_IMPLEMENTATION.md)及[当前结项状态](docs/releases/v4.1.md)。
-
-公司池质量与估值的 ChatGPT 可选入口和发布边界见 [S3 一期说明](docs/v4.3/S3_A_IMPLEMENTATION.md#s3-一期-chatgpt--peer-skill-接入)。自然语言示例：“帮我比较 AAPL、NVDA、GOOG、MSFT、META、TSLA 的质量、估值及五年潜在回报。”当前 Research Only；生产接线及线上验收须单独授权。

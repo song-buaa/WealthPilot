@@ -1,12 +1,31 @@
 # WealthPilot 已有能力索引
 
-Binance Spot只读账户候选复用[原同步](../backend/services/restricted_sync.py)、[来源Adapter](../backend/services/broker_sync/binance/sync_service.py)、原U0/U1/B2、Classification和FX；BTC/USDT及原生USD余额、BTCUSDT成交，原Web/MCP与B3/C消费；账户TRD_GRP不作Key权限判断，缺报价资产的数量/UNKNOWN留在原Run，observed_rows保留Last-good。成本UNKNOWN及四列nullable迁移、默认关闭与真实账户待验收边界见[接入合同](BINANCE_SPOT.md)。凭据复用原`.env`加载与`BINANCE_UID/BINANCE_API_KEY/BINANCE_API_SECRET`，Portfolio归属沿原Owner；无交易Adapter、独立账本或新增MCP。
+## 正式业务模块映射
 
-S3 P2本地研究候选沿[原Financial Research](../backend/services/market_data/financial_research.py)增加显式同EPS窗口的经营流量桥，复用[原估值/排序](../backend/services/market_data/quality_valuation.py)和[归档](../backend/services/quality_valuation_research.py)；[薄研究适配](../backend/services/s3_operating_research.py)消费公司特定经营dossier，提供五年收入/利润率/below-line/股份路径、联合敏感性、反推和新旧对照，不改变原事实信任Owner、四底线或旧方法。仅显式内部CLI，非生产MCP；实装边界、独立复算和未知见[S3 P2说明](v4.3/S3_P2_OPERATING_RESEARCH.md)。P2.1增量在原SEC Owner增加opt-in `asfiled_annual_eps()`及原S3适配中的披露时钟/稀疏年度PE校准，已知未桥接跨类别权益事件拒绝可比回报，默认财务事实链不变；沿同一说明与CLI，不新增入口平台。本地工程和专业评分单独留证，不表示完整盈利预测、8分达标或交易资格。
+业务归属使用[正式 4.0—4.9 模块编号](ARCHITECTURE_CURRENT.md#4x-正式产品模块)。编号标识消费场景或牵头职责。技术 Owner 和入口仍以各条记录为准。代码实现、生产启用与真实业务验收分别记录；带日期的早期候选、环境和数量保留为历史证据。
+
+| 业务模块 | 代表能力与原复用入口 | 已核状态与边界 |
+| --- | --- | --- |
+| 4.0 MCP 架构 | [Server](../pocs/chatgpt_skills/server.py)、[Worker](../pocs/chatgpt_skills/worker.py)、[MCP 工具清单](#mcp-工具清单) | 生产注册和 ChatGPT 工具发现分别验收。具体工具继承原权限与启用条件。 |
+| 4.1 Data Center | [PortfolioService](../backend/services/portfolio_service.py)、[U1](../app/asset_views.py)、[QuoteService](../backend/services/market_data/quote_service.py)、[Evidence](../backend/services/market_data/evidence.py) | 复用已交付读取、来源与冻结视图。证据覆盖、时效、历史资格及正式分母分别判定。 |
+| 4.2 单标决策 | [PEER](../backend/services/decision_service_v3.py)、[证据 Skill](../skills/wp-assess-position-evidence/SKILL.md)、[PositionJobs](../pocs/chatgpt_skills/position_jobs.py)、[L1 质量评测](#l1-研究质量评测v10) | L1 v2 已接入生产；报告、数据及评测覆盖按各结果资格留证。 |
+| 4.3 资产配置 | [Policy Runtime](../backend/services/investment_policy/runtime.py)、[Policy Fast Release](v4.3/POLICY_FAST_RELEASE_P1.md)、[政策消费者](../backend/services/investment_policy/consumers.py) | ACTIVE Policy v4 已有生产读回；审批、签发、激活及历史回滚沿原合同。 |
+| 4.4 量化策略 | [S3 入口](../backend/services/s3_research_entry.py)、[S3 Skill](../skills/wp-compare-quality-valuation/SKILL.md)、[离线回测](../research_backtest/__init__.py)、[签发方法校验](../backend/services/investment_policy/execution_timing.py) | S3 v1.1 已通过限定范围生产读回。签发方法 v1.1 已上线，真实市场证据资格仍 PARTIAL。策略研究保留原交易边界。 |
+| 4.5 组合评估 | [AllocationService](../backend/services/allocation_service.py)、[场景内核](../backend/services/allocation_scenarios.py)、[E/F 实现](../backend/services/investment_thesis/portfolio.py) | A–F 已有上线证据；一般组合读取与正式精确分母、正式风险及执行资格分别判定。 |
+| 4.6 IPO 申购 | 复用 Data Center 的发行证据、合约身份及账户资格 | 暂缓。以实际有证入口判断可用范围。 |
+| 4.7 消费分析 | [消费 API](../backend/api/consumption_mcp.py)、[Analytics](../backend/services/consumption/analytics.py)、[建行验收](CONSUMPTION_CCB_DUAL_FORMAT_ACCEPTANCE.md) | [#178](https://github.com/song-buaa/WealthPilot/pull/178) 已合入；最新生产注册含消费工具，正式入库、调度与自然运行按各自收据判定。 |
+| 4.8 养老规划 | [WealthService](../backend/services/wealth_service.py) 及[既有资产负债口径](ARCHITECTURE_CURRENT.md#8-分层依赖与数据权威) | 复用现有养老金关联和去重；完整养老规划按需开展。 |
+| 4.9 综合财务管理 | [WealthService](../backend/services/wealth_service.py)、[现有 Web 页面](../frontend/src/pages/WealthOverview.tsx)、`get_wealth_overview` | 资产负债汇总可复用。当前 Web 入口仍显示「财富总览」；更广的现金流、偿债及财务健康分析按现有数据覆盖判断。 |
+
+## 专项入口与公开合同
+
+Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_sync.py)、[来源Adapter](../backend/services/broker_sync/binance/sync_service.py)、原U0/U1/B2、Classification和FX；BTC/USDT及原生USD余额、BTCUSDT成交，原Web/MCP与B3/C消费；账户TRD_GRP不作Key权限判断，缺报价资产的数量/UNKNOWN留在原Run，observed_rows保留Last-good。成本 UNKNOWN、四列 nullable 迁移与原首次接入门禁见[接入合同](BINANCE_SPOT.md)。凭据复用原`.env`加载与`BINANCE_UID/BINANCE_API_KEY/BINANCE_API_SECRET`，Portfolio归属沿原Owner；无交易Adapter、独立账本或新增MCP。
+
+历史 S3 P2 本地研究候选沿[原Financial Research](../backend/services/market_data/financial_research.py)增加显式同EPS窗口的经营流量桥，复用[原估值/排序](../backend/services/market_data/quality_valuation.py)和[归档](../backend/services/quality_valuation_research.py)；[薄研究适配](../backend/services/s3_operating_research.py)消费公司特定经营dossier，提供五年收入/利润率/below-line/股份路径、联合敏感性、反推和新旧对照，不改变原事实信任Owner、四底线或旧方法。仅显式内部CLI，非生产MCP；实装边界、独立复算和未知见[S3 P2说明](v4.3/S3_P2_OPERATING_RESEARCH.md)。P2.1增量在原SEC Owner增加opt-in `asfiled_annual_eps()`及原S3适配中的披露时钟/稀疏年度PE校准，已知未桥接跨类别权益事件拒绝可比回报，默认财务事实链不变；沿同一说明与CLI，不新增入口平台。本地工程和专业评分单独留证，不表示完整盈利预测、8分达标或交易资格。
 
 ## MCP 工具清单
 
-首次盘点以主线 `5237a890768be24f0d52d3ce5464e1f7e15e4356` 的注册代码为准。生产启用状态来自 2026-12-01 #170 生产读回与私有 ChatGPT 工具发现，共确认 29 项。记录的数量仅用于追溯本次盘点。公开 Schema、描述、参数、注解及错误码以代码为唯一权威。下表 Owner 指维护业务口径或状态的原模块。
+历史首次盘点以主线 `5237a890768be24f0d52d3ce5464e1f7e15e4356` 的注册代码为准。生产启用状态来自 2026-12-01 #170 生产读回与私有 ChatGPT 工具发现，共确认 29 项。2026-12-02 的 #181 发布读回为 35 项；行情与消费已进入生产注册清单，实际业务与定时运行资格按交付收据判定。数量用于追溯读回。公开 Schema、描述、参数、注解及错误码以代码为唯一权威。下表保留原技术 Owner；括号内为正式业务归属。
 
 建议是本次盘点结论。`KEEP` 保留，`IMPROVE` 下次触及该入口时改进表达或边界，`CONSOLIDATE` 评估收敛重复入口，`REVIEW` 先核实范围和调用者，`RETIRE` 仅在替代路径、兼容性及调用者核实后考虑退役。所有建议均不改变本次注册、权限或行为。
 
@@ -16,55 +35,46 @@ S3 P2本地研究候选沿[原Financial Research](../backend/services/market_dat
 
 | 工具 | 用途 | Owner | 实现入口 | 权限及主要效果 | 状态与首次建议 |
 | --- | --- | --- | --- | --- | --- |
-| `get_wealth_overview` | 财富总览，支持既有固定视图 | Wealth | [PoC02 只读计算](../pocs/poc02_wealth_mcp/reader.py)、[固定视图](../app/asset_views.py) | 只读，CNY 最小单位 | 生产 · KEEP |
-| `get_manual_wealth_items` | 手工资产、负债及纳入范围 | Wealth | [Reader](../pocs/chatgpt_skills/reader.py)、[WealthService](../backend/services/wealth_service.py) | 私有只读 | 生产 · KEEP |
-| `get_investment_details` | 已存持仓、仓位、盈亏和来源日期 | Portfolio | [Reader](../pocs/chatgpt_skills/reader.py)、[PortfolioService](../backend/services/portfolio_service.py) | 私有只读，按不透明账户引用；沿用只读估值来源 | 生产 · KEEP |
-| `get_trade_and_sync_status` | 已存订单、成交及持仓同步覆盖 | Trade / Sync | [Trade Status](../app/trade_status.py) | 私有只读，无券商刷新 | 生产 · KEEP |
-| `get_trade_history` | 已入库成交事实和确定性成本归因 | Portfolio History | [Reader](../pocs/chatgpt_skills/reader.py)、[历史事实](../backend/services/portfolio_history) | 私有只读，无导入或刷新 | 生产 · KEEP |
-| `get_instrument_tradability` | 账户与标的的可交易证据 | Instruments | [Reader](../pocs/chatgpt_skills/reader.py)、[Tradability](../backend/services/instruments/tradability.py) | 只读；可经受保护 prepare 桥查询券商合约元数据；证据不足保留 UNKNOWN | 生产 · IMPROVE |
-| `prepare_trade_confirmation_link` | 已明确参数生成 Web 预填链接 | Action / ExecutionBatch | [链接适配](../pocs/chatgpt_skills/trade_link.py)、[Web 接力](../backend/services/execution_batch/link_handoff.py) | 参数校验和 URL 生成，无草稿落库或券商调用，确认在 Web | 生产 · KEEP |
-| `prepare_asset_analysis` | 建立新的固定资产视图 | U1 / Sync | [Prepare 桥](../pocs/chatgpt_skills/prepare.py)、[AssetAnalysisPreparation](../backend/services/asset_analysis.py) | 可访问已配置券商并写入同步事实及视图；独立鉴权，同请求 ID 幂等 | 生产 · IMPROVE，需 `--prepare-config` |
-| `start_position_analysis` | 启动一次单标专业研究 | L1 / PEER | [PositionJobs](../pocs/chatgpt_skills/position_jobs.py)、[分析适配](../pocs/chatgpt_skills/analysis.py) | 可能访问 Provider 和付费模型，持久化私有作业及结果，无交易 | 生产 · IMPROVE，现有 read-only 注解未反映效果 |
-| `get_position_analysis_result` | 用原作业 ID 读取进度和 Reader/Audit 报告 | L1 | [PositionJobs](../pocs/chatgpt_skills/position_jobs.py) | 读取已有结果，恢复时可更新同一私有作业回执及样本记录，无新研究或模型 | 生产 · IMPROVE，描述恢复时的持久效果 |
-| `analyze_position` | 同步单标研究兼容入口 | L1 / PEER | [分析适配](../pocs/chatgpt_skills/analysis.py)、[原专业服务](../backend/services/position_analysis.py) | 可能调用 Provider 和付费模型，无交易 | 生产兼容 · RETIRE，先核实调用者可迁往异步 start/get，无自动回退 |
-| `review_portfolio` | 分析已有组合，用既有 U1 可读取配置偏差和集中度 | Portfolio / Allocation / PEER | [分析适配](../pocs/chatgpt_skills/analysis.py)、[Allocation](../backend/services/allocation_service.py) | 研究调用可能使用模型及 Provider，无隐式 prepare 或交易 | 生产 · IMPROVE |
-| `analyze_performance` | 当前持仓账面盈亏与贡献 | Portfolio / PEER | [分析适配](../pocs/chatgpt_skills/analysis.py)、[原分析引擎](../decision_engine/llm_engine.py) | 研究调用可能使用模型，无历史 TWR/MWR 或交易 | 生产 · IMPROVE |
-| `get_investment_policy_context` | 已验证 ACTIVE Policy、既有 U1 风险投影及可选执行时机参考 | Investment Policy / Allocation | [Policy Runtime](../backend/services/investment_policy/runtime.py)、[Allocation](../backend/services/allocation_service.py) | 私有只读，无签发、启用或新快照 | 生产 · KEEP，需政策库绑定 |
-| `simulate_portfolio_transition` | 基于既有 U1 与 ACTIVE Policy 比较多阶段 A/B 情景 | Allocation D | [Allocation](../backend/services/allocation_service.py)、[场景内核](../backend/services/allocation_scenarios.py) | 纯计算及既有数据读取，无模型、同步或执行 | 生产 · KEEP，需政策库绑定 |
-| `get_investment_thesis` | 历史单标 Thesis 与不可变版本 | E1 | [E1 适配](../pocs/chatgpt_skills/investment_thesis.py)、[ThesisStore](../backend/services/investment_thesis/store.py) | 私有只读 | 生产 · KEEP，需 E1 库 |
-| `get_investment_reviews` | 既有单标 Review、原专业结果及限制 | E1 | [E1 适配](../pocs/chatgpt_skills/investment_thesis.py)、[ThesisStore](../backend/services/investment_thesis/store.py) | 私有只读，无自动研究 | 生产 · KEEP，需 E1 库 |
-| `get_due_investment_reviews` | 已登记待复核提醒及事件去重页 | E1 | [E1 适配](../pocs/chatgpt_skills/investment_thesis.py)、[ReviewMonitorStore](../backend/services/investment_thesis/monitoring.py) | 私有只读，无主动扫描或通知 | 生产 · KEEP，需 E1 库 |
-| `preview_e1_record` | 预览单标关键信息及将保存的内容 | E1 | [E1 适配](../pocs/chatgpt_skills/investment_thesis.py)、[ResearchBridge](../backend/services/investment_thesis/bridge.py) | 预览，无持久写入；预览结果不能代替人工确认 | 生产 · KEEP，需 E1 库及写入口配置 |
-| `commit_e1_record` | 人工确认后追加私有 Thesis/Review | E1 | [E1 适配](../pocs/chatgpt_skills/investment_thesis.py)、[ResearchBridge](../backend/services/investment_thesis/bridge.py) | 显式私有研究写入，绑定原预览及本次人工确认 | 生产 · IMPROVE，修订与实测启用状态不符的历史描述；需 E1 库及写入口配置 |
-| `get_portfolio_review_followups` | 组合决策历史、待办、风险候选及既有执行复核 | E1 / 组合 E/F | [E/F 适配](../pocs/chatgpt_skills/investment_thesis.py)、[执行复核](../backend/services/investment_thesis/reconciliation.py) | 私有只读，多种查询互斥，无同步、交易或状态推进 | 生产 · IMPROVE，明确记录、正式风险、执行复核三种输入的区别；需 E/F 权限及原库绑定 |
-| `preview_portfolio_review_decision` | 复用既有 B/C/D 输入预览组合决定 | E1 / 组合 E | [E/F 适配](../pocs/chatgpt_skills/investment_thesis.py)、[PortfolioGovernance](../backend/services/investment_thesis/portfolio.py) | 只预览，生产确认在私有 Web | 生产 · KEEP，需 E/F preview 权限及原库绑定 |
-| `start_company_pool_research` | 启动 S3 公司池比较研究 | S3 | [公司池适配](../pocs/chatgpt_skills/company_pool.py)、[S3 入口](../backend/services/s3_research_entry.py) | 可能调用行情及财务 Provider 并占用相应配额，写私有冻结研究归档，无资金或交易操作 | 生产 · KEEP，需 S3 归档根 |
-| `get_company_pool_research_result` | 用原作业 ID 取当前进程的公司池进度/报告 | S3 | [公司池适配](../pocs/chatgpt_skills/company_pool.py)、[ProcessLocalPositionJobs](../pocs/chatgpt_skills/position_jobs.py) | 只读取回，可清理进程内过期结果，无新研究；已知工件 ID 可走归档读取 | 生产 · KEEP，需 S3 归档根 |
-| `read_company_pool_research` | 用已有工件 ID 读回公司池归档 | S3 | [公司池适配](../pocs/chatgpt_skills/company_pool.py)、[归档复验](../backend/services/quality_valuation_research.py) | 私有只读，匹配方法时可离线复算，无 Provider | 生产 · KEEP，需 S3 归档根 |
-| `query_research_evaluations` | 分页读 L1 样本、评分及报告哈希 | L1 质量评测 | [评测适配](../pocs/chatgpt_skills/research_evaluation.py)、[SampleStore](../backend/services/research_evaluation.py) | 读私有样本，无新研究；首次可初始化私有评测目录 | 生产 · KEEP，使用现有 L1 作业存储 |
-| `export_research_evaluations` | 私有分页导出原问题、报告和评测反馈 | L1 质量评测 | [评测适配](../pocs/chatgpt_skills/research_evaluation.py)、[SampleStore](../backend/services/research_evaluation.py) | 私有只读，返回更完整资料；数据留在原私有授权边界 | 生产 · REVIEW，核实日常摘要和完整导出的最小暴露；使用现有 L1 作业存储 |
-| `save_research_evaluation` | 为既有样本追加 AI 初评或人工自报评审 | L1 质量评测 | [评测适配](../pocs/chatgpt_skills/research_evaluation.py)、[SampleStore](../backend/services/research_evaluation.py) | 追加私有评测；不执行模型或写 E1 | 生产 · KEEP，使用现有 L1 作业存储 |
-| `save_research_feedback` | 追加用户反馈或经人工自报的交付稿 | L1 质量评测 | [评测适配](../pocs/chatgpt_skills/research_evaluation.py)、[SampleStore](../backend/services/research_evaluation.py) | 追加私有反馈；保留来源资格和原评审 | 生产 · KEEP，使用现有 L1 作业存储 |
+| `get_wealth_overview` | 综合财务资产负债摘要，支持既有固定视图 | Wealth（4.9） | [PoC02 只读计算](../pocs/poc02_wealth_mcp/reader.py)、[固定视图](../app/asset_views.py) | 只读，CNY 最小单位 | 生产 · KEEP |
+| `get_manual_wealth_items` | 手工资产、负债及纳入范围 | Wealth（4.9） | [Reader](../pocs/chatgpt_skills/reader.py)、[WealthService](../backend/services/wealth_service.py) | 私有只读 | 生产 · KEEP |
+| `get_investment_details` | 已存持仓、仓位、盈亏和来源日期 | Portfolio（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[PortfolioService](../backend/services/portfolio_service.py) | 私有只读，按不透明账户引用；沿用只读估值来源 | 生产 · KEEP |
+| `get_trade_and_sync_status` | 已存订单、成交及持仓同步覆盖 | Trade / Sync（4.1） | [Trade Status](../app/trade_status.py) | 私有只读，无券商刷新 | 生产 · KEEP |
+| `get_trade_history` | 已入库成交事实和确定性成本归因 | Portfolio History（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[历史事实](../backend/services/portfolio_history) | 私有只读，无导入或刷新 | 生产 · KEEP |
+| `get_instrument_tradability` | 账户与标的的可交易证据 | Instruments（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[Tradability](../backend/services/instruments/tradability.py) | 只读；可经受保护 prepare 桥查询券商合约元数据；证据不足保留 UNKNOWN | 生产 · IMPROVE |
+| `prepare_trade_confirmation_link` | 已明确参数生成 Web 预填链接 | Action / ExecutionBatch（4.5） | [链接适配](../pocs/chatgpt_skills/trade_link.py)、[Web 接力](../backend/services/execution_batch/link_handoff.py) | 参数校验和 URL 生成，无草稿落库或券商调用，确认在 Web | 生产 · KEEP |
+| `prepare_asset_analysis` | 建立新的固定资产视图 | U1 / Sync（4.1） | [Prepare 桥](../pocs/chatgpt_skills/prepare.py)、[AssetAnalysisPreparation](../backend/services/asset_analysis.py) | 可访问已配置券商并写入同步事实及视图；独立鉴权，同请求 ID 幂等 | 生产 · IMPROVE，需 `--prepare-config` |
+| `start_position_analysis` | 启动一次单标专业研究 | L1 / PEER（4.2） | [PositionJobs](../pocs/chatgpt_skills/position_jobs.py)、[分析适配](../pocs/chatgpt_skills/analysis.py) | 可能访问 Provider 和付费模型，持久化私有作业及结果，无交易 | 生产 · IMPROVE，现有 read-only 注解未反映效果 |
+| `get_position_analysis_result` | 用原作业 ID 读取进度和 Reader/Audit 报告 | L1（4.2） | [PositionJobs](../pocs/chatgpt_skills/position_jobs.py) | 读取已有结果，恢复时可更新同一私有作业回执及样本记录，无新研究或模型 | 生产 · IMPROVE，描述恢复时的持久效果 |
+| `analyze_position` | 同步单标研究兼容入口 | L1 / PEER（4.2） | [分析适配](../pocs/chatgpt_skills/analysis.py)、[原专业服务](../backend/services/position_analysis.py) | 可能调用 Provider 和付费模型，无交易 | 生产兼容 · RETIRE，先核实调用者可迁往异步 start/get，无自动回退 |
+| `review_portfolio` | 分析已有组合，用既有 U1 可读取配置偏差和集中度 | Portfolio / Allocation / PEER（4.5） | [分析适配](../pocs/chatgpt_skills/analysis.py)、[Allocation](../backend/services/allocation_service.py) | 研究调用可能使用模型及 Provider，无隐式 prepare 或交易 | 生产 · IMPROVE |
+| `analyze_performance` | 当前持仓账面盈亏与贡献 | Portfolio / PEER（4.5） | [分析适配](../pocs/chatgpt_skills/analysis.py)、[原分析引擎](../decision_engine/llm_engine.py) | 研究调用可能使用模型，无历史 TWR/MWR 或交易 | 生产 · IMPROVE |
+| `get_investment_policy_context` | 已验证 ACTIVE Policy、既有 U1 风险投影及可选执行时机参考 | Investment Policy / Allocation（4.3） | [Policy Runtime](../backend/services/investment_policy/runtime.py)、[Allocation](../backend/services/allocation_service.py) | 私有只读，无签发、启用或新快照 | 生产 · KEEP，需政策库绑定 |
+| `simulate_portfolio_transition` | 基于既有 U1 与 ACTIVE Policy 比较多阶段 A/B 情景 | Allocation D（4.5） | [Allocation](../backend/services/allocation_service.py)、[场景内核](../backend/services/allocation_scenarios.py) | 纯计算及既有数据读取，无模型、同步或执行 | 生产 · KEEP，需政策库绑定 |
+| `get_investment_thesis` | 历史单标 Thesis 与不可变版本 | E1（4.2） | [E1 适配](../pocs/chatgpt_skills/investment_thesis.py)、[ThesisStore](../backend/services/investment_thesis/store.py) | 私有只读 | 生产 · KEEP，需 E1 库 |
+| `get_investment_reviews` | 既有单标 Review、原专业结果及限制 | E1（4.2） | [E1 适配](../pocs/chatgpt_skills/investment_thesis.py)、[ThesisStore](../backend/services/investment_thesis/store.py) | 私有只读，无自动研究 | 生产 · KEEP，需 E1 库 |
+| `get_due_investment_reviews` | 已登记待复核提醒及事件去重页 | E1（4.2） | [E1 适配](../pocs/chatgpt_skills/investment_thesis.py)、[ReviewMonitorStore](../backend/services/investment_thesis/monitoring.py) | 私有只读，无主动扫描或通知 | 生产 · KEEP，需 E1 库 |
+| `preview_e1_record` | 预览单标关键信息及将保存的内容 | E1（4.2） | [E1 适配](../pocs/chatgpt_skills/investment_thesis.py)、[ResearchBridge](../backend/services/investment_thesis/bridge.py) | 预览，无持久写入；预览结果不能代替人工确认 | 生产 · KEEP，需 E1 库及写入口配置 |
+| `commit_e1_record` | 人工确认后追加私有 Thesis/Review | E1（4.2） | [E1 适配](../pocs/chatgpt_skills/investment_thesis.py)、[ResearchBridge](../backend/services/investment_thesis/bridge.py) | 显式私有研究写入，绑定原预览及本次人工确认 | 生产 · IMPROVE，修订与实测启用状态不符的历史描述；需 E1 库及写入口配置 |
+| `get_portfolio_review_followups` | 组合决策历史、待办、风险候选及既有执行复核 | E1 / 组合 E/F（4.5） | [E/F 适配](../pocs/chatgpt_skills/investment_thesis.py)、[执行复核](../backend/services/investment_thesis/reconciliation.py) | 私有只读，多种查询互斥，无同步、交易或状态推进 | 生产 · IMPROVE，明确记录、正式风险、执行复核三种输入的区别；需 E/F 权限及原库绑定 |
+| `preview_portfolio_review_decision` | 复用既有 B/C/D 输入预览组合决定 | E1 / 组合 E（4.5） | [E/F 适配](../pocs/chatgpt_skills/investment_thesis.py)、[PortfolioGovernance](../backend/services/investment_thesis/portfolio.py) | 只预览，生产确认在私有 Web | 生产 · KEEP，需 E/F preview 权限及原库绑定 |
+| `start_company_pool_research` | 启动 S3 公司池比较研究 | S3（4.4） | [公司池适配](../pocs/chatgpt_skills/company_pool.py)、[S3 入口](../backend/services/s3_research_entry.py) | 可能调用行情及财务 Provider 并占用相应配额，写私有冻结研究归档，无资金或交易操作 | 生产 · KEEP，需 S3 归档根 |
+| `get_company_pool_research_result` | 用原作业 ID 取当前进程的公司池进度/报告 | S3（4.4） | [公司池适配](../pocs/chatgpt_skills/company_pool.py)、[ProcessLocalPositionJobs](../pocs/chatgpt_skills/position_jobs.py) | 只读取回，可清理进程内过期结果，无新研究；已知工件 ID 可走归档读取 | 生产 · KEEP，需 S3 归档根 |
+| `read_company_pool_research` | 用已有工件 ID 读回公司池归档 | S3（4.4） | [公司池适配](../pocs/chatgpt_skills/company_pool.py)、[归档复验](../backend/services/quality_valuation_research.py) | 私有只读，匹配方法时可离线复算，无 Provider | 生产 · KEEP，需 S3 归档根 |
+| `query_research_evaluations` | 分页读 L1 样本、评分及报告哈希 | L1 质量评测（4.2） | [评测适配](../pocs/chatgpt_skills/research_evaluation.py)、[SampleStore](../backend/services/research_evaluation.py) | 读私有样本，无新研究；首次可初始化私有评测目录 | 生产 · KEEP，使用现有 L1 作业存储 |
+| `export_research_evaluations` | 私有分页导出原问题、报告和评测反馈 | L1 质量评测（4.2） | [评测适配](../pocs/chatgpt_skills/research_evaluation.py)、[SampleStore](../backend/services/research_evaluation.py) | 私有只读，返回更完整资料；数据留在原私有授权边界 | 生产 · REVIEW，核实日常摘要和完整导出的最小暴露；使用现有 L1 作业存储 |
+| `save_research_evaluation` | 为既有样本追加 AI 初评或人工自报评审 | L1 质量评测（4.2） | [评测适配](../pocs/chatgpt_skills/research_evaluation.py)、[SampleStore](../backend/services/research_evaluation.py) | 追加私有评测；不执行模型或写 E1 | 生产 · KEEP，使用现有 L1 作业存储 |
+| `save_research_feedback` | 追加用户反馈或经人工自报的交付稿 | L1 质量评测（4.2） | [评测适配](../pocs/chatgpt_skills/research_evaluation.py)、[SampleStore](../backend/services/research_evaluation.py) | 追加私有反馈；保留来源资格和原评审 | 生产 · KEEP，使用现有 L1 作业存储 |
 
-### 主线已合入但未启用
-
-[消费适配](../pocs/chatgpt_skills/consumption.py) 只有配置 `WEALTHPILOT_CONSUMPTION_MCP_BRIDGE_FILE` 才注册。正式入库与 09:00 调度各受原明确开关约束。#170 生产读回确认消费工具及调度 OFF，#165 的正式接入仍由原专项推进。
+消费工具按 [消费适配](../pocs/chatgpt_skills/consumption.py) 的 `WEALTHPILOT_CONSUMPTION_MCP_BRIDGE_FILE` 条件注册。正式入库与 09:00 调度各受原明确开关及实际验收约束；#170 时均 OFF，该记录属于历史基线。行情注册及客户端发现见 [#174 验收](https://github.com/song-buaa/WealthPilot/pull/174#issuecomment-7304812527)。
 
 | 工具 | 用途 | Owner | 实现入口 | 权限及主要效果 | 状态与首次建议 |
 | --- | --- | --- | --- | --- | --- |
-| `start_consumption_sync` | 显式启动私人账单采集与入库 | 消费分析 | [消费同步 Worker](../backend/services/consumption/gmail_sync.py)、[私有 API](../backend/api/consumption_mcp.py) | 已确认的异步写入，可能读取 Gmail 及写消费库；需原授权、写开关和请求幂等 | 已合入 · KEEP |
-| `get_consumption_status` | 按运行 ID 查同步，或读覆盖和质量 | 消费分析 | [私有 API](../backend/api/consumption_mcp.py) | 私有只读，无隐式同步 | 已合入 · KEEP |
-| `get_consumption_statistics` | 读日期范围内净消费、分类和趋势 | 消费分析 | [私有 API](../backend/api/consumption_mcp.py)、[Analytics](../backend/services/consumption/analytics.py) | 私有只读 | 已合入 · KEEP |
-| `list_consumption_details` | 按日期、账户、金额等筛选消费明细或候选 | 消费分析 | [私有 API](../backend/api/consumption_mcp.py)、[候选复核](../backend/services/consumption/candidate_review.py) | 私有只读，无分类或候选状态写入 | 已合入 · KEEP |
-
-### 开发候选
-
-这两项只记录截至本轮已核对的候选注册。候选实现以业务 PR 自己的声明与代码为准，合入后由该 PR 将对应行移入主线分组。未注册到本轮生产。
-
-| 工具 | 用途 | Owner | 实现入口 | 权限及主要效果 | 状态与首次建议 |
-| --- | --- | --- | --- | --- | --- |
-| `get_market_quote` | 有限标的批量行情及报价质量 | 市场数据 | [Server](../pocs/chatgpt_skills/server.py)、[Worker](../pocs/chatgpt_skills/worker.py)、[QuoteService](../backend/services/market_data/quote_service.py) | 可访问只读行情源，保留延迟、来源和失败状态；不接账务同步 | 代码已登记 · 生产待验 · KEEP |
-| `get_market_kline` | 受限历史 K 线与报价口径 | 市场数据 | [Server](../pocs/chatgpt_skills/server.py)、[Worker](../pocs/chatgpt_skills/worker.py)、[Public Kline](../backend/services/market_data/public_kline.py) | 可访问只读行情源，按历史区间和口径返回 | 代码已登记 · 生产待验 · KEEP |
+| `start_consumption_sync` | 显式启动私人账单采集与入库 | 消费分析（4.7） | [消费同步 Worker](../backend/services/consumption/gmail_sync.py)、[私有 API](../backend/api/consumption_mcp.py) | 已确认的异步写入，可能读取 Gmail 及写消费库；需原授权、写开关和请求幂等 | 生产注册 · KEEP，写入和调度另行判定 |
+| `get_consumption_status` | 按运行 ID 查同步，或读覆盖和质量 | 消费分析（4.7） | [私有 API](../backend/api/consumption_mcp.py) | 私有只读，无隐式同步 | 生产注册 · KEEP，写入和调度另行判定 |
+| `get_consumption_statistics` | 读日期范围内净消费、分类和趋势 | 消费分析（4.7） | [私有 API](../backend/api/consumption_mcp.py)、[Analytics](../backend/services/consumption/analytics.py) | 私有只读 | 生产注册 · KEEP，写入和调度另行判定 |
+| `list_consumption_details` | 按日期、账户、金额等筛选消费明细或候选 | 消费分析（4.7） | [私有 API](../backend/api/consumption_mcp.py)、[候选复核](../backend/services/consumption/candidate_review.py) | 私有只读，无分类或候选状态写入 | 生产注册 · KEEP，写入和调度另行判定 |
+| `get_market_quote` | 有限标的批量行情及报价质量 | 市场数据（4.1） | [Server](../pocs/chatgpt_skills/server.py)、[Worker](../pocs/chatgpt_skills/worker.py)、[QuoteService](../backend/services/market_data/quote_service.py) | 可访问只读行情源，保留延迟、来源和失败状态；不接账务同步 | 生产 · KEEP，ChatGPT 发现及调用已验收（#174） |
+| `get_market_kline` | 受限历史 K 线与报价口径 | 市场数据（4.1） | [Server](../pocs/chatgpt_skills/server.py)、[Worker](../pocs/chatgpt_skills/worker.py)、[Public Kline](../backend/services/market_data/public_kline.py) | 可访问只读行情源，按历史区间和口径返回 | 生产 · KEEP，ChatGPT 发现及调用已验收（#174） |
 
 ### 隔离测试与历史入口
 
@@ -72,13 +82,14 @@ S3 P2本地研究候选沿[原Financial Research](../backend/services/market_dat
 
 | 工具 | 用途 | Owner | 实现入口 | 权限及主要效果 | 状态与首次建议 |
 | --- | --- | --- | --- | --- | --- |
-| `create_trade_draft` | Mock 预览工作流建立待确认草稿 | Action / Mock | [Mock Workflow](../pocs/chatgpt_skills/trades.py) | 隔离草稿写入，不提交订单 | 测试专用 · KEEP |
-| `get_trade_preview` | Mock 待确认草稿及原风控预览 | Action / Mock | [Mock Workflow](../pocs/chatgpt_skills/trades.py) | 隔离只读，返回预览哈希 | 测试专用 · KEEP |
-| `confirm_trade` | 复核隔离精确预览后的模拟提交 | Action / Mock | [Mock Workflow](../pocs/chatgpt_skills/trades.py) | 只允许 Mock，按原显式确认及原风控运行 | 测试专用 · KEEP |
-| `get_trade_order_status` | 更新并读回 Mock 订单状态 | Action / Mock | [Mock Workflow](../pocs/chatgpt_skills/trades.py) | 隔离状态/成交/审计写入 | 测试专用 · KEEP |
-| `commit_portfolio_review_decision` | 验证组合决策的预览后确认写入 | E1 / 组合 E | [E/F 适配](../pocs/chatgpt_skills/investment_thesis.py)、[PortfolioGovernance](../backend/services/investment_thesis/portfolio.py) | 只在隔离配置开放写入；生产确认在私有 Web | 测试专用 · KEEP |
-| `get_synthetic_wealth_summary` | 合成 CNY 财富摘要，验证连接和拒绝边界 | PoC01 / MCP 测试 | [PoC01 Server](../pocs/poc01_private_mcp/server.py) | 合成只读，无业务库或账户 | 测试专用 · KEEP |
-| `get_wealth_overview`（PoC02） | 早期独立 Server 提供总览，支持合成及显式真实只读 | Wealth / PoC02 | [PoC02 Server](../pocs/poc02_wealth_mcp/server.py)、[PoC02 Reader](../pocs/poc02_wealth_mcp/reader.py) | 合成或独立配置的只读入口 | 历史兼容 · CONSOLIDATE，评估独立入口实际使用；共享 Reader 继续保留 |
+| `create_trade_draft` | Mock 预览工作流建立待确认草稿 | Action / Mock（4.5） | [Mock Workflow](../pocs/chatgpt_skills/trades.py) | 隔离草稿写入，不提交订单 | 测试专用 · KEEP |
+| `get_trade_preview` | Mock 待确认草稿及原风控预览 | Action / Mock（4.5） | [Mock Workflow](../pocs/chatgpt_skills/trades.py) | 隔离只读，返回预览哈希 | 测试专用 · KEEP |
+| `confirm_trade` | 复核隔离精确预览后的模拟提交 | Action / Mock（4.5） | [Mock Workflow](../pocs/chatgpt_skills/trades.py) | 只允许 Mock，按原显式确认及原风控运行 | 测试专用 · KEEP |
+| `get_trade_order_status` | 更新并读回 Mock 订单状态 | Action / Mock（4.5） | [Mock Workflow](../pocs/chatgpt_skills/trades.py) | 隔离状态/成交/审计写入 | 测试专用 · KEEP |
+| `commit_portfolio_review_decision` | 验证组合决策的预览后确认写入 | E1 / 组合 E（4.5） | [E/F 适配](../pocs/chatgpt_skills/investment_thesis.py)、[PortfolioGovernance](../backend/services/investment_thesis/portfolio.py) | 只在隔离配置开放写入；生产确认在私有 Web | 测试专用 · KEEP |
+| `get_synthetic_wealth_summary` | 合成 CNY 财富摘要，验证连接和拒绝边界 | PoC01 / MCP 测试（4.0） | [PoC01 Server](../pocs/poc01_private_mcp/server.py) | 合成只读，无业务库或账户 | 测试专用 · KEEP |
+| `get_wealth_overview`（PoC02） | 早期独立 Server 提供资产负债摘要，支持合成及显式真实只读 | Wealth / PoC02（4.9） | [PoC02 Server](../pocs/poc02_wealth_mcp/server.py)、[PoC02 Reader](../pocs/poc02_wealth_mcp/reader.py) | 合成或独立配置的只读入口 | 历史兼容 · CONSOLIDATE，评估独立入口实际使用；共享 Reader 继续保留 |
+
 
 ### 首次盘点的改进重点
 
@@ -86,7 +97,7 @@ S3 P2本地研究候选沿[原Financial Research](../backend/services/market_dat
 - 风险较高的语义差距集中在 `start_position_analysis` 的只读注解、结果取回时的原作业回执修复、PEER 助手的成本提示，以及 `prepare_asset_analysis` 和 `get_instrument_tradability` 对同步与只读元数据查询的区分。由原 Owner 随相关业务 PR 改进；本轮留证即可。
 - 本次生产工具均可沿 Worker 或原领域服务追到 Owner。兼容路径先核实调用者，再考虑退役同步 `analyze_position` 或收敛独立 PoC02；`export_research_evaluations` 的完整私有输出另由评测 Owner 评估。现阶段保留全部入口。
 
-## 4.3 五层能力复用补充（2026-10-30）
+## 历史五层能力复用补充（2026-10-30）
 
 五层职责、14份Skill逐项矩阵、研究融合与最小Gap统一见[统一投资决策架构](v4.3/UNIFIED_INVESTMENT_DECISION_ARCHITECTURE.md)。本节仅索引原Owner，不新建Registry/Runtime。CODE表示源码可用，生产/研究证据分别列出；不因主分支合入而升级策略资格。
 
@@ -107,7 +118,7 @@ S3 P2本地研究候选沿[原Financial Research](../backend/services/market_dat
 | S1/S2及成熟ETF研究 | 仓外冻结S1-C0、S2-F1、S2-G1报告/hash见[研究矩阵](v4.3/UNIFIED_INVESTMENT_DECISION_ARCHITECTURE.md#6-策略融合与成熟度清单) | RESEARCH_ONLY；S1/S2自研已结项不晋升，SPMO产品关注/政策采纳不等于自研动量上线或具体交易许可 |
 | S3-A公司池研究 / S4候选 | [S3计算](../backend/services/market_data/quality_valuation.py)、[冻结适配](../backend/services/quality_valuation_research.py)，复用原财务/Evidence；[内部CLI](../scripts/s3_quality_valuation.py) | S3-A已集成Research Only；S3-B已集成；S3-D已由PR #77集成，以[真实池适配](../backend/services/s3_pool_research.py)与[显式采集](../backend/services/s3_pool_capture.py)复用原AV/SEC/Evidence；内部CLI pool/recalculate提供同点原始日线/拆股资格、可追溯研发参数与原门禁排序，冻结/复算不获得交易或完整企业评价资格；S3-C Research Only源码通过[薄适配](../backend/services/s3_method_research.py)和[方法适用性](../backend/services/market_data/method_applicability.py)复用原计算，金融保险/类别适配缺桥不误算、不可比公司留卡且不降格；原SEC Owner统一时钟上界并限定直接目标类别EPS，注册证券列表不等于普通股类别；真实来源验收以交付收据为准。S3-B沿同一Owner补充US GAAP瞬时/YTD证据与有限非金融企业正向质量规则，逐项解除/保留blocker、平均权益期间ROE，ROIC/正常化仍UNKNOWN；四底线、原五年盈利情景、分档/并列/敏感性（v1.1独立八项完整性门禁）、冻结读回及独立复算；见[S3-A](v4.3/S3_A_IMPLEMENTATION.md)。一期新增可选[MCP池比较](../pocs/chatgpt_skills/company_pool.py)及原invoke_skill薄入口；只在显式私人归档配置时启用，原Worker/收据和S3引擎复用，来源/时钟/公式不变；2026-11-01 PM按原冻结标准确认`WEALTHPILOT_S3_V1_RELEASED`，生产`0ce2e392e9e76f43802d749788a1ed3a9c311848`；真实ChatGPT start→get→read六公司6/6保留，AAPL/NVDA两家合格可比，冻结工件独立读取`verified=true`，详见[S3一期结项](v4.3/S3_A_IMPLEMENTATION.md#一期正式结项2026-11-01)。保持Research Only，不使用持仓、不授予订单、交易或正式组合配置权限；GOOG/MSFT/META/TSLA财务缺口与长期研究假设校准为非阻断维护项，不代表完整DCF或策略验收；S4仍TARGET |
 
-新增公共契约只补目标池版本、PolicyRef、共享证据/方法引用与综合/执行关联，扩原Agent/Analysis/E1/交易Owner；其中PolicyRef及消费者一致性已有P2本地候选；目标池/跨策略综合及E1正式持久化引用仍待后续。测试入口沿本索引原条目，候选不冒称生产业务验收。
+该阶段拟新增公共契约只补目标池版本、PolicyRef、共享证据/方法引用与综合/执行关联，扩原Agent/Analysis/E1/交易Owner；其中PolicyRef及消费者一致性已有P2本地候选；目标池/跨策略综合及E1正式持久化引用仍待后续。测试入口沿本索引原条目，候选不冒称生产业务验收。
 
 > 2026-10-22：4.1 RELEASED，B0/U0/U1/U2/D1/B2/B3及国金已生产交付；运行观察与真实数据覆盖不自动视为完整。生产代码及验收见[4.1结项](releases/v4.1.md)。本索引只维护复用入口，流程由[治理文档](PROJECT_GOVERNANCE.md#registry-维护检查)维护。
 
@@ -214,7 +225,7 @@ PR #24 修复仍复用原 owner：Run context 的原子发布指纹用于复用�
 - 三态合同：缺账户级肯定证据UNKNOWN；产品明确禁止买入可NO；当前SDK的肯定合约/WhatIf不授予YES。账户、证券身份、时区、来源、未知费用及实际验收边界见 [B3](B3_IMPLEMENTATION.md)。零Schema/依赖/新服务。
 - 测试：[B3隔离](../tests/test_b3_trade_experience.py)、原trade-link浏览器及MCP协议。B3已生产交付；账户/证券权限与费用证据依具体查询判断，不以Mock或合约存在冒充账户可买。
 
-### 4.2 开发：单标证据门槛
+### 4.2 单标决策：早期证据门槛与实现
 
 沿原 PEER 增加 [证据 Skill](../skills/wp-assess-position-evidence/SKILL.md)（原13项基础上第14项）；[evidence](../backend/services/market_data/evidence.py)负责统一来源/时间、冲突与L1-L4，[output_policy](../backend/services/market_data/output_policy.py)负责原Expressing输出限制。原 [KlineProvider](../backend/services/execution_plan/kline_provider.py) 与 [technical_evidence](../backend/services/market_data/technical_evidence.py)提供可复算日周线，不替换Pattern治理或交易价格/数量Owner。测试：[证据回归](../tests/test_v42_evidence.py)。PR #39 已合并；用户报告已部署，首轮真实投研未通过；实施证据见[4.2记录](V42_IMPLEMENTATION.md)。
 
@@ -244,7 +255,7 @@ GPT-6 发布前观测候选：原统一请求 owner 加入 [安全元数据](../
 
 S3 P1科技覆盖开发候选沿[原SEC与S3 Owner](v4.3/S3_P1_US_TECH_COVERAGE.md)适配META同目标分段附件链接、表内GAAP标题及MSFT美元同格EPS；多注册证券有界补采直接类别原件。真实冻结回归不改变估值公式、质量门槛或上线资格；GOOG完整TTM/类别方法及TSLA图片Q4仍UNKNOWN，不强行排名。
 
-### 4.3：E1 人工投资假设、复核与本地待办发现
+### E1 人工投资假设、复核与本地待办发现
 
 Owner：WP [investment_thesis](../backend/services/investment_thesis/service.py)；[store/types](../backend/services/investment_thesis/store.py)、[CLI](../backend/services/investment_thesis/cli.py) 实现显式私人研究库、不可覆盖版本/差异、支持/反对claim、原PEER结果副本与Review持久化。[纯敞口](../backend/services/investment_thesis/exposure.py) 复用U1/发行人和已核阶段目标，缺证未知、ETF不穿透；不维护第二套账户或风险规则。
 
@@ -262,7 +273,7 @@ PM Review后的单PR、Mac Mini安装、E1 v1→v2迁移、到期实测与最小
 
 N1已发布 [有界SEC自然扫描](../backend/services/investment_thesis/natural_scan.py)：只处理显式opt-in monitor，首次水位不回放，复用原SEC身份/原件核验，源失败隔离且不冒充无事件；schema v2不变。`get_due_investment_reviews`只读返回稳定event key和有界分页，提供at-least-once提醒去重输入，不改变任务或研究记录。PR #59时钟修复已发布：保留真实`fetched_at`，仅以SEC acceptance/known clock判断未来信息。2026-10-29验收收据记录运行SHA `4e4fdb4ea0831eb079cf96518f91d4397e326e05`、SEC实际读取及首次水位通过、跨进程无重复任务；原18项工具、E1 v2及既有canonical记录不变。Scheduled task私人连接与TEST ONLY提醒此前已通过，但水位后真实自然新事件仍待观察，状态为`E1_CORE_RELEASED_N1_NOTIFICATION_PASS_NATURAL_NEW_EVENT_PENDING`，不是`E1_RELEASED`；验收时`AUTO_SCAN=OFF`、WealthPilot通知`NOT_WIRED`，临时monitor已取消，本轮未连接生产复测。当前证据边界见[统一映射](v4.3/UNIFIED_INVESTMENT_DECISION_ARCHITECTURE.md#7-生产证据与现状差异)；测试见 [N1回归](../tests/test_e1_n1_natural_review.py)，历史发布计划见 [N1记录](v4.3/E1_N1_NATURAL_REVIEW.md)。
 
-### 4.2 第一轮质量修正（开发候选）
+### 4.2 单标决策：早期质量修正记录
 
 三级财务来源 V2 候选由原 AV、SEC、Evidence 和 Financial Research Owner 实施。美国本土发行人当前研究使用 AV 结构化记录、SEC 结构化核验与按需原件。当前观察、官方财务事实、严格 PIT 分开。L1 已接入当前合同，4.5 S3 新来源消费待独立复验，详见[三级来源合同](V42_US_FINANCIAL_SOURCES.md#三级财务来源-v2)。
 
@@ -296,28 +307,32 @@ L1 v2 单标条件估值沿[原 4.2 研究准备](../backend/services/position_a
 
 [Research Evaluation](../backend/services/research_evaluation.py)复用PositionJobs/PositionStore自动登记受限原请求、Job/Artifact不可变引用及原生/Reader版本；追加式五维评分、反馈、人工自报复评与私有分页查询/导出。原[MCP适配](../pocs/chatgpt_skills/research_evaluation.py)四项工具不运行研究、不授予E1/交易权限。工程回传不等于真实ChatGPT发布闭环；[合同及边界](L1_RESEARCH_EVALUATION.md)，[回归](../tests/test_research_evaluation.py)。历史业务FAIL与>=8分硬目标不变。
 
-### 4.4 D 多阶段组合模拟（隔离候选）
+### 组合评估 4.5 的 A–F 实施索引
+
+下列阶段沿用历史编号与验收记录。现行 D 及 E/F 入口与历史候选状态分别按原发布证据核对。
+
+#### D 多阶段组合模拟（原隔离验收）
 
 - 场景 owner 继续为 `backend/services/allocation_scenarios.py`。原 `ScenarioLeg` 与单标消费保持兼容。D 通过 AllocationService 读取既有 U1、A-min 和同一 ACTIVE PolicyReference，按阶段复用 B3、C 及 ETF 观察投影。
 - Web 使用 `POST /api/allocation/simulate-transition`，MCP 和 PEER 使用 `simulate_portfolio_transition`。阶段动作按明确结算假设处理，金额和费率使用 Decimal。示例与限制见 [当前架构的 D 合同](ARCHITECTURE_CURRENT.md#44-d-多阶段模拟候选)。
 - 合成验收入口为 `tests/test_d_portfolio_transition.py`、MCP Policy 协议与 Web policy-boundary 测试。真实组合验收等待 A3。
 
-### 4.4 E 组合风险和人工决定（隔离候选）
+#### E 组合风险和人工决定（原隔离验收）
 
 - 原 E1 私有 Owner 承载组合风险与人工决定。使用 `investment_thesis/portfolio.py` 和 `portfolio_store.py` 区分组合对象、单标 Thesis 及 Review，复用私有 SQLite、ResearchBridge、幂等与不可变历史。
 - Web `/api/allocation/governance`，MCP 组合预览/确认/待办及 PEER 只读待办共用后端。D 的完整原始依据和当期真实 B/C 分别冻结，检查点为计划。正式例外尚不可启用，F 隔离复核见下节。
 - [组合治理合同与隔离迁移](ARCHITECTURE_CURRENT.md#44-e-组合人工治理隔离候选)。验收见 `tests/test_e_portfolio_governance.py`、MCP policy 协议及 Web policy-boundary。
 
-### 4.4 F 实际执行复核（隔离候选）
+#### F 实际执行复核（原隔离验收）
 
 - [F 复核服务](../backend/services/investment_thesis/reconciliation.py) 复用 E 归档、已有 U1、Portfolio、Wealth、Trade History 和原 Trade/Sync，分别输出状态观察与执行证明。当前政策与风险继续由 B/C 权威计算。
 - Web 组合复核及 MCP/PEER 原 `get_portfolio_review_followups` 扩展共用只读服务。测试用 [S0–S5 冻结闭环](../tests/test_f_portfolio_reconciliation.py)，生产启用和真实组合验收独立授权。
 
-### 4.4 E/F 最小生产启用候选
+#### E/F 生产启用合同
 
 - [启用合同与显式迁移](ARCHITECTURE_CURRENT.md#44-ef-最小生产启用合同) 复用现有私有访问、正式 ACTIVE/U1 及 E1 数据库。默认关闭，按读取、预览、私有 Web 人工确认分权。真实发布、迁移及启用由统一发布批次另行授权。
 
-S3 4.5 Phase 1 policy-scoped relative valuation and fixed-endpoint price revaluation extend the existing Company Pool. Limits, archive lineage and opt-in request contract are in [S3 relative value](v4.3/S3_RELATIVE_VALUE_CAPITAL_ALLOCATION.md).
+4.4 量化策略的 S3 Phase 1 沿用原公司池，提供政策范围相对估值与固定终点价格重估。边界、归档及显式选择合同见 [S3 relative value](v4.3/S3_RELATIVE_VALUE_CAPITAL_ALLOCATION.md).
 
 ### 4.2：SEC 月度交付候选
 
@@ -327,7 +342,7 @@ S3 4.5 Phase 1 policy-scoped relative valuation and fixed-endpoint price revalua
 
 - `get_market_quote` 复用[市场数据 QuoteData 与缓存](../backend/services/market_data/schema.py)、[Tiger／富途／AV／Binance 只读报价适配](../backend/services/market_data/quote_service.py)及[现有 MCP worker](../pocs/chatgpt_skills/worker.py)，支持 1–20 个明确市场的标的、逐项失败和有界备用来源。普通报价和涨跌幅优先使用该工具。
 - 默认使用证券常规时段，日期级收盘保留日期精度，BTCUSDT 以 USDT 报价并单列滚动 24 小时统计。按证据返回延迟、收盘、陈旧或未知时效，缓存命中保留原时间。没有合格来源时返回不可用，无 Seed 或实际交易资格。
-- 不启动 PEER、资产同步、prepare 或交易，不创建持久资产视图。伦敦 ETF 在线行情、其他会话和独立历史 K 线工具待来源或周期验收。
+- 不启动 PEER、资产同步、prepare 或交易，不创建持久资产视图。伦敦 ETF 在线行情及其他会话按实际来源资格判定。
 
 - P0.1 使用经实际响应证明的 AV 15 分钟延迟报价与分钟线。日期级 Snapshot 保留日期精度，分钟线参考价标注为已完成 K 线收盘；港股在原快照失败时尝试 Tiger 原始 5 分钟参考价。按交易日历过滤半日市及非正常时段，行情授权与实时资格独立。
 - `get_market_kline` 复用 [原 KlineProvider Registry](../backend/services/execution_plan/kline_provider.py) 的[行情读取配置](../backend/services/market_data/public_kline.py)。支持单证券最多 500 根，明确实际周期、价格口径、时区、日期范围及完成状态。可选 US 日线列出单独的 adjusted close，OHLC 仍是原始价格。显式区间的覆盖按可核验的交易日日历判定，无法确认完整性时仅报告已观察范围。不启动专业研究，不进入交易或严格 PIT 合同。
@@ -335,7 +350,7 @@ S3 4.5 Phase 1 policy-scoped relative valuation and fixed-endpoint price revalua
 ### S3 v1.1 签发历史研究
 
 - 原 [公司池 MCP](../pocs/chatgpt_skills/company_pool.py) 增加显式 `request.method=v1.1`。原工具、默认路由及原工件兼容。仅签发八股历史范围，从同一私人归档按精确内容地址核实输入，沿 [签发模型](../backend/services/s3_v11/research.py) 返回 M/E 双轨、资格及限定原因。无 Provider、账户和交易调用。
-- [固定终点价格重估和 D10](v4.3/S3_V11_SIGNED_RESEARCH.md) 仅验收签发冻结价格。GOOG/META Level 1 关闭。真实持有人分派及生产 MCP 待独立验收。
+- [固定终点价格重估和 D10](v4.3/S3_V11_SIGNED_RESEARCH.md) 仅验收签发冻结价格。GOOG/META Level 1 关闭。真实持有人分派仍为 UNKNOWN；[#176 已通过限定范围生产 MCP 验收](https://github.com/song-buaa/WealthPilot/pull/176#issuecomment-7310766412)，真实动态变价仍待验收。
 
 
 ### 投资执行与市场情绪辅助分析方法 v1.1
@@ -344,6 +359,6 @@ S3 4.5 Phase 1 policy-scoped relative valuation and fixed-endpoint price revalua
 
 - Chat 在评估新增资金、建仓、加减仓或退出节奏时，可通过 `get_investment_policy_context(execution_timing=true)` 只读取得 `execution_timing_method`。适用的 `review_portfolio` 或 `start_position_analysis` 可在原 request 传 `execution_timing=true`，复用同一版本。组合确定性估算仍保留原资格。新单标报告在原 `scope` 中保留当次方法，历史报告读回不补写。纯行情、纯估值、历史读取和战略目标设计沿原入口。
 - CNN 由 Chat 按需查询官网，受限时使用搜索、合格转载和交叉核验，同轮共用一次可核验观察。原 `get_market_kline` 复用行情输入，其调整收盘价没有完整公司行动及历史可知时间资格，按参考口径披露。缺合格收盘或同口径对齐窗口时，252 日总回报回撤及相对 SPY 的 20 日总收益差保留未验证。无新 Provider、自动触发、政策写入或交易权限。
-- 服务端现役路径通过 [MCP 协议](../pocs/chatgpt_skills/test_policy_protocol.py)及[离线定向测试](../tests/test_execution_timing_method.py)验证。正式发布后的工具注册、ChatGPT 刷新发现和新 Chat 真实消费按 [#175](https://github.com/song-buaa/WealthPilot/pull/175) 分别验收。
+- 服务端现役路径通过 [MCP 协议](../pocs/chatgpt_skills/test_policy_protocol.py)及[离线定向测试](../tests/test_execution_timing_method.py)验证。按 [#175 发布规范](https://github.com/song-buaa/WealthPilot/pull/175) 刷新后，[#181 新 Chat 实际消费通过](https://github.com/song-buaa/WealthPilot/pull/181#issuecomment-7334916835)。CNN 精确值及严格 DD252/RS20 总回报证据资格仍有限。
 
 现有 MCP 执行分析会主动补适用的 DD252/RS20 证据，按窗口复用观测，范围或总回报资格不足时保留 UNKNOWN。CNN 来源规则仍由当前签发版本定义。[v1.1 签发指纹及审阅对照](INVESTMENT_EXECUTION_TIMING_V1_1_REVIEW.md)记录分级取证、转载及冲突处理。
