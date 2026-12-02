@@ -120,11 +120,16 @@ def read_allocation_estimate(portfolio_id, *, snapshot_id=None, database=None, c
                                  market_valuation=session.registered_assets)
     if view is None:
         return None
-    if session.registered_assets:
+    return estimate_allocation(view, snapshot_id=snapshot_id, registered=session.registered_assets)
+
+
+def estimate_allocation(view, *, snapshot_id=None, registered=False):
+    """Read the active registered scope or preserve the old bounded subset."""
+    if registered:
         from backend.services.investable_assets import project_investable_assets
         from backend.services.investment_policy.contracts import REGISTERED_ASSETS, digest
         from app.asset_views import now
-        projection = project_investable_assets(view, portfolio_id=portfolio_id, snapshot_id=view["snapshot_id"],
+        projection = project_investable_assets(view, portfolio_id=view["portfolio_id"], snapshot_id=view["snapshot_id"],
             snapshot_sha256=digest(view), at=now(), denominator_basis=REGISTERED_ASSETS)
         _, amounts, unclassified = _classified_amounts(view, projection, registered=True)
         denominator = projection.policy_assets.denominator_cny
@@ -137,11 +142,7 @@ def read_allocation_estimate(portfolio_id, *, snapshot_id=None, database=None, c
             denominator_qualified=denominator is not None, unclassified_amount_cny=str(unclassified),
             by_class={key:dict(amount=float(value), ratio=float(value / subtotal)) for key,value in amounts.items()},
             issues=projection.policy_assets.issues, risk_status="UNKNOWN", execution_authorized=False)
-    return estimate_allocation(view, snapshot_id=snapshot_id)
 
-
-def estimate_allocation(view, *, snapshot_id=None):
-    """Summarize disclosed amounts for a bounded subset, never a PolicyAssets receipt."""
     from collections import Counter
     from decimal import Decimal
     from app.asset_views import VIEW_TTL, _source_current, now
@@ -664,6 +665,8 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
     at = at or clock(utc_now())
     session.ensure_current()
     reference, policy = _pinned_policy(session, portfolio_id, at)
+    from backend.services.investment_policy.contracts import REGISTERED_ASSETS
+    registered = policy.allocation.denominator == REGISTERED_ASSETS
     if request.policy_bundle_sha256 != reference.bundle_sha256:
         raise PolicyError("POLICY_VERSION_CONFLICT")
     if request.snapshot_id != view["snapshot_id"] or request.snapshot_sha256 != digest(view):
@@ -674,7 +677,7 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
     owner = quality.get("investable_owner_evidence")
     denominator = projection.policy_assets.denominator_cny
     from backend.services.wealth_service import owner_confirmation_expiry
-    if not session.registered_assets and (not owner or not clock(owner['confirmed_at']) <= clock(view["captured_at"]) <= at
+    if not registered and (not owner or not clock(owner['confirmed_at']) <= clock(view["captured_at"]) <= at
             <= min(owner_confirmation_expiry(owner, strategic=False),
                    clock(view["captured_at"]) + timedelta(minutes=5))):
         denominator = None
@@ -760,7 +763,7 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
                 rate = rates.get(currency)
                 cash_identity = _identity(ref, row, economic, coverage, set(), {})
                 # A registered amount does not prove that cash is spendable.
-                if session.registered_assets:
+                if registered:
                     purpose = (scope.dispositions.get(ref) if scope else None)
                     purpose_available = bool(purpose and purpose.state == "INCLUDED"
                                              and purpose.reason == "FREE_INVESTMENT" and purpose.evidence_refs)

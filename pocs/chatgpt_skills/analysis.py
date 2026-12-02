@@ -507,6 +507,7 @@ async def _analyze_owned(path, portfolio_id, scenario, arguments, *, contract=No
             if 'ANALYSIS_ROUTE_MISMATCH' not in result.issues:
                 result.conclusion = '专业分析未完成；请根据来源与错误信息补齐条件后重试。'
         result.issues=sorted(set(result.issues+result.data_quality['issues']))
+        allocation_source_view = asset_view
         if asset_view:
             from app.asset_views import public_view
             from backend.services.allocation_scenarios import qualification_view
@@ -571,7 +572,9 @@ async def _analyze_owned(path, portfolio_id, scenario, arguments, *, contract=No
                     and request.analysis_scope == 'investments'
                     and policy_current(portfolio_id).mode == 'POLICY_ACTIVE'):
                 from backend.services.allocation_service import estimate_allocation
-                estimate = estimate_allocation(asset_view, snapshot_id=request.snapshot_id)
+                registered = policy_current(portfolio_id).registered_assets
+                estimate = estimate_allocation(allocation_source_view if registered else asset_view,
+                                               snapshot_id=request.snapshot_id, registered=registered)
                 if estimate is not None:
                     # Bind the calculation to the source at read time, not the requalified public projection.
                     estimate.pop('snapshot_sha256', None)
