@@ -693,7 +693,7 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
                 cash_sources[ref] = ScenarioHolding(ref, amount, account, currency, row, economic,
                                                    tuple(evidence), amount)
                 rate = rates.get(currency)
-                cash_state = "AVAILABLE" if _identity(ref, row, economic, coverage, set(), {}, {}) else "UNKNOWN"
+                cash_state = "AVAILABLE" if _identity(ref, row, economic, coverage, set(), {}) else "UNKNOWN"
                 if rate is None and included:
                     # Keep value in D but block spending without a coherent FX rate.
                     cash[ref] = CashLot(account, currency, None, None, included, "UNKNOWN", frozen_cny=amount,
