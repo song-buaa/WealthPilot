@@ -33,7 +33,10 @@ def test_existing_tools_plus_policy_read_and_transition_without_writes(active,tm
             isolated.delenv('WEALTHPILOT_POLICY_DB_PATH')
             async with Client(create_server(settings(e1.path,config)),mode='legacy') as c:
                 original={t.name for t in (await c.list_tools()).tools}
-        async with Client(create_server(settings(e1.path,config)),mode='legacy') as c:
+        server = create_server(settings(e1.path, config))
+        assert 'proactively request applicable missing DD252 and RS20' in server.instructions
+        assert 'Skip these lookups for pure quotes, holdings' in server.instructions
+        async with Client(server, mode='legacy') as c:
             tools={t.name:t for t in (await c.list_tools()).tools}
             assert len(original)==24 and len(tools)==26
             assert set(tools)-original=={'get_investment_policy_context', 'simulate_portfolio_transition'}
@@ -47,11 +50,19 @@ def test_existing_tools_plus_policy_read_and_transition_without_writes(active,tm
                 assert value['policy_reference']==context(7)['policy_reference']
                 assert value['synthetic'] is True
                 assert 'execution_timing_method' not in value
-            from backend.services.investment_policy.execution_timing import reference
+            from backend.services.investment_policy.execution_timing import candidate_reference, reference
+
+            assert 'evidence_workflow' in tools['get_position_analysis_result'].description
+            assert 'evidence_workflow' in tools['review_portfolio'].description
             for scope in ('portfolio', 'position'):
                 timing = await c.call_tool('get_investment_policy_context', {'scope': scope, 'execution_timing': True})
                 value = timing.structured_content or json.loads(timing.content[0].text)
-                assert value['execution_timing_method'] == reference()
+                method = value['execution_timing_method']
+                assert method == reference() and method['status'] == 'PO_APPROVED' and method['version'] == '1.0'
+                candidate = candidate_reference()
+                assert candidate['status'] == 'PENDING_PO_APPROVAL'
+                assert candidate['evidence_workflow'] == method['evidence_workflow']
+                assert 'THIRD_PARTY_REFERENCE' not in method['guidance']
                 assert value['policy_reference'] == context(7)['policy_reference']
             with monkeypatch.context() as broken:
                 broken.setenv('WEALTHPILOT_POLICY_DB_PATH',str(tmp_path/'PRIVATE_PATH_SENTINEL.sqlite'))
