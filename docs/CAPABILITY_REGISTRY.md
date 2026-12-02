@@ -42,12 +42,12 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 | `get_trade_history` | 已入库成交事实和确定性成本归因 | Portfolio History（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[历史事实](../backend/services/portfolio_history) | 私有只读，无导入或刷新 | 生产 · KEEP |
 | `get_instrument_tradability` | 账户与标的的可交易证据 | Instruments（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[Tradability](../backend/services/instruments/tradability.py) | 只读；可经受保护 prepare 桥查询券商合约元数据；证据不足保留 UNKNOWN | 生产 · IMPROVE |
 | `prepare_trade_confirmation_link` | 已明确参数生成 Web 预填链接 | Action / ExecutionBatch（4.5） | [链接适配](../pocs/chatgpt_skills/trade_link.py)、[Web 接力](../backend/services/execution_batch/link_handoff.py) | 参数校验和 URL 生成，无草稿落库或券商调用，确认在 Web | 生产 · KEEP |
-| `prepare_asset_analysis` | 建立新的固定资产视图 | U1 / Sync（4.1） | [Prepare 桥](../pocs/chatgpt_skills/prepare.py)、[AssetAnalysisPreparation](../backend/services/asset_analysis.py) | 可访问已配置券商并写入同步事实及视图；独立鉴权，同请求 ID 幂等 | 生产 · IMPROVE，需 `--prepare-config` |
-| `start_position_analysis` | 启动一次单标专业研究 | L1 / PEER（4.2） | [PositionJobs](../pocs/chatgpt_skills/position_jobs.py)、[分析适配](../pocs/chatgpt_skills/analysis.py) | 可能访问 Provider 和付费模型，持久化私有作业及结果，无交易 | 生产 · IMPROVE，现有 read-only 注解未反映效果 |
-| `get_position_analysis_result` | 用原作业 ID 读取进度和 Reader/Audit 报告 | L1（4.2） | [PositionJobs](../pocs/chatgpt_skills/position_jobs.py) | 读取已有结果，恢复时可更新同一私有作业回执及样本记录，无新研究或模型 | 生产 · IMPROVE，描述恢复时的持久效果 |
+| `prepare_asset_analysis` | 仅在确需新视图且刷新获授权时建立，优先复用合格 snapshot_id | U1 / Sync（4.1） | [Prepare 桥](../pocs/chatgpt_skills/prepare.py)、[AssetAnalysisPreparation](../backend/services/asset_analysis.py) | 可访问已配置券商并写入同步事实及视图；独立鉴权，同请求 ID 幂等 | 生产 · KEEP，需 `--prepare-config` |
+| `start_position_analysis` | 启动一次单标专业研究 | L1 / PEER（4.2） | [PositionJobs](../pocs/chatgpt_skills/position_jobs.py)、[分析适配](../pocs/chatgpt_skills/analysis.py) | 可能访问 Provider 和付费模型，持久化私有作业及结果，无交易 | 候选注解为非只读且非破坏，客户端可能增加确认或限制发现，待 #175 验收 |
+| `get_position_analysis_result` | 用原作业 ID 读取进度和 Reader/Audit 报告 | L1（4.2） | [PositionJobs](../pocs/chatgpt_skills/position_jobs.py) | 读取已有结果，恢复时可更新同一私有作业回执及样本记录，无新研究或模型 | 保留读取注解以兼容既有取回，描述披露同一作业回执和样本恢复 |
 | `analyze_position` | 同步单标研究兼容入口 | L1 / PEER（4.2） | [分析适配](../pocs/chatgpt_skills/analysis.py)、[原专业服务](../backend/services/position_analysis.py) | 可能调用 Provider 和付费模型，无交易 | 生产兼容 · RETIRE，先核实调用者可迁往异步 start/get，无自动回退 |
-| `review_portfolio` | 分析已有组合，用既有 U1 可读取配置偏差和集中度 | Portfolio / Allocation / PEER（4.5） | [分析适配](../pocs/chatgpt_skills/analysis.py)、[Allocation](../backend/services/allocation_service.py) | 研究调用可能使用模型及 Provider，无隐式 prepare 或交易 | 生产 · IMPROVE |
-| `analyze_performance` | 当前持仓账面盈亏与贡献 | Portfolio / PEER（4.5） | [分析适配](../pocs/chatgpt_skills/analysis.py)、[原分析引擎](../decision_engine/llm_engine.py) | 研究调用可能使用模型，无历史 TWR/MWR 或交易 | 生产 · IMPROVE |
+| `review_portfolio` | 分析已有组合，用既有 U1 可读取配置偏差和集中度 | Portfolio / Allocation / PEER（4.5） | [分析适配](../pocs/chatgpt_skills/analysis.py)、[Allocation](../backend/services/allocation_service.py) | 新分析可能使用付费模型及 Provider，无隐式 prepare 或交易 | 生产 · KEEP |
+| `analyze_performance` | 当前持仓账面盈亏与贡献 | Portfolio / PEER（4.5） | [分析适配](../pocs/chatgpt_skills/analysis.py)、[原分析引擎](../decision_engine/llm_engine.py) | 新分析可能使用付费模型及 Provider，无历史 TWR/MWR 或交易 | 生产 · KEEP |
 | `get_investment_policy_context` | 已验证 ACTIVE Policy、既有 U1 风险投影及可选执行时机参考 | Investment Policy / Allocation（4.3） | [Policy Runtime](../backend/services/investment_policy/runtime.py)、[Allocation](../backend/services/allocation_service.py) | 私有只读，无签发、启用或新快照 | 生产 · KEEP，需政策库绑定 |
 | `simulate_portfolio_transition` | 基于既有 U1 与 ACTIVE Policy 比较多阶段 A/B 情景 | Allocation D（4.5） | [Allocation](../backend/services/allocation_service.py)、[场景内核](../backend/services/allocation_scenarios.py) | 纯计算及既有数据读取，无模型、同步或执行 | 生产 · KEEP，需政策库绑定 |
 | `get_investment_thesis` | 历史单标 Thesis 与不可变版本 | E1（4.2） | [E1 适配](../pocs/chatgpt_skills/investment_thesis.py)、[ThesisStore](../backend/services/investment_thesis/store.py) | 私有只读 | 生产 · KEEP，需 E1 库 |
@@ -74,7 +74,7 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 | `get_consumption_statistics` | 读日期范围内净消费、分类和趋势 | 消费分析（4.7） | [私有 API](../backend/api/consumption_mcp.py)、[Analytics](../backend/services/consumption/analytics.py) | 私有只读 | 生产注册 · KEEP，写入和调度另行判定 |
 | `list_consumption_details` | 按日期、账户、金额等筛选消费明细或候选 | 消费分析（4.7） | [私有 API](../backend/api/consumption_mcp.py)、[候选复核](../backend/services/consumption/candidate_review.py) | 私有只读，无分类或候选状态写入 | 生产注册 · KEEP，写入和调度另行判定 |
 | `get_market_quote` | 有限标的批量行情及报价质量 | 市场数据（4.1） | [Server](../pocs/chatgpt_skills/server.py)、[Worker](../pocs/chatgpt_skills/worker.py)、[QuoteService](../backend/services/market_data/quote_service.py) | 可访问只读行情源，保留延迟、来源和失败状态；不接账务同步 | 生产 · KEEP，ChatGPT 发现及调用已验收（#174） |
-| `get_market_kline` | 受限历史 K 线与报价口径 | 市场数据（4.1） | [Server](../pocs/chatgpt_skills/server.py)、[Worker](../pocs/chatgpt_skills/worker.py)、[Public Kline](../backend/services/market_data/public_kline.py) | 可访问只读行情源，按历史区间和口径返回 | 生产 · KEEP，ChatGPT 发现及调用已验收（#174） |
+| `get_market_kline` | 受限历史 K 线与报价口径 | 市场数据（4.1） | [Server](../pocs/chatgpt_skills/server.py)、[Worker](../pocs/chatgpt_skills/worker.py)、[Public Kline](../backend/services/market_data/public_kline.py) | 可访问只读行情源，按口径返回；count 默认 100、范围 1–500，显式起止仍受 count 限制。先核完整 bar 与覆盖，资格见返回证据及已签发方法 | 生产 · KEEP，ChatGPT 发现及调用已验收（#174） |
 
 ### 隔离测试与历史入口
 
@@ -94,7 +94,7 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 ### 首次盘点的改进重点
 
 - 已有数据读取和研究结果取回可直接复用。异步 start/get、S3 进度/归档、持仓盈亏/历史成交分别对应独立意图，保留各自合同。
-- 风险较高的语义差距集中在 `start_position_analysis` 的只读注解、结果取回时的原作业回执修复、PEER 助手的成本提示，以及 `prepare_asset_analysis` 和 `get_instrument_tradability` 对同步与只读元数据查询的区分。由原 Owner 随相关业务 PR 改进；本轮留证即可。
+- 优先按意图复用已有事实、合格固定视图、Job 或工件。失败或过期须保留限制，刷新、付费研究和保存各按用户授权触发。指引来自原 Server Instructions、工具参数与方法返回的 evidence_workflow。
 - 本次生产工具均可沿 Worker 或原领域服务追到 Owner。兼容路径先核实调用者，再考虑退役同步 `analyze_position` 或收敛独立 PoC02；`export_research_evaluations` 的完整私有输出另由评测 Owner 评估。现阶段保留全部入口。
 
 ## 历史五层能力复用补充（2026-10-30）

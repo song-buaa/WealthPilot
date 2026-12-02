@@ -47,10 +47,12 @@ def test_prepare_http_idempotency_and_original_read_tools(context):
         async with Client(server,mode='legacy') as client:
             tools=(await client.list_tools()).tools
             assert len(tools)==19
-            assert all(t.annotations.read_only_hint for t in tools if t.name not in {'prepare_asset_analysis','save_research_evaluation','save_research_feedback'})
+            assert all(t.annotations.read_only_hint for t in tools if t.name not in {'prepare_asset_analysis','save_research_evaluation','save_research_feedback','start_position_analysis'})
             prepare=next(t for t in tools if t.name=='prepare_asset_analysis')
             assert prepare.annotations.read_only_hint is False and prepare.annotations.idempotent_hint is True
-            assert 'FIRST call prepare_asset_analysis' in server.instructions
+            assert 'Ordinary holdings, wealth and historical report queries do not call prepare' in server.instructions
+            assert 'when a new fixed view is needed and the refresh is authorized' in prepare.description
+            assert 'Reuse the same eligible snapshot_id for a fixed-view task' in server.instructions
             first=await client.call_tool('prepare_asset_analysis',{'analysis_request_id':'protocol-task'})
             assert not first.is_error,first.content
             result=first.structured_content

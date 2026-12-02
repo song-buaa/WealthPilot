@@ -117,9 +117,10 @@ def test_v11_contract_explains_controlled_evidence_outcomes():
         assert requirement in guidance
     workflow = method["evidence_workflow"]
     for requirement in (
-        "proactively request applicable missing DD252 and RS20", "252 completed asset closes",
-        "reuse the latest 21 aligned closes", "reuse the same SPY series", "one qualified market observation",
-        "count-only coverage unverified does not prove a gap", "Preserve UNKNOWN for strict results",
+        "proactively request applicable missing DD252 and RS20", "252 completed, qualified asset closes", "count=300",
+        "21 completed, qualified closes", "Reuse the asset DD252 tail", "share one SPY series", "one qualified market observation",
+        "both start/end and a sufficient count", "complete_range_verified=false alone does not prove",
+        "preserve UNKNOWN for strict results",
         "Skip these lookups for pure quotes, holdings",
     ):
         assert requirement in workflow

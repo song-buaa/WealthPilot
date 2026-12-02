@@ -123,3 +123,29 @@ def test_hk_snapshot_outside_regular_session_uses_completed_intraday_reference(m
     row = result["3690:HK"]
     assert row["price"] == 71 and row["price_basis"] == "COMPLETED_BAR_CLOSE"
     assert row["quote_time"] == "2026-11-30T16:00:00+08:00"
+
+
+def test_complete_daily_window_still_capped_by_count(monkeypatch):
+    from exchange_calendars import get_calendar
+
+    sessions = get_calendar("XNYS").sessions_in_range("2024-01-02", "2025-06-01")[:252]
+    dates = [session.date().isoformat() for session in sessions]
+    frame = pd.DataFrame([
+        dict(date=day, open=24, high=26, low=23, close=25, volume=10) for day in dates
+    ])
+    monkeypatch.setattr(bars, "av_rows", lambda *a, **k: KlineResult(
+        frame, "alphavantage", period="1d",
+        diagnostics={"fetched_at": "2025-06-01T20:00:00+00:00"}))
+
+    def query(count, start=None, end=None):
+        return bars.get_market_kline("QQQ:US", "1d", count, start, end, "raw", allow_network=True)
+
+    clipped = query(100, dates[0], dates[-1])
+    assert clipped["coverage"]["count"] == 100
+    assert clipped["coverage"]["complete_range_verified"] is False
+    full = query(300, dates[0], dates[-1])
+    assert full["coverage"]["complete_range_verified"] is True
+    assert [bar["trading_date"] for bar in full["bars"] if bar["complete"]] == dates
+    no_range = query(21)
+    assert [bar["trading_date"] for bar in no_range["bars"]] == dates[-21:]
+    assert no_range["coverage"]["complete_range_verified"] is False
