@@ -3,7 +3,7 @@ from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
-from app.asset_views import _manual_date_current, _source_current, _stored_fx_current
+from app.asset_views import manual_quality_issues, _source_current, _stored_fx_current
 from backend.services.execution_batch.trusted_instruments import TRUSTED_INSTRUMENTS
 from backend.services.instruments.issuers import extended_common_issuer
 
@@ -152,9 +152,7 @@ class SnapshotFacts:
         row = self.manual.get(ref, {})
         if (not self.current or str(row.get("kind", "")).lower() != "liability"
                 or not row.get("effective_included_in_net_worth", row.get("included_in_net_worth"))
-                or row.get("currency") != "CNY" or row.get("quality_issues")
-                or not _manual_date_current(row.get("value_as_of"), self.captured)
-                or not _manual_date_current(row.get("last_verified_at"), self.captured)):
+                or row.get("currency") != "CNY" or manual_quality_issues(row)):
             return None
         try:
             verified = datetime.fromisoformat(row["last_verified_at"])

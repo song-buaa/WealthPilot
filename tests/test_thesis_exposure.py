@@ -94,7 +94,7 @@ def test_reuse_server_confirmed_stage_limit_scope_and_expiry():
     (lambda v:v['data_quality']['security_inputs'][0].pop('fx_rate_to_cny'),'UNQUALIFIED'),
     (lambda v:v['data_quality']['accounts'][0].update(complete=False),'COVERAGE_UNKNOWN'),
     (lambda v:v['data_quality']['security_inputs'].pop(),'DO_NOT_RECONCILE'),
-    (lambda v:v['data_quality']['security_inputs'][0].update(price_as_of='2026-01-01'),'UNQUALIFIED'),
+    (lambda v:v['data_quality']['security_inputs'][0].update(price_as_of='2026-01-01'),'DENOMINATOR_SOURCE_PRICE_OR_FX_GAP'),
     (lambda v:v['data_quality']['security_inputs'][0].update(positions_as_of='2020-01-01T00:00:00+00:00'),'SOURCE_PRICE_OR_FX_GAP'),
     (lambda v:v['data_quality']['analysis_eligibility']['B'].update(allowed=False),'ORIGINAL_WHOLE_PORTFOLIO'),
 ])

@@ -167,6 +167,10 @@ async def lifespan(app: FastAPI):
         misfire_grace_time=900,
     )
 
+    from app.fx_service import configured_daily_path, refresh_configured_rates
+    if configured_daily_path() is not None:
+        scheduler.add_job(refresh_configured_rates, trigger=CronTrigger(hour=8, minute=0, timezone="Asia/Shanghai"),
+                          id="daily_fx_refresh", replace_existing=True, max_instances=1, coalesce=True)
     scheduler.start()
     print("[scheduler] 定时同步(22:00) + 触发评估(每15分钟) 已启动")
 

@@ -767,9 +767,11 @@ def _serialize_target_position(ld, result) -> dict:
             info["current_price"] = q.current_price
             info["currency"] = getattr(q, 'currency', 'USD')
             # 如果 positions 直查没拿到,用行情反算 fallback
-            if "estimated_shares" not in info:
-                fx = 7.2 if info["currency"] == "USD" else (0.92 if info["currency"] == "HKD" else 1.0)
-                info["estimated_shares"] = round(tp.market_value_cny / (q.current_price * fx))
+            if "estimated_shares" not in info and info["currency"]:
+                from backend.services.action.risk_engine import _cached_fx_rate_to_cny
+                fx = 1 if info["currency"] == "CNY" else _cached_fx_rate_to_cny(info["currency"])
+                if fx is not None:
+                    info["estimated_shares"] = round(tp.market_value_cny / (q.current_price * float(fx)))
 
     # v3.11 债1: symbol 真值优先(来自 Position.symbol 列，由 broker_sync 写入)
     _CURRENCY_TO_MARKET = {"USD": "US", "HKD": "HK"}

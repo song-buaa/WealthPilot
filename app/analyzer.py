@@ -9,6 +9,7 @@ from typing import List, Dict, Optional
 from app.models import Portfolio, Position, Liability, get_session
 from app.config import DEVIATION_THRESHOLD, HIGH_SEVERITY_THRESHOLD
 from app.discipline.config import get_rules
+from app.fx_service import projected_valuation
 from backend.services.instruments.classification import economic_asset_class_cn
 
 
@@ -82,7 +83,10 @@ def analyze_portfolio(portfolio_id: int) -> Optional[BalanceSheet]:
                 bs.total_profit_loss = None
             elif bs.total_profit_loss is not None:
                 bs.total_profit_loss += (pos.profit_loss_value or 0)
-            value = pos.market_value_cny
+            currency = pos.original_currency or pos.currency
+            if pos.broker == "binance" and currency == "USDT":
+                currency = "USD"
+            value, _ = projected_valuation(pos.market_value_cny, pos.original_value, currency, pos.fx_rate_to_cny)
             if value is None:
                 continue
             bs.total_assets += value

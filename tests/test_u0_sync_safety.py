@@ -233,9 +233,10 @@ def test_unknown_fx_keeps_last_good_and_stale_quote_is_explicit(db,monkeypatch):
         monkeypatch.setattr(fx_service,'get_quote',lambda *_:FXQuote(7,'2020-01-01','2020-01-02','provider','stale',('FX_STALE',)))
         run=sync(s,lambda:[source(5).model_copy(update={'currency':'USD'})])
         p=s.query(BusinessPosition).one()
-        assert p.quantity==5 and p.fx_rate_date=='stale'
+        assert p.quantity==5 and p.fx_rate_date=='2020-01-01'
         meta=json.loads(s.get(PositionSnapshotRun,run).context_json)
         assert meta['quality']=='partial' and meta['fx']['USD']['rate_date']=='2020-01-01'
+        assert meta['fx']['USD']['quality']=='stale' and 'FX_STALE' in meta['issues']
 
 
 def test_reserved_guojin_owner_is_used_without_env_or_response_rebinding(db,monkeypatch):

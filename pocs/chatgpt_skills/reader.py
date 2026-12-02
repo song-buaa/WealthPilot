@@ -71,8 +71,8 @@ def source_quality(connection, row):
         issues.append("VALUATION_DATE_UNKNOWN")
     elif (date.today() - date.fromisoformat(updated)).days > 1:
         issues.append("STALE_COMPONENTS")
-    from app.fx_service import fx_date_is_current
-    if row.currency != "CNY" and not fx_date_is_current(row.fx_rate_date):
+    from app.fx_service import fx_observation_date_valid
+    if row.currency != "CNY" and not fx_observation_date_valid(row.fx_rate_date):
         issues.append("FX_STORED_VALUATION_UNVERIFIED")
     return updated, issues
 
@@ -81,7 +81,8 @@ def _read_details(path, portfolio_id, operation, arguments, *, database_contract
     from app.models import Portfolio, Position
     from app.utils import position_aggregator
     from backend.services import wealth_service, portfolio_service
-    with readonly_snapshot(path, database_contract) as connection, service_sessions(connection):
+    from app.fx_service import use_daily_valuation
+    with use_daily_valuation(), readonly_snapshot(path, database_contract) as connection, service_sessions(connection):
         with Session(bind=connection, autoflush=False, join_transaction_mode="rollback_only") as session:
             if session.get(Portfolio, portfolio_id) is None:
                 raise ReadError("PORTFOLIO_NOT_FOUND")
@@ -96,18 +97,19 @@ def _read_details(path, portfolio_id, operation, arguments, *, database_contract
                     items = [i for i in items if i["id"] == arguments["item_id"]]
                     if not items:
                         raise ReadError("ITEM_NOT_FOUND")
-                items = [{k: i[k] for k in MANUAL_FIELDS} for i in items]
+                items = [{k: i[k] for k in (*MANUAL_FIELDS, "valuation_fx", "stored_current_value") if k in i} for i in items]
                 for item in items:
                     if not item["value_as_of"]:
                         issues.append("VALUATION_DATE_UNKNOWN")
-                    elif (date.today()-date.fromisoformat(item["value_as_of"])).days > 30:
-                        issues.append("STALE_COMPONENTS")
+
                 scope = "Stored manual WealthItems, including excluded/linked items. current_value is CNY; original_value uses currency. Not an additional net-worth total."
             elif operation == "get_investment_details":
                 rows = session.query(Position).filter_by(portfolio_id=portfolio_id, segment="投资").all()
                 serialized = portfolio_service.get_positions(portfolio_id, "投资")["items"]
                 by_id = {i["id"]: i for i in serialized}
-                aggregate, _ = position_aggregator.aggregate_investment_positions(portfolio_id)
+                market_values = {p["id"]: p["market_value_cny"] for p in serialized}
+                raw = position_aggregator.load_raw_positions(portfolio_id, market_values=market_values)
+                aggregate, _ = position_aggregator.aggregate(raw)
                 summary = portfolio_service.get_summary(portfolio_id)
                 weights = {} if summary.get("valuation_complete") is False else {
                     i.symbol or i.ticker: i.weight for i in aggregate}
@@ -122,6 +124,8 @@ def _read_details(path, portfolio_id, operation, arguments, *, database_contract
                     if arguments.get("symbol") and arguments["symbol"] not in (row.symbol, row.ticker, by_id[row.id].get("security_symbol")):
                         continue
                     item = {k: by_id[row.id].get(k) for k in POSITION_FIELDS}
+                    item.update({k: by_id[row.id][k] for k in ("valuation_fx", "stored_market_value_cny")
+                                 if k in by_id[row.id]})
                     item.update(symbol=row.symbol, account_ref=ref, source=row.sync_source,
                                 data_updated_date=updated, issues=row_issues,
                                 symbol_weight_of_investments=weights.get(by_id[row.id].get("security_symbol") or row.symbol or row.ticker))

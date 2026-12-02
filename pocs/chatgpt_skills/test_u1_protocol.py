@@ -65,6 +65,7 @@ def test_prepare_http_idempotency_and_original_read_tools(context):
             manual=await client.call_tool('get_manual_wealth_items',{'snapshot_id':result['snapshot_id'],'kind':'LIABILITY'})
             assert not overview.is_error and not details.is_error and not manual.is_error
             assert overview.structured_content['total_assets_minor']==145000
+            assert overview.structured_content['investment_valuation_basis']=='STORED_PENSION_LINK_BASIS'
             assert details.structured_content['portfolio_summary']['total_assets']==1500
             assert details.structured_content['issuer_exposure']['companies'][0]['market_value_cny']==500
             assert len(manual.structured_content['items'])==1

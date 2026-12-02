@@ -5,12 +5,20 @@ Provider: Frankfurter v1；CNH 使用 v2 Bank Indonesia 同日 USD 交叉报价�
 支持 latest 和 historical 两种模式，保留替换 provider 的能力（接口抽象）。
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+import fcntl
+import json
 import logging
+import os
+from pathlib import Path
+import tempfile
+from zoneinfo import ZoneInfo
 import warnings
 import math
 import time
 from dataclasses import dataclass, asdict, replace
-from datetime import date as calendar_date, datetime, timezone
+from datetime import date as calendar_date, datetime, timedelta, timezone
 from threading import RLock
 from typing import Tuple
 
@@ -94,12 +102,13 @@ class FrankfurterProvider(FXProvider):
         resp.raise_for_status()
         data = resp.json()
 
-        rate = data["rates"].get(to_currency.upper())
-        if rate is None:
-            raise ValueError(f"Frankfurter 未返回 {to_currency} 汇率，响应: {data}")
+        if not isinstance(data, dict) or data.get("base") != from_currency.upper():
+            raise ValueError("FX_SOURCE_CURRENCY_MISMATCH")
+        rates = data.get("rates")
+        if not isinstance(rates, dict) or to_currency.upper() not in rates:
+            raise ValueError("FX_SOURCE_RATE_UNAVAILABLE")
 
-        actual_date = data.get("date", url_date)
-        return float(rate), actual_date
+        return FXService._valid(rates[to_currency.upper()]), data["date"]
 
 
 def fx_date_is_current(value, today=None):
@@ -107,6 +116,14 @@ def fx_date_is_current(value, today=None):
     try:
         age = ((today or calendar_date.today()) - calendar_date.fromisoformat(value)).days
         return 0 <= age <= 4
+    except (TypeError, ValueError):
+        return False
+
+
+def fx_observation_date_valid(value, today=None):
+    """A published reference rate remains usable until replaced by a successful update."""
+    try:
+        return calendar_date.fromisoformat(value) <= (today or calendar_date.today())
     except (TypeError, ValueError):
         return False
 
@@ -131,7 +148,7 @@ class FXQuote:
 class FXService:
     """One FX authority, bounded latest/failure cache and explicit evidence."""
 
-    def __init__(self, provider=None, *, ttl=300, failure_ttl=15, clock=None):
+    def __init__(self, provider=None, *, ttl=300, failure_ttl=15, clock=None, daily_path=None):
         self._provider = provider or FrankfurterProvider()
         self._cache = {}
         self._expires = {}
@@ -139,6 +156,7 @@ class FXService:
         self._clock = clock or time.monotonic
         self.ttl, self.failure_ttl = ttl, failure_ttl
         self._lock = RLock()
+        self._daily_path = daily_path
 
     def get_rate(self, from_currency, to_currency="CNY", date="latest"):
         return self._get_rate_with_date(from_currency, to_currency, date)[0]
@@ -153,10 +171,14 @@ class FXService:
             raise FXRateUnavailable("FX_RATE_UNAVAILABLE")
         # The legacy tuple API must not disguise stale/fallback values as fresh.
         actual = quote.rate_date if quote.quality in {"current", "historical", "legacy"} else quote.quality
+        if date == "latest" and self._daily_path and self._daily_path() is not None and quote.rate_date:
+            actual = quote.rate_date
         return quote.rate, actual
 
     @staticmethod
     def _valid(rate):
+        if isinstance(rate, bool):
+            raise ValueError("INVALID_FX_RATE")
         rate = float(rate)
         if not math.isfinite(rate) or rate <= 0:
             raise ValueError("INVALID_FX_RATE")
@@ -164,6 +186,13 @@ class FXService:
 
     def get_quote(self, from_currency, to_currency="CNY", date="latest"):
         key = (from_currency.upper(), to_currency.upper(), date)
+        path = self._daily_path() if self._daily_path else None
+        if path is not None and date == "latest":
+            return self._daily_quote(path, *key[:2])
+        return self._fetch_quote(key)
+
+    def _fetch_quote(self, key):
+        date = key[2]
         with self._lock:
             now = self._clock()
             cached = self._cache.get(key)
@@ -216,6 +245,103 @@ class FXService:
             self._expires[key] = now + (self.ttl if quote.quality in {"current", "historical"} else self.failure_ttl)
             return quote
 
+    @staticmethod
+    def _read_daily(path):
+        try:
+            with path.open(encoding="utf-8") as handle:
+                data = json.load(handle)
+            if data.get("schema") == 1 and isinstance(data.get("rates"), dict):
+                return data
+        except (OSError, ValueError, AttributeError):
+            pass
+        return {"schema": 1, "rates": {}}
+
+    def _daily_quote(self, path, origin, destination):
+        status = _valuation_rates.get()
+        if status is None:
+            status = self._read_daily(path)
+        return self._daily_quote_from(status, origin, destination)
+
+    def _daily_quote_from(self, status, origin, destination):
+        stamp = status.get("attempted_at", "")
+        if origin == destination:
+            return FXQuote(1.0, stamp[:10] or calendar_date.today().isoformat(), stamp, "same_currency", "current")
+        rows = status["rates"]
+        now = datetime.now(ZoneInfo("Asia/Shanghai"))
+
+        def leg(currency):
+            if currency == "CNY":
+                return FXQuote(1.0, None, stamp, "same_currency", "current")
+            raw = rows.get(currency)
+            if (not isinstance(raw, dict) or not fx_observation_date_valid(raw.get("rate_date"), now.date())
+                    or raw.get("quality") not in {"current", "stale"}
+                    or not str(raw.get("source", "")).startswith("provider")):
+                raise FXRateUnavailable("FX_RATE_UNAVAILABLE")
+            fetched = datetime.fromisoformat(raw["fetched_at"])
+            if fetched.tzinfo is None or fetched > now:
+                raise FXRateUnavailable("FX_RATE_UNAVAILABLE")
+            return FXQuote(self._valid(raw["rate"]), raw["rate_date"], raw["fetched_at"], raw["source"],
+                           raw["quality"], tuple(raw.get("issues", ())))
+        try:
+            first, second = leg(origin), leg(destination)
+        except (ValueError, TypeError, KeyError):
+            return FXQuote(None, None, stamp, "unavailable", "unavailable", ("FX_UNKNOWN",))
+        observations = [q for q in (first, second) if q.rate_date]
+        source = observations[0].source if len(observations) == 1 else "provider_daily_cny_cross"
+        issues = list(dict.fromkeys(issue for q in observations for issue in q.issues))
+        if {origin, destination} & set(status.get("failed_currencies", ())):
+            issues.append("FX_REFRESH_FAILED")
+        expected_day = now.date() if now.hour >= 8 else now.date() - timedelta(days=1)
+        if status.get("attempt_day", "") < expected_day.isoformat():
+            issues.append("FX_DAILY_UPDATE_MISSED")
+        if len({q.rate_date for q in observations}) > 1:
+            issues.append("FX_CROSS_MIXED_SOURCE_DATES")
+        try:
+            rate = self._valid(first.rate / second.rate)
+        except ValueError:
+            return FXQuote(None, None, stamp, "unavailable", "unavailable", ("FX_UNKNOWN",))
+        return FXQuote(rate, min(q.rate_date for q in observations),
+                       min(q.fetched_at for q in observations), source, "stale" if issues else "current", tuple(issues))
+
+    def refresh_daily(self, currencies, *, at=None):
+        """The existing scheduler is the sole live-rate writer; readers do no Provider I/O."""
+        path = self._daily_path() if self._daily_path else None
+        if path is None:
+            raise RuntimeError("FX_DAILY_CACHE_NOT_CONFIGURED")
+        at = at or datetime.now(timezone.utc)
+        day = at.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()
+        # Existing private runtime directory. flock also guards overlapping workers.
+        with path.with_suffix(".lock").open("a", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            previous = self._read_daily(path)
+            if previous.get("attempt_day") == day:
+                return previous
+            stamp = at.isoformat()
+            rates = dict(previous["rates"])
+            failed = []
+            for currency in sorted(set(currencies) - {"CNY", "USDT"}):
+                try:
+                    rate, actual = self._provider.fetch_rate(currency, "CNY", "latest")
+                    source = getattr(self._provider, "source_for", lambda *_: "provider")(currency, "CNY")
+                    quote = self._provider_quote(rate, actual, "latest", stamp, source)
+                    if actual < rates.get(currency, {}).get("rate_date", ""):
+                        raise ValueError("FX_PROVIDER_DATE_REGRESSED")
+                    rates[currency] = {**quote.to_dict(), "issues": list(quote.issues)}
+                except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                    failed.append(currency)
+            result = {"schema": 1, "attempt_day": day, "attempted_at": stamp, "rates": rates,
+                      "failed_currencies": failed}
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as handle:
+                staged = Path(handle.name)
+                try:
+                    json.dump(result, handle, sort_keys=True, allow_nan=False)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                    os.replace(staged, path)
+                finally:
+                    staged.unlink(missing_ok=True)
+            return result
+
     def _provider_quote(self, rate, actual, requested, stamp, source):
         actual_date = calendar_date.fromisoformat(actual)
         today = calendar_date.today()
@@ -226,4 +352,74 @@ class FXService:
                        ("FX_STALE",) if quality == "stale" else ())
 
 
-fx_service = FXService()
+def configured_daily_path():
+    if path := os.environ.get("WEALTHPILOT_FX_DAILY_CACHE"):
+        return Path(path)
+    if contract := os.environ.get("WEALTHPILOT_SQLITE_CONTRACT"):
+        return Path(contract).parent.parent / "run" / "fx-daily.json"
+    return None
+
+
+def refresh_configured_rates():
+    from app.database import get_session
+    from app.models import Position, WealthItem
+
+    with get_session() as session:
+        currencies = ({row[0] for row in session.query(Position.currency).distinct()}
+                      | {row[0] for row in session.query(Position.original_currency).distinct()}
+                      | {row[0] for row in session.query(WealthItem.currency).distinct()})
+    # USD also covers the existing explicit USDT/USD account valuation convention.
+    result = fx_service.refresh_daily({"USD", *(c for c in currencies if isinstance(c, str) and c.isalpha())})
+    logger.info("FX daily attempt=%s failed=%s", result["attempt_day"], result["failed_currencies"])
+
+
+fx_service = FXService(daily_path=configured_daily_path)
+
+
+_valuation_rates = ContextVar("wealthpilot_valuation_rates", default=None)
+
+
+@contextmanager
+def use_daily_valuation():
+    """Pin one rates version for a current response or a new frozen view."""
+    path = configured_daily_path()
+    if path is None or _valuation_rates.get() is not None:
+        yield
+        return
+    token = _valuation_rates.set(fx_service._read_daily(path))
+    try:
+        yield
+    finally:
+        _valuation_rates.reset(token)
+
+
+def projected_valuation(stored_value, native_value, currency, stored_rate):
+    """Project only amounts with a coherent stored native/CNY value pair."""
+    if _valuation_rates.get() is None or not currency or currency == "CNY":
+        return stored_value, None
+    try:
+        native = float(native_value)
+        stored = float(stored_value)
+        if not (math.isfinite(native) and math.isfinite(stored)
+                and math.isclose(native * FXService._valid(stored_rate), stored, rel_tol=1e-8, abs_tol=0.02)):
+            return stored_value, None
+    except (ValueError, TypeError, OverflowError):
+        return stored_value, None
+    # USDT parity is the existing Binance-account valuation convention.
+    if currency == "USDT":
+        return stored_value, None
+    quote = fx_service.get_quote(currency)
+    if quote.rate is None:
+        return stored_value, None
+    projected = native * quote.rate
+    return (projected, quote) if math.isfinite(projected) else (stored_value, None)
+
+
+@contextmanager
+def use_stored_valuation():
+    """Preserve the legacy stored-amount basis for unresolved linked aggregates."""
+    token = _valuation_rates.set(None)
+    try:
+        yield
+    finally:
+        _valuation_rates.reset(token)

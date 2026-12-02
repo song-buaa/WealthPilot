@@ -209,6 +209,13 @@ PR #24 修复仍复用原 owner：Run context 的原子发布指纹用于复用�
 - 手工核对 owner：[WealthService](../backend/services/wealth_service.py)，保留主/副表及养老金金额去重，按 value_as_of 提醒并返回原更新入口；无自动贷款余额或养老金关联订正。
 - 接口/测试：原 prepare、固定 view、MCP/PEER request 可选 analysis_scope，无新工具/写权限。[D1 合成回归](../tests/test_d1_asset_quality.py)、[固定视图浏览器](../frontend/tests/e2e/asset-view.spec.ts)；[合同及限制](D1_IMPLEMENTATION.md)。零 Schema 迁移；D1已生产交付，来源不提供的时间、真实手工余额和养老关联仍可能partial，按原入口提示人工核实；见[结项边界](releases/v4.1.md)。
 
+### 4.1 日常数据有效性（发布候选）
+
+- [原 U1 资格](../app/asset_views.py)继续区分描述性分析、估算规划及精确规划。有金额的手工事实由用户维护，旧日期可显示，缺失金额及养老金关联仍独立核验。普通规划用最近成功券商观察，未知原生时点、未知完整性、失败后沿用 Last-good 均保留披露。已知发布冲突、成交待同步和真实数据错误仍单独处理。
+- [原 FXService](../app/fx_service.py)复用现役后端调度（每日北京时间 08:00）的正式发布表。当前估算及资金与订单风险判断均只读同一私有版本，有效日报全天可用。源缺报/漏跑保留上次有效值、实际日期和失败状态。历史报价及固定历史视图沿用历史合同。一次性初始化需在发布时由 Owner 验收，见 [D1 运维边界](D1_IMPLEMENTATION.md#日常使用与每日汇率发布候选)。
+- 新的受控 U1 捕获后可复用 [现有 QuoteService](../backend/services/market_data/quote_service.py) 的一个有界批次。冻结数量乘合格市场报价和一致币种 FX，单列参考市值，原券商原始估值、原生时点、交易共识及历史视图保持可对账。市场参考值目前进入已有投资明细及 Allocation 的估算分母。使用同币种原币事实的当前 Wealth/Portfolio 投影可复用同一份日 FX，历史收益采用原已存口径。
+- 普通估算无法证明正式分母、精确证券风险或执行资格；没有新增 MCP 工具、Schema 或 Web 界面变更。[隔离验证](../tests/test_data_management_quality.py)。
+
 ### B2 历史事实与收益（已合入）
 
 - Owner：[原 Portfolio 域历史事实/算法](../backend/services/portfolio_history)，复用原 IBKR list_execution_details、Position/Run/订单 Owner、FXService、U1 frozen_input；原当前持仓收益算法不改。

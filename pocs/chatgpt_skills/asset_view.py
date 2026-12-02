@@ -30,7 +30,8 @@ def capture(path, portfolio_id, internal, *, synthetic=False):
     from services.broker_sync.models import PositionSnapshotRun
     from app.sync_status import _public_quality, public_sync_attempt
     from services.broker_sync.repository import publication_status
-    with readonly_business_database(path):
+    from app.fx_service import use_daily_valuation
+    with use_daily_valuation(), readonly_business_database(path):
         overview = read_overview(path, portfolio_id)
         overview["synthetic"] = synthetic
         details = read_details(path, portfolio_id, "get_investment_details", {}, synthetic=synthetic)
@@ -124,11 +125,9 @@ def capture(path, portfolio_id, internal, *, synthetic=False):
         for item in manual["items"]:
             if item["already_investment_accounted"]:
                 issues.add("PENSION_HOLDING_LINK_UNVERIFIED")
-            if not item["value_as_of"] or not 0 <= (date.today()-date.fromisoformat(item["value_as_of"])).days <= 30:
-                issues.add("MANUAL_VALUE_STALE")
             if item["currency"] != "CNY":
-                from app.fx_service import fx_date_is_current
-                if not fx_date_is_current(item["fx_rate_date"]):
+                from app.fx_service import fx_observation_date_valid
+                if not fx_observation_date_valid(item["fx_rate_date"]):
                     issues.add("MANUAL_FX_UNVERIFIED")
         by_ref = {a["account_ref"]:a for a in accounts}
         security_inputs = []
@@ -136,8 +135,8 @@ def capture(path, portfolio_id, internal, *, synthetic=False):
             a = by_ref.get(item["account_ref"], {})
             security_inputs.append({**{k:item.get(k) for k in ("id","symbol","ticker","account_ref","security_symbol","broker","broker_security_type",
                 "vehicle_type","economic_asset_class","market_value_cny","currency","original_currency","security_currency","fx_rate_date","fx_rate_to_cny",
-                "quantity","current_price","price_basis","segment")},
-                "fx_quality":(a.get("fx") or {}).get(item.get("original_currency") or item.get("currency"),{}).get("quality","unverified"),
+                "quantity","current_price","price_basis","segment","valuation_fx","stored_market_value_cny")},
+                "fx_quality":(item.get("valuation_fx") or (a.get("fx") or {}).get(item.get("original_currency") or item.get("currency"),{})).get("quality","unverified"),
                 **{k:a.get(k) for k in ("positions_as_of","cash_as_of","price_as_of","price_time_basis","time_evidence")},
                 **({"price_as_of": (a.get("asset_price_times") or {}).get(item.get("symbol"), {}).get("price_as_of"),
                     "price_time_basis": (a.get("asset_price_times") or {}).get(item.get("symbol"), {}).get("price_time_basis")}
@@ -164,7 +163,7 @@ def capture(path, portfolio_id, internal, *, synthetic=False):
             ref = account_ref(portfolio_id,row)
             a = inventory_by_ref.get(ref,{})
             inventory.append({**item, **verified_class, 'account_ref':ref,
-                'fx_quality':(a.get('fx') or {}).get(item.get('original_currency') or item.get('currency'),{}).get('quality','unverified'),
+                'fx_quality':(item.get('valuation_fx') or (a.get('fx') or {}).get(item.get('original_currency') or item.get('currency'),{})).get('quality','unverified'),
                 **{k:a.get(k) for k in ('positions_as_of','cash_as_of','price_as_of','price_time_basis','time_evidence')}})
         quality.update(investable_security_inputs=inventory, investable_accounts=investable_accounts)
         result = dict(schema_version=VERSION, pipeline=PIPELINE, state="ready", portfolio_id=portfolio_id,
@@ -177,3 +176,68 @@ def capture(path, portfolio_id, internal, *, synthetic=False):
         from app.asset_views import qualify_view
         qualify_view(result, at=now())
         return result
+
+def attach_market_valuations(view):
+    """Add current reference values to a new U1 without replacing broker facts."""
+    from math import isfinite
+
+    from app.asset_views import _stored_fx_current
+    from backend.services.market_data.quote_service import market_quotes, quote_symbol
+
+    quality = view["data_quality"]
+    groups = {}
+    for row in quality["security_inputs"]:
+        if row.get("vehicle_type") not in {"COMMON_STOCK", "STOCK", "EQUITY", "ETF", "ADR"}:
+            continue
+        if not row.get("account_ref"):
+            continue
+        try:
+            symbol, _ = quote_symbol(row.get("security_symbol") or row.get("symbol") or "")
+        except ValueError:
+            continue
+        groups.setdefault(symbol, []).append(row)
+    if not groups:
+        return
+    # One allocation-sized batch, with the existing quote budget and provider admission.
+    def exposure(symbol):
+        return sum(abs(row["market_value_cny"]) for row in groups[symbol]
+                   if isinstance(row.get("market_value_cny"), (int, float)) and isfinite(row["market_value_cny"]))
+    symbols = sorted(groups, key=lambda symbol: (-exposure(symbol), symbol))[:20]
+    result = market_quotes(symbols, allow_network=True)
+    quotes = result["quotes"]
+    observed = now()
+    refs = {}
+    for quote in quotes:
+        if quote["status"] != "AVAILABLE" or quote.get("freshness") not in {"REALTIME", "DELAYED", "RECENT_CLOSE"}:
+            continue
+        stamp = quote.get("quote_time")
+        if not stamp and quote.get("freshness") == "RECENT_CLOSE":
+            stamp = quote.get("trading_date")
+        price = quote.get("price")
+        if not stamp or not isinstance(price, (int, float)) or not isfinite(price) or price <= 0:
+            continue
+        for row in groups[quote["symbol"]]:
+            currency = row.get("security_currency") or row.get("original_currency") or row.get("currency")
+            stored_fx_currency = row.get("original_currency") or row.get("currency")
+            if (not currency or currency != quote.get("currency") or currency != stored_fx_currency
+                    or not _stored_fx_current(row, observed)):
+                continue
+            quantity = row.get("quantity")
+            if not isinstance(quantity, (int, float)) or not isfinite(quantity):
+                continue
+            rate = 1 if currency == "CNY" else row["fx_rate_to_cny"]
+            converted = quantity * price * float(rate)
+            if isfinite(converted):
+                refs[row["id"]] = dict(reference_value_cny=converted, price=price, currency=currency,
+                    price_as_of=stamp, source=quote["provider"], fetched_at=quote.get("fetched_at"),
+                    time_precision=quote.get("time_precision"), price_type=quote["price_type"],
+                    freshness=quote["freshness"], fx_rate_date=row.get("fx_rate_date"),
+                    original_value_basis="FROZEN_QUANTITY")
+    for row in (*quality["security_inputs"], *quality["investable_security_inputs"],
+                *view["views"]["get_investment_details"]["items"]):
+        if row["id"] in refs:
+            row["market_valuation"] = refs[row["id"]]
+    quality["market_valuation_coverage"] = dict(requested_symbols=len(symbols), eligible_symbols=len(groups),
+        valued_rows=len(refs), observed_at=observed.isoformat(), scope="REFERENCE_ONLY",
+        status="AVAILABLE" if set(refs) == {row["id"] for rows in groups.values() for row in rows}
+        else "PARTIAL" if refs else "UNAVAILABLE")

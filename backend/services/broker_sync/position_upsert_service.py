@@ -389,7 +389,7 @@ class PositionUpsertService:
             if quote.get("rate") is None and (snap.market_value != 0 or snap.unrealized_pnl not in (None, 0)):
                 raise ValueError("FX_RATE_UNAVAILABLE")
             fx_rate = quote["rate"]
-            fx_date = quote.get("rate_date") if quote.get("quality") in {"current","historical"} else quote.get("quality")
+            fx_date = quote.get("rate_date") if quote.get("quality") in {"current","historical","stale"} and quote.get("rate_date") else quote.get("quality")
             market_value_cny = float(snap.market_value) * fx_rate if fx_rate is not None else 0.0
         elif run.context_json:
             raise ValueError("SYNC_FX_PREFLIGHT_REQUIRED")

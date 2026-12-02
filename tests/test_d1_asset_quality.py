@@ -99,7 +99,7 @@ def test_abc_scope_and_reasons():
     view=quality_view();assert all(l['allowed'] for l in qualify(view).values())
     view['data_quality']['security_inputs'][0]['price_as_of']=None
     levels=qualify(view)
-    assert levels['A']['allowed'] and not levels['B']['allowed'] and not levels['C']['allowed']
+    assert levels['A']['allowed'] and levels['B']['allowed'] and not levels['C']['allowed']
     assert 'PRICE_TIME_UNKNOWN' in codes(levels['C'])
     view=quality_view();view['data_quality']['security_inputs'].append(dict(
         view['data_quality']['security_inputs'][0],id=3,symbol='TINY:US',security_symbol='TINY:US',
@@ -110,15 +110,18 @@ def test_abc_scope_and_reasons():
     assert not qualify(view,symbol='ABSENT:US')['A']['allowed']
 
 
-def test_manual_loan_only_blocks_net_worth_and_pension_link_is_not_invented():
+def test_manual_loan_age_is_descriptive_and_pension_link_is_not_invented():
     view=quality_view()
     item=dict(id=9,name='Synthetic loan',kind='liability',current_value=500,currency='CNY',
         value_as_of='2026-09-01',effective_included_in_net_worth=True)
     view['views']['get_manual_wealth_items']['items']=[item]
     assert qualify(view)['C']['allowed']
     levels=qualify(view,analysis_scope='net_worth')
-    assert levels['A']['allowed'] and 'MANUAL_VALUE_STALE' in codes(levels['B'])
+    assert levels['A']['allowed'] and levels['B']['allowed']
     assert qualify(view,symbol='LI:US')['C']['allowed']
+    assert view['data_quality']['manual_review_required'] == []
+    item['quality_issues'] = ['MANUAL_FX_UNVERIFIED']
+    assert 'MANUAL_FX_UNVERIFIED' in codes(qualify(view,analysis_scope='net_worth')['B'])
     tasks=view['data_quality']['manual_review_required']
     assert tasks[0]['current_value']==500 and tasks[0]['value_as_of']=='2026-09-01'
     assert tasks[0]['update_path']=='/#/wealth'
@@ -133,9 +136,9 @@ def test_quality_failure_is_scoped_and_never_grants_precision(case):
     if case=='publication':account['publication_status']='diverged'
     if case=='sync_failed':account['last_attempt_status']='failed'
     if case=='fill_pending':account['fill_sync_pending']=True
-    if case=='fx':item['fx_rate_date']='2026-01-01'
-    if case=='position':item['positions_as_of']=None
-    if case=='cash':q['security_inputs'][1]['cash_as_of']=None
+    if case=='fx':item['fx_rate_date']='2099-01-01'
+    if case=='position':item['positions_as_of']='2099-01-01T00:00:00Z'
+    if case=='cash':q['security_inputs'][1]['cash_as_of']='2099-01-01T00:00:00Z'
     if case=='expired':view['context_current']=False
     assert not qualify(view)['C']['allowed']
     if case=='publication':assert not qualify(view)['A']['allowed']
@@ -166,7 +169,7 @@ def test_existing_prepare_mcp_web_views_share_quality_and_immutable_totals(conte
         result=frozen_result(view,operation,{})
         assert result['snapshot_id']==view['snapshot_id']
         assert result['data_quality']['analysis_eligibility']==asset_views.public_view(view)['data_quality']['analysis_eligibility']
-        assert result['data_quality']['manual_review_required'][0]['current_value']==100
+        assert result['data_quality']['manual_review_required']==[]
     with c.sessions() as db:
         db.query(c.Run).update({'finished_at':datetime.now(timezone.utc)-timedelta(seconds=400)})
         db.commit()
@@ -208,7 +211,8 @@ def test_manual_label_edit_does_not_reset_balance_date(context):
             category='consumer_loan',current_value=123,value_as_of=date(2026,1,1))
         db.add(item);db.commit()
         row=_item_to_dict(item)
-        assert row['freshness']!='latest' and 'MANUAL_VALUE_STALE' in row['quality_issues']
+        assert row['freshness']!='latest' and 'MANUAL_VALUE_STALE' not in row['quality_issues']
+        assert row['value_as_of']=='2026-01-01'
         assert row['current_value']==123
 
 

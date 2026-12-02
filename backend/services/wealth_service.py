@@ -12,7 +12,7 @@ from typing import Any
 
 from sqlalchemy import inspect
 
-from app.fx_service import fx_service
+from app.fx_service import fx_service, projected_valuation, use_stored_valuation
 from app.models import WealthItem, WealthItemSnapshot, WealthSnapshot, get_session
 from backend.services import portfolio_service
 
@@ -171,14 +171,14 @@ def _item_to_dict(item: WealthItem) -> dict[str, Any]:
     age_days = max((today - item.value_as_of).days, (today-item.last_verified_at.date()).days,
                    (today-item.updated_at.date()).days, 0)
     freshness = "latest" if age_days <= 30 else "suggested_update" if age_days <= 90 else "long_unupdated"
+    value, reference_fx = item.current_value, None
+    if not item.already_investment_accounted:
+        value, reference_fx = projected_valuation(item.current_value, item.original_value,
+                                                   item.currency, item.fx_rate_to_cny)
     quality_issues = []
-    if not 0 <= (today-item.value_as_of).days <= 30:
-        quality_issues.append("MANUAL_VALUE_STALE")
-    if age_days > 30 and "MANUAL_VALUE_STALE" not in quality_issues:
-        quality_issues.append("MANUAL_CONFIRMATION_STALE")
     if item.currency != "CNY":
-        from app.fx_service import fx_date_is_current
-        if not fx_date_is_current(item.fx_rate_date) or not item.fx_rate_to_cny or item.fx_rate_to_cny <= 0:
+        from app.fx_service import fx_observation_date_valid
+        if not fx_observation_date_valid(item.fx_rate_date) or not item.fx_rate_to_cny or item.fx_rate_to_cny <= 0:
             quality_issues.append("MANUAL_FX_UNVERIFIED")
     if item.already_investment_accounted:
         quality_issues.append("PENSION_HOLDING_LINK_UNVERIFIED")
@@ -191,11 +191,12 @@ def _item_to_dict(item: WealthItem) -> dict[str, Any]:
         "category": item.category,
         "source_type": item.source_type,
         "sync_mode": item.sync_mode,
-        "current_value": round(float(item.current_value or 0), 2),
+        "current_value": round(float(value or 0), 2),
+        **({"stored_current_value": item.current_value, "valuation_fx": reference_fx.to_dict()} if reference_fx else {}),
         "currency": item.currency,
         "original_value": round(float(item.original_value if item.original_value is not None else item.current_value or 0), 2),
-        "fx_rate_to_cny": round(float(item.fx_rate_to_cny or 1), 8),
-        "fx_rate_date": item.fx_rate_date,
+        "fx_rate_to_cny": round(float(reference_fx.rate if reference_fx else item.fx_rate_to_cny or 1), 8),
+        "fx_rate_date": reference_fx.rate_date if reference_fx else item.fx_rate_date,
         "included_in_net_worth": bool(item.included_in_net_worth),
         "already_investment_accounted": bool(item.already_investment_accounted),
         "effective_included_in_net_worth": effective_included,
@@ -400,8 +401,11 @@ def _manual_totals(portfolio_id: int) -> dict[str, float]:
         by_category: dict[str, float] = {}
         liability_categories: dict[str, float] = {}
         for item in items:
-            value = float(item.current_value or 0)
             effective = item.included_in_net_worth and not item.already_investment_accounted
+            value = item.current_value
+            if not item.already_investment_accounted:
+                value, _ = projected_valuation(value, item.original_value, item.currency, item.fx_rate_to_cny)
+            value = float(value or 0)
             if item.kind == "ASSET":
                 if item.already_investment_accounted:
                     # The investment module remains the source of the value.
@@ -445,11 +449,17 @@ def _manual_totals(portfolio_id: int) -> dict[str, float]:
 
 
 def _current_totals(portfolio_id: int) -> dict[str, Any]:
-    investment = _investment_summary(portfolio_id)
     manual = _manual_totals(portfolio_id)
+    investment_linked = manual["investment_linked_assets"]
+    if investment_linked:
+        # The current pension basis is amount-linked. Keep both sides of that
+        # calculation on the stored basis until holding identity is verified.
+        with use_stored_valuation():
+            investment = _investment_summary(portfolio_id)
+    else:
+        investment = _investment_summary(portfolio_id)
     gross_investment_assets = float(investment.get("total_assets") or 0)
     reclassified = manual["reclassified_investment_assets"]
-    investment_linked = manual["investment_linked_assets"]
     if investment_linked > gross_investment_assets:
         raise ValueError("投资账户重分类金额不能超过投资资产总额")
     investment_assets = gross_investment_assets - investment_linked
@@ -459,6 +469,7 @@ def _current_totals(portfolio_id: int) -> dict[str, Any]:
     total_liabilities = manual["liabilities"]
     return {
         "investment": investment,
+        "investment_valuation_basis": "STORED_PENSION_LINK_BASIS" if investment_linked else "CURRENT_AVAILABLE_BASIS",
         "investment_assets": investment_assets,
         "investment_profit_loss": investment.get("total_profit_loss"),
         "gross_investment_assets": gross_investment_assets,
@@ -608,6 +619,7 @@ def get_summary(portfolio_id: int, trend_days: int | None = None, *, record_snap
             "portfolio_total_assets": round(totals["gross_investment_assets"], 2),
             "adjustments": totals["investment_adjustments"],
             "holding_links_verified": not totals["investment_adjustments"],
+            "valuation_basis": totals["investment_valuation_basis"],
             "source": "portfolio_summary",
         },
         "pension_benefit": round(totals["pension_benefit_value"], 2),

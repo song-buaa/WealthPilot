@@ -151,6 +151,18 @@ def test_single_symbol_d1_permission_cannot_bless_other_denominator_assets():
     assert v["data_quality"]["analysis_eligibility"]["B"]["allowed"]
     v["data_quality"]["can_propose_rebalance"]=False
     widened=qualification_view(v,at=QUALITY_AT)
+    # Missing time alone permits approximate planning. Precision still requires
+    # the other holding's own evidence when the scope is widened.
+    assert widened["data_quality"]["analysis_eligibility"]["B"]["allowed"]
+    assert "PRICE_TIME_UNKNOWN" in {
+        blocker["code"] for blocker in widened["data_quality"]["analysis_eligibility"]["C"]["blockers"]
+    }
+    other = next(row for row in v["data_quality"]["security_inputs"] if row["id"] == 99)
+    other["market_value_cny"] = None
+    widened=qualification_view(v,at=QUALITY_AT)
+    assert "ASSET_AMOUNT_UNVERIFIED" in {
+        blocker["code"] for blocker in widened["data_quality"]["analysis_eligibility"]["B"]["blockers"]
+    }
     assert not widened["data_quality"]["analysis_eligibility"]["B"]["allowed"]
     assert not widened["data_quality"]["can_propose_rebalance"]
     assert v["data_quality"]["analysis_eligibility"]["B"]["allowed"]

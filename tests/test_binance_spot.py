@@ -196,7 +196,10 @@ def test_balances_history_unknown_cost_and_fixed_consumers(context):
     detail = next(r for r in view["views"]["get_investment_details"]["items"] if r["symbol"] == "BTC:CRYPTO")
     assert detail["cost_price"] is None and detail["profit_loss_value"] is None
     assert view["totals"]["investment_profit_loss"] is None
-    assert not view["data_quality"]["analysis_eligibility"]["C"]["allowed"]
+    levels = view["data_quality"]["analysis_eligibility"]
+    assert levels["B"]["allowed"]
+    assert not levels["C"]["allowed"]
+    assert "OPENING_COST_AND_TRANSFERS_UNPROVEN" in {blocker["code"] for blocker in levels["C"]["blockers"]}
     second = publish(c, source)
     assert second != run_id
     with c.sessions() as db:

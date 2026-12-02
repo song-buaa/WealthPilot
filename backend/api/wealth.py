@@ -50,12 +50,16 @@ def get_summary(days: int | None = Query(default=None, ge=1, le=7300), snapshot_
     if snapshot_id:
         from backend.api.asset_analysis import fixed_projection
         return fixed_projection(snapshot_id,"wealth_summary")
-    return svc.get_summary(_pid(), trend_days=days)
+    from app.fx_service import use_daily_valuation
+    with use_daily_valuation():
+        return svc.get_summary(_pid(), trend_days=days)
 
 
 @router.get("/items")
 def get_items(kind: Literal["asset", "liability"] | None = Query(default=None)):
-    items = svc.list_items(_pid(), kind)
+    from app.fx_service import use_daily_valuation
+    with use_daily_valuation():
+        items = svc.list_items(_pid(), kind)
     return {"items": items, "total": len(items)}
 
 

@@ -99,10 +99,11 @@ def test_missing_database_never_created(tmp_path):
     assert not path.exists()
 
 
-def test_stale_manual_values_are_explicit(fixture_db):
+def test_old_manual_values_remain_usable(fixture_db):
     result = read_overview(fixture_db, 1, now=datetime(2027, 1, 1, tzinfo=timezone.utc))
     assert result['status'] == 'partial'
-    assert 'STALE_COMPONENTS' in result['issues']
+    assert 'STALE_COMPONENTS' not in result['issues']
+    assert result['net_worth_minor'] is not None
 
 
 def test_source_failure_does_not_claim_zero_cash_is_complete(fixture_db, monkeypatch):

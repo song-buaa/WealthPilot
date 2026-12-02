@@ -69,7 +69,9 @@ def test_manual_services_scope_units_and_readonly(database):
     liabilities = read_details(database, 7, 'get_manual_wealth_items', {'kind':'LIABILITY'}, synthetic=True)
     assert assets['items'][0]['current_value']==20000
     assert assets['amount_unit']=='major' and assets['synthetic']
-    assert liabilities['status']=='partial' and 'STALE_COMPONENTS' in liabilities['issues']
+    assert liabilities['status']=='ok' and 'STALE_COMPONENTS' not in liabilities['issues']
+    assert liabilities['items'][0]['value_as_of'] == (date.today()-timedelta(days=40)).isoformat()
+    assert liabilities['items'][0]['current_value'] == 500
     assert 'DO_NOT_RETURN' not in json.dumps(assets) and 'OTHER_PRIVATE' not in json.dumps(assets)
     assert hashlib.sha256(database.read_bytes()).hexdigest()==before
     with sqlite3.connect(database) as db:assert db.execute('SELECT count(*) FROM wealth_snapshots').fetchone()[0]==0

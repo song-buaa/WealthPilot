@@ -17,6 +17,8 @@ def configure_environment(config):
             os.environ.pop(key)
     os.environ["PYTHON_DOTENV_DISABLED"] = "1"
     os.environ["PUBLIC_DEMO_MODE"] = "false"
+    if contract := config.get("database_contract_path"):
+        os.environ["WEALTHPILOT_FX_DAILY_CACHE"] = str(Path(contract).parent.parent / "run" / "fx-daily.json")
     tiger = config.get("tiger_cash", {})
     cash_configured = all(tiger.get(k) for k in ("TIGER_ID", "TIGER_ACCOUNT", "TIGER_PRIVATE_KEY_PATH"))
     if tiger and not cash_configured:
