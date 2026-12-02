@@ -583,10 +583,11 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
     from pydantic import TypeAdapter, ValidationError
 
     from backend.services.allocation_scenarios import CashLot, ScenarioHolding, TransitionRejected, simulate_transition
+    from backend.services.instruments.etf_listings import US_EQUITY_ETF_SOURCES
     from backend.services.instruments.issuers import IDENTITIES, ISSUERS
     from backend.services.execution_batch.trusted_instruments import TRUSTED_INSTRUMENTS
     from backend.services.investable_assets import ScopeEvidence, _amount, _manual_date_current, _source_current, project_investable_assets
-    from backend.services.investment_policy.allocation_hierarchy import US_EQUITY_ETFS, _identity, build_hierarchy, formal_strategic_review
+    from backend.services.investment_policy.allocation_hierarchy import _identity, build_hierarchy, formal_strategic_review
     from backend.services.investment_policy.concentration import analyze_scenario_concentration, _canonical, _pinned_policy
     from backend.services.investment_policy.concentration_adapter import _read_etf_evidence
     from backend.services.investment_policy.contracts import digest
@@ -692,7 +693,7 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
                 cash_sources[ref] = ScenarioHolding(ref, amount, account, currency, row, economic,
                                                    tuple(evidence), amount)
                 rate = rates.get(currency)
-                cash_state = "AVAILABLE" if _identity(ref, row, economic, coverage, set(), {}) else "UNKNOWN"
+                cash_state = "AVAILABLE" if _identity(ref, row, economic, coverage, set(), {}, {}) else "UNKNOWN"
                 if rate is None and included:
                     # Keep value in D but block spending without a coherent FX rate.
                     cash[ref] = CashLot(account, currency, None, None, included, "UNKNOWN", frozen_cny=amount,
@@ -733,7 +734,7 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
         instruments[symbol] = ({"symbol": symbol, "currency": "USD", "vehicle_type": "COMMON_STOCK",
                                 "economic_asset_class": "EQUITY", "cusip": getattr(listing, "cusip", None)},
                                "EQUITY", ("scenario:canonical_issuer_listing",))
-    for ticker, url in US_EQUITY_ETFS.items():
+    for ticker, url in US_EQUITY_ETF_SOURCES.items():
         symbol = f"{ticker}:US"
         instruments[symbol] = ({"symbol": symbol, "currency": "USD", "vehicle_type": "ETF",
                                 "economic_asset_class": "EQUITY"}, "EQUITY", (url,))
