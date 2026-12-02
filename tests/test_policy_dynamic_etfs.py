@@ -154,9 +154,8 @@ def test_voo_and_second_etf_with_six_consumers_b3_and_rollback(isolated, tmp_pat
         assert _identity("position:3",row,"EQUITY",coverage,set(),{},target.etf_listings)[:2] == ("us_etf","VOO")
         assert _identity("position:3",row | {"isin":"CONFLICT"},"EQUITY",coverage,set(),{},target.etf_listings) is None
         from backend.services.instruments.etf_holdings import ETF_IDENTITIES
-        assert "VOO:US" not in ETF_IDENTITIES  # no ownership of 4.1 constituent coverage implied
-        monkeypatch.setitem(ETF_IDENTITIES, "VOO:US", "US9229083632")
-        assert current(pub)["policy_reference"] == candidate["target"]  # future 4.1 onboarding
+        assert ETF_IDENTITIES["VOO:US"] == "US9229083632"
+        assert current(pub)["policy_reference"] == candidate["target"]
 
 
         # L2 inherits the qualified products and a subsequent L1 can replace them.

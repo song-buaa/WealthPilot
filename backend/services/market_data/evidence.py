@@ -601,7 +601,7 @@ def assess(market_data=None, *, research=(), events=(), at=None, symbol=None,
     l2 = list(l1)
     if not view.get("snapshot_id"):
         l2.append("FIXED_ASSET_VIEW_REQUIRED")
-    if not view.get("context_current", False):
+    if not view.get("advisory_context_usable", view.get("context_current", False)):
         l2.append("ANALYSIS_CONTEXT_EXPIRED")
     if not view.get("issuer_exposure", {}).get("investment_denominator_cny"):
         l2.append("ISSUER_DENOMINATOR_UNAVAILABLE")

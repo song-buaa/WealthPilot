@@ -153,7 +153,27 @@ def test_requalify_same_frozen_input_at_output_does_not_rejuvenate_or_mutate(mon
     assert result['captured_at']==view['captured_at']
     monkeypatch.setattr(asset_views,'now',lambda:AT+timedelta(seconds=1801))
     result=asset_views.public_view(view)
-    assert not result['context_current'] and 'ANALYSIS_CONTEXT_EXPIRED' in codes(result['data_quality']['analysis_eligibility']['B'])
+    assert not result['context_current'] and result['advisory_context_usable']
+    levels = result['data_quality']['analysis_eligibility']
+    assert levels['A']['allowed'] and levels['B']['allowed']
+    assert 'ANALYSIS_CONTEXT_EXPIRED' in codes(levels['C'])
+    future = asset_views.public_view(view | {'captured_at': (AT+timedelta(hours=2)).isoformat()})
+    assert not future['advisory_context_usable']
+    assert all('SOURCE_TIME_FUTURE' in codes(level) for level in future['data_quality']['analysis_eligibility'].values())
+
+
+@pytest.mark.parametrize("market, age, flagged", [("US", 1800, False), ("CRYPTO", 3601, True)])
+def test_advice_price_window_is_a_warning(market, age, flagged):
+    view = quality_view()
+    row = view["data_quality"]["security_inputs"][0]
+    row.update(security_symbol=f"TEST:{market}", price_time_basis="last_trade",
+               price_as_of=(AT - timedelta(seconds=age)).isoformat(), positions_as_of=None)
+    levels = qualify(view)
+    assert levels["B"]["allowed"]
+    projected = view["data_quality"]["security_inputs"][0]
+    assert ("PRICE_STALE" in projected["quality_issues"]) is flagged
+    assert "POSITION_TIME_UNKNOWN_OR_STALE" in projected["quality_issues"]
+    json.dumps(view, allow_nan=False)
 
 
 def test_existing_prepare_mcp_web_views_share_quality_and_immutable_totals(context):

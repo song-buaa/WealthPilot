@@ -114,7 +114,7 @@ def read_release(root, public_key, portfolio_id, at, *, pointer="current.json"):
 class ObservationEvidence(Contract):
     schema_version: Literal["wealthpilot.etf-observation.v1"] = "wealthpilot.etf-observation.v1"
     portfolio_id: int
-    observations: tuple[ETFObservation, ...] = Field(max_length=3)
+    observations: tuple[ETFObservation, ...] = Field(max_length=len(ETF_IDENTITIES))
 
 
 class ObservationAttestation(Contract):

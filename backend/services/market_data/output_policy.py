@@ -642,7 +642,7 @@ def enforce_portfolio(output, *, asset_view=None, options=None, loaded=None, evi
                              {"allocation":[t.model_dump(mode="json") for t in get_targets()],
                               "effective_rules":rules,"rule_source":provenance})
     context["effective_rules_provenance"] = provenance
-    amount_allowed = bool(view and view.get("context_current") and
+    amount_allowed = bool(view and view.get("advisory_context_usable", view.get("context_current", False)) and
         view.get("data_quality", {}).get("analysis_eligibility", {}).get("B", {}).get("allowed"))
     target = context["confirmed_stage_targets"] or context["proposed_stage_targets"]
     scenarios = None

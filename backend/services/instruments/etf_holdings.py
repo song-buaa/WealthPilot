@@ -9,7 +9,8 @@ from pydantic import Field, model_validator
 
 from backend.services.investment_policy.contracts import Contract, digest
 
-ETF_IDENTITIES = {"SPY:US": "US78462F1030", "QQQ:US": "US46090E1038", "SPMO:US": "US46138E3392"}
+ETF_IDENTITIES = {"SPY:US": "US78462F1030", "QQQ:US": "US46090E1038", "SPMO:US": "US46138E3392",
+                  "VOO:US": "US9229083632"}
 METHOD_VERSION = "etf-nav-lower-bounds.v1"
 
 

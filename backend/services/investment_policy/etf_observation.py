@@ -1,7 +1,7 @@
 """Research-only projection. These weights never enter the concentration rules."""
-from datetime import date, datetime
+from calendar import monthrange
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
-from typing import Literal
 from zoneinfo import ZoneInfo
 
 from exchange_calendars import get_calendar
@@ -14,6 +14,7 @@ from .contracts import Contract
 
 ET = ZoneInfo("America/New_York")
 MAX_LAG = 5
+VOO_MAX_LAG_CALENDAR_DAYS = 50
 
 
 def latest_completed_session(at):
@@ -25,7 +26,7 @@ def latest_completed_session(at):
 
 
 class ETFObservation(Contract):
-    symbol: Literal["SPY:US", "QQQ:US", "SPMO:US"]
+    symbol: str
     holdings_as_of: date
     known_at: datetime
     source: str = Field(pattern=r"^https://[^\s]+$")
@@ -41,7 +42,7 @@ class ETFObservation(Contract):
 
     @model_validator(mode="after")
     def valid(self):
-        if (self.known_at.utcoffset() is None or self.holdings_as_of > self.known_at.astimezone(ET).date()
+        if (self.symbol not in ETF_IDENTITIES or self.known_at.utcoffset() is None or self.holdings_as_of > self.known_at.astimezone(ET).date()
                 or any(key not in ISSUERS and not (key.startswith("SEC_CIK_")
                        and len(key) == 18 and key[8:].isascii() and key[8:].isdigit())
                        for key in self.issuer_weights_pct)
@@ -52,17 +53,38 @@ class ETFObservation(Contract):
         return self
 
 
+def disclosure_session(calendar, symbol, day):
+    """Vanguard can date its monthly disclosure on a non-trading month end."""
+    if calendar.is_session(day):
+        return day
+    if symbol == "VOO:US" and day.day == monthrange(day.year, day.month)[1]:
+        return calendar.date_to_session(day, direction="previous").date()
+    raise ValueError("ETF_HOLDINGS_CLOCK_UNVERIFIED")
+
+
 def freshness(record, at, latest):
+    return observation_freshness(record.symbol, record.holdings_as_of, record.known_at, at, latest)
+
+
+def observation_freshness(symbol, day, known_at, at, latest):
     calendar = get_calendar("XNYS")
-    day = record.holdings_as_of
+    current_date = at.astimezone(ET).date()
     # Old or unsupported calendar dates must not invalidate formal C.
     if day < calendar.first_session.date():
         return "STALE", None, None
-    if (day > latest or not calendar.is_session(day) or record.known_at > at
-            or record.known_at < calendar.session_close(day)):
+    try:
+        session = disclosure_session(calendar, symbol, day)
+    except ValueError:
         return "UNVERIFIED", None, None
-    lag = len(calendar.sessions_in_range(day, latest)) - 1
-    expiry_index = calendar.sessions.get_loc(calendar.date_to_session(day)) + MAX_LAG + 1
+    if (session > latest or day > current_date or known_at > at
+            or known_at < calendar.session_close(session)):
+        return "UNVERIFIED", None, None
+    lag = len(calendar.sessions_in_range(session, latest)) - 1
+    if symbol == "VOO:US":
+        first_expired_date = day + timedelta(days=VOO_MAX_LAG_CALENDAR_DAYS + 1)
+        expiry = datetime.combine(first_expired_date, time.min, tzinfo=ET)
+        return ("OBSERVED" if at < expiry else "STALE"), lag, expiry
+    expiry_index = calendar.sessions.get_loc(calendar.date_to_session(session)) + MAX_LAG + 1
     if expiry_index >= len(calendar.sessions):
         return "UNVERIFIED", lag, None
     expiry = calendar.session_close(calendar.sessions[expiry_index]).to_pydatetime()
@@ -98,6 +120,11 @@ def project_observations(records, *, at, snapshot_at, denominator, formal_issuer
             "unmapped_equity_weight_pct": received.unmapped_equity_weight_pct if received else None,
             "disclosed_weight_pct": received.disclosed_weight_pct if received else None,
         }
+        if symbol == "VOO:US":
+            sources[symbol].update(
+                max_lag_calendar_days=VOO_MAX_LAG_CALENDAR_DAYS,
+                lag_calendar_days=(at.astimezone(ET).date() - received.holdings_as_of).days if received else None,
+            )
         estimates[symbol] = ({issuer: exposure[0] * weight / 100
                               for issuer, weight in received.issuer_weights_pct.items()} if state == "OBSERVED" else {})
     issuer_ids = set(formal_issuers).union(*(values.keys() for values in estimates.values()))

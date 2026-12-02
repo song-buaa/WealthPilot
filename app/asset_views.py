@@ -86,11 +86,17 @@ def latest_view(path, portfolio_id, contract=None):
 
 def public_view(payload, *, symbol=None, analysis_scope=None):
     result = deepcopy({k: v for k, v in payload.items() if k != "internal"})
-    result["context_current"] = 0 <= (now() - datetime.fromisoformat(payload["captured_at"])).total_seconds() < VIEW_TTL
+    at = now()
+    captured = datetime.fromisoformat(payload["captured_at"])
+    valid_clock = captured.tzinfo is not None and captured <= at
+    result["context_current"] = valid_clock and (at - captured).total_seconds() < VIEW_TTL
+    result["advisory_context_usable"] = valid_clock and (
+        result["context_current"] or result["data_quality"].get("policy_version") == "d1.1"
+    )
     expired = set()
     if not result["context_current"]:
         expired.add("ANALYSIS_CONTEXT_EXPIRED")
-    if not 0 <= (now() - datetime.fromisoformat(payload["captured_at"])).total_seconds() <= 300:
+    if not _source_current(payload["captured_at"], at):
         expired.add("STALE_ANALYSIS_VIEW")
     # Capture does not reset the source clock. A source already 290s old at
     # capture must not qualify for another 300s merely because this view is new.
@@ -119,7 +125,7 @@ def public_view(payload, *, symbol=None, analysis_scope=None):
                                   "issues": sorted(set(result["data_quality"]["issues"]) | expired)}
     if result["data_quality"].get("policy_version") == "d1.1":
         previous_scope = result["data_quality"].get("qualification_scope", {})
-        qualify_view(result, at=now(), symbol=symbol or previous_scope.get("symbol"),
+        qualify_view(result, at=at, symbol=symbol or previous_scope.get("symbol"),
                      analysis_scope=analysis_scope or previous_scope.get("analysis_scope", "investments"))
     return result
 
@@ -186,9 +192,10 @@ def qualify_view(view, *, at, symbol=None, analysis_scope="investments"):
         block("ABC", "NO_RELEVANT_ASSET_VALUES")
     if not symbol and any(account.get("publication_status") == "diverged" for account in accounts.values()):
         block("ABC", "SYNC_PUBLICATION_DIVERGED")
-    expired = not view.get("context_current", True)
-    if expired:
-        block("BC", "ANALYSIS_CONTEXT_EXPIRED")
+    if _source_in_future(view["captured_at"], at):
+        block("ABC", "SOURCE_TIME_FUTURE")
+    if not view.get("context_current", True):
+        block("C", "ANALYSIS_CONTEXT_EXPIRED")
     if not _source_current(view["captured_at"], at):
         block("C", "STALE_ANALYSIS_VIEW")
     qualified_inputs = []
@@ -196,11 +203,16 @@ def qualify_view(view, *, at, symbol=None, analysis_scope="investments"):
         a = accounts.get(item.get("account_ref"), {})
         security = item.get("security_symbol") or item.get("symbol") or ""
         market = security.rsplit(":",1)[-1] if ":" in security else None
-        price = valuation_quality(item.get("price_as_of"), market, at=at, basis=item.get("price_time_basis"))
+        planning_price = valuation_quality(item.get("price_as_of"), market, at=at,
+                                           basis=item.get("price_time_basis"), for_allocation=True)
+        price = {key: value for key, value in planning_price.items() if key != "valid_until"}
         cash = item.get("vehicle_type") == "CASH"
         row_codes = []
-        if not cash and price["reason_code"]:
-            row_codes.append(price["reason_code"])
+        if not cash:
+            if not planning_price["reason_code"] and market == "CRYPTO" and not _source_current(item.get("price_as_of"), at, 3600):
+                price.update(status="stale", reason_code="PRICE_STALE")
+            if price["reason_code"]:
+                row_codes.append(price["reason_code"])
         position_current = _source_current(item.get("positions_as_of"), at)
         cash_current = _source_current(item.get("cash_as_of"), at)
         if not cash and not position_current:
@@ -250,8 +262,6 @@ def qualify_view(view, *, at, symbol=None, analysis_scope="investments"):
         if not cash:
             if "OPENING_COST_AND_TRANSFERS_UNPROVEN" in (a.get("issues") or []):
                 block("C", "OPENING_COST_AND_TRANSFERS_UNPROVEN", item)
-            planning_price = valuation_quality(item.get("price_as_of"), market, at=at,
-                                               basis=item.get("price_time_basis"), for_allocation=True)
             if planning_price["status"] not in {"intraday", "recent_close"}:
                 block("C", planning_price["reason_code"], item)
                 if material and planning_price["reason_code"] == "PRICE_TIME_FUTURE":
@@ -457,8 +467,12 @@ def create_frozen_copy(database, contract=None):
 
 
 @contextmanager
-def frozen_input(payload):
-    if not 0 <= (now() - datetime.fromisoformat(payload["captured_at"])).total_seconds() < VIEW_TTL:
+def frozen_input(payload, *, advisory=False):
+    at = now()
+    captured = datetime.fromisoformat(payload["captured_at"])
+    if (captured.tzinfo is None or captured > at
+            or (not (advisory and payload["data_quality"].get("policy_version") == "d1.1")
+                and (at - captured).total_seconds() >= VIEW_TTL)):
         raise ValueError("ANALYSIS_CONTEXT_EXPIRED")
     key = payload["internal"].get("cache_key", "")
     if not re.fullmatch(r"[0-9a-f]{32}", key):
@@ -467,7 +481,8 @@ def frozen_input(payload):
     try:
         stream = _private_file(path)
     except FileNotFoundError:
-        raise ValueError("ANALYSIS_CONTEXT_EXPIRED") from None
+        code = "ANALYSIS_COPY_UNAVAILABLE" if advisory else "ANALYSIS_CONTEXT_EXPIRED"
+        raise ValueError(code) from None
     with stream:
         fcntl.flock(stream, fcntl.LOCK_SH)
         if hashlib.file_digest(stream, "sha256").hexdigest() != payload["internal"]["database_sha256"]:
