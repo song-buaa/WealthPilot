@@ -49,6 +49,6 @@ SEC 开发采集先按[开发配置入口](docs/dev_setup.md#sec-官方来源开
 
 - 沟通直接、结构清楚，说明结论、证据、影响和可简化方案；以产品体验与长期可维护性判断取舍，避免为短期省事引入过度设计。
 - 精确路径暂存，每提交职责单一，禁用 `git add .` / `git add -A`；不 force push、不 squash 既有历史、不删除未知分支/用户工作。
-- 测试与验收只维护在[治理文档第 6 节](docs/PROJECT_GOVERNANCE.md#6-质量门与当前基线)：L0 文档检查、L1 普通修复必要定向测试；远端仅需 Release validation，普通改动按影响验证；关键业务按风险做必要完整场景。离线命令与隔离见[dev_setup](docs/dev_setup.md)。
+- **本地测试是所有 4.0—4.9 及项目管理 Codex 的强制执行规则。** 默认只运行与本次改动直接相关的必要定向测试。纯文档只做文档检查；MCP、前端和浏览器仅在实际受影响时验证；Offline M5 退出日常流程。禁止例行或无关的全量后端 pytest；相关代码及测试条件未变时复用已有结果。全量例外和远端优先原则见[治理文档第 6 节](docs/PROJECT_GOVERNANCE.md#6-质量门与当前基线)，隔离与命令见 [dev_setup](docs/dev_setup.md)。
 - PR 使用[模板](.github/pull_request_template.md)，列出风险、复用证据、owner、检查、端到端场景、文档和未验收项。核对实际受验 SHA、Git Tree 及单项 PR 验证；CI 不自动合并或部署。
 - 结果区分已确认、推断、UNKNOWN、运行待验收；记录完整 SHA、PR/CI 链接、失败原因与范围。不得用测试数量、单接口 PASS 或健康检查替代实际业务验收。历史测试债务需相同环境/隔离数据库与 clean main 对照。
