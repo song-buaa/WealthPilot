@@ -34,6 +34,7 @@ class Overview(BaseModel):
     notice: str
     snapshot_id: str | None = None
     data_quality: dict | None = None
+    investment_valuation_basis: Literal["STORED_PENSION_LINK_BASIS", "CURRENT_AVAILABLE_BASIS"] | None = None
 
 
 settings = None
