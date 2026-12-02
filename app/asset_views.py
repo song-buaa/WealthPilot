@@ -248,6 +248,8 @@ def qualify_view(view, *, at, symbol=None, analysis_scope="investments"):
             if material:
                 block("B", "FX_STORED_VALUATION_UNVERIFIED", item)
         if not cash:
+            if "OPENING_COST_AND_TRANSFERS_UNPROVEN" in (a.get("issues") or []):
+                block("C", "OPENING_COST_AND_TRANSFERS_UNPROVEN", item)
             planning_price = valuation_quality(item.get("price_as_of"), market, at=at,
                                                basis=item.get("price_time_basis"), for_allocation=True)
             if planning_price["status"] not in {"intraday", "recent_close"}:
