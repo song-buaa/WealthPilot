@@ -16,6 +16,7 @@ from .formal_publisher import CONSUMERS, PolicyPublisher
 from .parser import PolicyError
 from .publish_cli import private_artifact
 from .service import PolicyService
+from .store import read_policy_sources
 
 PRODUCTION_TRUST = Path("/private/etc/wealthpilot/policy-fast-release.json")
 
@@ -214,8 +215,7 @@ def main(argv=None):
         if active["status"] != "ACTIVE":
             raise PolicyError("ACTIVE_POLICY_REQUIRED")
         with store.connection() as db:
-            row = db.execute("SELECT philosophy, policy FROM policy_bundles WHERE scope=? AND bundle_id=?",
-                (args.scope, active["policy_reference"]["bundle_id"])).fetchone()
+            row = read_policy_sources(db, args.scope, active["policy_reference"]["bundle_id"])
         for role in ("philosophy", "policy"):
             _write(f"{args.out}.{role}.md", content_only(bytes(row[role])))
         result = {"status":"CONTENT_EXPORTED", "from":active["policy_reference"]}

@@ -14,7 +14,7 @@ from .contracts import Contract, canonical, digest, parse_snapshot
 from .formal_publisher import CONSUMERS, store_identity
 from .parser import PolicyError
 from .service import PolicyService
-from .store import clock
+from .store import clock, read_policy_sources
 
 HASH = r"^[0-9a-f]{64}$"
 CANDIDATE_VERSION = "wp.policy.fast-release.v1"
@@ -176,8 +176,7 @@ def preview_content(publisher, scope, sources, *, code_sha):
                              for row in releases):
             raise PolicyError("FORMAL_PREDECESSOR_REQUIRED")
         base = parse_snapshot(active["snapshot"])
-        previous = db.execute("SELECT philosophy, policy FROM policy_bundles WHERE scope=? AND bundle_id=?",
-                              (scope, active["bundle_id"])).fetchone()
+        previous = read_policy_sources(db, scope, active["bundle_id"])
         bindings = source_bindings(base)
         _, semantic_changes = derive_revision(base, bytes(previous["philosophy"]), bytes(previous["policy"]),
                                                *sources, head+1, bindings)

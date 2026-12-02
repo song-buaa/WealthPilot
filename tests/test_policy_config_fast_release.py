@@ -41,10 +41,11 @@ EXTRA_SYMBOL = "COST" if ISOLATED_COST else "NEWX"
 SCOPE = "portfolio:7"
 
 
-def legacy_three(tmp_path):
+def legacy_three(tmp_path, *, store=None):
     tmp_path.chmod(0o700)
-    store = PolicyStore(tmp_path / "policies.sqlite")
-    store.init_candidate()
+    if store is None:
+        store = PolicyStore(tmp_path / "policies.sqlite")
+        store.init_candidate()
     publisher = PolicyPublisher(store, environment="ISOLATED_REHEARSAL")
     previous = None
     bundles = []

@@ -15,8 +15,9 @@ from backend.services.investment_policy.formal_publisher import CONSUMERS
 from backend.services.investment_policy.parser import PolicyError
 from backend.services.investment_policy.service import PolicyService
 from backend.services.investment_policy.store import clock, utc_now
+from tests.test_policy_colocated import shared  # noqa: F401
 from tests.test_policy_config_fast_release import (
-    CODE, SCOPE, candidate_checks, edits, isolated, policy_mcp, run_publish, sign,
+    CODE, SCOPE, candidate_checks, edits, isolated, legacy_three, policy_mcp, run_publish, sign,
 )
 
 
@@ -258,7 +259,12 @@ def test_cli_one_confirmed_reference_routes_by_frozen_candidate(isolated, tmp_pa
     assert len(publisher.store.release_history(SCOPE)) == 4
 
 
-def test_l3_registered_scope_requires_exact_clause_and_signed_candidate(tmp_path, monkeypatch):
+def test_l3_registered_scope_requires_exact_clause_and_signed_candidate(tmp_path, monkeypatch, shared, capsys):
+    import sys
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from backend.services.investment_policy.colocated import CoLocatedPolicyStore
+    from backend.services.investment_policy.fast_release import fast_store_identity
     from backend.services.investment_policy.contracts import REGISTERED_ASSETS
     from backend.services.investment_policy.external_content import REGISTERED_SCOPE_EDITS
 
@@ -274,10 +280,24 @@ def test_l3_registered_scope_requires_exact_clause_and_signed_candidate(tmp_path
         return raw | {"policy":policy.encode()}
 
     monkeypatch.setattr(test_policy_v3_targets, "raw_amendment", scope_fixture)
-    evidence = isolated.__wrapped__(tmp_path, monkeypatch)
-    publisher, _, _, key, _ = evidence
+    database, contract, _ = shared
+    store = CoLocatedPolicyStore(database, contract)
+    publisher, bundles, sources = legacy_three(tmp_path, store=store)
+    monkeypatch.setenv("WEALTHPILOT_POLICY_DB_PATH", str(database))
+    monkeypatch.setenv("WEALTHPILOT_POLICY_SCOPE", SCOPE)
+    monkeypatch.setenv("WEALTHPILOT_POLICY_SHARED_CONTRACT", str(contract))
+    key = Ed25519PrivateKey.generate()
+    trust = dict(code_sha=CODE, scope=SCOPE, approval_key=key.public_key().public_bytes_raw().hex(),
+                 approved_by="TEST ONLY USER", environment=publisher.environment, store_identity=fast_store_identity(store))
+    evidence = publisher, bundles, sources, key, trust
     prior = current(publisher)
-    philosophy, policy = sources_for(publisher)
+    export = tmp_path / "export"
+    prefix = ["--db", str(database), "--shared-contract", str(contract), "--scope", SCOPE,
+              "--environment", publisher.environment, "--rehearsal-trust", str(tmp_path / "trust.json")]
+    config_cli.main([*prefix, "export-content", "--out", str(export)])
+    capsys.readouterr()
+    philosophy, policy = ((tmp_path / f"export.{role}.md").read_bytes() for role in ("philosophy", "policy"))
+    assert (philosophy, policy) == sources_for(publisher)
     proposed = policy
     for edits_for_section in REGISTERED_SCOPE_EDITS.values():
         for old, new in edits_for_section:
@@ -294,8 +314,37 @@ def test_l3_registered_scope_requires_exact_clause_and_signed_candidate(tmp_path
     l2 = approval | {"operation": "PUBLISH_L2"}
     with pytest.raises(PolicyError, match="APPROVAL_TARGET_MISMATCH"):
         run(evidence, tmp_path, draft, (philosophy, proposed), (l2, key.sign(canonical(l2).encode()).hex()))
-    result = run(evidence, tmp_path, draft, (philosophy, proposed))
-    assert result["status"] == "ACTIVATED_READBACK_PENDING"
+    candidate_path = tmp_path / "l3.json"
+    operator_receipt = tmp_path / "approved-test-receipt.json"
+    operator = tmp_path / "receive_approval.py"
+    operator.write_text(
+        "import json,sys\n"
+        "request=json.load(sys.stdin)\n"
+        "record=json.load(open(sys.argv[1]))\n"
+        "assert all(record['approval'][key]==value for key,value in request.items())\n"
+        "print(json.dumps(record))\n")
+    trust.update(backup_dir=str(tmp_path), approval_command=[sys.executable, "-I", str(operator), str(operator_receipt)])
+    config_cli._write(tmp_path / "trust.json", canonical(trust).encode())
+    config_cli._write(tmp_path / "policy-l3.md", proposed)
+    monkeypatch.setattr(config_cli, "_probes", lambda trust, phase, candidate, bundle=None: {
+        name: dict(consumer=name, phase=phase, code_sha=CODE, runtime_id=f"test-{name}",
+                   policy_reference=candidate["target"] if bundle else current(publisher)["policy_reference"])
+        for name in CONSUMERS})
+    config_cli.main([*prefix, "preview", "--philosophy", str(export)+".philosophy.md", "--policy",
+                     str(tmp_path / "policy-l3.md"), "--out", str(candidate_path)])
+    capsys.readouterr()
+    exact = json.loads(candidate_path.read_bytes())
+    assert exact["changes"] == draft["changes"]
+    auth, signature = signed(exact, key)
+    config_cli._write(operator_receipt, canonical(dict(approval=auth, signature=signature)).encode())
+    with pytest.raises(PolicyError, match="TRUSTED_APPROVAL_OPERATOR_REJECTED"):
+        config_cli.main([*prefix, "publish", "--candidate", str(candidate_path), "--confirmed-ref", "wrong"])
+    command = [*prefix, "publish", "--candidate", str(candidate_path), "--confirmed-ref", auth["approval_id"]]
+    assert config_cli.main(command) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "ACTIVE_READBACK_PASS" and set(result["consumers"]) == CONSUMERS
+    assert config_cli.main(command) == 0 and json.loads(capsys.readouterr().out) == result
+    assert len(store.release_history(SCOPE)) == 4
     next_snapshot = current(publisher)["snapshot"]
     assert next_snapshot["allocation"]["denominator"] == REGISTERED_ASSETS
     assert runtime.diagnose(7)["asset_issues"] == ["REGISTERED_INVENTORY_VIEW_UNAVAILABLE"]

@@ -1,7 +1,7 @@
 """Local SYNTHETIC-only release rehearsal. No CLI/API or production activation."""
 from .contracts import canonical, digest
 from .parser import PolicyError
-from .store import clock
+from .store import clock, read_policy_sources
 
 
 def publish_synthetic(store, *, scope, bundle_id, expected_sequence, request_id, at, action='RELEASE'):
@@ -13,7 +13,7 @@ def publish_synthetic(store, *, scope, bundle_id, expected_sequence, request_id,
         bundle = store._bundle(db,scope,bundle_id)
         if bundle["snapshot"]["schema_version"] != "wp.policy.v1":
             raise PolicyError("VERSIONED_SCOPE_REQUIRES_FORMAL_RELEASE")
-        source = db.execute('SELECT philosophy,policy FROM policy_bundles WHERE scope=? AND bundle_id=?',(scope,bundle_id)).fetchone()
+        source = read_policy_sources(db, scope, bundle_id)
         if not all(bytes(source[k]).startswith(b'# SYNTHETIC ONLY') for k in ('philosophy','policy')):
             raise PolicyError('REAL_POLICY_ACTIVATION_FORBIDDEN')
         events = [store._read(r) for r in db.execute('SELECT * FROM policy_events WHERE scope=? AND bundle_id=?',(scope,bundle_id))]
