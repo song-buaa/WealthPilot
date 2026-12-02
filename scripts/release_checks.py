@@ -9,6 +9,25 @@ import subprocess
 
 
 AREAS = (
+    ("app/asset_views.py", ("tests/test_u1_asset_views.py", "tests/test_u1_api.py")),
+    ("app/fx_service.py", ("tests/test_cnh_fx.py", "tests/test_u1_asset_views.py")),
+    ("backend/services/asset_analysis.py", ("tests/test_u1_api.py", "tests/test_u1_asset_views.py")),
+    ("backend/services/explain_policy.py", ("tests/test_v42_explain_freshness.py",)),
+    ("backend/services/exit_candidates.py", ("tests/test_v42_account_candidates.py",)),
+    ("backend/services/instruments/etf_holdings.py", ("tests/test_etf_refresh.py", "tests/test_policy_dynamic_etfs.py")),
+    ("backend/services/instruments/etf_refresh.py", ("tests/test_etf_refresh.py",)),
+    ("backend/services/investable_assets.py", ("tests/test_investable_assets.py", "tests/test_b2_allocation.py")),
+    ("backend/services/portfolio_service.py", ("tests/test_u1_api.py", "tests/test_c_concentration.py")),
+    ("backend/services/s3_relative_value.py", ("tests/test_s3_relative_value.py",)),
+    ("backend/services/snapshot_chat.py", ("tests/test_v42_snapshot_chat.py",)),
+    ("backend/services/wealth_service.py", ("tests/test_wealth_service.py", "tests/test_u1_api.py")),
+    ("backend/api/allocation.py", ("tests/test_allocation_snapshot_errors.py",)),
+    ("backend/api/asset_analysis.py", ("tests/test_u1_api.py",)),
+    ("backend/api/broker_sync.py", ("tests/test_sync_status_projection.py", "tests/test_d1_asset_quality.py")),
+    ("backend/api/decision.py", ("tests/test_v42_snapshot_chat.py",)),
+    ("backend/api/discipline.py", ("tests/test_policy_integration.py", "tests/test_policy_btc_governance.py")),
+    ("backend/api/portfolio.py", ("tests/test_b2_frozen_and_api.py", "tests/test_u1_api.py")),
+    ("backend/api/wealth.py", ("tests/test_wealth_service.py", "tests/test_u1_api.py")),
     ("backend/market_data/", ("tests/test_market_quote.py", "tests/test_public_market_kline.py")),
     ("backend/services/market_data/", ("tests/test_market_quote.py", "tests/test_public_market_kline.py")),
     ("backend/services/investment_policy/", ("tests/test_investment_policy.py", "tests/test_policy*.py")),
@@ -30,6 +49,9 @@ DOC_NAMES = {"AGENTS.md", "README.md", "CHANGELOG.md", "pull_request_template.md
 RELEASE_FILES = {".github/workflows/ci.yml", "scripts/release_checks.py", "scripts/check_engineering_docs.py"}
 MCP_PREFIXES = ("pocs/chatgpt_skills/", "pocs/poc02_wealth_mcp/", "pocs/poc01_private_mcp/")
 MCP_BINDINGS = (
+    "app/asset_views.py", "app/fx_service.py", "backend/services/wealth_service.py",
+    "backend/services/portfolio_service.py", "backend/services/snapshot_chat.py",
+    "backend/services/exit_candidates.py",
     "backend/services/position_jobs", "backend/services/investment_policy/", "backend/services/allocation",
     "backend/services/consumption/", "backend/api/consumption_mcp.py", "app/shared_sqlite.py", "backend/mcp",
 )

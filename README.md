@@ -204,10 +204,10 @@ Mini 已运行完整 Web/Core 与独立 MCP/Tunnel。生产维护沿用现有四
 
 ```bash
 python scripts/check_engineering_docs.py
-python scripts/m5_e2e_18_cases.py --mode offline
+git diff --check
 ```
 
-全量测试请使用[隔离环境说明](docs/dev_setup.md)，不要让 pytest 隐式读取个人 .env 或数据库。
+代码改动按实际影响运行必要的定向测试。命令、隔离环境和全量回归例外见[开发说明](docs/dev_setup.md)及[治理文档第 6 节](docs/PROJECT_GOVERNANCE.md#6-质量门与当前基线)。
 
 ## 版本历史
 

@@ -1,6 +1,6 @@
 # 隔离开发与检查
 
-本文件负责本地命令与测试隔离；规则及风险矩阵见[治理文档](PROJECT_GOVERNANCE.md#9-标准开发流程与风险分级)，架构见[当前架构](ARCHITECTURE_CURRENT.md)，复用入口见[能力索引](CAPABILITY_REGISTRY.md)。MacBook Dev / Mac Mini Prod 的发布步骤统一放在治理文档，不复制一套部署流程。
+本文件负责本地命令与测试隔离；测试规则见[治理文档第 6 节](PROJECT_GOVERNANCE.md#6-质量门与当前基线)，风险矩阵见[第 9 节](PROJECT_GOVERNANCE.md#9-标准开发流程与风险分级)，架构见[当前架构](ARCHITECTURE_CURRENT.md)，复用入口见[能力索引](CAPABILITY_REGISTRY.md)。MacBook Dev / Mac Mini Prod 的发布步骤统一放在治理文档，不复制一套部署流程。
 
 ## MacBook 本地开发目录
 
@@ -21,7 +21,7 @@ git diff --check
 
 随后按任务授权创建 PR，核对实际候选 SHA、Git Tree 与 Release validation。仅文档任务不连接 Mini、券商或 Provider。
 
-## 代码任务的离线基线
+## 代码任务的定向离线验证
 
 使用项目 Python 3.11 环境（本机已有环境可用 `/Users/songbin/opt/anaconda3/envs/wealthpilot/bin/python`，其他设备自行创建，不依赖该绝对路径）。先安装 requirements；使用任务专用临时库，不复制用户真实 DB 或 .env。
 
@@ -32,17 +32,13 @@ export PUBLIC_DEMO_MODE=true DEMO_ACCESS_PASSWORD=local-offline-only
 export DEMO_ALLOW_MARKET_DATA=false BROKER_MODE=mock AV_DEV_MOCK=1
 export IBKR_READ_ONLY_MODE=true ENABLE_IBKR_LIVE_TRADING=false
 export ENABLE_TIGER_LIVE_TRADING=false FUTU_READ_ONLY_MODE=true
-python -m pytest
-python scripts/m5_e2e_18_cases.py --mode offline
-cd frontend
-npm ci
-npm run lint
-npm run build
+# 示例：只在市场报价服务受到影响时选择对应测试
+python -m pytest tests/test_market_quote.py
 ```
 
-在没有外部凭证的干净 shell 中运行；以上开关不证明所有新代码均隔离，测试作者仍须使用 mock/冻结 Provider。Offline M5 自带环境白名单、临时库/固定 Seed 和 socket guard，共用 PEER 核心变化时按需执行；默认报告在系统临时目录。真实 integration marker / Live M5 不在默认测试授权中。专项 MCP、同步与部署 guard 的独立测试环境以[现有 CI](../.github/workflows/ci.yml)为准；`pytest.ini` 的 testpaths 不覆盖所有这些目录，不能用一次根 pytest 冒充全覆盖。
+在没有外部凭证的干净 shell 中运行，外部调用用 Mock 或冻结数据。把示例路径换成本次相关的测试文件、测试目录或具体用例。MCP、同步、部署及 Web 的专项入口和依赖条件见[现有 CI](../.github/workflows/ci.yml)。只有 Web 功能、接口兼容或确认或权限边界实际受影响时，才按需安装 Node 依赖并运行相关 lint/build 或浏览器验证。
 
-旧备忘曾要求 NO_PROXY / 等待在线后端；那属于历史在线 M5。默认 Offline M5 不依赖 localhost 服务、VPN 或真实 Provider。只在授权的本地 HTTP 调查中按需设置 `NO_PROXY=127.0.0.1,localhost`；不为离线测试修改用户全局代理配置。
+历史 Offline M5 仅在符合[第 6 节例外](PROJECT_GOVERNANCE.md#6-质量门与当前基线)时显式运行 `python scripts/m5_e2e_18_cases.py --mode offline`。它自带临时库、固定 Seed、环境白名单和 socket guard，无需在线后端、VPN 或真实 Provider。真实 integration marker 及 Live M5 沿用原授权边界。
 
 ## 启动本地 UI
 
