@@ -402,10 +402,12 @@ def test_shared_mcp_http(shared, tmp_path):
             process.kill(); process.wait(5)
 
 
-def test_unknown_stale_and_source_failure_remain_explicit(shared, monkeypatch):
+def test_old_manual_values_do_not_hide_unknown_and_failed_broker_sources(shared, monkeypatch):
     data = overview(shared, now=datetime(2027, 1, 1, tzinfo=timezone.utc))
     assert data["status"] == "partial"
-    assert {"STALE_COMPONENTS", "VALUATION_DATE_UNKNOWN"} <= set(data["issues"])
+    assert "VALUATION_DATE_UNKNOWN" in data["issues"]
+    assert "STALE_COMPONENTS" not in data["issues"]
+    assert data["net_worth_minor"] is not None
     import logging
     def failed():
         logging.getLogger("backend.services.portfolio_service").warning("synthetic source failure")
