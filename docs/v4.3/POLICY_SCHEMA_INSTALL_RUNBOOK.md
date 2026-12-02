@@ -10,7 +10,7 @@ P3-C3-A本地候选；**本轮无生产修改授权**。下一次由原Mac mini 
 
 ## 2. 一次生产任务的连续执行顺序
 
-1. **批次授权与固定版本部署**：取得用户对本Runbook完整范围的明确授权（部署、备份、停写、Schema及Owner契约更新、Stage/Validate；激活等待下文一次确认）。核对获批合并后完整main SHA/四CI及现役兼容性，沿原install-github、Skills包装器、Tunnel、解释器和scope部署；不降级或改Python依赖，不打断在途PEER、不重放任务。
+1. **批次授权与固定版本部署**：取得用户对本Runbook完整范围的明确授权（部署、备份、停写、Schema及Owner契约更新、Stage/Validate；激活等待下文一次确认）。按[发布流程](../PROJECT_GOVERNANCE.md#github-集成与-mac-mini-部署)核对获批合并的完整 main SHA、受验 Git Tree 及现役兼容性，沿原install-github、Skills包装器、Tunnel、解释器和scope部署；不降级或改Python依赖，不打断在途PEER、不重放任务。
 2. **停写与新备份**：等待在途研究完成；原操作员核实并协调所有共享库客户端和自动重生入口（Web、Backend、MCP、Business Worker、其他写进程），按原机制暂停/关闭旧句柄，保存原恢复命令。用原[Backup API探针](../../scripts/policy_backup_readonly.py)在源写禁止保护下取新的业务/E1两库一致性备份。FK0、integrity及逐表/Schema摘要通过；不同库不声称跨库原子。旧R2证据证明既有兼容性，不代替本次新备份。
 3. **Schema与Owner**：运行下节plan/apply。核对固定path/device/inode、属主、scope、WAL和原Schema，事务内只安装原三表九触发器。原契约只更新schema_sha256，其他身份字段不变。验证原业务/E1全部行及Schema对象不变、三表为空、NOT_ACTIVE。新连接通过后恢复原服务/Worker；旧缓存句柄必须关闭重建。此步骤无需再单独向用户逐项确认，操作员以本批次授权填入绑定计划的安装记录。
 4. **正式Markdown校验与Stage/Validate**：严格核对下列两份批准原文字节Hash；不修改正文。沿原[CLI](../../backend/services/investment_policy/cli.py)在已核实共库和scope显式Stage、Validate，保存Bundle版本/Hash/结构化Hash/规则摘要。Stage/Validate不是正式审批或激活，仍NOT_ACTIVE。

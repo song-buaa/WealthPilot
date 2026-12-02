@@ -6,9 +6,10 @@ from pathlib import Path
 import plistlib
 import shutil
 import subprocess
+import tempfile
 import uuid
 
-from common import check_revision, digest, host_guard, private_json, require, run, safe_cli, write_json
+from common import GIT, check_revision, digest, host_guard, private_json, require, run, safe_cli, write_json
 
 LABEL = "com.wealthpilot.restricted-web"
 DEFAULT_LISTEN_PORT = 8790
@@ -32,12 +33,34 @@ def verify_dist(release):
                 and digest(path) == sha, "WEB_DIST_DIGEST_MISMATCH")
 
 
-def build_web(release):
+def reuse_web_assets(release, predecessor):
+    predecessor = Path(predecessor).resolve(strict=True)
+    require(predecessor.parent == release.parent and predecessor != release, "WEB_ASSET_PREDECESSOR_INVALID")
+    check_revision(predecessor / "code", predecessor.name)
+    trees = [run([GIT, "rev-parse", "HEAD:frontend"], cwd=source / "code").stdout.strip()
+             for source in (predecessor, release)]
+    require(trees[0] == trees[1], "WEB_FRONTEND_TREE_CHANGED")
+    verify_dist(predecessor)
+    proof = private_json(predecessor / "web-assets.json")
+    require(not (predecessor / "web-dist").is_symlink(), "WEB_DIST_SYMLINK_REFUSED")
+    with tempfile.TemporaryDirectory(prefix="web-assets-", dir=release) as temporary:
+        staging = Path(temporary) / "web-dist"
+        shutil.copytree(predecessor / "web-dist", staging)
+        staging.rename(release / "web-dist")
+    write_json(release / "web-assets.json", {**proof, "revision": release.name,
+                                             "reused_from": predecessor.name, "frontend_tree": trees[1]})
+    verify_dist(release)
+
+
+def build_web(release, reuse_from=None):
     require(os.geteuid() != 0, "BUILD_AS_NONROOT_SERVICE_USER")
     release = Path(release).resolve(strict=True)
     code = release / "code"
     check_revision(code, release.name)
     require(not (release / "web-dist").exists(), "WEB_DIST_ALREADY_EXISTS")
+    if reuse_from is not None:
+        reuse_web_assets(release, Path(reuse_from))
+        return
     require(run(["node", "-p", "process.versions.node.split('.')[0]"]).stdout.strip() == "22", "NODE22_REQUIRED")
     require(run(["node", "-p", "process.arch"]).stdout.strip() == "arm64", "NATIVE_ARM_NODE_REQUIRED")
     environment = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
@@ -167,6 +190,7 @@ def main():
     parser.add_argument("--expected-hostname", required=True)
     commands = parser.add_subparsers(dest="command", required=True)
     p = commands.add_parser("build"); p.add_argument("--revision", required=True)
+    p.add_argument("--reuse-from", metavar="REVISION")
     p = commands.add_parser("configure"); p.add_argument("--revision", required=True)
     p.add_argument("--enabled-brokers", default=""); p.add_argument("--gateways-verified", action="store_true")
     p.add_argument("--listen-port", type=int)
@@ -181,7 +205,8 @@ def main():
     root = Path(args.root).expanduser().resolve(strict=True)
     result = {"ok": True, "web_start_requested": False}
     if args.command == "build":
-        build_web(root / "releases" / args.revision)
+        predecessor = root / "releases" / args.reuse_from if args.reuse_from else None
+        build_web(root / "releases" / args.revision, predecessor)
     elif args.command == "configure":
         configure(root, args.revision, [b for b in args.enabled_brokers.split(",") if b], args.gateways_verified,
                   listen_port=args.listen_port)

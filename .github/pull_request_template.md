@@ -16,8 +16,8 @@
 <!-- 勾选仅代表有证据；不适用写 N/A 及理由。代码变更保留全部既有 Gate；L0 本地无需重跑全部业务测试，但 CI 仍全跑。 -->
 
 - [ ] 文档检查与 `git diff --check`
-- [ ] 定向测试、全量 pytest、frontend lint/build、Offline M5 18/18（结果/日志；L0 可说明本地 N/A，CI 单列）
-- [ ] exact HEAD 的四项 CI（完整 SHA / Run 链接 / 结果）
+- 受影响范围、已执行的验证及结果（未执行或不适用如实注明）：
+- Release validation（候选 SHA、Git Tree、Run 链接和结果）：
 - [ ] Web UI 冻结核对：界面零差量，或提供 Product Owner 明确授权范围、最小差量及兼容证据
 - [ ] 完整用户场景（输入 → 来源/状态 → Web/MCP → 确认/错误/重试；设备分别记录）或 N/A 理由
 - [ ] 已确认 / 推断 / UNKNOWN / runtime-pending 与未验收项目分开，未用测试数量或单接口 PASS 替代业务验收
