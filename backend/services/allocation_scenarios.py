@@ -103,7 +103,10 @@ def registered_scenario_inputs(view, *, at=None):
         members = [dict(m, market_value_cny=amounts[f'position:{m["id"]}'])
                    for m in group["members"] if f'position:{m["id"]}' in amounts]
         if members:
-            groups.append(dict(group, members=members, market_value_cny=sum(m["market_value_cny"] for m in members)))
+            amount = sum(m["market_value_cny"] for m in members)
+            denominator = p.policy_assets.denominator_cny
+            groups.append(dict(group, members=members, market_value_cny=amount,
+                               weight_of_investments=float(amount / denominator) if denominator else None))
     return p, groups, amounts
 
 

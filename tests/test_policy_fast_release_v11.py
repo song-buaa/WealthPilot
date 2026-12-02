@@ -324,3 +324,10 @@ def test_l3_registered_scope_requires_exact_clause_and_signed_candidate(tmp_path
     assert Decimal(estimate["denominator_cny"]) == 1100 and estimate["denominator_qualified"]
     assert not result.policy_allocation["execution_authorized"]
     assert result.policy_allocation["hierarchy"]["status"] != "QUALIFIED"
+
+    from backend.services.allocation_scenarios import registered_scenario_inputs
+    fixture["issuer_exposure"] = {"companies":[{"issuer_id":"TEST_ONLY", "weight_of_investments":1,
+        "members":[{"id":1, "market_value_cny":1}]}]}
+    _, groups, _ = registered_scenario_inputs(fixture)
+    assert groups[0]["weight_of_investments"] == pytest.approx(1000 / 1100)
+    assert fixture["issuer_exposure"]["companies"][0]["weight_of_investments"] == 1
