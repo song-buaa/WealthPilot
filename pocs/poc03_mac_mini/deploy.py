@@ -74,23 +74,38 @@ def verify_package(package, revision):
     return manifest
 
 
-def install_release(root, package, revision, python):
-    manifest = verify_package(package, revision)
+def check_install_host(root, python):
     require(run([python, "-c", "import platform;print(platform.machine(),platform.python_version_tuple()[:2])"]).stdout.strip() == "arm64 ('3', '11')", "RELEASE_PYTHON_NOT_NATIVE_311")
     require(shutil.disk_usage(root).free >= 5 * 1024 ** 3, "INSUFFICIENT_FREE_DISK_SPACE")
+
+
+def extract_tunnel(release, tunnel_zip):
+    assets = release / "tunnel"; assets.mkdir(mode=0o700)
+    with zipfile.ZipFile(tunnel_zip) as archive:
+        # Copy only the validated official binary, never a cloudflared runtime.
+        names = [n for n in archive.namelist() if Path(n).name == "tunnel-client" and not n.endswith("/")]
+        require(len(names) == 1, "TUNNEL_BINARY_NOT_UNIQUE")
+        (assets / "tunnel-client").write_bytes(archive.read(names[0]))
+    os.chmod(assets / "tunnel-client", 0o700)
+
+
+def install_environment(python, environment, wheels, lock):
+    run([python, "-m", "venv", environment])
+    run([environment / "bin/python", "-m", "pip", "install", "--no-index", "--find-links", wheels,
+         "--require-hashes", "--only-binary=:all:", "-r", lock])
+    run([environment / "bin/python", "-m", "pip", "check"])
+
+
+def install_release(root, package, revision, python):
+    manifest = verify_package(package, revision)
+    check_install_host(root, python)
     release = root / "releases" / revision
     require(not release.exists(), "RELEASE_ALREADY_EXISTS")
     release.mkdir(mode=0o700)
     run([GIT, "clone", "--no-hardlinks", str(Path(package) / "source.bundle"), str(release / "code")])
     run([GIT, "checkout", "--detach", revision], cwd=release / "code")
     check_revision(release / "code", revision)
-    assets = release / "tunnel"; assets.mkdir(mode=0o700)
-    with zipfile.ZipFile(Path(package) / "tunnel-client-darwin-arm64.zip") as archive:
-        # Copy only the validated official binary, never a cloudflared runtime.
-        names = [n for n in archive.namelist() if Path(n).name == "tunnel-client" and not n.endswith("/")]
-        require(len(names) == 1, "TUNNEL_BINARY_NOT_UNIQUE")
-        (assets / "tunnel-client").write_bytes(archive.read(names[0]))
-    os.chmod(assets / "tunnel-client", 0o700)
+    extract_tunnel(release, Path(package) / "tunnel-client-darwin-arm64.zip")
     wheels = release / "wheels"; wheels.mkdir(mode=0o700)
     with zipfile.ZipFile(Path(package) / "wheels-arm64.zip") as archive:
         for name in archive.namelist():
@@ -101,11 +116,8 @@ def install_release(root, package, revision, python):
         roles.append("web")
     for role in roles:
         environment = release / "envs" / role
-        run([python, "-m", "venv", environment])
         lock = release / "code/pocs/poc03_mac_mini/locks" / (role + ".txt")
-        run([environment / "bin/python", "-m", "pip", "install", "--no-index", "--find-links", wheels,
-             "--require-hashes", "--only-binary=:all:", "-r", lock])
-        run([environment / "bin/python", "-m", "pip", "check"])
+        install_environment(python, environment, wheels, lock)
     write_json(release / "installed.json", {"revision": revision, "package_verified": True,
                                             "dependencies_hash_checked": True, "environments": roles,
                                             "source_main": manifest["source_main"]})

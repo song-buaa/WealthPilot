@@ -56,30 +56,28 @@ WealthPilot 是个人项目；个人生产 Mini 只沿既有 **Tailscale + macOS
 
 ### 本地与端到端验证
 
-- 普通局部修复：真实复现（适用时）、任务相关定向测试及现有四项 CI；不默认在本地重复执行 CI 已覆盖的全量 pytest、frontend lint/build、Offline M5。跨模块、关键计算、生产权限/迁移等按实际影响补必要契约、完整场景或本地回归。保留现有远端四项 Gate，不绕过失败；区分本地和 CI 证据。
-- L0 仅文档：本地执行 `python scripts/check_engineering_docs.py`、`git diff --check`、语义/引用走查；不要求重复本地全部业务测试，但现有四项 CI 仍全跑。必要文档检查配置/脚本的 L0 变更也必须通过完整 CI。
+- L0 文档只检查工程文档入口、链接和 Git 差量。普通局部修复执行变更文件编译、受影响模块的定向测试和必要的核心保护。跨模块、关键计算、权限或数据迁移按影响扩大验证。范围难判断、共享基础设施或重大变更时，按需要执行全量回归。
+- MCP 注册、工具合同、Worker、权限或相关业务入口变化时运行相应协议测试。Web 变更才运行相关 lint/build，确认或权限路径变化时补浏览器测试。普通后端与 MCP 验证无需 Node、Chromium 或历史 PoC 整套回归。
 - 自动化回归使用隔离环境、临时库及关闭/冻结 Provider，不以个人 .env/DB 或真实服务可用为前提。真实只读验证与自动化回归分别留证，数据源不把首次真实验证推迟到发布。怀疑回归按需同条件与 clean main 对照；历史测试数量不是当前基线，更不能代替实际业务验收。
-- Offline M5 自带环境白名单、冻结 LLM/Search/Knowledge/Clock、固定 Seed、Mock 与公网 socket guard；默认报告到系统临时 artifact，仅显式 `--update-report` 更新 tracked 报告。
-- Live M5 在已有明确覆盖该场景及合理模型成本的任务授权内使用 `--mode live` 与 `M5_ALLOW_LIVE_PROVIDER=1`，无需逐次审批；仍临时 Eval DB、禁止券商/订单 mutation，不进入 CI、不替代离线 Gate。
+- Offline M5 不作为常规门禁，共用 PEER 核心变化时按需执行。它自带环境白名单、冻结 LLM/Search/Knowledge/Clock、固定 Seed、Mock 与公网 socket guard；默认报告到系统临时 artifact，仅显式 `--update-report` 更新 tracked 报告。
+- Live M5 在已有明确覆盖该场景及合理模型成本的任务授权内使用 `--mode live` 与 `M5_ALLOW_LIVE_PROVIDER=1`，无需逐次审批；仍临时 Eval DB、禁止券商/订单 mutation，不进入常规 CI。
 - 涉及关键业务时验收完整场景：输入/身份/来源 → 规则/数据/状态 → Web/MCP 呈现 → 人工确认边界 → 过期/失败/重试/一致性；Web/iOS 分别记录。测试数量、接口 PASS、健康检查或 synthetic=false 不代表生产业务验收。
 
 ### Automated CI
 
-[Quality Gates](../.github/workflows/ci.yml) 保持四项：`Backend tests`（compileall、文档 checker、全量 pytest）、`Frontend checks`（lint/build）、`Offline M5`、`MCP PoC tests`（原隔离协议/共享库/部署 guards 与合成 E2E）。专项环境/命令以 workflow 为准；根 pytest 不覆盖全部专项目录，不能冒充全覆盖。
+[Release validation](../.github/workflows/ci.yml) 是面向 main 的 PR 的唯一必需检查。它检出准确候选 SHA，记录实际 Git Tree，按差量选择验证。更新同一 PR 取消旧 Run。合并后 Tree 与已验收 Tree 一致时直接复用候选验证，main 和普通 push 不重复运行。Tree 变化须重新验证实际候选。未执行的检查按未执行记录。
 
-CI 对 main / codex 分支 push、面向 main 的 PR 及手动 dispatch 运行，contents:read、独立 timeout、同一分支或 PR 新提交取消旧 Run。不配置真实 Secret、不访问个人 DB/真实业务 Provider、不执行订单 mutation；不自动修复、提交、合并或部署。候选 exact HEAD 四项全绿才可集成；Linux CI 不替代 ARM/账号/设备实际验收。
+CI 只读取仓库，不使用私人配置、真实数据库或业务凭证，不自动合并、部署或执行交易。现有测试入口见 [dev_setup](dev_setup.md)，Linux CI 仍需与必要现场验收分别记录。
 
 ### Main branch protection
 
-2026-10-17 核对的 ruleset `Protect main with Quality Gates` 对 main 要求 linear history、禁止删除/force push、三个 required checks（Backend tests / Frontend checks / Offline M5）及 strict up-to-date；项目额外要求 MCP PoC tests 同样通过。平台未强制 PR/review 不构成绕过授权；项目仍须 PR、必要审查和明确合并授权（可包含在任务级授权中）；普通修复不默认额外独立审计。每次合并核对实际规则，不为方便关闭规则或使用 owner bypass。
+main 保持线性历史，禁止删除及非快进推送，要求候选跟上 main 且 GitHub Actions 的 `Release validation` 成功。按实际 ruleset 及任务级授权经 PR 合并，不使用 owner bypass。普通局部修改不默认做独立架构审计或重复专业验收。
 
 ### GitHub 集成与 Mac Mini 部署
 
-1. 检查全部 worktree，fetch 最新 main / PR head，保护无关工作；按授权 push 候选和更新 PR，检查 exact HEAD 的全部四项 CI。失败或实质性问题未解决不能合并。
-2. 核对已有明确合并授权（可为条件性任务级授权）、最新 base 与候选 ancestry 后，按 linear-history 允许方式集成；可 fast-forward 推送已验证的相同 HEAD 到 main（不 force / bypass、不 squash 既有历史）。base 变化则形成可审查新候选并重跑 Gate。
-3. 核对 PR MERGED、remote main / origin/main / local main 与预期 SHA，检查 main CI，记录 PR/Run/完整 revision。更新 local main 只在对应 worktree 干净且可 fast-forward 时进行，不覆盖其他工作。合并不创建 Tag/Release、不代表生产验收。
-4. **任务授权包含部署时**，先列生产影响、备份/预检/切换/验收/回滚与停止条件；Mini 沿用原 `install-github`，安装确认的 main ancestor 完整 SHA 和 exact-commit 四项 CI 成功。复用原组件环境、共享库、配置和凭证，不重复迁移、不复制 Dev .env。
-5. 安装不等于激活；必要一致性数据备份和旧启动入口备份完成后，在已授权范围内连续切换原组件，验收健康/契约/原功能及必要设备场景；失败恢复入口并核对健康。组件 SHA、依赖/资产、时间分别记录；离线包仅应急。
+1. 核对最新 main、候选 SHA、Git Tree 和实际 PR 验证。按授权合并，确认 PR 与最终 main SHA 的对应关系，并核对最终 Tree 与受验 Tree 完全一致。证据记录 PR、Run、SHA 与 Tree。干净的本地 main 可快进更新，保留其他 worktree 的工作。
+2. 纯文档不部署。任务级授权包含发布时，沿原 Mini `install-github` 安装精确的 main ancestor。使用已升级安装器，它核查目标关联的正式合并 PR、固定仓库的 workflow、最新运行、实际 checkout 和相同 Tree。异常树、失败或缺失证据停止安装。离线包只用于应急。
+3. 复用哈希锁定的依赖制品及现有合格备份。安装不切换运行版本，调用方仍负责必要的启动入口备份和实际切换。普通可逆代码按影响核对实际运行版本、轻量 Web/服务健康及本次变更。数据迁移或不可逆操作按风险取得一致性备份及必要恢复证据。代码回退前核对 Schema 和已写入数据兼容性。
 6. 代码回滚前核对数据/schema兼容性，不盲目覆盖共享 WAL。数据库回滚不能撤销券商已接订单；撤单/重试等 mutation 另行授权。常驻恢复、代理网络、每个数据源和真实成交逐项留证，不从 CI/health 推导全部 PASS。
 
 ## 7. 当前已知限制与技术债
@@ -107,7 +105,7 @@ CI 对 main / codex 分支 push、面向 main 的 PR 及手动 dispatch 运行�
 
 | 等级 | 示例与默认工作流 | 验证/人工边界 |
 |---|---|---|
-| L0 文档/规范 | 原文档整合、检查配置，无业务行为改变 | 文档检查/走查与四项 CI；不启动业务/生产；按任务授权 PR 或集成 |
+| L0 文档/规范 | 原文档整合、检查配置，无业务行为改变 | 文档检查/走查与单项 PR 验证；不启动业务/生产；按任务授权 PR 或集成 |
 | L1 局部 Bug/UI | 复现、定位原 owner、最小修复，无需独立架构评审 | 必要定向测试 + 正常 CI；适用时 smoke/E2E，不因局部修复获得生产写权限 |
 | L2 跨模块/口径/接口 | 列边界、状态/账户、兼容与最小扩展，复用原 owner | 代码 Gate + 合约/完整用户场景；新增平行体系先有架构依据/迁移退出及人工批准 |
 | L3 交易/生产/权限/迁移 | L2 加权限、必要备份、预检/恢复及停止条件 | 原安全/幂等/partial/unknown/恢复验收；既有只读调用默认允许；同步写/启停/恢复可任务级一次授权；交易仍独立授权，未做标 runtime-pending |
@@ -129,7 +127,7 @@ CI 对 main / codex 分支 push、面向 main 的 PR 及手动 dispatch 运行�
 2. **让 Agent 能选对工具。** 新工具使用稳定的 `snake_case` 动词和业务对象组合，例如 `get_`、`list_`、`preview_`、`start_`、`save_`。描述交代何时用、何时转用已有工具、是否访问外部来源、耗用付费额度或改变持久状态。输入明确身份、范围和时点。输出保留单位、来源、数据时间、质量和运行状态。Schema、参数及错误码以代码为准。
 3. **权限按实际效果核对。** 静态存量、带外部查询的只读结果、研究、预览与持久写入分别说明。MCP 注解用于提示，服务端的权限、账户及快照绑定、预算、幂等和人工确认继续独立执行。只读查询不得隐含同步、写入、付费研究或交易。缺证、过期、进行中、失败和未知维持原区别，错误只返回可操作的稳定安全码。已有请求或作业按原 ID 查询，未知或超时不自动重做。
 4. **随业务 PR 一起维护。** 新增、改名、影响语义/权限/注册条件的修改及退役，更新 Registry 对应行，填原 PR 模板的复用证据与维护判断。兼容入口的合并或退役先核实调用者、替代路径和迁移限制。无 MCP 变化沿用原流程。
-5. **复用现有验证。** 影响注册或权限时，在该工具原协议回归中验证条件开启和关闭、注解与实际行为、必要的拒绝/失败及兼容路径。文档 checker 负责链接。新行与代码注册、业务入口和已有测试同 PR 核对，不维护第二份 Schema，也不把任何生产工具总数写入治理门禁。沿用现有四项 CI 和风险分级。
+5. **复用现有验证。** 影响注册或权限时，在该工具原协议回归中验证条件开启和关闭、注解与实际行为、必要的拒绝/失败及兼容路径。文档 checker 负责链接。新行与代码注册、业务入口和已有测试同 PR 核对，不维护第二份 Schema，也不把任何生产工具总数写入治理门禁。沿用单项 PR 验证和风险分级。
 
 涉及 MCP 工具对外合同变化的生产发布，按 [MCP 工具合同发布与 ChatGPT 验收](WealthPilot_4x_Phase1_PoC03_MacMini_Deployment.md#mcp-工具合同发布与-chatgpt-验收) 刷新并验证客户端工具，在原发布回执分别记录服务端、工具发现及真实调用结果。
 
@@ -140,7 +138,7 @@ CI 对 main / codex 分支 push、面向 main 的 PR 及手动 dispatch 运行�
 1. 复核最小 diff/敏感性并精确暂存；执行第 6 节适用 Gate 与完整场景，CI-only 和本地证据分开。
 2. 按上面的 Registry 条件同步文档；其他架构/接口/数据口径变化更新对应现行文档/契约，无变化写 N/A + 原因。
 3. 填[PR 模板](../.github/pull_request_template.md)：问题/结果、复用证据、owner、风险/权限、检查/E2E、文档和未验收项。已确认、推断、UNKNOWN、runtime-pending 分开；无证据不勾选 PASS。
-4. 等最新 HEAD 四项 CI，通过且任务已授权合并则按第 6 节集成；若任务已明确覆盖部署及必要验收，连续执行，不重复询问。未包含部署授权的不跟随文档/代码合入自动执行。
+4. 等最新候选通过适用检查，任务已授权合并则按第 6 节集成；若任务已明确覆盖部署及必要验收，连续执行，不重复询问。未包含部署授权的不跟随文档/代码合入自动执行。
 
 ### 文档检查与会话验证
 

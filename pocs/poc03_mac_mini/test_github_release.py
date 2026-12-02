@@ -13,36 +13,10 @@ import github_release as release
 SHA = "a" * 40
 
 
-def checks():
-    return [{"id": i, "name": name, "app": {"slug": "github-actions"}, "head_sha": SHA,
-             "status": "completed", "conclusion": "success", "html_url": "https://github.com/fixture/check/" + str(i)}
-            for i, name in enumerate(release.CHECKS, 1)]
-
-
-def test_exact_sha_requires_all_four_successful_checks():
-    evidence = release.ci_evidence(SHA, lambda _: {"check_runs": checks()})
-    assert set(evidence["checks"]) == set(release.CHECKS)
-    with pytest.raises(ValueError, match="CI_NOT_GREEN"):
-        release.ci_evidence(SHA, lambda _: {"check_runs": checks()[:-1]})
-
-
-def test_newer_failed_rerun_not_hidden_by_old_success():
-    runs = checks(); failed = dict(runs[0], id=100, conclusion="failure")
-    with pytest.raises(ValueError, match="CI_NOT_GREEN"):
-        release.ci_evidence(SHA, lambda _: {"check_runs": runs + [failed]})
-
-
-def test_other_app_or_revision_cannot_supply_ci_pass():
-    for field, value in (("app", {"slug": "fixture"}), ("head_sha", "b" * 40), ("status", "in_progress")):
-        runs = checks(); runs[0][field] = value
-        with pytest.raises(ValueError, match="CI_NOT_GREEN"):
-            release.ci_evidence(SHA, lambda _: {"check_runs": runs})
-
-
 def test_short_sha_and_branch_ref_refused():
     for revision in ("main", "a" * 7, "../outside"):
         with pytest.raises(ValueError, match="FULL_GIT_SHA"):
-            release.ci_evidence(revision, lambda _: pytest.fail("no API call"))
+            release.release_validation_evidence(revision, "c" * 40, lambda _: pytest.fail("no API call"))
 
 
 def test_bad_cached_asset_refused_without_network(tmp_path):
@@ -77,39 +51,76 @@ def test_unmerged_git_commit_refused_before_assets_or_installer(tmp_path, monkey
     commit("base"); common.run([common.GIT, "switch", "-c", "unmerged"], cwd=source)
     unmerged = commit("candidate"); common.run([common.GIT, "switch", "main"], cwd=source)
     root = tmp_path / "prod"; (root / "run").mkdir(parents=True)
-    monkeypatch.setattr(release, "ci_evidence", lambda sha: {"revision": sha})
+    monkeypatch.setattr(release, "check_install_host", lambda *_: None)
+    monkeypatch.setattr(release, "release_validation_evidence", lambda *_: pytest.fail("unmerged evidence lookup"))
     def local_git(argv, **kwargs):
         return common.run([str(source) if str(arg) == release.REMOTE else arg for arg in argv], **kwargs)
     monkeypatch.setattr(release, "run", local_git)
     monkeypatch.setattr(release, "stage_assets", lambda *a: pytest.fail("unmerged asset download"))
-    monkeypatch.setattr(release, "install_release", lambda *a: pytest.fail("unmerged install"))
     with pytest.raises(subprocess.CalledProcessError):
         release.install_github(root, unmerged, sys.executable)
     assert not list((root / "run").iterdir())
 
 
-def test_verified_install_keeps_active_version_data_and_key(tmp_path, monkeypatch):
-    source = tmp_path / "source"; source.mkdir()
+def test_install_verifies_checkout_and_reuses_unchanged_environments(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
     common.run([common.GIT, "init", "-b", "main", source])
-    (source / "fixture").write_text("code")
-    common.run([common.GIT, "add", "fixture"], cwd=source)
-    common.run([common.GIT, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "code"], cwd=source)
-    revision = common.run([common.GIT, "rev-parse", "HEAD"], cwd=source).stdout.strip()
-    root = tmp_path / "prod"; (root / "run").mkdir(parents=True)
+    tools = source / "pocs/poc03_mac_mini"
+    (tools / "locks").mkdir(parents=True)
+    (tools / "evidence").mkdir()
+    (tools / "evidence/baseline-inventory.json").write_text('{"main": "fixture"}')
+    for name in ("mcp", "business"):
+        (tools / f"locks/{name}.txt").write_text(f"fixture-{name}")
+    revisions = []
+    trees = {}
+    for version in ("old", "new"):
+        (source / "fixture").write_text(version)
+        common.run([common.GIT, "add", "."], cwd=source)
+        common.run([common.GIT, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-m", version], cwd=source)
+        revision = common.run([common.GIT, "rev-parse", "HEAD"], cwd=source).stdout.strip()
+        revisions.append(revision)
+        trees[revision] = common.run([common.GIT, "rev-parse", "HEAD^{tree}"], cwd=source).stdout.strip()
+    root = tmp_path / "prod"
+    (root / "run").mkdir(parents=True)
+    (root / "releases").mkdir()
     for name in ("data", "runtime-key", "current"):
         (root / name).write_text("preserved fixture")
-    monkeypatch.setattr(release, "ci_evidence", lambda sha: {"revision": sha, "checks": {}})
+
     def local_git(argv, **kwargs):
+        if argv[-3:] == ["-m", "pip", "check"]:
+            assert argv[0].is_file()
+            return None
         return common.run([str(source) if str(arg) == release.REMOTE else arg for arg in argv], **kwargs)
+
+    def validate(sha, tree):
+        assert tree == trees[sha]
+        return {"revision": sha, "tree": tree}
+
+    def stage(code, directory, *, cache, prior_wheels):
+        directory.mkdir()
+        (directory / "wheels").mkdir()
+        return directory / "wheels", directory / "tunnel"
+
+    installed_roles = []
+
+    def install_environment(python, environment, wheels, lock):
+        installed_roles.append(lock.stem)
+        (environment / "bin").mkdir(parents=True)
+        (environment / "bin/python").touch()
+
+    monkeypatch.setattr(release, "check_install_host", lambda *_: None)
+    monkeypatch.setattr(release, "release_validation_evidence", validate)
     monkeypatch.setattr(release, "run", local_git)
-    monkeypatch.setattr(release, "stage_assets", lambda *a: ("fixture-wheels", "fixture-tunnel"))
-    def build(package, wheels, tunnel, code):
-        common.check_revision(code, revision); package.mkdir()
-    monkeypatch.setattr(release, "build", build)
-    installed = root / "releases" / revision; installed.mkdir(parents=True, mode=0o700)
-    monkeypatch.setattr(release, "install_release", lambda *a: installed)
-    assert release.install_github(root, revision, sys.executable) == installed
-    assert (installed / "github-install.json").is_file()
+    monkeypatch.setattr(release, "stage_assets", stage)
+    monkeypatch.setattr(release, "extract_tunnel", lambda *_: None)
+    monkeypatch.setattr(release, "install_environment", install_environment)
+    first, second = [release.install_github(root, revision, sys.executable) for revision in revisions]
+    assert installed_roles == ["mcp", "business"]
+    assert json.loads((first / "github-install.json").read_text())["reused_environments"] == []
+    assert json.loads((second / "github-install.json").read_text())["reused_environments"] == ["mcp", "business"]
+    assert (first / "envs/mcp").resolve() == (second / "envs/mcp").resolve()
     assert all((root / name).read_text() == "preserved fixture" for name in ("data", "runtime-key", "current"))
     assert not list((root / "run").iterdir())
 
@@ -121,9 +132,9 @@ CANDIDATE = "b" * 40
 def release_api():
     repo = {"full_name": release.REPOSITORY}
     pr = {"number": 9, "merged_at": "2026-12-01T12:00:00Z", "merge_commit_sha": SHA,
-          "head": {"repo": repo, "sha": CANDIDATE}, "base": {"repo": repo, "ref": "main"}}
+          "head": {"repo": repo, "sha": CANDIDATE, "ref": "codex/fixture"}, "base": {"repo": repo, "ref": "main"}}
     run = {"id": 123, "run_attempt": 2, "status": "completed", "conclusion": "success",
-           "head_sha": CANDIDATE, "path": ".github/workflows/ci.yml", "event": "pull_request",
+           "head_sha": CANDIDATE, "head_branch": "codex/fixture", "path": ".github/workflows/ci.yml", "event": "pull_request",
            "repository": repo, "head_repository": repo, "pull_requests": [],
            "html_url": "https://github.com/fixture/run/123"}
     job = {"id": 456, "name": "Release validation", "status": "completed", "conclusion": "success",
@@ -160,6 +171,7 @@ def test_same_tree_rejects_other_tree_or_absent_marker():
 
 @pytest.mark.parametrize("field,value,expected", [
     ("path", ".github/workflows/unrelated.yml", "RUN_MISSING"),
+    ("head_branch", "codex/unrelated", "RUN_MISSING"),
     ("event", "push", "RUN_MISSING"),
     ("head_repository", {"full_name": "fork/fake"}, "RUN_MISSING"),
     ("pull_requests", [{"number": 10}], "RUN_MISSING"),

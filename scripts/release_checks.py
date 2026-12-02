@@ -1,28 +1,42 @@
 """Select existing offline checks using the files changed by a release PR."""
 import argparse
+import configparser
 import fnmatch
 import os
+import re
 from pathlib import Path
 import subprocess
 
 
 AREAS = (
     ("backend/market_data/", ("tests/test_market_quote.py", "tests/test_public_market_kline.py")),
+    ("backend/services/market_data/", ("tests/test_market_quote.py", "tests/test_public_market_kline.py")),
     ("backend/services/investment_policy/", ("tests/test_investment_policy.py", "tests/test_policy*.py")),
+    ("backend/services/position_jobs", ("tests/test_position_jobs.py", "tests/test_l1_reliability.py")),
+    ("backend/services/allocation", ("tests/test_allocation_snapshot_errors.py", "tests/test_b2_allocation.py",
+                                     "tests/test_b3_allocation.py", "tests/test_c_allocation_integration.py")),
     ("backend/services/consumption/", ("backend/services/consumption/tests",)),
+    ("backend/api/consumption_mcp.py", ("backend/services/consumption/tests",)),
     ("backend/services/action/", ("backend/services/action/tests",)),
     ("backend/services/broker_sync/", ("backend/services/broker_sync/tests", "tests/test_portfolio_sync_corrections.py")),
+    ("docs/PATTERN_EVIDENCE_V1_REVIEW_GOVERNANCE_ACCEPTANCE.md", ("tests/technical_patterns",)),
+    ("docs/pattern_review/", ("tests/technical_patterns",)),
     ("pocs/poc03_mac_mini/", ("pocs/poc03_mac_mini/test_deployment.py",
                             "pocs/poc03_mac_mini/test_github_release.py",
                             "pocs/poc03_mac_mini/test_shared_database.py",
                             "pocs/poc03_mac_mini/test_restricted_web.py")),
 )
-DOC_NAMES = {"AGENTS.md", "README.md", "CHANGELOG.md", ".github/pull_request_template.md"}
+DOC_NAMES = {"AGENTS.md", "README.md", "CHANGELOG.md", "pull_request_template.md"}
 RELEASE_FILES = {".github/workflows/ci.yml", "scripts/release_checks.py", "scripts/check_engineering_docs.py"}
 MCP_PREFIXES = ("pocs/chatgpt_skills/", "pocs/poc02_wealth_mcp/", "pocs/poc01_private_mcp/")
+MCP_BINDINGS = (
+    "backend/services/position_jobs", "backend/services/investment_policy/", "backend/services/allocation",
+    "backend/services/consumption/", "backend/api/consumption_mcp.py", "app/shared_sqlite.py", "backend/mcp",
+)
 WEB_CONTRACTS = (
-    "pocs/poc03_mac_mini/web", "pocs/poc03_mac_mini/restricted_web", "pocs/poc03_mac_mini/policy_web",
+    "pocs/poc03_mac_mini/web_runner.py", "pocs/poc03_mac_mini/restricted_web", "pocs/poc03_mac_mini/policy_web",
     "backend/services/action/", "backend/api/action", "backend/api/routers/action",
+    "backend/api/portfolio_governance.py", "frontend/src/components/ConfirmOrderDialog.tsx",
 )
 
 
@@ -30,9 +44,13 @@ def select(paths, full=False):
     tests = set()
     mcp = browser = frontend = False
     for path in paths:
-        if path in DOC_NAMES or (path.startswith("docs/") and path.endswith(".md")):
+        runtime_evidence = path == "docs/PATTERN_EVIDENCE_V1_REVIEW_GOVERNANCE_ACCEPTANCE.md" or path.startswith("docs/pattern_review/")
+        if Path(path).name in DOC_NAMES or (path.startswith("docs/") and path.endswith((".md", ".png", ".svg", ".jpg", ".webp")) and not runtime_evidence):
             continue
-        if path in RELEASE_FILES or path == "tests/test_release_checks.py" or path == "pocs/poc03_mac_mini/github_release.py" or path == "pocs/poc03_mac_mini/test_github_release.py":
+        if path in RELEASE_FILES or path in {
+            "tests/test_release_checks.py", "pocs/poc03_mac_mini/github_release.py",
+            "pocs/poc03_mac_mini/test_github_release.py",
+        }:
             tests.update(("tests/test_release_checks.py", "pocs/poc03_mac_mini/test_github_release.py"))
         elif path.startswith("frontend/"):
             frontend = True
@@ -48,7 +66,9 @@ def select(paths, full=False):
                     break
             else:
                 full = True
-        if path.startswith(WEB_CONTRACTS):
+        if path.startswith(MCP_BINDINGS):
+            mcp = True
+        if path.startswith(WEB_CONTRACTS) or path == "backend/restricted_web.py":
             browser = frontend = True
     return tests, full, mcp, frontend, browser
 
@@ -73,11 +93,31 @@ def main():
     tests, full, mcp, frontend, browser = select(paths, args.full)
     python = any(path.endswith(".py") for path in paths)
     substantive = full or mcp or browser or bool(tests - {"tests/test_release_checks.py", "pocs/poc03_mac_mini/test_github_release.py"})
-    expanded = sorted({str(p) for test in tests for p in Path().glob(test)})
+    expanded = {p for test in tests for p in Path().glob(test)}
+    if full:
+        ini = configparser.ConfigParser()
+        ini.read("pytest.ini")
+        full_roots = [Path(root) for root in ini.get("pytest", "testpaths").split()]
+        expanded = {p for p in expanded if not any(p.is_relative_to(root) for root in full_roots)}
+    expanded = sorted(map(str, expanded))
+    browser_tests = sorted(path.removeprefix("frontend/") for path in paths
+                           if path.startswith("frontend/tests/e2e/") and path.endswith(".spec.ts") and Path(path).is_file())
+    if any(re.fullmatch(r"[a-zA-Z0-9_./-]+", path) is None for path in expanded + browser_tests):
+        parser.error("unsupported test path")
+    mcp_tests = set()
+    if mcp:
+        if any(path.startswith("pocs/poc01_private_mcp/") for path in paths):
+            mcp_tests.add("pocs/poc01_private_mcp/tests/test_http.py")
+        if any(path.startswith("pocs/poc02_wealth_mcp/") for path in paths):
+            mcp_tests.add("pocs/poc02_wealth_mcp/test_http.py")
+        if any(path.startswith(("pocs/chatgpt_skills/",) + MCP_BINDINGS) for path in paths):
+            mcp_tests.add("pocs/chatgpt_skills")
     fields = {
         "revision": revision, "tree": tree, "tests": " ".join(expanded),
         "python": python, "full": full, "business": substantive, "mcp": mcp,
         "frontend": frontend, "browser": browser,
+        "mcp_tests": " ".join(sorted(mcp_tests)), "browser_tests": " ".join(browser_tests),
+        "native_sync": any("guojin_native" in path or "/guojin/" in path for path in paths),
     }
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         for key, value in fields.items():

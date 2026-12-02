@@ -4,7 +4,7 @@
 
 ## 1. 发布前独立验收条件
 
-- 固定评审通过的完整 Git SHA，以及该 SHA 的四项 CI；在 ARM 候选环境验证 `ib_async==2.1.0` / `tigeropen==3.5.8`。不原地升级已运行的生产环境。
+- 固定正式合并的完整 Git SHA，并按[发布流程](PROJECT_GOVERNANCE.md#github-集成与-mac-mini-部署)核对受验 Git Tree；在 ARM 候选环境验证 `ib_async==2.1.0` / `tigeropen==3.5.8`。不原地升级已运行的生产环境。
 - 私下盘点 Web/Core/MCP 的实际组件 SHA、启动入口、数据库和契约路径、UID、0600 文件/0700 目录、inode、WAL、Portfolio 和物理索引。当前生产实际状态 UNKNOWN，不用开发机结果替代。
 - 确认一个完整券商账户只有一个 canonical Portfolio。订单 broker=ibkr 对应持仓 broker=snowball、source_channel=ibkr、实际同一账户。两套配置、多 Portfolio 归属、旧 run.owner=NULL 或证券身份碰撞均先人工核实，不能按最近一次 run、U 前缀或 Portfolio 1 猜测。
 - 私下列出历史 UNKNOWN/SUBMITTED、缺 ref/owner、已确认但无订单关联的旧策略/Batch。新代码拒绝这些不明授权重放。历史 NULL 字段不批量生成 submission_key；缺失真实 ref 的历史请求无法自动恢复，必须券商核实后重新发起独立人工意图。

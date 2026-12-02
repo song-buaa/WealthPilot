@@ -19,7 +19,7 @@ python scripts/check_engineering_docs.py
 git diff --check
 ```
 
-随后按任务授权创建 PR，检查 exact HEAD 的全部四项 CI。仅文档任务不连接 Mini、券商或 Provider。
+随后按任务授权创建 PR，核对实际候选 SHA、Git Tree 与 Release validation。仅文档任务不连接 Mini、券商或 Provider。
 
 ## 代码任务的离线基线
 
@@ -40,7 +40,7 @@ npm run lint
 npm run build
 ```
 
-在没有外部凭证的干净 shell 中运行；以上开关不证明所有新代码均隔离，测试作者仍须使用 mock/冻结 Provider。Offline M5 自带环境白名单、临时库/固定 Seed 和 socket guard，18/18 是代码 Gate；默认报告在系统临时目录。真实 integration marker / Live M5 不在默认测试授权中。专项 MCP、同步与部署 guard 的独立测试环境以[现有 CI](../.github/workflows/ci.yml)为准；`pytest.ini` 的 testpaths 不覆盖所有这些目录，不能用一次根 pytest 冒充全覆盖。
+在没有外部凭证的干净 shell 中运行；以上开关不证明所有新代码均隔离，测试作者仍须使用 mock/冻结 Provider。Offline M5 自带环境白名单、临时库/固定 Seed 和 socket guard，共用 PEER 核心变化时按需执行；默认报告在系统临时目录。真实 integration marker / Live M5 不在默认测试授权中。专项 MCP、同步与部署 guard 的独立测试环境以[现有 CI](../.github/workflows/ci.yml)为准；`pytest.ini` 的 testpaths 不覆盖所有这些目录，不能用一次根 pytest 冒充全覆盖。
 
 旧备忘曾要求 NO_PROXY / 等待在线后端；那属于历史在线 M5。默认 Offline M5 不依赖 localhost 服务、VPN 或真实 Provider。只在授权的本地 HTTP 调查中按需设置 `NO_PROXY=127.0.0.1,localhost`；不为离线测试修改用户全局代理配置。
 

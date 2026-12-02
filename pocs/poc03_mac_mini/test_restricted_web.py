@@ -581,3 +581,40 @@ def test_ef_production_allowlist_uses_existing_private_web_boundary(web, monkeyp
             assert client.get(prefix, headers={"origin": origin}).status_code == 200
             assert client.post("/api/action/orders", json={}).status_code == 404
     assert store.path.read_bytes() == before
+
+
+def test_web_build_reuses_only_verified_artifact_with_same_frontend_tree(tmp_path):
+    releases = tmp_path / "releases"
+    releases.mkdir()
+    source = tmp_path / "source"
+    common.run([common.GIT, "init", "-b", "main", source])
+
+    def install(index, front):
+        (source / "backend").write_text(index)
+        frontend = source / "frontend"
+        frontend.mkdir(exist_ok=True)
+        (frontend / "index.html").write_text(front)
+        common.run([common.GIT, "add", "."], cwd=source)
+        common.run([common.GIT, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-m", index], cwd=source)
+        sha = common.run([common.GIT, "rev-parse", "HEAD"], cwd=source).stdout.strip()
+        installed = releases / sha
+        installed.mkdir(mode=0o700)
+        common.run([common.GIT, "clone", source, installed / "code"])
+        return installed
+
+    previous = install("one", "same")
+    dist = previous / "web-dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("verified built asset")
+    common.write_json(previous / "web-assets.json", {
+        "revision": previous.name, "files": {"index.html": common.digest(dist / "index.html")}, "node_major": 22,
+    })
+    release = install("two", "same")
+    web_deploy.build_web(release, previous)
+    web_deploy.verify_dist(release)
+    assert common.private_json(release / "web-assets.json")["reused_from"] == previous.name
+    changed = install("three", "changed")
+    with pytest.raises(ValueError, match="WEB_FRONTEND_TREE_CHANGED"):
+        web_deploy.build_web(changed, previous)
+    assert not (changed / "web-dist").exists()

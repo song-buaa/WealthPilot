@@ -2,7 +2,7 @@
 
 本目录提供部署工具，不启动完整 WealthPilot 后端。PoC 02 的 server/worker/reader 原样复用；生产只有财富只读 MCP 和 Secure MCP Tunnel 两个 launchd job。
 
-Stage 1.5 主要路线已改为 GitHub PR/CI/main → Mini 拉取指定完整 SHA。deploy.py install-github 仅接受固定公开仓库的 main ancestor 和 exact-commit 四项 Actions success，安装不切换当前版本或启动服务；离线包为应急备用。
+通过 GitHub PR 的 Release validation 后，Mini 用新版 `deploy.py install-github` 拉取正式合并的完整 main SHA。安装器核对 PR、workflow、实际受验 Git Tree 与目标 Tree，复用哈希锁定的依赖制品和同锁同解释器的环境。安装不切换当前版本或启动服务。离线包只作应急。迁移时从已验收发布提交的受信副本启动新版安装器。依赖目录 `release-dependencies` 存在安装引用期间不能回收。Web 输入 Tree 一致且旧制品哈希核对通过时，沿用同一个构建入口并指定 `build --revision <SHA> --reuse-from <旧 SHA>`，可直接复用 Web 制品。
 
 完整步骤与第二阶段交接：[Mac Mini 执行说明](../../docs/WealthPilot_4x_Phase1_PoC03_MacMini_Deployment.md)。验收状态：[PoC 03 报告](../../docs/WealthPilot_4x_Phase1_PoC03_Report.md)。
 
