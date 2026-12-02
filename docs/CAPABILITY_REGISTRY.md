@@ -345,6 +345,10 @@ L1 v2 单标条件估值沿[原 4.2 研究准备](../backend/services/position_a
 
 复用 [SEC 原件解析](../research_v2/sec_disclosures.py)、[Evidence](../backend/services/market_data/evidence.py)和原 L1 v2 Context Pack。LI/XPEV 申报的独立月度总交付保留期间、车辆单位、来源及原件哈希；[冻结验证与 #92 去留](V42_PR92_CLOSEOUT.md)。
 
+### 登记资产分母
+
+原 [Portfolio/Wealth 冻结投影](../backend/services/investable_assets.py)共享于 [Allocation](../backend/services/allocation_service.py)、MCP 组合只读估算及集中度。资产统计的适用范围由已签发政策的分母语义决定，保留风险与资金资格。旧政策及历史冻结原件保持原合同。[U1 合同](U1_IMPLEMENTATION.md#登记资产分母按已生效政策选择) · [Fast Release L3 内容候选](v4.3/POLICY_FAST_RELEASE_P1.md#登记资产分母的-l3-内容候选)。
+
 ### MCP 通用市场报价
 
 - `get_market_quote` 复用[市场数据 QuoteData 与缓存](../backend/services/market_data/schema.py)、[Tiger／富途／AV／Binance 只读报价适配](../backend/services/market_data/quote_service.py)及[现有 MCP worker](../pocs/chatgpt_skills/worker.py)，支持 1–20 个明确市场的标的、逐项失败和有界备用来源。普通报价和涨跌幅优先使用该工具。

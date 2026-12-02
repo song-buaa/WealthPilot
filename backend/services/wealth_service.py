@@ -35,6 +35,14 @@ PENSION_SECURITY_ITEM_TYPES = frozenset({
 })
 
 
+def registered_pension_refs(positions, manual):
+    """Identify retirement rows from the original Portfolio and Wealth types."""
+    linked_manual = {f'wealth:{row["id"]}' for row in manual if row.get("already_investment_accounted")}
+    pensions = {f'wealth:{row["id"]}' for row in manual if row.get("item_type") in PENSION_SECURITY_ITEM_TYPES}
+    pensions.update(ref for ref,row in positions.items() if row.get("segment") == "养老")
+    return pensions | linked_manual, linked_manual
+
+
 def investable_inventory_identity(view, *, include_liabilities=False):
     """Identity only, no new amount ledger. Changes require renewed owner evidence."""
     from backend.services.investment_policy.contracts import digest

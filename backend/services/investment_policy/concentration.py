@@ -37,6 +37,11 @@ def _denominator(view, projection, at):
             or assets.as_of != view["captured_at"] or projection.snapshot_sha256 != digest(view)
             or not captured <= evaluated <= at):
         raise ValueError("CONCENTRATION_SNAPSHOT_BINDING_MISMATCH")
+    from .contracts import REGISTERED_ASSETS
+    if assets.denominator_basis == REGISTERED_ASSETS:
+        return (assets.denominator_cny if projection.status == "QUALIFIED" and assets.denominator_qualified
+                and assets.denominator_cny is not None and assets.denominator_cny > 0
+                and evaluated == at and projection.valid_until and at <= projection.valid_until else None)
     owner = view["data_quality"].get("investable_owner_evidence")
     from backend.services.wealth_service import owner_confirmation_expiry
     owner_until = owner_confirmation_expiry(owner, strategic=True) if owner else None
@@ -168,6 +173,10 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
     reference, snapshot = _pinned_policy(session, view["portfolio_id"], at)
     listings = getattr(snapshot, "listings", {})
     listing_names = {item.issuer_id: item.issuer_name for item in listings.values()}
+    from .contracts import REGISTERED_ASSETS
+    registered = snapshot.allocation.denominator == REGISTERED_ASSETS
+    if projection.policy_assets.denominator_basis != snapshot.allocation.denominator:
+        raise PolicyError("CONCENTRATION_POLICY_BINDING_MISMATCH")
     original_denominator = _denominator(view, projection, at)
     denominator = original_denominator if scenario is None else scenario[1] if scenario[2] else None
     if scenario is not None and scenario[2] and original_denominator is None:
@@ -202,9 +211,11 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
     expires_at = None
     if denominator is not None and scenario is None:
         from backend.services.wealth_service import owner_confirmation_expiry
-        owner_until = owner_confirmation_expiry(quality["investable_owner_evidence"], strategic=True)
+        owner_until = None if registered else owner_confirmation_expiry(quality["investable_owner_evidence"], strategic=True)
         expires_at = min(owner_until or projection.valid_until, projection.valid_until)
     btc_complete = (denominator is not None and btc_coverage.get("status") in {"ABSENT", "PRESENT"})
+    if registered and "STALE_ANALYSIS_VIEW" in projection.policy_assets.issues:
+        coverage_issues.add("CONCENTRATION_VIEW_STALE")
     principal = ZERO
     inputs = ((item, rows[item.source_ref], None) for item in projection.assets) if scenario is None else (
         (holding, holding.identity, holding) for holding in scenario[0].values())
@@ -227,7 +238,7 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
         if assignment and Decimal(assignment["amount_cny"]) != amount:
             raise ValueError("CONCENTRATION_CLASSIFICATION_AMOUNT_MISMATCH")
         if ((classified_assets is None or (assignment and assignment["bucket"] == "btc"))
-                and _btc_identity(ref, row, quality)):
+                and (_btc_identity(ref, row, quality) or (registered and _binance_btc(row)))):
             btc_amount += amount
             continue
         if ref in btc_coverage.get("asset_refs", []):
@@ -316,13 +327,18 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
     if denominator is not None and principal != denominator:
         raise ValueError("CONCENTRATION_DENOMINATOR_NOT_CLOSED")
     complete = denominator is not None and not coverage_issues
+    # Ratios remain available from the common denominator; stale source data
+    # cannot emit a current formal policy hit merely because D is computable.
+    risk_denominator = (None if registered and set(projection.policy_assets.issues) & {
+        "STALE_ANALYSIS_VIEW", "PRICE_STALE", "STALE_ACCOUNT_SYNC", "ACCOUNT_LAST_GOOD_OR_INVENTORY_UNVERIFIED"}
+        else denominator)
     issuer_rows = {}
     for issuer in sorted(direct.keys() | indirect.keys()):
         applicable = [r for r in issuer_rules if not r.subject
                       and not (issuer in exceptions and r.rule_id == "issuer.warning.default")]
         applicable += exceptions.get(issuer, [])
         lower = direct[issuer] + indirect[issuer]
-        risk, hits = _risk(applicable, lower, denominator, complete)
+        risk, hits = _risk(applicable, lower, risk_denominator, complete)
         issuer_rows[issuer] = {
             "issuer_name": listing_names.get(issuer) or ISSUERS[issuer][0],
             "direct_cny": direct[issuer], "direct_pct": _percent(direct[issuer], denominator),
@@ -332,9 +348,9 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
             "known_lower_bound_cny": lower, "known_lower_bound_pct": _percent(lower, denominator),
             "proven_upper_bound_pct": _percent(lower, denominator) if complete else None,
             "risk_status": risk, "policy_hits": hits, "unknown_coverage": not complete,
-            "repayment_threshold": _critical(lower, denominator, review.threshold, complete),
+            "repayment_threshold": _critical(lower, risk_denominator, review.threshold, complete),
         }
-    btc_risk, btc_hits = _risk(btc_rules, btc_amount, denominator, btc_complete)
+    btc_risk, btc_hits = _risk(btc_rules, btc_amount, risk_denominator, btc_complete)
     if scenario is not None:
         for details in issuer_rows.values():
             details["scenario_risk_status"] = details.pop("risk_status")

@@ -4,14 +4,15 @@ No loader, database, provider or policy resolver. Scope evidence is an internal
 source-owner extension of the frozen view, never client arguments or a second
 asset ledger. Old views without it remain UNKNOWN. Allocation consumes this projection.
 """
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+import re
 from decimal import Decimal, InvalidOperation
 from typing import Literal
 
 from pydantic import Field, ValidationError
 
 from app.asset_views import VIEW_TTL, decode, dumps, snapshot_number, _source_current, manual_quality_issues, _stored_fx_current
-from backend.services.investment_policy.contracts import Contract, digest
+from backend.services.investment_policy.contracts import REGISTERED_ASSETS, Contract, digest
 from backend.services.investment_policy.runtime import PolicyAssets
 
 
@@ -93,6 +94,7 @@ class ProjectedAsset(Contract):
     state: Literal['INCLUDED', 'EXCLUDED', 'UNKNOWN']
     reason: str
     amount_cny: Decimal | None
+    valuation_basis: str | None = None
     issues: list[str]
 
 
@@ -110,6 +112,8 @@ class InvestableProjection(Contract):
     net_assets_cny: Decimal | None
     wealth_totals_status: Literal['OBSERVED', 'UNKNOWN']
     amount_unit: Literal['CNY major decimal'] = 'CNY major decimal'
+    known_registered_assets_cny: Decimal | None = None
+    negative_cash_liability_cny: Decimal | None = None
     execution_authorized: Literal[False] = False
 
 
@@ -127,7 +131,7 @@ def _evidenced(refs):
     return bool(refs) and all(ref.strip() for ref in refs)
 
 
-def project_investable_assets(view, *, portfolio_id, snapshot_id, snapshot_sha256, at, strategic=True):
+def project_investable_assets(view, *, portfolio_id, snapshot_id, snapshot_sha256, at, strategic=True, denominator_basis="QUALIFIED_INVESTABLE_ASSETS"):
     """Validate source identity/hash and derive qualification, never trust flags.
 
     The hash must come from the original frozen-input owner. A content digest
@@ -141,10 +145,14 @@ def project_investable_assets(view, *, portfolio_id, snapshot_id, snapshot_sha25
             or source.get('portfolio_id') != portfolio_id
             or source.get('snapshot_id') != snapshot_id or source.get('state') != 'ready'):
         raise ValueError('INVESTABLE_SNAPSHOT_SCOPE_MISMATCH')
-    snapshot_number(snapshot_id)
+    registered = denominator_basis == REGISTERED_ASSETS
+    if snapshot_id != "current-observation" or not registered:
+        snapshot_number(snapshot_id)
     actual_hash = digest(source)
     if snapshot_sha256 != actual_hash:
         raise ValueError('INVESTABLE_SNAPSHOT_HASH_MISMATCH')
+    if registered:
+        return _project_registered(source, at, actual_hash, strategic=strategic)
     quality = source.get('data_quality', {})
     view_age = VIEW_TTL if strategic else 300
     inventory_age = ACCOUNT_INVENTORY_MAX_AGE if strategic else 300
@@ -336,3 +344,205 @@ def project_investable_assets(view, *, portfolio_id, snapshot_id, snapshot_sha25
         status='QUALIFIED' if qualified else 'UNKNOWN', valid_until=min(limits) if qualified else None,
         policy_assets=receipt, assets=projected, total_assets_cny=assets, liabilities_cny=debt,
         net_assets_cny=net, wealth_totals_status='OBSERVED' if net is not None else 'UNKNOWN')
+
+
+def _reference_amount(row, currency, at):
+    """Validate the frozen #189 reference amount and its currency/quantity basis."""
+    quote = row["market_valuation"]
+    basis = row.get("security_currency") or currency
+    if (not isinstance(quote, dict) or quote.get("currency") != basis
+            or quote.get("freshness") not in {"REALTIME", "DELAYED", "RECENT_CLOSE"}
+            or not quote.get("source") or not quote.get("price_as_of")
+            or quote.get("original_value_basis") != "FROZEN_QUANTITY"):
+        return None
+    if basis != currency and not (basis == "HKD" and currency == "CNY" and row.get("broker") == "guojin"
+            and row.get("broker_security_type") == "QNX_NATIVE_POSITION"
+            and row.get("price_basis") == "BROKER_CNY_VALUE_PER_UNIT"
+            and re.fullmatch(r"[0-9]{4,5}\.(HGT|SGT):HK", row.get("symbol") or "")):
+        return None
+    try:
+        label = quote["price_as_of"]
+        if len(label) == 10:
+            if date.fromisoformat(label) > at.date():
+                return None
+        else:
+            stamp = datetime.fromisoformat(label)
+            if stamp.tzinfo is None or stamp > at:
+                return None
+    except (TypeError, ValueError):
+        return None
+    price, qty = _amount(quote.get("price")), _amount(row.get("quantity"))
+    converted = _amount(quote.get("reference_value_cny"))
+    rate = _amount(quote.get("fx_rate_to_cny", 1 if basis == "CNY" else row.get("fx_rate_to_cny")))
+    if not price or qty is None or not rate or converted is None or (basis == "CNY" and rate != 1):
+        return None
+    if basis != "CNY":
+        fx = quote.get("valuation_fx") or {
+            "rate": row.get("fx_rate_to_cny"), "rate_date": row.get("fx_rate_date")}
+        if (not isinstance(fx, dict) or _amount(fx.get("rate")) != rate
+                or fx.get("rate_date") != quote.get("fx_rate_date")
+                or not _stored_fx_current(dict(currency=basis, original_currency=basis,
+                                               fx_rate_to_cny=rate, fx_rate_date=fx.get("rate_date")), at)):
+            return None
+    if abs(qty * price * rate - converted) > Decimal("0.02"):
+        return None
+    return converted
+
+
+def _project_registered(source, at, actual_hash, *, strategic):
+    from backend.services.wealth_service import registered_pension_refs
+    from backend.utils.symbol import parse_symbol
+
+    quality = source["data_quality"]
+    clock = source["captured_at"]
+    observation = datetime.fromisoformat(clock)
+    if observation.tzinfo is None or observation > at:
+        raise ValueError("INVESTABLE_SNAPSHOT_CLOCK_INVALID")
+    # Keep the strict receipt for execution-adjacent callers. Strategic reads may
+    # use a labeled historical amount; their individual risk metrics qualify separately.
+    expiry = at + timedelta(seconds=VIEW_TTL) if strategic else observation + timedelta(minutes=5)
+    warnings = {code for code in quality.get("issues", ()) if not code.startswith("INVESTABLE_OWNER_")}
+    blockers = set()
+    if not _source_current(clock, at, VIEW_TTL):
+        warnings.add("STALE_ANALYSIS_VIEW")
+    if expiry < at:
+        blockers.add("INVESTABLE_SNAPSHOT_STALE")
+
+    positions = quality.get("investable_security_inputs", quality.get("security_inputs", []))
+    manual = source["views"]["get_manual_wealth_items"]["items"]
+    accounts = quality.get("investable_accounts", quality.get("accounts", []))
+    keys = [f'position:{r["id"]}' for r in positions] + [f'wealth:{r["id"]}' for r in manual]
+    if len(set(keys)) != len(keys) or any(type(r["id"]) is not int or r["id"] <= 0 for r in [*positions, *manual]):
+        raise ValueError("INVESTABLE_DUPLICATE_OR_INVALID_SOURCE_ID")
+    if "positions" in source["views"] and (
+            {r["id"] for r in source["views"]["positions"]["items"]} != {r["id"] for r in positions}):
+        blockers.add("INVESTABLE_POSITION_SCOPE_INCOMPLETE")
+
+    position_refs = {f'position:{r["id"]}': r for r in positions}
+    account_map = {r["account_ref"]: r for r in accounts}
+    if len(account_map) != len(accounts) or None in account_map:
+        blockers.add("INVESTABLE_ACCOUNT_IDENTITY_UNKNOWN")
+    for account in accounts:
+        publication = str(account.get("publication_status", "")).lower()
+        if publication in {"diverged", "conflict", "mismatched"}:
+            blockers.add("INVESTABLE_SYNC_PUBLICATION_CONFLICT")
+        if account.get("fill_sync_pending"):
+            blockers.add("FILL_SYNC_PENDING_OR_UNVERIFIED")
+        if not _inventory_current(account, at, strategic=True):
+            warnings.add("ACCOUNT_LAST_GOOD_OR_INVENTORY_UNVERIFIED")
+
+    # Only an actual, identified pension duplicate needs a link. Missing global
+    # Owner evidence is immaterial when all registered pension rows are separate.
+    pension_refs, linked_manual = registered_pension_refs(position_refs, manual)
+    linked = set()
+    scope = quality.get("investable_scope_evidence") or {}
+    if any(disposition.get("reason") == "DUPLICATE" and ref in keys and ref not in linked_manual
+           for ref, disposition in scope.get("dispositions", {}).items()):
+        blockers.add("ASSET_DUPLICATION_LINK_UNVERIFIED")
+    for ref in sorted(linked_manual):
+        links = scope.get("pension_links", {}).get(ref, [])
+        disposition = scope.get("dispositions", {}).get(ref, {})
+        if (scope.get("portfolio_id") != source["portfolio_id"] or scope.get("snapshot_id") != source["snapshot_id"]
+                or disposition.get("state") != "EXCLUDED" or disposition.get("reason") != "DUPLICATE"
+                or not _evidenced(disposition.get("evidence_refs", [])) or not links
+                or len(links) != len(set(links)) or set(links) - position_refs.keys() or linked.intersection(links)
+                or any(scope.get("dispositions", {}).get(target, {}).get("reason") != "PENSION"
+                       or scope["dispositions"][target].get("state") != "EXCLUDED"
+                       or not _evidenced(scope["dispositions"][target].get("evidence_refs", [])) for target in links)):
+            blockers.add("PENSION_HOLDING_LINK_UNVERIFIED")
+        else:
+            linked.update(links)
+    pension_refs |= linked
+
+    amounts = Decimal(0)
+    registered_total = Decimal(0)
+    negative_cash = Decimal(0)
+    pension_values_known = True
+    projected = []
+    seen = set()
+    fx_ok = True
+    rows = list(position_refs.items()) + [(f'wealth:{r["id"]}', r) for r in manual if str(r.get("kind")).lower()=="asset"]
+    for ref, row in rows:
+        position = ref in position_refs
+        raw = row.get("market_value_cny") if position else row.get("current_value")
+        amount = _amount(raw)
+        reason, state = "FREE_INVESTMENT", "INCLUDED"
+        row_issues = []
+        basis = "STORED_BROKER_VALUE" if position else "STORED_MANUAL_VALUE"
+        cash = position and row.get("vehicle_type") == "CASH"
+        currency = row.get("original_currency") or row.get("currency")
+        if position:
+            symbol = row.get("security_symbol") or row.get("symbol")
+            identity = (row.get("account_ref"), row.get("symbol") or row.get("ticker"))
+            if identity[0] and identity[1]:
+                if identity in seen:
+                    row_issues.append("ASSET_DUPLICATE_HOLDING")
+                seen.add(identity)
+            if row.get("broker") and (row.get("account_ref") not in account_map or not symbol):
+                row_issues.append("ASSET_SECURITY_IDENTITY_INVALID")
+            if row.get("broker") and symbol and not cash and row.get("vehicle_type") != "CRYPTO":
+                try:
+                    ticker, market = parse_symbol(symbol)
+                    if not ticker or symbol != f"{ticker}:{market}":
+                        raise ValueError
+                    security_currency = row.get("security_currency") or currency
+                    if market in {"US", "HK", "SH", "SZ"} and security_currency != {
+                            "US": "USD", "HK": "HKD", "SH": "CNY", "SZ": "CNY"}[market]:
+                        row_issues.append("ASSET_SECURITY_CURRENCY_INVALID")
+                except (ValueError, AttributeError):
+                    row_issues.append("ASSET_SECURITY_IDENTITY_INVALID")
+        if ref in pension_refs:
+            reason, state = ("DUPLICATE" if ref in linked_manual else "PENSION"), "EXCLUDED"
+            if ref not in linked_manual:
+                if amount is None or row_issues:
+                    pension_values_known = False
+                    warnings.add("REGISTERED_PENSION_VALUE_UNAVAILABLE")
+                else:
+                    registered_total += amount
+        else:
+            if (not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3,5}", currency)
+                    or currency != "CNY" and (not _amount(row.get("fx_rate_to_cny")) or not _stored_fx_current(row, at))):
+                row_issues.append("FX_STORED_VALUATION_UNVERIFIED")
+                fx_ok = False
+            if cash and amount is None and (debt := _amount(str(raw).removeprefix("-"))) is not None and str(raw).startswith("-"):
+                reason, state, amount = "SIGNED_CASH_LIABILITY", "EXCLUDED", debt
+                if not row_issues:
+                    negative_cash += debt
+            elif row.get("market_valuation") is not None:
+                reference = _reference_amount(row, currency, at)
+                if reference is None:
+                    row_issues.append("REFERENCE_VALUATION_INVALID")
+                else:
+                    amount, basis = reference, "FROZEN_MARKET_REFERENCE"
+            elif position and not cash and row.get("vehicle_type") != "CRYPTO":
+                warnings.add("STORED_BROKER_VALUATION_FALLBACK")
+            if amount is None:
+                row_issues.append("ASSET_VALUE_UNVERIFIED")
+            if state == "INCLUDED" and not row_issues:
+                amounts += amount
+                registered_total += amount
+        if row_issues:
+            blockers.update(f"{ref}:{code}" for code in row_issues)
+            state = "UNKNOWN"
+        projected.append(ProjectedAsset(source_ref=ref, state=state, reason=reason,
+            amount_cny=amount, valuation_basis=basis, issues=row_issues))
+
+    if amounts <= 0:
+        blockers.add("INVESTABLE_POSITIVE_DENOMINATOR_UNVERIFIED")
+    debt = _amount(source.get("totals", {}).get("total_liabilities"))
+    if any(_amount(row.get("current_value")) is None for row in manual if str(row.get("kind")).lower()=="liability"):
+        debt = None
+        warnings.add("REGISTERED_LIABILITY_VALUE_UNAVAILABLE")
+    pension_ok = "PENSION_HOLDING_LINK_UNVERIFIED" not in blockers
+    qualified = not blockers
+    receipt = PolicyAssets(portfolio_id=source["portfolio_id"], snapshot_id=source["snapshot_id"], as_of=clock,
+        denominator_basis=REGISTERED_ASSETS, denominator_cny=amounts if qualified else None,
+        denominator_qualified=qualified, complete_inventory=qualified, fx_qualified=fx_ok,
+        pension_exclusion_verified=pension_ok, deduplication_verified=pension_ok and not any(
+            "ASSET_DUPLICATE_HOLDING" in code for code in blockers), issues=sorted(blockers | warnings))
+    return InvestableProjection(snapshot_sha256=actual_hash, evaluated_at=at.isoformat(),
+        status="QUALIFIED" if qualified else "UNKNOWN", valid_until=expiry if qualified else None,
+        policy_assets=receipt, assets=projected, total_assets_cny=registered_total if qualified and pension_values_known else None,
+        liabilities_cny=debt, net_assets_cny=registered_total-debt-negative_cash if qualified and pension_values_known and debt is not None else None,
+        wealth_totals_status="OBSERVED" if qualified and pension_values_known and debt is not None else "UNKNOWN",
+        known_registered_assets_cny=registered_total, negative_cash_liability_cny=negative_cash)

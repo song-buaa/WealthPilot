@@ -19,6 +19,7 @@ from .store import clock
 HASH = r"^[0-9a-f]{64}$"
 CANDIDATE_VERSION = "wp.policy.fast-release.v1"
 CONTENT_VERSION = "wp.policy.fast-release.v1.1"
+CONTENT_OPERATIONS = frozenset({"PUBLISH_L2", "PUBLISH_L3"})
 
 
 class Approval(Contract):
@@ -35,7 +36,7 @@ class Approval(Contract):
 
 class ContentApproval(Approval):
     contract: Literal["wp.policy.fast-release.v1.1"]
-    operation: Literal["PUBLISH_L2"]
+    operation: Literal["PUBLISH_L2", "PUBLISH_L3"]
 
 
 
@@ -86,7 +87,7 @@ def verify_config_bundle(store, db, scope, bundle_id, row, value):
 
 
 def _approval(approval, signature, key_hex, expected, *, at):
-    auth = (ContentApproval if expected["operation"] == "PUBLISH_L2" else Approval).model_validate(approval)
+    auth = (ContentApproval if expected["operation"] in CONTENT_OPERATIONS else Approval).model_validate(approval)
     checked = {key: getattr(auth, key) for key in expected}
     if checked != expected or not auth.approved_by.strip() or not auth.approval_id.strip():
         raise PolicyError("APPROVAL_TARGET_MISMATCH")
@@ -164,7 +165,7 @@ def preview(publisher, scope, config, listings, *, code_sha, rollback_to=None, e
 
 
 def preview_content(publisher, scope, sources, *, code_sha):
-    from .external_content import make_bundle, source_bindings
+    from .external_content import derive_revision, make_bundle, source_bindings
     if not re.fullmatch(r"[0-9a-f]{40}", code_sha):
         raise PolicyError("INSTALLED_CODE_SHA_REQUIRED")
     store = publisher.store
@@ -174,11 +175,15 @@ def preview_content(publisher, scope, sources, *, code_sha):
         if not active or any(row["environment"] != publisher.environment or row.get("synthetic")
                              for row in releases):
             raise PolicyError("FORMAL_PREDECESSOR_REQUIRED")
-        candidate = dict(contract=CONTENT_VERSION, operation="PUBLISH_L2", change_level="L2",
+        base, previous_philosophy, previous_policy = _base(store, db, scope, active["bundle_id"])
+        bindings = source_bindings(base)
+        _, semantic_changes = derive_revision(base, previous_philosophy, previous_policy, *sources, head+1, bindings)
+        level = "L3" if "registered_asset_scope" in semantic_changes else "L2"
+        candidate = dict(contract=CONTENT_VERSION, operation=f"PUBLISH_{level}", change_level=level,
             environment=publisher.environment, scope=scope, store_identity=fast_store_identity(store),
             before=_before(head, releases, active), code_sha=code_sha, created_at=at)
         source_hashes = dict(zip(("philosophy", "policy"), (digest_bytes(x) for x in sources), strict=True))
-        candidate["bindings"] = source_bindings(parse_snapshot(active["snapshot"]))
+        candidate["bindings"] = bindings
         candidate["request_id"] = "content-" + digest(candidate | {"source_hashes":source_hashes})
         bundle, changes = make_bundle(store, db, scope, active["bundle_id"], sources,
             candidate["request_id"], head, at, candidate["bindings"])
@@ -200,8 +205,10 @@ def _candidate_content(store, db, candidate, sources):
         raise PolicyError("TARGET_OWNER_BINDING_CHANGED")
     bundle, changes = make_bundle(store, db, candidate["scope"], parent, sources,
         candidate["request_id"], candidate["before"]["head"], candidate["created_at"], candidate["bindings"])
+    level = "L3" if "registered_asset_scope" in changes else "L2"
     if (candidate["target"] != _reference(bundle) or candidate["source_hashes"] != bundle["source_hashes"]
-            or candidate["changes"] != changes or candidate["change_level"] != "L2"):
+            or candidate["changes"] != changes or candidate["change_level"] != level
+            or candidate["operation"] != f"PUBLISH_{level}"):
         raise PolicyError("FROZEN_CONTENT_CANDIDATE_MISMATCH")
     return bundle
 
@@ -232,7 +239,7 @@ def _verify_receipts(receipts, candidate, phase, reference=None):
 def verify_config_release(store, db, bundle, release):
     proof = release["policy_config_proof"]
     candidate = proof["candidate"]
-    if (candidate["contract"] != (CONTENT_VERSION if candidate["operation"] == "PUBLISH_L2" else CANDIDATE_VERSION) or candidate["target"] != _reference(bundle)
+    if (candidate["contract"] != (CONTENT_VERSION if candidate["operation"] in CONTENT_OPERATIONS else CANDIDATE_VERSION) or candidate["target"] != _reference(bundle)
             or _identity_keys(candidate) != {k: release[k] for k in ("scope", "environment", "store_identity")}
             or fast_store_identity(store) != candidate["store_identity"]
             or release["action"] != ("ROLLBACK" if candidate["operation"] == "ROLLBACK" else "RELEASE")
@@ -242,8 +249,10 @@ def verify_config_release(store, db, bundle, release):
             or release["request_sha256"] != _sealed_digest(candidate)
             or release["bundle_sha256"] != digest(bundle)):
         raise PolicyError("CONFIG_RELEASE_PROOF_INVALID")
-    if candidate["operation"] == "PUBLISH_L2" and (
-            bundle.get("external_predecessor") != candidate["before"]["active"]["bundle_id"]
+    if candidate["operation"] in CONTENT_OPERATIONS and (
+            candidate["operation"] != ("PUBLISH_L3" if "registered_asset_scope" in candidate["changes"] else "PUBLISH_L2")
+            or candidate["change_level"] != candidate["operation"].removeprefix("PUBLISH_")
+            or bundle.get("external_predecessor") != candidate["before"]["active"]["bundle_id"]
             or bundle["external_bindings"] != candidate["bindings"]
             or bundle["source_hashes"] != candidate["source_hashes"]
             or clock(release["recorded_at"]) - clock(candidate["created_at"]) > timedelta(hours=24)):
@@ -305,10 +314,10 @@ def publish(publisher, candidate, approval, signature, trust, *, check_candidate
     code_sha = trust["code_sha"]
     if (_identity_keys(candidate) != dict(scope=trust["scope"], environment=publisher.environment,
                 store_identity=fast_store_identity(store)) or candidate["code_sha"] != code_sha
-            or candidate["contract"] != (CONTENT_VERSION if candidate["operation"] == "PUBLISH_L2" else CANDIDATE_VERSION)
+            or candidate["contract"] != (CONTENT_VERSION if candidate["operation"] in CONTENT_OPERATIONS else CANDIDATE_VERSION)
             or trust["environment"] != publisher.environment
             or trust["store_identity"] != fast_store_identity(store)
-            or candidate["operation"] not in {"PUBLISH_L1", "PUBLISH_L2", "ROLLBACK"}):
+            or candidate["operation"] not in (CONTENT_OPERATIONS | {"PUBLISH_L1", "ROLLBACK"})):
         raise PolicyError("FAST_RELEASE_INSTALLATION_BINDING_MISMATCH")
     now = publisher.now()
     key = trust["approval_key"]
@@ -316,15 +325,15 @@ def publish(publisher, candidate, approval, signature, trust, *, check_candidate
         "operation":candidate["operation"], "candidate_sha256":_sealed_digest(candidate)}, at=now)
     if auth.approved_by != trust["approved_by"] or clock(auth.approved_at) < clock(candidate["created_at"]):
         raise PolicyError("APPROVAL_SUBJECT_OR_CLOCK_INVALID")
-    if candidate["operation"] == "PUBLISH_L2" and (sources is None or len(sources) != 2 or
+    if candidate["operation"] in CONTENT_OPERATIONS and (sources is None or len(sources) != 2 or
             candidate["source_hashes"] != dict(zip(("philosophy","policy"), map(digest_bytes,sources), strict=True))):
         raise PolicyError("FROZEN_CONTENT_CANDIDATE_MISMATCH")
     prior = _compare_live(publisher, candidate)
-    if candidate["operation"] == "PUBLISH_L2" and publisher.environment == "PRODUCTION" and not re.fullmatch(
+    if candidate["operation"] in CONTENT_OPERATIONS and publisher.environment == "PRODUCTION" and not re.fullmatch(
             r"https://github\.com/song-buaa/WealthPilot/issues/[1-9][0-9]*#issuecomment-[1-9][0-9]*", auth.approval_id):
         raise PolicyError("FORMAL_APPROVAL_RECORD_REQUIRED")
     if not prior:
-        if candidate["operation"] == "PUBLISH_L2" and clock(now) - clock(candidate["created_at"]) > timedelta(hours=24):
+        if candidate["operation"] in CONTENT_OPERATIONS and clock(now) - clock(candidate["created_at"]) > timedelta(hours=24):
             raise PolicyError("POLICY_CANDIDATE_EXPIRED")
         scope = candidate["scope"]
         effective_date = clock(now).date()
@@ -342,7 +351,7 @@ def publish(publisher, candidate, approval, signature, trust, *, check_candidate
                     raise PolicyError("TARGET_OWNER_BINDING_CHANGED")
                 bundle, _, _ = _make_bundle(store, db, scope, candidate["inputs"], candidate["request_id"],
                                              candidate["before"]["head"], candidate["created_at"])
-        elif candidate["operation"] == "PUBLISH_L2":
+        elif candidate["operation"] in CONTENT_OPERATIONS:
             with store.connection() as db:
                 bundle = _candidate_content(store, db, candidate, sources)
         else:
@@ -400,7 +409,7 @@ def _commit(publisher, db, candidate, auth, key, signature, evidence, backup_rec
         if (base != candidate["inputs"]["base_id"] or candidate["changes"] != semantic_diff(
                 from_snapshot(parse_snapshot(predecessor["snapshot"])), TargetConfig.model_validate(candidate["inputs"]["config"]))):
             raise PolicyError("CANDIDATE_SEMANTIC_DIFF_INVALID")
-    elif candidate["operation"] == "PUBLISH_L2":
+    elif candidate["operation"] in CONTENT_OPERATIONS:
         request_id = candidate["request_id"]
         bundle = _candidate_content(store, db, candidate, sources)
         ph, policy = sources

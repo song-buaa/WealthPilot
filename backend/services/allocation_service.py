@@ -69,7 +69,7 @@ def get_snapshot(portfolio_id: int, *, snapshot_id=None) -> AllocationSnapshot:
         return build_allocation_snapshot(positions, segment="投资")
 
 
-def read_allocation_estimate(portfolio_id, *, snapshot_id=None, database=None, contract=None):
+def _read_allocation_view(portfolio_id, *, snapshot_id=None, database=None, contract=None, market_valuation=False):
     """Read one immutable or current stored inventory without reserving any sync."""
     from pathlib import Path
     import os
@@ -88,7 +88,10 @@ def read_allocation_estimate(portfolio_id, *, snapshot_id=None, database=None, c
         else:
             copy_info, path = asset_views.create_frozen_copy(database, contract)
             try:
-                view = worker_call(path, portfolio_id, "capture_asset_view", {"internal": copy_info}, frozen=True)
+                args = {"internal":copy_info}
+                if market_valuation and contract:
+                    args["market_valuation"] = True
+                view = worker_call(path, portfolio_id, "capture_asset_view", args, frozen=True)
                 view["snapshot_id"] = "current-observation"
                 freeze_investable_scope(view)
             finally:
@@ -107,6 +110,33 @@ def read_allocation_estimate(portfolio_id, *, snapshot_id=None, database=None, c
         return None
     if view["portfolio_id"] != portfolio_id:
         return None
+    return view
+
+
+def read_allocation_estimate(portfolio_id, *, snapshot_id=None, database=None, contract=None):
+    from backend.services.investment_policy.runtime import current
+    session = current(portfolio_id)
+    view = _read_allocation_view(portfolio_id, snapshot_id=snapshot_id, database=database, contract=contract,
+                                 market_valuation=session.registered_assets)
+    if view is None:
+        return None
+    if session.registered_assets:
+        from backend.services.investable_assets import project_investable_assets
+        from backend.services.investment_policy.contracts import REGISTERED_ASSETS, digest
+        from app.asset_views import now
+        projection = project_investable_assets(view, portfolio_id=portfolio_id, snapshot_id=view["snapshot_id"],
+            snapshot_sha256=digest(view), at=now(), denominator_basis=REGISTERED_ASSETS)
+        _, amounts, unclassified = _classified_amounts(view, projection, registered=True)
+        denominator = projection.policy_assets.denominator_cny
+        subtotal = sum(amounts.values()) + unclassified
+        if not subtotal:
+            return None
+        return dict(status="AVAILABLE" if denominator is not None else "PARTIAL", scope=REGISTERED_ASSETS,
+            snapshot_id=snapshot_id, snapshot_sha256=projection.snapshot_sha256, as_of=view["captured_at"],
+            observed_subtotal_cny=str(subtotal), denominator_cny=str(denominator) if denominator is not None else None,
+            denominator_qualified=denominator is not None, unclassified_amount_cny=str(unclassified),
+            by_class={key:dict(amount=float(value), ratio=float(value / subtotal)) for key,value in amounts.items()},
+            issues=projection.policy_assets.issues, risk_status="UNKNOWN", execution_authorized=False)
     return estimate_allocation(view, snapshot_id=snapshot_id)
 
 
@@ -220,6 +250,45 @@ def estimate_allocation(view, *, snapshot_id=None):
     }
 
 
+def _classified_amounts(view, projection, *, registered, reject=None):
+    from decimal import Decimal
+    from app.allocation.types import CN_TO_ALLOC
+    from backend.services.instruments.classification import ECONOMIC_CLASS_TO_CN, CLASSIFICATION_VERSION
+    quality = view["data_quality"]
+    rows = {f'position:{r["id"]}':r for r in quality.get("investable_security_inputs", quality.get("security_inputs", []))}
+    rows.update({f'wealth:{r["id"]}':r for r in view["views"]["get_manual_wealth_items"]["items"]})
+    manual_classes = quality.get("investable_owner_evidence", {}).get("manual_classes", {})
+    classes = {str(k):CN_TO_ALLOC[v].value for k,v in ECONOMIC_CLASS_TO_CN.items() if v in CN_TO_ALLOC}
+    amounts = {key:Decimal(0) for key in ("cash", "fixed", "equity", "alt", "deriv")}
+    unclassified = Decimal(0)
+    included = []
+    for item in projection.assets:
+        if item.state != "INCLUDED":
+            continue
+        row = rows[item.source_ref]
+        if item.source_ref.startswith("position:"):
+            verified = (row.get("classification_verification_status") in {"VERIFIED","EXPLICIT","DETERMINISTIC"}
+                        and isinstance(row.get("classification_source"), str) and row["classification_source"].strip()
+                        and row.get("classification_version") == CLASSIFICATION_VERSION)
+            economic = row.get("economic_asset_class") if verified else None
+            refs = [row["classification_source"]] if verified else []
+        elif row.get("item_type") == "bank_cash" or registered and row.get("item_type") == "time_deposit":
+            economic, refs = "CASH", [f'wealth:{row["item_type"]}']
+        else:
+            evidence = manual_classes.get(item.source_ref, {})
+            refs = evidence.get("evidence_refs") or []
+            economic = evidence.get("economic_asset_class") if refs else None
+        key = classes.get(economic)
+        if key:
+            amounts[key] += item.amount_cny
+        elif registered:
+            unclassified += item.amount_cny
+        else:
+            reject("POLICY_BUCKET_CLASSIFICATION_UNVERIFIED", [f"{item.source_ref}:CLASSIFICATION_UNVERIFIED"])
+        included.append((item, row, economic, refs))
+    return included, amounts, unclassified
+
+
 def _assembled_policy_assets(portfolio_id, snapshot_id=None, *, frozen_view=None, evaluation_at=None,
                              etf_inputs=None, strategic=True):
     """Server-owned read only: pin policy, original stored U1 bytes and A-min.
@@ -246,11 +315,16 @@ def _assembled_policy_assets(portfolio_id, snapshot_id=None, *, frozen_view=None
     def assembled():
         pinned = current(portfolio_id)
         pinned.ensure_current()
+        policy_snapshot = parse_snapshot(pinned.context["snapshot"])
+        registered = pinned.registered_assets
         try:
             contract = os.environ.get('WEALTHPILOT_SQLITE_CONTRACT')
             view = frozen_view if frozen_view is not None else (
                 asset_views.load_view(DB_PATH, portfolio_id, snapshot_id, contract) if snapshot_id
+                else _read_allocation_view(portfolio_id, database=DB_PATH, contract=contract, market_valuation=True) if registered
                 else asset_views.latest_view(DB_PATH, portfolio_id, contract))
+            if view is None:
+                raise ValueError("ASSET_VIEW_NOT_FOUND")
         except (OSError, ValueError) as exc:
             if (isinstance(exc, ValueError) and str(exc) not in asset_views.ERRORS
                     and not str(exc).startswith('SHARED_')):
@@ -276,15 +350,16 @@ def _assembled_policy_assets(portfolio_id, snapshot_id=None, *, frozen_view=None
         evaluated_at = evaluation_at or clock(utc_now())
         owner = view['data_quality'].get('investable_owner_evidence', {})
         from backend.services.wealth_service import owner_confirmation_expiry
-        owner_until = owner_confirmation_expiry(owner, strategic=strategic) if owner else None
+        owner_until = owner_confirmation_expiry(owner, strategic=strategic) if owner and not registered else None
         owner_issue = ('INVESTABLE_OWNER_EVIDENCE_MISSING' if not owner else
                        'INVESTABLE_OWNER_EVIDENCE_EXPIRED' if owner_until and owner_until < evaluated_at else None)
-        if owner_issue:
+        if owner_issue and not registered:
             reject('POLICY_FULL_INVESTABLE_DENOMINATOR_UNVERIFIED',
                 ['INVESTABLE_OWNER_EVIDENCE_UNAVAILABLE_OR_EXPIRED', owner_issue,
                  *[i for i in view['data_quality'].get('issues', []) if i.startswith('INVESTABLE_')]])
         projection = project_investable_assets(view, portfolio_id=portfolio_id,
-            snapshot_id=view['snapshot_id'], snapshot_sha256=digest(view), at=evaluated_at, strategic=strategic)
+            snapshot_id=view['snapshot_id'], snapshot_sha256=digest(view), at=evaluated_at, strategic=strategic,
+            denominator_basis=policy_snapshot.allocation.denominator)
         # A new request-local session; never mutate a caller's pinned assets.
         from backend.services.investment_policy.runtime import PolicySession
         session = PolicySession(portfolio_id, assets=projection.policy_assets)
@@ -297,55 +372,32 @@ def _assembled_policy_assets(portfolio_id, snapshot_id=None, *, frozen_view=None
             'expires_at':min(projection.valid_until, owner_until or projection.valid_until).isoformat(),
             'owner_evidence_sha256':view['data_quality'].get('investable_owner_evidence', {}).get('sha256'),
             'issues':projection.policy_assets.issues}
+        if registered:
+            session.allocation_source.update(denominator_basis=projection.policy_assets.denominator_basis,
+                known_registered_assets_cny=str(projection.known_registered_assets_cny),
+                recorded_liabilities_cny=str(projection.liabilities_cny) if projection.liabilities_cny is not None else None,
+                negative_cash_liability_cny=str(projection.negative_cash_liability_cny))
         if not assets_qualified(session, complete=True):
             reject('POLICY_FULL_INVESTABLE_DENOMINATOR_UNVERIFIED', projection.policy_assets.issues)
-        amounts = {k:Decimal(0) for k in ('cash', 'fixed', 'equity', 'alt', 'deriv')}
-        # Canonical economic class only, never broker STK or a display name.
-        from backend.services.instruments.classification import ECONOMIC_CLASS_TO_CN, CLASSIFICATION_VERSION
-        from app.allocation.types import CN_TO_ALLOC
-        classes = {str(k):CN_TO_ALLOC[v].value for k,v in ECONOMIC_CLASS_TO_CN.items() if v in CN_TO_ALLOC}
-        q = view['data_quality']
-        rows = {f'position:{r["id"]}':r for r in q.get('investable_security_inputs', q['security_inputs'])}
-        rows.update({f'wealth:{r["id"]}':r for r in view['views']['get_manual_wealth_items']['items']})
-        manual_classes = view['data_quality'].get('investable_owner_evidence', {}).get('manual_classes', {})
-        included = []
-        for item in projection.assets:
-            if item.state != 'INCLUDED':
-                continue
-            row = rows[item.source_ref]
-            if item.source_ref.startswith('position:'):
-                verified = (row.get('classification_verification_status') in {'VERIFIED','EXPLICIT','DETERMINISTIC'}
-                    and isinstance(row.get('classification_source'), str) and row['classification_source'].strip()
-                    and row.get('classification_version') == CLASSIFICATION_VERSION)
-                economic = row.get('economic_asset_class') if verified else None
-                classification_refs = [row['classification_source']] if verified else []
-            elif row.get('item_type') == 'bank_cash':
-                economic, classification_refs = 'CASH', ['wealth:bank_cash']
-            else:
-                evidence = manual_classes.get(item.source_ref, {})
-                classification_refs = evidence.get('evidence_refs') or []
-                economic = evidence.get('economic_asset_class') if classification_refs else None
-            key = classes.get(economic)
-            if not key:
-                reject('POLICY_BUCKET_CLASSIFICATION_UNVERIFIED', [f'{item.source_ref}:CLASSIFICATION_UNVERIFIED'])
-            amounts[key] += item.amount_cny
-            included.append((item, row, economic, classification_refs))
+        included, amounts, unclassified = _classified_amounts(view, projection, registered=registered, reject=reject)
         denominator = projection.policy_assets.denominator_cny
-        if sum(amounts.values()) != denominator:
-            raise PolicyError('POLICY_ASSET_WEIGHTS_NOT_CLOSED')
+        if sum(amounts.values()) + unclassified != denominator:
+            raise PolicyError("POLICY_ASSET_WEIGHTS_NOT_CLOSED")
         weights = {k:v/denominator for k,v in amounts.items()}
-        # Decimal division can repeat. Assign only division residue to the
-        # largest class; source CNY amounts remain exact, no threshold relaxed.
-        largest = max(amounts, key=amounts.get)
-        weights[largest] += Decimal(1)-sum(weights.values())
-        session.assets = session.assets.model_copy(update={'major_class_weights': {
-            k:MetricEvidence(value=v, complete=True, fresh=True, identity_verified=True,
-                denominator_qualified=True, as_of=view['captured_at']) for k,v in weights.items()}})
+        if not unclassified:
+            # Only division residue may be assigned to the largest class.
+            weights[max(amounts, key=amounts.get)] += Decimal(1)-sum(weights.values())
+        session.assets = session.assets.model_copy(update={"major_class_weights": {
+            key:MetricEvidence(value=value, complete=not unclassified, fresh=True, identity_verified=True,
+                denominator_qualified=True, as_of=view["captured_at"]) for key,value in weights.items()}})
         session.allocation_amounts = amounts
+        if registered:
+            session.allocation_source["unclassified_amount_cny"] = str(unclassified)
         context = session.consumer("allocation")
-        policy_snapshot = parse_snapshot(context["snapshot"])
+        q = view["data_quality"]
+        coverage = q.get("investable_scope_evidence", {}).get("coverage", {})
         session.allocation_hierarchy = build_hierarchy(policy_snapshot,
-            denominator=denominator, included=included, coverage=q['investable_scope_evidence']['coverage'])
+            denominator=denominator, included=included, coverage=coverage)
         session.allocation_hierarchy["strategic_review"] = formal_strategic_review(
             policy_snapshot, session.allocation_hierarchy, policy_context=context,
             portfolio_id=portfolio_id, snapshot_sha256=projection.snapshot_sha256, denominator=denominator)
@@ -397,7 +449,8 @@ def _conditional_concentration(portfolio_id, view, session, reason, *, at=None, 
 
     at = at or clock(utc_now())
     projection = project_investable_assets(view, portfolio_id=portfolio_id, snapshot_id=view["snapshot_id"],
-                                            snapshot_sha256=digest(view), at=at)
+                                            snapshot_sha256=digest(view), at=at,
+        denominator_basis=session.context.get("snapshot", {}).get("allocation", {}).get("denominator", "QUALIFIED_INVESTABLE_ASSETS"))
     # A failed Allocation qualification cannot be promoted by the research view.
     projection = projection.model_copy(update={"status": "UNKNOWN"})
     result = allocation_concentration(view, projection=projection, session=session,
@@ -616,12 +669,12 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
     if request.snapshot_id != view["snapshot_id"] or request.snapshot_sha256 != digest(view):
         raise TransitionRejected("SCENARIO_SNAPSHOT_BINDING_MISMATCH")
     projection = project_investable_assets(view, portfolio_id=portfolio_id, snapshot_id=request.snapshot_id,
-                                            snapshot_sha256=request.snapshot_sha256, at=at)
+                                            snapshot_sha256=request.snapshot_sha256, at=at, denominator_basis=policy.allocation.denominator)
     quality = view["data_quality"]
     owner = quality.get("investable_owner_evidence")
     denominator = projection.policy_assets.denominator_cny
     from backend.services.wealth_service import owner_confirmation_expiry
-    if (not owner or not clock(owner['confirmed_at']) <= clock(view["captured_at"]) <= at
+    if not session.registered_assets and (not owner or not clock(owner['confirmed_at']) <= clock(view["captured_at"]) <= at
             <= min(owner_confirmation_expiry(owner, strategic=False),
                    clock(view["captured_at"]) + timedelta(minutes=5))):
         denominator = None
@@ -705,7 +758,19 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
                 cash_sources[ref] = ScenarioHolding(ref, amount, account, currency, row, economic,
                                                    tuple(evidence), amount)
                 rate = rates.get(currency)
-                cash_state = "AVAILABLE" if _identity(ref, row, economic, coverage, set(), {}) else "UNKNOWN"
+                cash_identity = _identity(ref, row, economic, coverage, set(), {})
+                # A registered amount does not prove that cash is spendable.
+                if session.registered_assets:
+                    purpose = (scope.dispositions.get(ref) if scope else None)
+                    purpose_available = bool(purpose and purpose.state == "INCLUDED"
+                                             and purpose.reason == "FREE_INVESTMENT" and purpose.evidence_refs)
+                    if (not denomination_current or currency != "CNY" and rate is None
+                            or row.get("broker_security_type") == "STABLECOIN"
+                            or (is_manual_cash and (not purpose_available or currency_unverified_reserve(row)))
+                            or (ref in positions and (account not in accounts
+                                or not _source_current(row.get("cash_as_of"), at)))):
+                        cash_identity = None
+                cash_state = "AVAILABLE" if cash_identity else "UNKNOWN"
                 if rate is None and included:
                     # Keep value in D but block spending without a coherent FX rate.
                     cash[ref] = CashLot(account, currency, None, None, included, "UNKNOWN", frozen_cny=amount,

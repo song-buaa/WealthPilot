@@ -90,6 +90,21 @@ def snapshot(portfolio_id):
         from decimal import ROUND_HALF_EVEN
         weights = session.assets.major_class_weights
         amounts, desired = session.allocation_amounts, major_targets(c)
+        unclassified = Decimal(session.allocation_source.get("unclassified_amount_cny", "0"))
+        if unclassified and session.registered_assets:
+            return PolicyAllocationSnapshot(snapshot_at=session.assets.as_of,
+                total_investable_assets=float(session.assets.denominator_cny),
+                unclassified_amount=float(unclassified), has_unclassified=True,
+                by_class={k:ClassAllocation(amount=float(v), ratio=float(v/session.assets.denominator_cny))
+                          for k,v in amounts.items()},
+                policy_allocation={**session.allocation_source, "status":"PARTIAL_CLASSIFICATION",
+                    "denominator_cny":str(session.assets.denominator_cny), "denominator_qualified":True,
+                    "amount_unit":"CNY major decimal", "policy_reference":c["policy_reference"],
+                    "classes":{k:{"amount_cny":str(v), "current_ratio":str(v/session.assets.denominator_cny),
+                                  "target_ratio":str(desired[k]), "target_kind":"NEUTRAL_POLICY"}
+                               for k,v in amounts.items()},
+                    "hierarchy":session.allocation_hierarchy, "concentration":session.allocation_concentration,
+                    "risk_status":"UNKNOWN", "execution_authorized":False})
         if set(weights) != set(desired) or any(
             e.as_of != session.allocation_source['as_of']
             or not qualified_bucket(e, valid_until=session.allocation_source['expires_at'])

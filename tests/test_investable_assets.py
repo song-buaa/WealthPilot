@@ -345,3 +345,69 @@ def test_btc_allocation_requires_a_real_price_basis_and_remains_separate_from_li
     assert valuation_quality(stamp, 'CRYPTO', at=AT, basis='last_trade')['status'] == 'stale'
     row['price_as_of'] = (AT - timedelta(hours=25)).isoformat()
     assert project(view).status == 'UNKNOWN'
+
+
+def test_registered_scope_keeps_pension_liability_and_unclassified_distinct(view):
+    from backend.services.investment_policy.contracts import REGISTERED_ASSETS
+
+    q = view["data_quality"]
+    q.pop("investable_scope_evidence")
+    q["accounts"][0].update(last_attempt_status="failed", complete=False)
+    q["security_inputs"].append(dict(id=2, symbol="CASH-USD:US", vehicle_type="CASH",
+        account_ref="account_fixture", currency="USD", original_currency="USD", market_value_cny="-70",
+        fx_rate_to_cny="7", fx_rate_date="2026-10-10"))
+    manual = view["views"]["get_manual_wealth_items"]["items"]
+    manual.extend(dict(id=i, kind=kind, item_type=typ, currency="CNY", current_value=value)
+                  for i, kind, typ, value in (
+                      (1, "asset", "bank_cash", 90), (2, "asset", "housing_fund", 15),
+                      (3, "asset", "personal_pension", 30), (4, "liability", "consumer_loan", 2000)))
+    result = project(view, denominator_basis=REGISTERED_ASSETS)
+    assert result.policy_assets.denominator_cny == Decimal("1105")
+    assert result.total_assets_cny == Decimal("1135") and result.liabilities_cny == Decimal("2000")
+    assert result.negative_cash_liability_cny == Decimal("70")
+    assert "ACCOUNT_LAST_GOOD_OR_INVENTORY_UNVERIFIED" in result.policy_assets.issues
+    assert not result.execution_authorized and not result.policy_assets.coverage_evidence
+    assert project(view).policy_assets.denominator_cny is None
+    manual.pop(1)
+    assert project(view, denominator_basis=REGISTERED_ASSETS).policy_assets.denominator_cny == Decimal("1090")
+
+
+def test_registered_scope_uses_frozen_reference_with_checked_fallback(view):
+    from backend.services.investment_policy.contracts import REGISTERED_ASSETS
+
+    row = view["data_quality"]["security_inputs"][0]
+    row.update(symbol="SYN:US", vehicle_type="COMMON_STOCK", market_value_cny=1100, quantity=2,
+               currency="USD", original_currency="USD", fx_rate_to_cny=7, fx_rate_date="2026-10-10")
+    row["market_valuation"] = dict(currency="USD", price=100, fx_rate_date="2026-10-10",
+        reference_value_cny=1400, freshness="RECENT_CLOSE", source="test",
+        price_as_of="2026-10-30", original_value_basis="FROZEN_QUANTITY")
+    assert project(view, denominator_basis=REGISTERED_ASSETS).policy_assets.denominator_cny == 1400
+    row["market_valuation"]["currency"] = "HKD"
+    assert project(view, denominator_basis=REGISTERED_ASSETS).policy_assets.denominator_cny is None
+    del row["market_valuation"]
+    fallback = project(view, denominator_basis=REGISTERED_ASSETS)
+    assert fallback.policy_assets.denominator_cny == 1100
+    assert "STORED_BROKER_VALUATION_FALLBACK" in fallback.policy_assets.issues
+
+
+@pytest.mark.parametrize("failure", ["duplicate", "publication", "fill", "fx", "identity", "pension"])
+def test_registered_scope_keeps_real_blockers(view, failure):
+    from backend.services.investment_policy.contracts import REGISTERED_ASSETS
+
+    q = view["data_quality"]
+    q.pop("investable_scope_evidence")
+    row = q["security_inputs"][0]
+    if failure == "duplicate":
+        q["security_inputs"].append(dict(row, id=99))
+    elif failure == "publication":
+        q["accounts"][0]["publication_status"] = "diverged"
+    elif failure == "fill":
+        q["accounts"][0]["fill_sync_pending"] = True
+    elif failure == "fx":
+        row.update(currency="HKD", fx_rate_to_cny=0.9, fx_rate_date="2027-01-01")
+    elif failure == "identity":
+        row.update(broker="tiger", symbol="SYN:AAA", vehicle_type="COMMON_STOCK")
+    else:
+        view["views"]["get_manual_wealth_items"]["items"].append(dict(id=3, kind="asset",
+           item_type="personal_pension", currency="CNY", current_value=500, already_investment_accounted=True))
+    assert project(view, denominator_basis=REGISTERED_ASSETS).policy_assets.denominator_cny is None
