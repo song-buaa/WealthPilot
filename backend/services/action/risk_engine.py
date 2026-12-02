@@ -152,21 +152,11 @@ def validate_confirmation(risk_result: RiskCheckResult, confirmation_text: str) 
 
 
 def _cached_fx_rate_to_cny(currency):
-    """Read existing FX evidence only; never refresh during order risk review.
-
-    U0 caches FXQuote, while older injected caches used (rate, date). Keep that
-    legacy contract and accept serialized quotes without treating degraded or
-    expired observations as quantified risk evidence.
-    """
+    """Read existing FX evidence without requesting a provider."""
     from app.fx_service import FXQuote, configured_daily_path, fx_service
     if configured_daily_path() is not None:
         quote = fx_service.get_quote(currency, "CNY")
-        from datetime import datetime, timezone
-        try:
-            age = (datetime.now(timezone.utc) - datetime.fromisoformat(quote.fetched_at)).total_seconds()
-        except (TypeError, ValueError):
-            return None
-        return Decimal(str(quote.rate)) if quote.quality == "current" and quote.rate and 0 <= age < fx_service.ttl else None
+        return _positive_rate(quote.rate)
     key = (currency, "CNY", "latest")
     with fx_service._lock:
         cached = fx_service._cache.get(key)
@@ -183,11 +173,15 @@ def _cached_fx_rate_to_cny(currency):
             return None
         if not isinstance(rate_date, str) or not rate_date or rate_date in {"fallback", "latest", "stale"}:
             return None
-        try:
-            rate = Decimal(str(value))
-            return rate if rate.is_finite() and rate > 0 else None
-        except (InvalidOperation, TypeError, ValueError):
-            return None
+        return _positive_rate(value)
+
+
+def _positive_rate(value):
+    try:
+        rate = Decimal(str(value))
+        return rate if rate.is_finite() and rate > 0 else None
+    except (InvalidOperation, TypeError, ValueError):
+        return None
 
 
 def portfolio_order_risk(session, *, portfolio_id, symbol, side, quantity, limit_price, currency=None):
@@ -204,13 +198,21 @@ def portfolio_order_risk(session, *, portfolio_id, symbol, side, quantity, limit
     currency = currency or (next(iter(currencies)) if len(currencies) == 1 else None)
     if not currency and ":" in symbol:
         currency = {"US": "USD", "HK": "HKD", "SH": "CNY", "SZ": "CNY", "LSE": "USD"}.get(symbol.rsplit(":", 1)[1])
+    from app.fx_service import configured_daily_path, fx_service
+
     rate = None
+    fx_reference = None
     if currency == "CNY":
         rate = Decimal("1")
     elif currency:
         # Only an already available FX observation counts. Do not call providers
         # or package a hardcoded fallback as a quantified PASS.
-        rate = _cached_fx_rate_to_cny(currency)
+        if configured_daily_path() is not None:
+            quote = fx_service.get_quote(currency, "CNY")
+            rate = _positive_rate(quote.rate)
+            fx_reference = {**quote.to_dict(), "issues": list(quote.issues), "currency": currency}
+        else:
+            rate = _cached_fx_rate_to_cny(currency)
     total = sum((Decimal(str(p.market_value_cny)) for p in positive), Decimal("0"))
     position = sum((Decimal(str(p.market_value_cny or 0)) for p in matching), Decimal("0"))
     discipline = None
@@ -252,4 +254,5 @@ def portfolio_order_risk(session, *, portfolio_id, symbol, side, quantity, limit
     result.passed = not result.warnings
     return {"passed": result.passed, "requires_confirmation": result.requires_confirmation,
             "warnings": [vars(w) for w in result.warnings], "portfolio_total_value": float(total),
+            **({"fx_reference": fx_reference} if fx_reference else {}),
             "confirmation_text_required": CONFIRMATION_TEXT if result.requires_confirmation else None}

@@ -47,7 +47,7 @@ def http(monkeypatch):
         if url == FRANKFURTER_CNH_URL:
             data = state.rows
         else:
-            data = {'date': date.today().isoformat(), 'rates': {params['to']: 7.1}}
+            data = {'base': params['from'], 'date': date.today().isoformat(), 'rates': {params['to']: 7.1}}
         return SimpleNamespace(raise_for_status=lambda: None, json=lambda: data)
     monkeypatch.setattr(fx_module, '_requests', SimpleNamespace(get=get))
     return state
@@ -164,3 +164,13 @@ def test_ibkr_cnh_repeated_sync_preserves_native_identity_and_last_good(db_sessi
     pos = db_session.query(Position).filter_by(broker='snowball').one()
     assert pos.id == original_id and pos.original_value == 30.25
     assert db_session.query(PositionSnapshotRun).order_by(PositionSnapshotRun.id.desc()).first().status == 'failed'
+
+
+def test_frankfurter_rejects_unexpected_base_currency(monkeypatch):
+    from types import SimpleNamespace
+
+    response = SimpleNamespace(raise_for_status=lambda: None,
+        json=lambda: {"base": "HKD", "date": "2026-12-01", "rates": {"CNY": 7.1}})
+    monkeypatch.setattr("app.fx_service._requests.get", lambda *args, **kwargs: response)
+    with pytest.raises(ValueError, match="FX_SOURCE_CURRENCY_MISMATCH"):
+        FrankfurterProvider().fetch_rate("USD", "CNY", "latest")

@@ -102,12 +102,13 @@ class FrankfurterProvider(FXProvider):
         resp.raise_for_status()
         data = resp.json()
 
-        rate = data["rates"].get(to_currency.upper())
-        if rate is None:
-            raise ValueError(f"Frankfurter 未返回 {to_currency} 汇率，响应: {data}")
+        if not isinstance(data, dict) or data.get("base") != from_currency.upper():
+            raise ValueError("FX_SOURCE_CURRENCY_MISMATCH")
+        rates = data.get("rates")
+        if not isinstance(rates, dict) or to_currency.upper() not in rates:
+            raise ValueError("FX_SOURCE_RATE_UNAVAILABLE")
 
-        actual_date = data.get("date", url_date)
-        return float(rate), actual_date
+        return FXService._valid(rates[to_currency.upper()]), data["date"]
 
 
 def fx_date_is_current(value, today=None):
@@ -176,6 +177,8 @@ class FXService:
 
     @staticmethod
     def _valid(rate):
+        if isinstance(rate, bool):
+            raise ValueError("INVALID_FX_RATE")
         rate = float(rate)
         if not math.isfinite(rate) or rate <= 0:
             raise ValueError("INVALID_FX_RATE")
@@ -264,13 +267,18 @@ class FXService:
         if origin == destination:
             return FXQuote(1.0, stamp[:10] or calendar_date.today().isoformat(), stamp, "same_currency", "current")
         rows = status["rates"]
+        now = datetime.now(ZoneInfo("Asia/Shanghai"))
+
         def leg(currency):
             if currency == "CNY":
                 return FXQuote(1.0, None, stamp, "same_currency", "current")
             raw = rows.get(currency)
-            if not isinstance(raw, dict) or not fx_observation_date_valid(raw.get("rate_date")):
+            if (not isinstance(raw, dict) or not fx_observation_date_valid(raw.get("rate_date"), now.date())
+                    or raw.get("quality") not in {"current", "stale"}
+                    or not str(raw.get("source", "")).startswith("provider")):
                 raise FXRateUnavailable("FX_RATE_UNAVAILABLE")
-            if not str(raw.get("source", "")).startswith("provider"):
+            fetched = datetime.fromisoformat(raw["fetched_at"])
+            if fetched.tzinfo is None or fetched > now:
                 raise FXRateUnavailable("FX_RATE_UNAVAILABLE")
             return FXQuote(self._valid(raw["rate"]), raw["rate_date"], raw["fetched_at"], raw["source"],
                            raw["quality"], tuple(raw.get("issues", ())))
@@ -283,13 +291,16 @@ class FXService:
         issues = list(dict.fromkeys(issue for q in observations for issue in q.issues))
         if {origin, destination} & set(status.get("failed_currencies", ())):
             issues.append("FX_REFRESH_FAILED")
-        now = datetime.now(ZoneInfo("Asia/Shanghai"))
         expected_day = now.date() if now.hour >= 8 else now.date() - timedelta(days=1)
         if status.get("attempt_day", "") < expected_day.isoformat():
             issues.append("FX_DAILY_UPDATE_MISSED")
         if len({q.rate_date for q in observations}) > 1:
             issues.append("FX_CROSS_MIXED_SOURCE_DATES")
-        return FXQuote(first.rate / second.rate, min(q.rate_date for q in observations),
+        try:
+            rate = self._valid(first.rate / second.rate)
+        except ValueError:
+            return FXQuote(None, None, stamp, "unavailable", "unavailable", ("FX_UNKNOWN",))
+        return FXQuote(rate, min(q.rate_date for q in observations),
                        min(q.fetched_at for q in observations), source, "stale" if issues else "current", tuple(issues))
 
     def refresh_daily(self, currencies, *, at=None):

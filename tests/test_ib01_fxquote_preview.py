@@ -139,3 +139,74 @@ def test_type_fix_does_not_relax_original_execution_safety(api, cached_fx, monke
     assert not broker.place_calls
     with Session(engine) as db:
         assert db.query(OrderRecord).count() == 0
+
+
+def test_daily_rate_remains_usable_for_funds_and_risk_after_hours_and_failed_refresh(api, monkeypatch, tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    import app.fx_service as fx
+
+    class Clock(datetime):
+        current = datetime(2026, 12, 2, 8, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz)
+
+    class Provider:
+        calls = 0
+
+        def fetch_rate(self, *args):
+            self.calls += 1
+            if self.calls > 1:
+                raise TimeoutError
+            return 7.1, "2026-12-01"
+
+    path = tmp_path / "fx-daily.json"
+    source = Provider()
+    service = FXService(provider=source, daily_path=fx.configured_daily_path)
+    monkeypatch.setenv("WEALTHPILOT_FX_DAILY_CACHE", str(path))
+    monkeypatch.setattr(fx, "fx_service", service)
+    monkeypatch.setattr(fx, "datetime", Clock)
+    service.refresh_daily({"USD"})
+    _, engine, _ = api
+
+    with Session(engine) as db:
+        db.add(Position(portfolio_id=1, segment="投资", name="Synthetic balance",
+            ticker="CNY", symbol="CASH-CNY:SH", platform="fixture", currency="CNY",
+            asset_class="货币", quantity=10000, cost_price=1, market_value_cny=10000))
+        db.commit()
+        for day, hour, quality in ((2, 15, "current"), (2, 23, "current"), (3, 20, "stale")):
+            Clock.current = datetime(2026, 12, day, hour, tzinfo=ZoneInfo("Asia/Shanghai"))
+            if day == 3:
+                service.refresh_daily({"USD"}, at=Clock.current.replace(hour=8))
+            assert _cached_fx_rate_to_cny("USD") == Decimal("7.1")
+            converted, rate, observation_date = service.convert(2650, "USD")
+            assert (converted, rate, observation_date) == (18815, 7.1, "2026-12-01")
+            result = portfolio_order_risk(db, portfolio_id=1, symbol="IB01:LSE",
+                side="BUY", quantity=20, limit_price=Decimal("126"), currency="USD")
+            warning = next(w for w in result["warnings"] if w["rule"] == "single_order_pct")
+            assert warning["detail"]["order_value"] == 17892
+            assert result["requires_confirmation"]
+            assert result["fx_reference"]["quality"] == quality
+            assert ("FX_REFRESH_FAILED" in result["fx_reference"]["issues"]) == (day == 3)
+    assert source.calls == 2
+
+
+@pytest.mark.parametrize("change", [
+    {"rate": 0}, {"rate": True}, {"rate": "NaN"}, {"rate": "Infinity"},
+    {"rate_date": "2099-01-01"}, {"fetched_at": "2099-01-01T12:00:00+00:00"},
+    {"fetched_at": "2026-12-01T12:00:00"}, {"quality": "fallback"},
+])
+def test_daily_rate_rejects_actual_invalid_evidence(monkeypatch, tmp_path, change):
+    import json
+
+    path = tmp_path / "fx-daily.json"
+    monkeypatch.setenv("WEALTHPILOT_FX_DAILY_CACHE", str(path))
+    path.write_text(json.dumps({"schema": 1, "rates": {"USD": {
+        "rate": 7.1, "rate_date": "2026-11-30", "fetched_at": "2026-11-30T00:00:00+00:00",
+        "source": "provider", "quality": "current", **change,
+    }}}))
+    assert _cached_fx_rate_to_cny("USD") is None
+    assert _cached_fx_rate_to_cny("EUR") is None
