@@ -648,13 +648,6 @@ def _query_providers(pending, candidates, collect, started, deadline):
                     collect({symbol}, {}, "AV_FALLBACK_BUDGET_INSUFFICIENT")
                 else:
                     launch("AV", "AV", symbol, {symbol}, _av, (symbol, deadline))
-        if av_started and not lse_started and not any(route == "AV" for _, route in jobs.values()):
-            lse_started = True
-            for symbol in sorted(lse):
-                if deadline - now < AV_EXPECTED_RESPONSE_SECONDS:
-                    collect({symbol}, {}, "AV_LSE_FALLBACK_BUDGET_INSUFFICIENT")
-                else:
-                    launch("LSE", "AV_LSE", symbol, {symbol}, _lse_close, (symbol, deadline))
         if now >= other_at:
             for future, (job, route) in list(jobs.items()):
                 if route in {"HK", "SPOT"}:
@@ -673,6 +666,13 @@ def _query_providers(pending, candidates, collect, started, deadline):
                 remove(future)
             elif route == "US" and all(not need_av(symbol) for symbol in us):
                 remove(future)
+        if av_started and not lse_started and not any(route == "AV" for _, route in jobs.values()):
+            lse_started = True
+            for symbol in sorted(lse):
+                if deadline - now < AV_EXPECTED_RESPONSE_SECONDS:
+                    collect({symbol}, {}, "AV_LSE_FALLBACK_BUDGET_INSUFFICIENT")
+                else:
+                    launch("LSE", "AV_LSE", symbol, {symbol}, _lse_close, (symbol, deadline))
         if not jobs:
             return
         next_event = min(deadline, hedge_at if not av_started else deadline,

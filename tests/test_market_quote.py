@@ -276,3 +276,35 @@ def test_lse_does_not_compete_with_an_in_flight_us_av_fallback(monkeypatch):
         assert calls == [("start", "AAPL:US"), ("done", "AAPL:US"), ("start", "CBU3:LSE")]
     finally:
         _cache.clear()
+
+
+def test_lse_still_runs_after_tiger_makes_us_hedge_redundant(monkeypatch):
+    from threading import Event
+
+    _cache.clear()
+    us_av_started, us_av_done = Event(), Event()
+    monkeypatch.setattr(svc, "TIGER_HEDGE_SECONDS", .02)
+    monkeypatch.setattr(svc, "_lse_cache_path", lambda symbol: None)
+
+    def tiger(symbols, market):
+        assert us_av_started.wait(2)
+        return {symbol: _delayed_fixture(symbol, "tiger") for symbol in symbols}, ""
+
+    def us_av(symbol, deadline):
+        us_av_started.set()
+        try:
+            assert svc._CURRENT_JOB.get().stop.wait(2)
+            return {}, "AV_CANCELED"
+        finally:
+            us_av_done.set()
+
+    monkeypatch.setattr(svc, "_tiger", tiger)
+    monkeypatch.setattr(svc, "_av", us_av)
+    monkeypatch.setattr(svc, "_lse_close", lambda *args: ({}, "LSE_ATTEMPTED"))
+    try:
+        result = svc.market_quotes(["AAPL:US", "CBU3:LSE"], allow_network=True)
+        assert result["quotes"][0]["provider"] == "tiger"
+        assert result["quotes"][1]["reasons"] == ["LSE_ATTEMPTED", "NO_QUALIFIED_SOURCE"]
+        assert us_av_done.wait(1)
+    finally:
+        _cache.clear()
