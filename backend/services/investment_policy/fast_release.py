@@ -175,9 +175,12 @@ def preview_content(publisher, scope, sources, *, code_sha):
         if not active or any(row["environment"] != publisher.environment or row.get("synthetic")
                              for row in releases):
             raise PolicyError("FORMAL_PREDECESSOR_REQUIRED")
-        base, previous_philosophy, previous_policy = _base(store, db, scope, active["bundle_id"])
+        base = parse_snapshot(active["snapshot"])
+        previous = db.execute("SELECT philosophy, policy FROM policy_bundles WHERE scope=? AND bundle_id=?",
+                              (scope, active["bundle_id"])).fetchone()
         bindings = source_bindings(base)
-        _, semantic_changes = derive_revision(base, previous_philosophy, previous_policy, *sources, head+1, bindings)
+        _, semantic_changes = derive_revision(base, bytes(previous["philosophy"]), bytes(previous["policy"]),
+                                               *sources, head+1, bindings)
         level = "L3" if "registered_asset_scope" in semantic_changes else "L2"
         candidate = dict(contract=CONTENT_VERSION, operation=f"PUBLISH_{level}", change_level=level,
             environment=publisher.environment, scope=scope, store_identity=fast_store_identity(store),
