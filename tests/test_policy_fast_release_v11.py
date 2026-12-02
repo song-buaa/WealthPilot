@@ -298,6 +298,7 @@ def test_l3_registered_scope_requires_exact_clause_and_signed_candidate(tmp_path
     assert result["status"] == "ACTIVATED_READBACK_PENDING"
     next_snapshot = current(publisher)["snapshot"]
     assert next_snapshot["allocation"]["denominator"] == REGISTERED_ASSETS
+    assert runtime.diagnose(7)["asset_issues"] == ["REGISTERED_INVENTORY_VIEW_UNAVAILABLE"]
     assert next_snapshot["allocation"]["neutral"] == prior["snapshot"]["allocation"]["neutral"]
     assert {r["rule_id"]:r["threshold"] for r in next_snapshot["rules"]} == {
         r["rule_id"]:r["threshold"] for r in prior["snapshot"]["rules"]}

@@ -295,9 +295,11 @@ def diagnose(portfolio_id=None, *, issuer_symbol=None, behaviors=None):
         if level in actions:
             result["status"] = level
             break
+    missing_view = (["REGISTERED_INVENTORY_VIEW_UNAVAILABLE"] if session.registered_assets else [
+        "FULL_INVESTABLE_ASSET_DENOMINATOR_UNVERIFIED", "PENSION_DEDUP_FX_EXTERNAL_GOLD_BTC_COVERAGE_UNKNOWN"])
     result.update(policy_reference=raw["policy_reference"], mode=raw["mode"],
         asset_snapshot_id=assets.snapshot_id if assets else None,
-        asset_issues=assets.issues if assets else ["FULL_INVESTABLE_ASSET_DENOMINATOR_UNVERIFIED", "PENSION_DEDUP_FX_EXTERNAL_GOLD_BTC_COVERAGE_UNKNOWN"])
+        asset_issues=assets.issues if assets else missing_view)
     return result
 
 

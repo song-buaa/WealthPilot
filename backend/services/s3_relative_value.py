@@ -42,7 +42,7 @@ def policy_pool(context):
     if not 1 <= len(targets) <= 20 or len({r['symbol'] for r in targets.values()}) != len(targets):
         raise ValueError('S3_POLICY_POOL_INVALID')
     return dict(reference=context['policy_reference'], effective_at=context['effective_at'],
-                denominator='QUALIFIED_INVESTABLE_ASSETS_POLICY_ONLY',
+                denominator=allocation.get('denominator', 'QUALIFIED_INVESTABLE_ASSETS')+'_POLICY_ONLY',
                 budget=allocation['neutral']['us_direct'], issuers=targets,
                 issuer_registry_version=ISSUER_VERSION)
 
