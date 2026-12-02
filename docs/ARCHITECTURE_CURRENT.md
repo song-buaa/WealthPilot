@@ -1,16 +1,30 @@
 # WealthPilot 当前系统架构
 
-> 2026-10-31 P3-C3-A：用户报告生产`5571087ac4ab41978e7019c7ccbbc42b197d15c2`已完成LEGACY兼容部署及原18工具验收，政策表仍不存在；本轮未连接生产独立重测。[显式Schema安装器](../backend/services/investment_policy/schema_install.py)为本地候选，复用原共享Owner及政策DDL，事务安装后原子更新契约指纹，不创建Bundle或激活。后续采用[一次连续上线Runbook](v4.3/POLICY_SCHEMA_INSTALL_RUNBOOK.md)，Stage/Validate后集中一次用户确认再连续审批/激活，不新增部署平台。
+本文是 WealthPilot 产品模块、技术架构及数据权威的详细定义。任务入口见 [AGENTS](../AGENTS.md)，实现与验收索引见 [Registry](CAPABILITY_REGISTRY.md)，工程流程见[治理文档](PROJECT_GOVERNANCE.md)。
 
-> 2026-10-30政策P1/P2本地候选：[统一Owner及迁移边界](v4.3/INVESTMENT_POLICY_P1.md)。用户已批准两份私有Markdown内容；代码提供确定性派生、不可变Bundle和只读契约；[P2](v4.3/INVESTMENT_POLICY_P2.md)接入原Web/PEER/MCP/Allocation，默认LEGACY、合成ACTIVE隔离验证，未部署或真实激活。P3-A已在私人收据取得部分现役政策文件/API事实，不代表所有缓存/schema/索引已核验；[P3-B](v4.3/INVESTMENT_POLICY_P3B.md)提供本地正式审批发布及隔离迁移候选，R1已补专用共库权限适配但尚未生产启用，真实备份及外键资格仍须独立判定；实际资产资格不足继续UNKNOWN。
+## 4.x 正式产品模块
 
-> 2026-10-30定向映射：代码基线main `4efcd14f3ff1dccaa69b625c4c7465bf4ca8d943`。本轮只读源码/Skill发现及文档更新，不访问生产。五层目标与真实缺口见[统一架构](v4.3/UNIFIED_INVESTMENT_DECISION_ARCHITECTURE.md)，不替换PEER，也不等于Evidence资格L1—L4。以下旧部署时间点是历史证据，不保证今天实时状态。
+WealthPilot 是 AI 驱动的个人全生命周期财富管理平台（Personal Wealth Management Platform）。产品入口为 ChatGPT + MCP + Web。以下为一级业务模块，以 [PO 正式决议](https://github.com/song-buaa/WealthPilot/issues/119#issuecomment-7334733671) 为准。编号表示长期业务归属。
 
-> 2026-10-23：用户报告4.2已部署 `b6b5a17bb589b8e82d1d655880c45f0675cef984`，三标首轮真实投研未通过。本轮仅代码修复，不重新核验或操作生产。以下4.1记录保留为历史证据。
+| 领域 | 正式业务模块 | 职责、数据权威与复用 |
+| --- | --- | --- |
+| 基础设施 | 4.0 MCP 架构 | 维护 MCP Server、Worker 桥接和外部工具合同。业务计算、数据与持久状态由原实现 Owner 管理。 |
+| 基础设施 | 4.1 Data Center | 管理资产与账户事实、同步、分类、FX、原件及来源时钟。提供 Portfolio、U0/U1、历史事实和证据资格给上层消费。 |
+| 投资管理 | 4.2 单标决策 | 复用 Data Center 证据、资产配置的政策及量化策略的方法，经 PEER、L1 Job 与报告交付单标结论。建议保留原人工执行边界。 |
+| 投资管理 | 4.3 资产配置 | 负责正式来源、Policy Bundle、版本、审批及 ACTIVE。组合评估和其他消费者通过 PolicyReference 读取同一正式政策。 |
+| 投资管理 | 4.4 量化策略 | 负责策略假设、研究方法、回测、S3 公司池及归档。复用权威数据和证据，向分析提供版本化方法；研究产出仍受适用范围与执行授权约束。 |
+| 投资管理 | 4.5 组合评估 | 复用现有 A–F 合同，以 Data Center 的资产事实和 4.3 的 ACTIVE Policy 计算组合偏差、风险、模拟和复核；沿用原 E1 及交易边界。 |
+| 投资管理 | 4.6 IPO 申购 | 复用官方发行证据、数据接入和证券身份。申购属于独立授权操作；该专项暂缓。 |
+| 个人财务管理 | 4.7 消费分析 | 使用原消费入库、去重、归类和分析 Owner；向综合财务管理提供有覆盖说明的支出结果。 |
+| 个人财务管理 | 4.8 养老规划 | 复用既有养老关联、资产负债和已核验收入事实，保留养老金去重与资格规则；按需规划。 |
+| 个人财务管理 | 4.9 综合财务管理 | 优先复用 WealthService、资产账本和其他模块已核验结果，提供个人整体视角。资产、负债和养老金按原身份与口径去重，沿用原账本和专业 Owner。 |
 
-> 2026-10-22：4.1 **RELEASED — 已完成生产交付**。验收生产代码固定`e0df7211f462f07ec0147f40e84f65321d0f6b50`；本次仅文档收口，不变更生产。模块/PR、受控生产Run及持续观察见[4.1结项](releases/v4.1.md)。各批历史开发基线保留在原实现文档，不作为当前发布状态。
+### 模块与实现的对应关系
 
-本文维护当前架构、模块/数据权威关系；详细开发与发布流程统一见[治理文档](PROJECT_GOVERNANCE.md#8-文档权威与仓库卫生)。实现文档与代码/运行证据冲突时必须报告并修正，未核实项保留 UNKNOWN。任务从 [AGENTS](../AGENTS.md) 进入，复用入口/测试见[能力索引](CAPABILITY_REGISTRY.md)。现有专项设计保留其职责，不新增第二份 ARCHITECTURE.md。
+- **产品职责与技术入口**：PEER、内部 Skill、Provider、Worker、SQLite 和 Web 是复用实现。4.0 维护协议边界，数据与业务结果以各原实现 Owner 为准。公开工具清单与技术入口见 [Registry](CAPABILITY_REGISTRY.md#mcp-工具清单)。
+- **政策、研究与实际组合**：4.3 维护 ACTIVE Policy；4.4 维护 S3、策略与专业方法，方法可由正式分析上下文按需读取；4.5 A–F 用实际组合、既有 U1 和同一 PolicyReference 做判断。政策、方法、实际组合事实、研究归档与交易授权各沿原合同。
+- **组合口径与整体财务口径**：4.5 的 A、A3 等资产输入和正式投资分母资格继续沿原合同；4.9 汇总个人资产负债、收入现金流、偿债及财务健康，复用 4.1、4.5、4.7、4.8 的合格结果，沿原 WealthService 去重。整体净资产与可投资分母分别保留原口径。现有 Web「财富总览」是 4.9 的页面入口，当前 UI 名称沿用。
+- **历史编号**：早期「4.3 量化策略实现」和部分「4.5 量化策略」记录归现行 4.4；历史「4.4 组合评估」及其 A–F 归现行 4.5。历史版本、目录名、锚点、专业方法 ID 和公共合约沿用原标识。
 
 ## 1. 产品与组件职责
 
@@ -28,7 +42,7 @@
 
 P1–P5 均 DONE：资产负债查询、明确交易预填链接、单标决策、组合评估、当前持仓收益分析。Web/iOS 读取与分析、MacBook/iPhone 交易预填均已实际验收；P2 新入口首次真实券商提交/成交仍未验收。P5 完成的是现有持仓账面盈亏能力，不包含完整历史收益归因。
 
-Binance Spot只读开发候选沿原SyncExecutor → Repository → PositionUpsertService/B2事务 → U0/U1 → 原Web/MCP，不另建同步或财富Owner。UID绑定原Portfolio，BTC现货、原生USD现金与USDT原币分开；账户权限组与Key权限分离，缺报价资产数量/UNKNOWN沿原Run及observed_rows质量投影保留，不写伪零估值；USDT仅用批准美元等值约定，成本与源有效时间缺证保持UNKNOWN。四列nullable快照迁移为原CLI显式stage，默认不启用、不自动DDL。配置、证据、B3/C身份及首次接入边界见[Binance合同](BINANCE_SPOT.md)。生产接入尚未验收。
+Binance Spot 只读接入沿原SyncExecutor → Repository → PositionUpsertService/B2事务 → U0/U1 → 原Web/MCP，不另建同步或财富Owner。UID绑定原Portfolio，BTC现货、原生USD现金与USDT原币分开；账户权限组与Key权限分离，缺报价资产数量/UNKNOWN沿原Run及observed_rows质量投影保留，不写伪零估值；USDT仅用批准美元等值约定，成本与源有效时间缺证保持UNKNOWN。四列nullable快照迁移为原CLI显式stage，默认不启用、不自动DDL。配置、证据、B3/C身份及首次接入边界见[Binance合同](BINANCE_SPOT.md)。实际账户覆盖、同步状态与来源质量以对应 Run 为准。
 
 ## 2. 生产调用关系
 
@@ -85,7 +99,7 @@ Web 继续 `decision_service.run_chat_stream` → `decision_service_v3.run_chat_
 `skills/wp-*/SKILL.md`有14份；本轮只运行SkillsLoader.discover，成功13项。`wp-action-planner`的YAML frontmatter解析失败，但[Web原端点](../backend/api/action.py)直接调用plan_actions，不依赖Loader；其function_call定义无tool_name也不是通用invoke路径。14项契约、Owner、调用关系和成熟度见[Skill矩阵](v4.3/UNIFIED_INVESTMENT_DECISION_ARCHITECTURE.md#5-全部内部skills能力矩阵)。内部Tool分派表18项与MCP18项不同，wp-fetch-kline等append标记不计入Skill。Planning选中、manifest描述、实际invoke与Service直连分别留证。
 
 
-源码路由补充：`wp-reasoning` Loader只支持general_chat，其他研究由Expressing直接调用原llm_engine；citation_rules_applied不证明SKILL全文动态注入。单标与组合复用原PEER及AllocationService；position_multi逐公司循环并组合，不是已实现的版本化目标池/质量估值排序。业务L1对应政策片段，L2对应Portfolio/U1及数据，L3对应Skills/计算，L4对应综合推理/复核，L5对应E1、原授权执行及历史反馈；PEER/MCP跨层。统一Bundle已有P1/P2本地候选，未生产激活；完整跨策略池内综合仍为TARGET。
+源码路由补充：`wp-reasoning` Loader只支持general_chat，其他研究由Expressing直接调用原llm_engine；citation_rules_applied不证明SKILL全文动态注入。单标与组合复用原PEER及AllocationService；position_multi逐公司循环并组合，不是已实现的版本化目标池/质量估值排序。业务L1对应政策片段，L2对应Portfolio/U1及数据，L3对应Skills/计算，L4对应综合推理/复核，L5对应E1、原授权执行及历史反馈；PEER/MCP跨层。正式政策由 ACTIVE Policy Bundle 提供，经 PolicyReference 供各消费者引用；跨策略的资格按具体方法和证据判断。
 
 正常异步L1沿原Worker使用一次性进程，统一600秒研究/660秒IPC（可由同一运行策略调整），最终帧在executor join前flush；父进程有界回收该子进程。Expressing前的合格证据由原Owner内存保留，局部推断失败返回明确facts-only partial，不保留未Review模型文字；同步/其他读取及E1不扩展。详见[可靠性合同](V42_IMPLEMENTATION.md#正常异步-l1-可靠性2026-10-29-开发候选)。
 
@@ -115,22 +129,37 @@ Web / 原同步服务受控写同一生产 SQLite WAL；MCP 每请求只读事�
 
 4.1历史验收生产代码为`e0df7211f462f07ec0147f40e84f65321d0f6b50`（用户确认的2026-10-22验收）；国金Run198/199与asset-view:v1:64一致性、双次LaunchAgent加载证据见[结项记录](releases/v4.1.md)。后续文档提交不代表部署。以下端口/组件说明来自2026-10-16历史观察，未经本轮重测，不据此宣称全部健康状态实时有效。
 
-Mini 当前完整 Web 监听 loopback 8790、后端 18790、MCP 8788；现有 Secure MCP Tunnel 连接 MCP，Tailscale Serve 私人 HTTPS / 原生 SSH 转发连接 Web。四个原 launchd label 分别为 `com.wealthpilot.full-web`、`com.wealthpilot.full-backend`、`com.wealthpilot.readonly-mcp`、`com.wealthpilot.secure-tunnel`。系统级 job 的业务进程使用原运行用户；不把管理员切换校验进程误当成数据库属主进程。
+历史公开运行记录中，Mini 完整 Web 监听 loopback 8790、后端 18790、MCP 8788；现有 Secure MCP Tunnel 连接 MCP，Tailscale Serve 私人 HTTPS / 原生 SSH 转发连接 Web。四个原 launchd label 分别为 `com.wealthpilot.full-web`、`com.wealthpilot.full-backend`、`com.wealthpilot.readonly-mcp`、`com.wealthpilot.secure-tunnel`。系统级 job 的业务进程使用原运行用户；不把管理员切换校验进程误当成数据库属主进程。
 
 2026-10-16 只读核对：完整 Web/Core/MCP 启动入口引用 `8b648db4cf7c714cd43eef0d4e437f22d061eae6`；四个 job 运行、Web/后端 health 为 HTTP 200。MCP 仍复用旧 SDK 环境和既有分析资产目录，全局 current 仍指向历史 release；这些不是业务版本回退的证明。版本边界和证据限定见治理文档，不因文档提交自动切换任何组件。
 
 GitHub 为主要发布路径：固定完整 SHA、main ancestry 和 exact-commit CI → 原生依赖 → 预检 → 授权切换 → 组件健康 / 原功能 / Web/iOS 实际验收；失败恢复启动入口，保留生产数据、配置、凭证和原备份。离线包只作应急。历史 [PoC03](WealthPilot_4x_Phase1_PoC03_MacMini_Deployment.md) 和 [Batch2](WealthPilot_4x_Web_Data_Sync_Batch2.md) 不能再被解读为“当前只能部署受限 Web”或“Mini 禁止完整后端”。
 
+<details>
+<summary>历史架构基线（2026-10-22 至 2026-10-31）</summary>
+
+> 2026-10-31 P3-C3-A：用户报告生产`5571087ac4ab41978e7019c7ccbbc42b197d15c2`已完成LEGACY兼容部署及原18工具验收，政策表仍不存在；本轮未连接生产独立重测。[显式Schema安装器](../backend/services/investment_policy/schema_install.py)为本地候选，复用原共享Owner及政策DDL，事务安装后原子更新契约指纹，不创建Bundle或激活。后续采用[一次连续上线Runbook](v4.3/POLICY_SCHEMA_INSTALL_RUNBOOK.md)，Stage/Validate后集中一次用户确认再连续审批/激活，不新增部署平台。
+
+> 2026-10-30政策P1/P2本地候选：[统一Owner及迁移边界](v4.3/INVESTMENT_POLICY_P1.md)。用户已批准两份私有Markdown内容；代码提供确定性派生、不可变Bundle和只读契约；[P2](v4.3/INVESTMENT_POLICY_P2.md)接入原Web/PEER/MCP/Allocation，默认LEGACY、合成ACTIVE隔离验证，未部署或真实激活。P3-A已在私人收据取得部分现役政策文件/API事实，不代表所有缓存/schema/索引已核验；[P3-B](v4.3/INVESTMENT_POLICY_P3B.md)提供本地正式审批发布及隔离迁移候选，R1已补专用共库权限适配但尚未生产启用，真实备份及外键资格仍须独立判定；实际资产资格不足继续UNKNOWN。
+
+> 2026-10-30定向映射：代码基线main `4efcd14f3ff1dccaa69b625c4c7465bf4ca8d943`。本轮只读源码/Skill发现及文档更新，不访问生产。五层目标与真实缺口见[统一架构](v4.3/UNIFIED_INVESTMENT_DECISION_ARCHITECTURE.md)，不替换PEER，也不等于Evidence资格L1—L4。以下旧部署时间点是历史证据，不保证今天实时状态。
+
+> 2026-10-23：用户报告4.2已部署 `b6b5a17bb589b8e82d1d655880c45f0675cef984`，三标首轮真实投研未通过。本轮仅代码修复，不重新核验或操作生产。以下4.1记录保留为历史证据。
+
+> 2026-10-22：4.1 **RELEASED — 已完成生产交付**。验收生产代码固定`e0df7211f462f07ec0147f40e84f65321d0f6b50`；本次仅文档收口，不变更生产。模块/PR、受控生产Run及持续观察见[4.1结项](releases/v4.1.md)。各批历史开发基线保留在原实现文档，不作为当前发布状态。
+
+</details>
+
 ## 7. 数据质量与验收边界
 
 - P1、P3/P4/P5：ChatGPT Web 和真实 iOS 分别完成调用，不能用同步聊天记录或本地测试代替手机实测。P2：MacBook/iPhone 预填 PASS，新入口首次真实券商提交/成交未验收。
-- 来源失败、日期未知、过期、研究来源未验证和原则检索不可用保留 partial/unavailable；查询时间不是估值时间。synthetic=false 表示非合成测试模式，不能证明全部研究、行情或估值实时可信。演示 fallback 不包装为实盘证据。
+- 来源失败、日期未知、过期、研究来源未验证和正式政策不可用保留 partial/unavailable；查询时间不是估值时间。synthetic=false 表示非合成测试模式，不能证明全部研究、行情或估值实时可信。演示 fallback 不包装为实盘证据。
 - 单标权重采用聚合投资持仓；AllocationService 配置快照采用正值且已分类投资持仓，未知分类金额单列；两者都不是完整个人财富，也不额外注入实时现金。配置默认目标和 DataLoader 默认画像不是已验证的个人设定。
 - 原P5当前账面盈亏保持独立；B2新增基于真实历史事实/覆盖证据的条件归因。两者均不能证明策略长期有效，缺源不能输出完整历史收益。
 - 部分 Gateway / 数据源尚未配置或可用；私人 Web 的代理路径、外部网络、设备重启/退出恢复等按独立证据记录，不从功能收口推导全部 PASS。
 - PoC02 凭证展示事故继续保留历史 FAIL；后续撤销权限检查单列，不抹除事故。私钥、Key、账户敏感字段、真实数据库和财务 payload 不进 Git 或公开报告。
 
-上述来源与运行限制不阻塞4.1 RELEASED。真实历史补源、U2自然成交、国金自然双窗口及账户产品证据持续观察；4.2按既有私有PRD独立授权。本次不重构PEER、不复制引擎或新增基础设施。
+真实历史补源、U2 自然成交、国金自然双窗口及账户产品证据分别按现有发布验收记录追踪。
 
 
 ## 8. 分层依赖与数据权威
@@ -261,6 +290,8 @@ PR #24 修复：原 Run context 在原子发布时记录实际 Position 投影�
 
 国金最终上线合同：原解析器记录精确PASS/双上限估值WARNING/超限阻断；原生v2来源仅用真实观察动作排序，券商时间和完整性缺证据保留UNKNOWN。原Repository的默认关闭观察行选项仅供国金显式reconcile使用，不清仓/删除未观察到的行，不退役旧汇总；Run.complete=false供原U1质量判定。具体权限与政策以[原国金合同](GUOJIN_NATIVE_SYNC.md#最终上线政策估值-warning-与可观察来源当前合同)为准。
 
+> 下列早期扩展保留原技术合同及阶段记录。现行入口与后续验收见 [Registry](CAPABILITY_REGISTRY.md#正式业务模块映射)。
+
 ## 4.2 开发扩展：分析证据资格
 
 4.1 当前财务来源 V2 候选沿原 L1 证据工具接入。SEC 目录和 Submissions 锚定发行人及披露窗口后，原 AV 缓存优先提供可判明会计口径的结构化字段。缺口走 CompanyFacts，再按目标期间读取已声明原件。供应商观察单列在当前财务收据，原 Financial Research 通过显式当前模式计算。严格 PIT、旧 S3 冻结复算和投资政策仍使用原资格，详见[三级来源合同](V42_US_FINANCIAL_SOURCES.md#三级财务来源-v2)。
@@ -289,6 +320,8 @@ P1.1仍在原纯投影内选择同原文比较列/明确精度相容值，保留
 正常单标长研究在原[MCP server](../pocs/chatgpt_skills/server.py)提供start/get薄适配；[PositionJobs](../pocs/chatgpt_skills/position_jobs.py)拥有L1准入和持久收据，原Worker/PEER仍是研究与证据owner。后台BusinessClient与HTTP生命周期解耦；get只读工件。原进程锁与跨进程文件锁协调单项L1，请求摘要和参数指纹在启动前提交。完整Evidence/ACTIVE过滤结果先原子保存、校验，再标completed；v2 Job返回analysis-report.v1和完整analysis.v1工件的哈希/字节数，不暴露路径。重启可恢复完整结果，中断/过期收据不自动重跑。目录、配额、保留期必须显式配置，无生产默认保存或清理策略。同步入口不作自动回退；S3继续使用此Owner内保留的原进程内登记，其标准/专业入口和冻结格式不变。详见[持久交付合同](V42_IMPLEMENTATION.md#l1-异步结果持久交付方案-c2026-11-05开发候选)。
 
 2026-11-06 L1 Expressing 开发候选：服务端 `analysis_only + single_position_research` 进入原Expressing的共用专业研究合同，持仓/未持仓均复用原Evidence、数字绑定、Reviewing及ACTIVE最终过滤。原[有界投影](../backend/services/market_data/l1_context.py)保留最新四季核心财务、当前/可比期、计算依赖和主题证据；软目标触发可逆字段名去重，不拥有财务计算或资格；原完整Evidence不裁剪。Sol Medium显式总输出32768，输入参考编码预检约40000上限，必要闭包超限不发送。无词表时使用保守UTF-8字节上界，不在研究中下载资源。facts-only默认正文精简，完整原事实仍存私有工件；PR96存储/幂等合同不变。开发冻结测量、真实调用待授权及来源边界见[实施说明](V42_IMPLEMENTATION.md#l1-expressing-有界上下文与输出预算2026-11-06开发候选)。
+
+> 下列 E1 与 A–F 的编号和阶段标题沿用原专项记录。单标研究及复核由 4.2 消费，组合治理 E/F 归 4.5。
 
 ## 4.3 开发边界：E1 研究记录
 
