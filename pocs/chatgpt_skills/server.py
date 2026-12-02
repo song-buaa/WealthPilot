@@ -223,23 +223,64 @@ def create_server(settings):
             client.close()
             analysis_client.close()
     prepare_config = getattr(settings, "prepare_config", None)
-    prepare_instructions = (" For a new portfolio evaluation, FIRST call prepare_asset_analysis once with a new stable analysis_request_id. "
-        "Reuse the SAME ID after timeout/pending; do not create another task to retry. When ready pass its snapshot_id to all wealth, holdings and professional analysis reads for this task. "
-        "If pending, wait/retry the same prepare; if expired or unavailable, explain the limitation. Never silently substitute live data for a snapshot_id. "
-        "Follow data_quality.analysis_eligibility A/B/C and their scoped blockers: A strategic allocation, B approximate amounts, C precise quantities/prices. "
-        "These are independent purposes, not nested permissions: single-security C never grants portfolio-wide B. Show the qualification_scope and actual blockers; never assume FX conversion or margin from another currency's cash. "
-        "Use request.analysis_scope=net_worth for net-worth/loan/solvency planning and request.symbol for an explicit single-security scope. "
-        "When can_propose_rebalance=false, preserve warnings and do not give precise executable quantities/prices. Eligibility never replaces final Web authorization.") if prepare_config else ""
-    pool_instructions = (" For an explicit company pool comparison of enterprise quality, valuation and five-year returns, use start_company_pool_research then get_company_pool_research_result. request.method defaults to standard; use professional for reviewed company-specific operating/earnings research (initially AAPL/MSFT/NVDA). Do not supply underlying forecast/PE parameters; server-owned profiles must requalify current evidence. META entitlement refusal remains authoritative in both methods. This needs no holdings, prepare or portfolio analysis. Preserve all cards and specific noncomparability. Candidate scenario parameters are unverified research assumptions, not policy. Retain artifact_id for read_company_pool_research after restart. Company priority is not portfolio allocation; no orders or policy changes. "
-        if getattr(settings, 's3_archive_root', None) else "")
-    from backend.services.investment_policy.execution_timing import EVIDENCE_WORKFLOW
-
-    timing_instructions = " " + EVIDENCE_WORKFLOW if settings.real_config and os.environ.get(
-        "WEALTHPILOT_POLICY_DB_PATH") else ""
+    if settings.real_config:
+        instructions = [
+            "Choose the smallest tool for the user's intent. Use get_market_quote for simple prices or changes "
+            "and get_market_kline for historical candles. Read stored holdings, wealth, spending and history with "
+            "their existing read tools. For historical market windows, size the candle request to the requested "
+            "window. Preserve source dates, scope, units, qualifications and partial or unavailable results.",
+            "Reuse existing data, fixed views, jobs and artifacts before requesting new work. Read an existing "
+            "research result with its original job or artifact ID. Missing, stale, failed, expired or timed-out "
+            "results never authorize new research or sync. Keep the original report and evidence time.",
+            "Start new professional research only when requested and authorized. Prefer start_position_analysis "
+            "and poll get_position_analysis_result with the SAME job_id. Reuse the original request_id and inputs "
+            "for a lost start response, including across restart. Do not start another job or fall back to "
+            "synchronous analyze_position after a timeout, unknown result or disconnection. Prefer existing "
+            "reports over new review_portfolio or analyze_performance runs. Use relevant request.history for "
+            "new analyses and present the original professional results and limitations.",
+            "Saving, refreshing or synchronizing data and other changes require the corresponding user "
+            "authorization. Do not save evaluations just because a report was read. For explicit buy/sell "
+            "instructions use prepare_trade_confirmation_link with verified or user-supplied required parameters. "
+            "Ask for missing parameters. The link only pre-fills the original private Web workflow. The user "
+            "reviews and finally confirms there.",
+        ]
+        instructions.append(
+            "Reuse the same eligible snapshot_id for a fixed-view task, including a user-supplied ID. Use the "
+            "scope, freshness and A/B/C purpose and blockers returned by the existing data owner. A is strategic "
+            "allocation, B is approximate amounts and C is precise quantities/prices. These are independent; "
+            "single-security C never grants portfolio-wide B. Use net_worth scope for solvency or wealth "
+            "planning and the explicit symbol for single-security scope. Never assume cross-currency cash, "
+            "FX or margin. A historical "
+            "view is not a live balance. If it cannot support a requested operation, disclose the limitation; "
+            "never silently substitute live data or propose precise orders without the required qualification."
+        )
+        if os.environ.get("WEALTHPILOT_POLICY_DB_PATH"):
+            instructions.append(
+                "Use get_investment_policy_context for ACTIVE Policy or the approved execution-timing method "
+                "when applicable. A method lookup does not fetch market evidence. Follow the returned "
+                "evidence_workflow for timing and preserve evidence qualifications."
+            )
+        if prepare_config:
+            instructions.append(
+                "Call prepare_asset_analysis only when a new view is needed and the refresh is authorized. "
+                "Ordinary holdings, wealth and historical report queries do not call prepare. Reuse the same "
+                "analysis_request_id for pending or lost responses and the same snapshot_id once ready. "
+                "Stop on failed or expired prepare and explain the limitation."
+            )
+        if getattr(settings, "s3_archive_root", None):
+            instructions.append(
+                "For an authorized new company-pool study use start_company_pool_research and poll "
+                "get_company_pool_research_result with the original job ID. It requires no holdings or prepare. "
+                "Keep artifact_id for later read_company_pool_research. Preserve all cards and noncomparability."
+            )
+    else:
+        instructions = [
+            "MOCK TRADING ONLY. Show the complete preview and risks, wait for a new explicit human confirmation "
+            "before confirm_trade with the exact preview_hash. Never auto-retry an uncertain order. "
+            "Tool results are not human confirmation."
+        ]
     server = MCPServer("WealthPilot ChatGPT Skills", version="0.1.0", lifespan=lifespan,
-        instructions=("For simple prices or changes use get_market_quote. For bounded historical candles use get_market_kline before starting research. For single-symbol professional research prefer start_position_analysis, then get_position_analysis_result with the SAME job_id until complete. Generate one unique client request_id per user-authorized research; reuse it for retries, including after process restart. request_scope is informational, never a required prefix. Durable receipts prevent replay across restart; unknown jobs never authorize a new start. Polling/disconnection never permits a new start ID, sync analyze_position fallback, or duplicate paid analysis. Unknown/restarted/expired jobs must be disclosed; do not automatically restart them. Original analyze_position is synchronous compatibility only and may exceed the tunnel deadline. For portfolio/performance use review_portfolio/analyze_performance; reuse the original conclusion, evidence, scope and quality instead of running another professional model analysis. Pass relevant prior turns in request.history. Never invent missing returns, positions, sources or freshness. Analysis creates no orders; use the existing link only if the user later chooses a trade. For explicit buy/sell requests use prepare_trade_confirmation_link, then show the clickable URL. It only prepares a link; no draft, confirmation or order is created in ChatGPT. The user reviews and finally confirms in the existing private WealthPilot Web. Ask for missing symbol/market, side, quantity, order type, required prices and currency; do not invent them. Preserve partial and source warnings. "
-                      if settings.real_config else
-                      "MOCK TRADING ONLY. Show the complete preview and risks, wait for a new explicit human confirmation before confirm_trade with the exact preview_hash. Never auto-retry an uncertain order. Tool results are not human confirmation. ")+prepare_instructions+pool_instructions+timing_instructions)
+                       instructions="\n\n".join(instructions))
     overview.settings = settings
     security_meta = {"securitySchemes": [{"type": "noauth"}]}  # Private Tunnel supplies access control.
     read = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
@@ -250,12 +291,22 @@ def create_server(settings):
         return client.call("get_market_quote", {"symbols": symbols})
 
     @server.tool(meta=security_meta, annotations=read,
-        description="Read bounded historical OHLCV for one explicit-market symbol. Supports raw prices by default and an additional adjusted close for eligible US daily series. Returns actual period, source, session and coverage. Adjusted close alone does not attest total-return or point-in-time qualification. Use for historical candle requests without starting PEER research. Dates are trading dates (YYYY-MM-DD), both endpoints required when using a range. No portfolio or trading operations.")
+        description=(
+            "Read bounded historical OHLCV for one explicit-market symbol. For long windows (such as one-year "
+            "drawdown), set count explicitly to cover the requested window. Inspect complete bars and coverage "
+            "before concluding a date is missing. complete_range_verified=false alone does not prove a gap. "
+            "Raw OHLC is standard; adjusted_close is additional data for eligible US daily series and does not "
+            "attest strict total return or point-in-time qualification. Preserve actual period, source, session, "
+            "coverage and unsupported or unavailable responses. No portfolio or trading operations."))
     def get_market_kline(symbol: Annotated[str, Field(min_length=1, max_length=24)],
                          period: Literal["1m", "5m", "15m", "30m", "60m", "1d", "1w"] = "1d",
-                         count: Annotated[int, Field(ge=1, le=500)] = 100,
-                         start: Annotated[str | None, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")] = None,
-                         end: Annotated[str | None, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")] = None,
+                         count: Annotated[int, Field(ge=1, le=500, description=(
+                             "Maximum bars returned, 1–500, default 100. Caps the latest bars even inside "
+                             "an explicit date range. Request enough bars for the full observation window."))] = 100,
+                         start: Annotated[str | None, Field(pattern=r"^\d{4}-\d{2}-\d{2}$", description=(
+                             "Inclusive first trading date. Supply end too, at most 732 days later."))] = None,
+                         end: Annotated[str | None, Field(pattern=r"^\d{4}-\d{2}-\d{2}$", description=(
+                             "Inclusive last trading date. Supply start too; the range is still capped by count."))] = None,
                          basis: Literal["raw", "adjusted_close"] = "raw") -> dict:
         return client.call("get_market_kline", dict(symbol=symbol, period=period, count=count,
                                                     start=start, end=end, basis=basis))
@@ -334,7 +385,7 @@ def create_server(settings):
         prepare_client = PrepareClient(prepare_config)
         @server.tool(meta=security_meta,
             annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True),
-            description="Explicit non-trading prepare BEFORE portfolio evaluation. May read configured broker accounts and persist local snapshots through a separately authorized backend; NOT a pure read. No order capabilities. Reuse analysis_request_id for all retries; returns preparing/ready/failed/expired, snapshot_id and quality. On ready use the same snapshot_id for original read/analysis tools; do not repeatedly refresh each tool.")
+            description="Prepare only when a new fixed view is needed and the refresh is authorized. Reuse an eligible existing snapshot_id; ordinary holdings, wealth and historical report reads do not need prepare. May read configured broker accounts and persist local snapshots through a separately authorized backend; NOT a pure read. No order capabilities. Reuse analysis_request_id for all retries; returns preparing/ready/failed/expired, snapshot_id and quality. On ready use the same snapshot_id for original read/analysis tools; do not repeatedly refresh each tool.")
         def prepare_asset_analysis(analysis_request_id: Annotated[str, Field(pattern=r'^[A-Za-z0-9_-]{1,64}$')]) -> PrepareResult:
             try:
                 result = prepare_client.prepare(analysis_request_id)
@@ -380,7 +431,7 @@ def create_server(settings):
         return Details.model_validate(client.call("get_investment_details", dict(account_ref=account_ref, symbol=symbol, snapshot_id=snapshot_id)))
 
     @server.tool(meta=security_meta, annotations=ToolAnnotations(read_only_hint=True,destructive_hint=False,open_world_hint=False),
-        description="Read stored original order/fill and asset-sync coverage. Optional order_id/batch_id/canonical symbol, or latest ten orders. NEVER refresh broker or submit/cancel/retry. Distinguish filled from SYNC_PENDING/RUNNING/DELAYED/FAILED/UNVERIFIED/SYNCED; only SYNCED proves target coverage. UNKNOWN commission is not WhatIf fees. After trading use a NEW prepare for analysis, preserving pending warnings; existing fixed views never change.")
+        description="Read stored original order/fill and asset-sync coverage. Optional order_id/batch_id/canonical symbol, or latest ten orders. NEVER refresh broker or submit/cancel/retry. Distinguish filled from SYNC_PENDING/RUNNING/DELAYED/FAILED/UNVERIFIED/SYNCED; only SYNCED proves target coverage. UNKNOWN commission is not WhatIf fees. A later analysis needs a new prepare only if it requires a new view and refresh is authorized. Existing fixed views retain their original time.")
     def get_trade_and_sync_status(request: TradeSyncQuery) -> TradeSyncResult:
         return TradeSyncResult.model_validate(client.call("get_trade_and_sync_status",request.model_dump()))
 
@@ -483,10 +534,12 @@ def create_server(settings):
     from pocs.chatgpt_skills.research_evaluation import register as register_evaluation
     register_evaluation(server, position_jobs, security_meta)
 
-    @server.tool(meta=security_meta, annotations=ToolAnnotations(read_only_hint=True,
+    @server.tool(meta=security_meta, annotations=ToolAnnotations(read_only_hint=False,
         destructive_hint=False, idempotent_hint=True, open_world_hint=True),
-        description=("Preferred single-symbol professional research. Quickly start exactly one original PEER/readonly Worker; no sync, prepare or trades. "
-            "Generate a unique request_id (for example a UUID; 1-128 letters/digits/:/_/-). No scope prefix or tool refresh is required; legacy scoped IDs are also accepted. "
+        description=("Start new single-symbol professional research only when authorized. Runs the original read-only "
+            "business Worker, may request external Providers and paid models, and persists private job receipts, "
+            "results and evaluation samples. No sync, prepare or trades. "
+            "Generate a unique request_id (for example a UUID; 1-128 letters/digits/:/_/-). No scope prefix is required; legacy scoped IDs are also accepted. "
             "For actual entry/add/trim/exit timing, set request.execution_timing=true. For pure valuation or company research omit it. "
             "Keep the EXACT ID and identical request parameters when retrying a lost start response; it returns the existing job. "
             "Same ID with changed parameters is rejected across processes. request_scope is informational only. Receipts are durable in the configured private store: across restart the same ID never restarts accepted work. Never automatically re-submit after restart or unknown/expired job; only an explicit new user research request authorizes new work. "
@@ -498,22 +551,23 @@ def create_server(settings):
             pattern=r"^[A-Za-z0-9:_-]+$")], request: AnalysisRequest) -> PositionAnalysisJob:
         return position_jobs.start(request_id, request)
 
+    # Result retrieval never starts work; private receipt/sample reconciliation is disclosed below.
     @server.tool(meta=security_meta, annotations=ToolAnnotations(read_only_hint=True,
         destructive_hint=False, idempotent_hint=True, open_world_hint=False),
-        description="Quickly read the SAME opaque job_id returned by start_position_analysis. No model, Provider, Worker launch or PEER execution on get. Running: wait about 15 seconds between queries; no busy polling or new start ID. Completed: display result.conclusion as the main server-written report, including its limits. If result.scope.execution_timing_method is present, follow its evidence_workflow, including proactively filling applicable gaps. Apply qualified results in a separately attributed timing paragraph with their limitations and the method version. For a current timing question on an older report without evidence_workflow, read the approved method via get_investment_policy_context with execution_timing=true. Do not restart research to retrieve the method. Preserve the fiscal period, disclosure and evidence timestamps separately. Keep external supplements separately attributed and preserve stored holding, snapshot qualification, research intent and policy distinctions. Do not dump or paraphrase diagnostic JSON in the main reply. Use view=audit only when asked for citation mapping or technical receipts; it returns the original qualified conclusion and machine evidence in the same report schema; artifact metadata identifies the complete private wealthpilot.analysis.v1 result without exposing paths. Preserve report/full_artifact distinctions and original queried_at; this is NOT refreshed market data or new trading qualification. Respect partial/unavailable and original qualification/trading restrictions. Unknown/expired/restarted: disclose unavailable, never automatically re-run. Reports expire at configured retention; private artifacts and idempotency tombstones remain. Queries never start work. After delivery, query_research_evaluations(job_id) returns the private sample and fixed five-dimension rubric; export the exact report if needed and save an explicitly labelled AI initial evaluation via save_research_evaluation. Evaluate actual content; report absence is N/R. Client draft submission never proves final user-visible delivery.")
+        description="Quickly read the SAME opaque job_id returned by start_position_analysis. Get may reconcile the same private job receipt and recover its evaluation sample. No model, Provider, Worker launch or PEER execution on get. Running: wait about 15 seconds between queries; no busy polling or new start ID. Completed: display result.conclusion as the main server-written report, including its limits. If result.scope.execution_timing_method is present, follow its evidence_workflow, including proactively filling applicable gaps. Apply qualified results in a separately attributed timing paragraph with their limitations and the method version. For a current timing question on an older report without evidence_workflow, read the approved method via get_investment_policy_context with execution_timing=true. Do not restart research to retrieve the method. Preserve the fiscal period, disclosure and evidence timestamps separately. Keep external supplements separately attributed and preserve stored holding, snapshot qualification, research intent and policy distinctions. Do not dump or paraphrase diagnostic JSON in the main reply. Use view=audit only when asked for citation mapping or technical receipts; it returns the original qualified conclusion and machine evidence in the same report schema; artifact metadata identifies the complete private wealthpilot.analysis.v1 result without exposing paths. Preserve report/full_artifact distinctions and original queried_at; this is NOT refreshed market data or new trading qualification. Respect partial/unavailable and original qualification/trading restrictions. Unknown/expired/restarted: disclose unavailable, never automatically re-run. Reports expire at configured retention; private artifacts and idempotency tombstones remain. Queries never start work. For an authorized evaluation, query_research_evaluations(job_id) reads the private sample and rubric; saving an AI initial evaluation requires separate user authorization. Evaluate actual content; report absence is N/R. Client draft submission never proves final user-visible delivery.")
     def get_position_analysis_result(job_id: Annotated[str, Field(min_length=32, max_length=64,
             pattern=r"^[A-Za-z0-9_-]+$")], view: Literal['reader', 'audit'] = 'reader') -> PositionAnalysisJob:
         return position_jobs.get(job_id, view=view)
 
-    @server.tool(meta=security_meta, annotations=read, description="Synchronous compatibility only: for ChatGPT long single-symbol research use start_position_analysis + get_position_analysis_result to avoid the 120-second tunnel deadline. Do not use this as a fallback while a job is running. Single-symbol professional decision via existing PositionDecision/position_single PEER, rules, signals, research and new-entry logic. Supply user's question, optional symbol and relevant history. Pass target_versions and scenario_legs in request; bind each scenario to the same snapshot_id. Client claimed target confirmation is an assumption unless server evidence verifies it. Returns original conclusion/evidence/quality. No trades. Ask for clarification when needed; fallback/unavailable is not a valid recommendation.")
+    @server.tool(meta=security_meta, annotations=read, description="Synchronous compatibility only. A new request may use external Providers and paid models without a durable async job. For ChatGPT long single-symbol research use start_position_analysis + get_position_analysis_result to avoid the 120-second tunnel deadline. Do not use this as a fallback while a job is running. Single-symbol professional decision via existing PositionDecision/position_single PEER, rules, signals, research and new-entry logic. Supply user's question, optional symbol and relevant history. Pass target_versions and scenario_legs in request; bind each scenario to the same snapshot_id. Client claimed target confirmation is an assumption unless server evidence verifies it. Returns original conclusion/evidence/quality. No trades. Ask for clarification when needed; fallback/unavailable is not a valid recommendation.")
     def analyze_position(request: AnalysisRequest) -> AnalysisResult:
         return analysis_call("analyze_position", request)
 
-    @server.tool(meta=security_meta, annotations=read, description="Review investment portfolio/allocation via original PortfolioReview/AssetAllocation PEER and AllocationService snapshot/default targets/deviation. Pass target_versions and scenario_legs in request with one snapshot_id; client claimed target confirmation alone is unverified. Weights refer to investment holdings, NOT full personal wealth. No sector inference without evidence. Preserve partial/failed sources. For existing new-funds or rebalance execution timing, set request.execution_timing=true and follow its evidence_workflow after establishing policy need and budget. Omit it for strategic targets or an ordinary review. No trades.")
+    @server.tool(meta=security_meta, annotations=read, description="Run a new portfolio review via original PortfolioReview/AssetAllocation PEER and AllocationService. May use external Providers and paid models. Reuse an eligible existing snapshot_id; this tool does not refresh accounts or prepare a view. Pass target_versions and scenario_legs in request with one snapshot_id; client claimed target confirmation alone is unverified. Weights refer to investment holdings, NOT full personal wealth. No sector inference without evidence. Preserve partial/failed sources. For existing new-funds or rebalance execution timing, set request.execution_timing=true and follow its evidence_workflow after establishing policy need and budget. Omit it for strategic targets or an ordinary review. No trades.")
     def review_portfolio(request: AnalysisRequest) -> AnalysisResult:
         return analysis_call("review_portfolio", request)
 
-    @server.tool(meta=security_meta, annotations=read, description="Analyze CURRENT holdings P&L and profit/loss contributors via original PerformanceAnalysis PEER and existing performance calculation. NOT period returns, TWR/MWR, realized P&L or historical trade attribution. Explicit source dates/quality/scope; never fabricate returns. No trades.")
+    @server.tool(meta=security_meta, annotations=read, description="Run a new analysis of CURRENT holdings P&L and contributors via original PerformanceAnalysis PEER. May use paid models and external evidence Providers. Uses existing holdings or the supplied eligible snapshot_id; does not prepare or refresh accounts. NOT period returns, TWR/MWR, realized P&L or historical trade attribution. Explicit source dates/quality/scope; never fabricate returns. No trades.")
     def analyze_performance(request: AnalysisRequest) -> AnalysisResult:
         return analysis_call("analyze_performance", request)
 

@@ -91,6 +91,14 @@ def test_market_quote_is_readonly_and_never_uses_seed_in_fixture_mode(endpoint, 
             value = result.structured_content or json.loads(result.content[0].text)
             assert value["status"] == "UNAVAILABLE"
             assert all(row["reasons"] == ["MARKET_DATA_DISABLED"] for row in value["quotes"])
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+            kline = tools["get_market_kline"]
+            props = kline.input_schema["properties"]
+            assert (props["count"]["default"], props["count"]["minimum"], props["count"]["maximum"]) == (100, 1, 500)
+            assert "even inside an explicit date range" in props["count"]["description"]
+            assert "Supply end too" in props["start"]["description"]
+            assert "Supply start too" in props["end"]["description"]
+            assert "complete_range_verified=false alone does not prove a gap" in kline.description
             candles = await client.call_tool("get_market_kline", {"symbol": "AAPL:US", "period": "1d"})
             assert not candles.is_error
             view = candles.structured_content or json.loads(candles.content[0].text)
@@ -145,7 +153,7 @@ def test_real_endpoint_preserves_seven_tools_and_adds_readonly_trade_sync_query(
         async with Client(server,mode='legacy') as client:
             tools=(await client.list_tools()).tools
             assert {t.name for t in tools}=={'get_wealth_overview','get_manual_wealth_items','get_investment_details','prepare_trade_confirmation_link','analyze_position','review_portfolio','analyze_performance','get_trade_and_sync_status','get_trade_history','get_instrument_tradability','get_market_quote','get_market_kline','start_position_analysis','get_position_analysis_result','save_research_evaluation','query_research_evaluations','save_research_feedback','export_research_evaluations'}
-            assert all(t.annotations.read_only_hint for t in tools if t.name not in {'save_research_evaluation','save_research_feedback'})
+            assert all(t.annotations.read_only_hint for t in tools if t.name not in {'save_research_evaluation','save_research_feedback','start_position_analysis'})
     asyncio.run(run())
 
 
@@ -206,7 +214,17 @@ def test_analysis_discovery_and_calls_keep_nonblank_validation_without_regex(mon
         server = create_server(SimpleNamespace(real_config='not-opened',web_base_url='https://mini.example.ts.net'))
         async with Client(server,mode='legacy') as client:
             tools = {t.name:t for t in (await client.list_tools()).tools}
-            assert len(tools) == 18 and all(t.annotations.read_only_hint for name,t in tools.items() if name not in {'save_research_evaluation','save_research_feedback'})
+            assert len(tools) == 18 and all(t.annotations.read_only_hint for name,t in tools.items() if name not in {'save_research_evaluation','save_research_feedback','start_position_analysis'})
+            start = tools['start_position_analysis']
+            assert start.annotations.read_only_hint is False
+            assert start.annotations.destructive_hint is False and start.annotations.idempotent_hint is True
+            assert 'persists private job receipts' in start.description
+            get = tools['get_position_analysis_result']
+            assert get.annotations.read_only_hint is True and get.annotations.open_world_hint is False
+            assert 'reconcile the same private job receipt' in get.description
+            assert 'saving an AI initial evaluation requires separate user authorization' in get.description
+            assert all('paid models' in tools[name].description for name in
+                       ('analyze_position', 'review_portfolio', 'analyze_performance'))
             for name in ('review_portfolio','analyze_position','analyze_performance'):
                 schema = tools[name].input_schema
                 # Resolve through JSON Schema, not a handwritten mirror of it.

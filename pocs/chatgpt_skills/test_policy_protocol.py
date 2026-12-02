@@ -34,8 +34,8 @@ def test_existing_tools_plus_policy_read_and_transition_without_writes(active,tm
             async with Client(create_server(settings(e1.path,config)),mode='legacy') as c:
                 original={t.name for t in (await c.list_tools()).tools}
         server = create_server(settings(e1.path, config))
-        assert 'proactively request applicable missing DD252 and RS20' in server.instructions
-        assert 'Skip these lookups for pure quotes, holdings' in server.instructions
+        assert 'Follow the returned evidence_workflow' in server.instructions
+        assert 'count=300' not in server.instructions
         async with Client(server, mode='legacy') as c:
             tools={t.name:t for t in (await c.list_tools()).tools}
             assert len(original)==24 and len(tools)==26
