@@ -50,7 +50,7 @@ def test_existing_tools_plus_policy_read_and_transition_without_writes(active,tm
                 assert value['policy_reference']==context(7)['policy_reference']
                 assert value['synthetic'] is True
                 assert 'execution_timing_method' not in value
-            from backend.services.investment_policy.execution_timing import candidate_reference, reference
+            from backend.services.investment_policy.execution_timing import reference
 
             assert 'evidence_workflow' in tools['get_position_analysis_result'].description
             assert 'evidence_workflow' in tools['review_portfolio'].description
@@ -58,11 +58,9 @@ def test_existing_tools_plus_policy_read_and_transition_without_writes(active,tm
                 timing = await c.call_tool('get_investment_policy_context', {'scope': scope, 'execution_timing': True})
                 value = timing.structured_content or json.loads(timing.content[0].text)
                 method = value['execution_timing_method']
-                assert method == reference() and method['status'] == 'PO_APPROVED' and method['version'] == '1.0'
-                candidate = candidate_reference()
-                assert candidate['status'] == 'PENDING_PO_APPROVAL'
-                assert candidate['evidence_workflow'] == method['evidence_workflow']
-                assert 'THIRD_PARTY_REFERENCE' not in method['guidance']
+                assert method == reference() and method['status'] == 'PO_APPROVED' and method['version'] == '1.1'
+                assert 'THIRD_PARTY_REFERENCE' in method['guidance']
+                assert method['execution_authorized'] is False
                 assert value['policy_reference'] == context(7)['policy_reference']
             with monkeypatch.context() as broken:
                 broken.setenv('WEALTHPILOT_POLICY_DB_PATH',str(tmp_path/'PRIVATE_PATH_SENTINEL.sqlite'))

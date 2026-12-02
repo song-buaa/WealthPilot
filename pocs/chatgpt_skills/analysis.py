@@ -329,7 +329,7 @@ async def analyze(path, portfolio_id, scenario, arguments, *, contract=None, syn
                                **({'execution_timing_method': method} if method else {})},
                         conclusion=('按可核对的已存投资子集估算，人民币小计 ' + estimate['observed_subtotal_cny']
                                     + ' 元。来源可能陈旧或仍缺时点，正式分母和风险资格为 UNKNOWN。'
-                                    + ('执行时机参考 v1.0：先核实既定调整需求与预算。此估算未取得情绪或合格总回报证据。'
+                                    + (f'执行时机参考 v{method["version"]}：先核实既定调整需求与预算。此估算未取得情绪或合格总回报证据。'
                                        if method and method['status'] == 'PO_APPROVED' else '')),
                         evidence={'allocation': estimate}, issues=estimate['issues'],
                         limitations=['各类别占比以可核对小计为分母，资产范围或身份缺证会影响结果。']

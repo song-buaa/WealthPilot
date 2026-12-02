@@ -1,8 +1,8 @@
 # 投资执行与市场情绪辅助分析方法 v1.1 审阅对照
 
-**待专业审阅与 PO 签发。** 正式分析入口继续返回 v1.0。v1.1 候选的 CNN 路径仅供本次审阅。
+**v1.1 已于 2026-12-02 签发。** 正式分析入口返回 v1.1。 [PO 批准记录](https://github.com/song-buaa/WealthPilot/pull/181#issuecomment-7332297660)
 
-| 项目 | 已签发 v1.0 | 待签发 v1.1 |
+| 项目 | 历史签发 v1.0 | 现役签发 v1.1 |
 |---|---|---|
 | CNN 获取 | 按需查 CNN 官网 | 官网 → 联网搜索 → 可核实的公开转载及交叉核验 → 合理降级 |
 | 证据资格 | 记录来源和时点，缺证降级 | 区分官方、转载（含单源未交叉确认）、仅方向、不可用及未查询 |
@@ -13,7 +13,8 @@
 核心执行原则、DD252/RS20 公式、原研究结果及正式政策、资格、预算与权限边界照旧。
 
 - [v1.0 签发原文](../backend/services/investment_policy/methods/investment_execution_timing.v1.md)的 SHA256 为 `0a804df71a22ac21a383bbcb1f7831d46da11092bab41785abb17084f1c58961`。
-- [v1.1 完整候选](../backend/services/investment_policy/methods/investment_execution_timing.v1.1.md)的 SHA256 为 `d0028e79a4c9ce309224b685e47fb8f6e9c86451fc5ad7e9117e788299a2cd9a`。
+- PO 批准的候选提交为 `0cc0a729a999196144194e7d7f88cde732aa7f9e`，原文 19,139 字节，SHA256 为 `d0028e79a4c9ce309224b685e47fb8f6e9c86451fc5ad7e9117e788299a2cd9a`。
+- [v1.1 签发原文](../backend/services/investment_policy/methods/investment_execution_timing.v1.1.md)为 19,157 字节，SHA256 为 `389c73721244116ce53792d85edb6ea790db191aa7a7f88f8a8e91bbe3d1a0d1`。差量限于签发状态、日期及历史管理说明。
 
 ## 隔离验收场景
 
@@ -32,10 +33,4 @@
 
 [隔离回归](../tests/test_execution_timing_method.py)验证签发字节、候选校验和状态、资格指引及签发边界。[实际 MCP 协议测试](../pocs/chatgpt_skills/test_policy_protocol.py)验证原工具及分析交付指引主动引导取证、纯读取不挂方法、只读方法入口不发起市场查询。后台没有新行情请求或执行权限。隔离回归验证工程合同与说明传递，真实检索与新 Chat 自主消费按 [#175](https://github.com/song-buaa/WealthPilot/pull/175) 留待发布后验收。
 
-专业审阅可从仓库根目录用现有环境运行：
-
-```sh
-python -c 'from backend.services.investment_policy.execution_timing import candidate_reference; import pprint; pprint.pp(candidate_reference())'
-```
-
-待 PO 签发确切原文后，用签发字节的哈希更新现有正式选择与批准状态，复用同一 MCP、PEER 和分析结果投影。历史回读继续按各次原方法版本。启用前按 #175 刷新工具说明并核实真实调用，保留实际执行时机请求的取证轨迹。发布由 PM5 统筹。
+读取现役签发方法可调用 `backend.services.investment_policy.execution_timing.reference()`。历史分析按原工件记录的方法版本读回。

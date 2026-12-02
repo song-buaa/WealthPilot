@@ -12,11 +12,12 @@ def test_one_signed_method_exposes_the_approved_scenarios_and_formulas(tmp_path,
     source = execution_timing.ASSET.read_bytes()
     method = execution_timing.reference()
     assert hashlib.sha256(source).hexdigest() == method["source_sha256"]
-    assert method["method_id"] == "investment_execution_timing.v1"
+    assert method["method_id"] == "investment_execution_timing.v1.1"
+    assert method["version"] == "1.1"
     assert method["status"] == "PO_APPROVED" and method["execution_authorized"] is False
     for requirement in (
         "按原计划执行", "从尚未执行的建仓预算中扣除", "市场贪婪不单独产生减仓需求",
-        "不因短期情绪改变战略目标", "网页无法访问或数据无法核验时，标为不可用",
+        "不因短期情绪改变战略目标", "官网、合理范围内的搜索和转载核查均没有可用观察时",
         "TR_(t-251)", "TR_asset,t-20", "R20(asset) - R20(SPY)", "SPY 对自身的相对强弱标为不适用",
     ):
         assert requirement in method["guidance"]
@@ -53,6 +54,7 @@ def test_portfolio_estimate_delivers_the_method_without_research_or_qualificatio
     assert plain["scope"]["policy_reference"] == timing["scope"]["policy_reference"]
     assert "execution_timing_method" not in plain["scope"]
     assert timing["scope"]["execution_timing_method"] == execution_timing.reference()
+    assert "执行时机参考 v1.1" in timing["conclusion"]
     assert "未取得情绪或合格总回报证据" in timing["conclusion"]
     assert timing["evidence"] == plain["evidence"] and timing["status"] == "partial"
     assert not timing["execution_authorized"] and not timing["order_created"]
@@ -66,8 +68,11 @@ def test_async_reader_retains_only_the_original_run_method_and_never_backfills_h
     assert "execution_timing_method" not in original.scope
     with execution_timing.bind_reference(True) as method:
         assert report_projection(result) == original
-        delivered = report_projection(result.model_copy(update={"scope": {"execution_timing_method": method}}))
-        assert delivered.scope["execution_timing_method"] == method
+        historical = {"method_id": "investment_execution_timing.v1", "version": "1.0",
+                      "source_sha256": "0a804df71a22ac21a383bbcb1f7831d46da11092bab41785abb17084f1c58961", "status": "PO_APPROVED"}
+        delivered = report_projection(result.model_copy(update={"scope": {"execution_timing_method": historical}}))
+        assert delivered.scope["execution_timing_method"] == historical
+        assert method["method_id"] == "investment_execution_timing.v1.1"
         assert delivered.conclusion == original.conclusion
         assert delivered.execution_authorized is False
 
@@ -84,9 +89,11 @@ def test_current_peer_policy_reference_stays_separate(active):
     assert "execution_timing_method" not in runtime.peer_context(7)
 
 
-def test_v11_candidate_preserves_signed_principles_formulas_and_research():
-    v1 = execution_timing.ASSET.read_text()
-    v11 = execution_timing.CANDIDATE_ASSET.read_text()
+def test_v11_preserves_v10_bytes_signed_principles_formulas_and_research():
+    previous = execution_timing.ASSET.with_name("investment_execution_timing.v1.md").read_bytes()
+    assert hashlib.sha256(previous).hexdigest() == "0a804df71a22ac21a383bbcb1f7831d46da11092bab41785abb17084f1c58961"
+    v1 = previous.decode("utf-8")
+    v11 = execution_timing.ASSET.read_text()
 
     def chapter(text, start, stop):
         return text[text.index(start):text.index(stop)]
@@ -96,16 +103,11 @@ def test_v11_candidate_preserves_signed_principles_formulas_and_research():
     assert [line for line in v1.splitlines() if line.startswith(("`DD252_t", "`R20(asset)", "`RS20("))] == [
         line for line in v11.splitlines() if line.startswith(("`DD252_t", "`R20(asset)", "`RS20("))
     ]
-    candidate = execution_timing.candidate_reference()
-    assert candidate["source_sha256"] == hashlib.sha256(execution_timing.CANDIDATE_ASSET.read_bytes()).hexdigest()
-    assert candidate["status"] == "PENDING_PO_APPROVAL"
-    assert candidate["authority"] == "REVIEW_ONLY"
-    assert candidate["execution_authorized"] is False
-    assert execution_timing.reference()["version"] == "1.0"
 
 
-def test_v11_candidate_contract_explains_controlled_evidence_outcomes():
-    method = execution_timing.candidate_reference()
+def test_v11_contract_explains_controlled_evidence_outcomes():
+    method = execution_timing.reference()
+    assert method["authority"] == "ANALYSIS_REFERENCE"
     guidance = method["guidance"]
     for requirement in (
         "OFFICIAL_VERIFIED", "官网受限", "主动寻找最新 CNN 指数", "未获交叉确认",
@@ -123,14 +125,8 @@ def test_v11_candidate_contract_explains_controlled_evidence_outcomes():
         assert requirement in workflow
 
 
-def test_v11_candidate_cannot_enter_analysis_prompt_and_fails_closed_on_edit(tmp_path, monkeypatch):
-    candidate = execution_timing.candidate_reference()
-    with monkeypatch.context() as isolate:
-        isolate.setattr(execution_timing, "reference", lambda: candidate)
-        with execution_timing.bind_reference(True):
-            assert execution_timing.prompt_text() == ""
-    invalid = tmp_path / "candidate.md"
-    invalid.write_text("modified candidate")
-    monkeypatch.setattr(execution_timing, "CANDIDATE_ASSET", invalid)
-    assert execution_timing.candidate_reference()["status"] == "UNAVAILABLE"
-    assert execution_timing.reference()["status"] == "PO_APPROVED"
+def test_unapproved_method_cannot_enter_analysis_prompt(monkeypatch):
+    unapproved = {**execution_timing.reference(), "status": "PENDING_PO_APPROVAL"}
+    monkeypatch.setattr(execution_timing, "reference", lambda: unapproved)
+    with execution_timing.bind_reference(True):
+        assert execution_timing.prompt_text() == ""

@@ -5,14 +5,11 @@ from functools import lru_cache
 import hashlib
 from pathlib import Path
 
-METHOD_ID = "investment_execution_timing.v1"
-SOURCE_SHA256 = "0a804df71a22ac21a383bbcb1f7831d46da11092bab41785abb17084f1c58961"
+METHOD_ID = "investment_execution_timing.v1.1"
+SOURCE_SHA256 = "389c73721244116ce53792d85edb6ea790db191aa7a7f88f8a8e91bbe3d1a0d1"
 ASSET = Path(__file__).with_name("methods") / f"{METHOD_ID}.md"
-CANDIDATE_ID = "investment_execution_timing.v1.1"
-CANDIDATE_ASSET = ASSET.with_name(f"{CANDIDATE_ID}.md")
-CANDIDATE_SHA256 = "d0028e79a4c9ce309224b685e47fb8f6e9c86451fc5ad7e9117e788299a2cd9a"
 
-# This workflow applies to either version. The selected method owns the CNN source rules.
+# The signed method owns the CNN source rules.
 EVIDENCE_WORKFLOW = (
     "For execution timing only, establish existing allocation need, investment eligibility, accessible budget "
     "and ACTIVE risk limits, then retrieve the approved method. A method receipt is not market evidence. "
@@ -39,24 +36,15 @@ def _sections(asset, sha256):
     return text[text.index("## 一、"):text.index("## 五、")].strip()
 
 
-def _reference(method_id, version, asset, sha256, status):
-    result = {"method_id": method_id, "version": version, "source_sha256": sha256,
-              "authority": "ANALYSIS_REFERENCE" if status == "PO_APPROVED" else "REVIEW_ONLY",
-              "execution_authorized": False}
+def reference():
+    result = {"method_id": METHOD_ID, "version": "1.1", "source_sha256": SOURCE_SHA256,
+              "authority": "ANALYSIS_REFERENCE", "execution_authorized": False}
     try:
-        return {**result, "status": status, "guidance": _sections(asset, sha256),
-                "evidence_workflow": EVIDENCE_WORKFLOW, "market_inputs": "NOT_QUERIED_BY_METHOD"}
+        guidance = _sections(ASSET, SOURCE_SHA256)
     except (OSError, ValueError):
         return {**result, "status": "UNAVAILABLE", "reason": "METHOD_ASSET_UNVERIFIED"}
-
-
-def reference():
-    return _reference(METHOD_ID, "1.0", ASSET, SOURCE_SHA256, "PO_APPROVED")
-
-
-def candidate_reference():
-    """Local review projection. The MCP and PEER runtime always use reference()."""
-    return _reference(CANDIDATE_ID, "1.1", CANDIDATE_ASSET, CANDIDATE_SHA256, "PENDING_PO_APPROVAL")
+    return {**result, "status": "PO_APPROVED", "guidance": guidance,
+            "evidence_workflow": EVIDENCE_WORKFLOW, "market_inputs": "NOT_QUERIED_BY_METHOD"}
 
 
 @contextmanager
