@@ -44,11 +44,19 @@ def _binance_btc(row):
             and row.get("original_currency") == "USDT")
 
 
-def _identity(ref, row, economic, coverage, direct_symbols, listings, etf_listings=None):
+def _identity(ref, row, economic, coverage, direct_symbols, listings, etf_listings=None, *, registered=False):
     """Return (policy bucket, optional ETF product, identity evidence)."""
     manual = ref.startswith('wealth:')
     vehicle = row.get('vehicle_type')
-    account_refs = coverage['accounts']['evidence_refs']
+    if registered:
+        if _binance_btc(row) and economic == 'ALTERNATIVE':
+            return 'btc', None, ['portfolio:verified_native_binance_btc']
+        # Manual reserves and digital settlement balances do not meet investment
+        # cash budget qualification just by contributing to the denominator.
+        if (manual and economic == 'CASH') or (economic == 'CASH' and row.get('broker') == 'binance'
+                and row.get('broker_security_type') == 'STABLECOIN'):
+            return None
+    account_refs = coverage.get('accounts', {}).get('evidence_refs', [])
     claims = [fact for fact in ACCOUNT_FACTS if f'{ref}:{fact}' in account_refs]
     if len(claims) > 1:
         return None
@@ -56,7 +64,7 @@ def _identity(ref, row, economic, coverage, direct_symbols, listings, etf_listin
     if claim and (economic != 'EQUITY' or not _owner_attests(ref, claim, account_refs)):
         return None
 
-    alternative = [key for key in ('gold', 'btc') if ref in coverage[key]['asset_refs']]
+    alternative = [key for key in ('gold', 'btc') if ref in coverage.get(key, {}).get('asset_refs', [])]
     if alternative:
         # Domain coverage alone cannot distinguish BTC spot from a fund or CFD.
         if len(alternative) != 1:
@@ -193,7 +201,9 @@ def formal_strategic_review(snapshot, hierarchy, *, policy_context, portfolio_id
 
 def build_hierarchy(snapshot: Snapshot, *, denominator, included, coverage):
     """Use B2-qualified CNY amounts and canonical economic classes from one freeze."""
+    from .contracts import REGISTERED_ASSETS
     allocation = snapshot.allocation
+    registered = allocation.denominator == REGISTERED_ASSETS
     listings = getattr(snapshot, "listings", {})
     etf_listings = getattr(snapshot, "etf_listings", {})
     target_issuers = getattr(snapshot, "target_issuers", {})
@@ -222,7 +232,7 @@ def build_hierarchy(snapshot: Snapshot, *, denominator, included, coverage):
         if item.amount_cny == 0:
             continue
         ref = item.source_ref
-        match = _identity(ref, row, economic, coverage, direct_symbols, listings, etf_listings)
+        match = _identity(ref, row, economic, coverage, direct_symbols, listings, etf_listings, registered=registered)
         if match is None:
             unknown.append(ref)
             unclassified += item.amount_cny

@@ -11,7 +11,7 @@ from pydantic import field_validator, model_validator
 from backend.services.instruments.issuers import policy_target_identity
 
 from .configuration import ConfiguredSnapshot, ConfiguredStrategicScope, from_snapshot, pct
-from .contracts import Rule, SnapshotV2, SourceClause, digest, parse_snapshot
+from .contracts import REGISTERED_ASSETS, Rule, SnapshotV2, SourceClause, digest, parse_snapshot
 from .parser import Document, PolicyError
 
 SCHEMA = "wp.policy.external.v1"
@@ -21,6 +21,41 @@ META = re.compile(
     r"|^(?:B3节点内容批准|美国核心股内容批准|BTC治理内容批准)："
 )
 DESCRIPTIVE_HEADING = "## 11. 非执行政策说明"
+
+
+# Allow precisely this signed semantic migration. Rule paragraphs outside the
+# listed fragments, including strategy weights and funding gates, stay frozen.
+REGISTERED_SCOPE_EDITS = {
+    '1.2': (
+        ('所有组合目标及集中度比例，均以**全部合格可投资资产**为分母，不以单券商账户、某个权益子组合或个人净资产为分母。',
+         '所有组合目标及集中度比例，均以**全部已登记非养老资产**为分母。统计范围限于用户登记的 API 同步及手工录入资产。每项真实资产仅计一次，系统外未登记资产不产生覆盖要求。'),
+        ('生活现金、独立应急储备、明确用于偿还债务的款项、不属于可自由投资资产的养老金权益，与可投资资产分别核算。信用贷及其他负债单列；分母变化时必须重新计算剩余资产的实际占比。未取得合格持仓、养老金去重和资产来源数据时，不得假装精确。',
+         '养老资产独立统计。生活现金、应急储备、偿债储备及住房公积金属于已登记非养老资产，纳入统计并保留原用途或取用限制。住房公积金为流动性受限资产，不自动视为可调度投资资金或可即时偿债资金。负债、融资及负现金余额独立披露，不计入正资产或扣减此分母。使用最近成功的券商数据与现有手工记录，按现行行情和每日汇率规则估值；来源缺失、身份或发布冲突、实际重复及未完成成交归集仍须披露或阻断相应结论。类别未核实的金额保留在分母并单列。统计纳入不授权交易或资金使用。分母变化时重新计算剩余资产的实际占比。'),
+    ),
+    '5.1': (
+        ('生活应急现金、还款储备按实际生活和到期债务需求独立规划，不从投资账户的0%现金目标推断可以放弃应急储备。旧最低流动性比例及“极端子弹”机械要求不在新政策中继承。',
+         '生活应急现金、还款储备按实际生活和到期债务需求独立规划，纳入第1.2节统计；其用途不变，不作为投资账户闲置交易现金占用预算。不从投资账户的0%现金目标推断可以放弃应急储备。旧最低流动性比例及“极端子弹”机械要求不在新政策中继承。'),
+        ('只有经归属、可投资性、身份、可用性及估值等证据核验，符合原政策临时投资现金资格的部分，才可依本节现有现金约束及一级节点归属统计；不得因币种或策略标签自动计入稳健资产或合格分母。',
+         '已登记稳定币按其真实身份和估值纳入第1.2节分母。归属、可投资性、身份、可用性及估值仍须符合原政策临时投资现金资格，方可计入本节现金约束及一级节点预算；不得因币种或策略标签自动归入稳健资产。'),
+    ),
+    '5.2': (
+        ('此前未纳入系统的存量USDT，经核实归属及可投资性后纳入统一资产统计，不能重复认定为新增投资本金。',
+         '此前未纳入系统的存量USDT完成真实归属核实并登记后，按第1.2节纳入统计，不能重复认定为新增投资本金。实际用于BTC配置仍须符合上述优先级及可投资资金要求。'),
+    ),
+}
+
+
+def registered_scope_sections(old):
+    """The one supported scope transition, preserving unchanged source text."""
+    sections = {}
+    for key, replacements in REGISTERED_SCOPE_EDITS.items():
+        value = old.ref(key).text
+        for previous, updated in replacements:
+            if value.count(previous) != 1:
+                raise PolicyError("REGISTERED_SCOPE_PREDECESSOR_MISMATCH")
+            value = value.replace(previous, updated, 1)
+        sections[key] = value.rstrip("\n")
+    return sections
 
 
 class ExternalSnapshot(ConfiguredSnapshot):
@@ -106,11 +141,20 @@ def derive_revision(base, previous_philosophy, previous_policy, philosophy, poli
         raise PolicyError("DESCRIPTIVE_POLICY_SECTION_REQUIRED")
     if old.lines[:next(iter(old.sections.values()))[0]] != new.lines[:next(iter(new.sections.values()))[0]]:
         raise PolicyError("UNSUPPORTED_POLICY_PREAMBLE_CHANGE")
-    for section in old.sections.keys() - {"6.1", "11"}:
-        if old.ref(section).text.rstrip("\n") != new.ref(section).text.rstrip("\n"):
+    changed = {section for section in old.sections.keys() - {"6.1", "11"}
+               if old.ref(section).text.rstrip("\n") != new.ref(section).text.rstrip("\n")}
+    denominator = base.allocation.denominator
+    if changed:
+        if changed != set(REGISTERED_SCOPE_EDITS) or denominator == REGISTERED_ASSETS:
             raise PolicyError("UNSUPPORTED_EXECUTABLE_POLICY_CHANGE")
+        expected = registered_scope_sections(old)
+        if any(new.ref(key).text.rstrip("\n") != expected[key] for key in changed):
+            raise PolicyError("UNSUPPORTED_EXECUTABLE_POLICY_CHANGE")
+        denominator = REGISTERED_ASSETS
     prior_rules = {rule.rule_id: rule for rule in base.rules}
     changed_rules = _issuer_thresholds(old, new, prior_rules)
+    if changed and (changed_rules or philosophy != content_only(previous_philosophy)):
+        raise PolicyError("REGISTERED_SCOPE_MUST_BE_STANDALONE")
 
     ph_sha = sha256(philosophy).hexdigest()
     refs = {section: new.ref(section) for section in new.sections}
@@ -119,7 +163,7 @@ def derive_revision(base, previous_philosophy, previous_policy, philosophy, poli
     rules = [Rule.model_validate(rule.model_dump() | {
         "policy_version":version, "source_clause":refs[rule.source_clause.section],
         "threshold":changed_rules.get(rule.rule_id, rule.threshold)}) for rule in base.rules]
-    allocation = base.allocation.model_dump() | {
+    allocation = base.allocation.model_dump() | {"denominator":denominator,
         "source_clauses":{section:refs[section] for section in base.allocation.source_clauses}}
     scope = ConfiguredStrategicScope.model_validate(base.strategic_review_scope.model_dump() | {"source_clause":refs["6.3"]})
     fields = dict(policy_version=version, source_hashes={"policy":new.sha, "philosophy":ph_sha},
@@ -135,7 +179,10 @@ def derive_revision(base, previous_philosophy, previous_policy, philosophy, poli
         snapshot = ExternalSnapshot(**fields)
     changes = {"executable_thresholds":{key:{"before":pct(prior_rules[key].threshold), "after":pct(value)}
                for key,value in changed_rules.items()}, "descriptive_diff":{}}
-    for label, previous, revised in (("philosophy", previous_philosophy, philosophy),
+    if changed:
+        changes["registered_asset_scope"] = {"before":base.allocation.denominator, "after":denominator,
+            "source_sections":sorted(changed), "funding_and_execution_authority":"UNCHANGED"}
+    for label, previous, revised in (("philosophy", content_only(previous_philosophy) if changed else previous_philosophy, philosophy),
         ("policy_notes", old.ref("11").text.encode() if "11" in old.sections else b"",
          new.ref("11").text.encode() if "11" in new.sections else b"")):
         if previous != revised:

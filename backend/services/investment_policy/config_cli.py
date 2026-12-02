@@ -245,7 +245,7 @@ def main(argv=None):
                       "before": candidate["before"], "code_sha": candidate["code_sha"]}
         else:
             candidate = _json(private_artifact(args.candidate))
-            allowed = {"ROLLBACK"} if args.command == "rollback" else {"PUBLISH_L1", "PUBLISH_L2"}
+            allowed = {"ROLLBACK"} if args.command == "rollback" else {"PUBLISH_L1", "PUBLISH_L2", "PUBLISH_L3"}
             if candidate["operation"] not in allowed:
                 raise PolicyError("EXPLICIT_OPERATION_MISMATCH")
             if args.confirmed_ref:
@@ -258,7 +258,7 @@ def main(argv=None):
                 approval = _json(private_artifact(args.approval))
                 signature = private_artifact(args.signature).hex()
             sources = None
-            if candidate["operation"] == "PUBLISH_L2":
+            if candidate["operation"] in {"PUBLISH_L2", "PUBLISH_L3"}:
                 sources = tuple(private_artifact(f"{args.candidate}.{role}.md") for role in ("philosophy","policy"))
             receipt = publish(publisher, candidate, approval, signature, trust,
                 check_candidates=lambda c,b: _probes(trust, "CANDIDATE", c, b),

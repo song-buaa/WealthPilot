@@ -84,6 +84,32 @@ def select_targets(versions, *, at=None):
             "basis":"request_proposal_unverified","confirmation_status":"unverified"}
 
 
+def registered_scenario_inputs(view, *, at=None):
+    """Use the same registered policy projection in the original 4.2 scenario."""
+    if not view or not view.get("portfolio_id"):
+        return None
+    from backend.services.investment_policy.runtime import current
+    session = current(view["portfolio_id"])
+    if not session.registered_assets or not view.get("snapshot_id"):
+        return None
+    from backend.services.investable_assets import project_investable_assets
+    from backend.services.investment_policy.contracts import REGISTERED_ASSETS, digest
+    session.ensure_current()
+    p = project_investable_assets(view, portfolio_id=session.portfolio_id, snapshot_id=view["snapshot_id"],
+        snapshot_sha256=digest(view), at=at or datetime.now(timezone.utc), denominator_basis=REGISTERED_ASSETS)
+    amounts = {row.source_ref:row.amount_cny for row in p.assets if row.state == "INCLUDED"}
+    groups = []
+    for group in view.get("issuer_exposure", {}).get("companies", []):
+        members = [dict(m, market_value_cny=amounts[f'position:{m["id"]}'])
+                   for m in group["members"] if f'position:{m["id"]}' in amounts]
+        if members:
+            amount = sum(m["market_value_cny"] for m in members)
+            denominator = p.policy_assets.denominator_cny
+            groups.append(dict(group, members=members, market_value_cny=amount,
+                               weight_of_investments=float(amount / denominator) if denominator else None))
+    return p, groups, amounts
+
+
 def target_context(view, issuer_id, versions, formal_rules, defaults, *, at=None):
     proposed = select_targets(versions,at=at)
     from backend.services.stage_targets import read_target_context
@@ -92,7 +118,10 @@ def target_context(view, issuer_id, versions, formal_rules, defaults, *, at=None
     if proposed is None:
         proposed = server["candidate"]
     target = confirmed or proposed
-    group = next((g for g in (view or {}).get("issuer_exposure",{}).get("companies",[]) if g["issuer_id"]==issuer_id),None)
+    registered = registered_scenario_inputs(view, at=at)
+    source_exposure = (view or {}).get("issuer_exposure", {})
+    groups = registered[1] if registered is not None else source_exposure.get("companies", [])
+    group = next((g for g in groups if g["issuer_id"]==issuer_id),None)
     warnings=list(server["issues"])
     if confirmed and proposed:
         fields = set(StageTargets.model_fields) - {"confirmed_by_user", "confirmed_at"}
@@ -113,7 +142,8 @@ def target_context(view, issuer_id, versions, formal_rules, defaults, *, at=None
                 and effective.get("min_cash_pct",0)>target["investment_cash_max"]):
             warnings.append("DEFAULT_OR_UNVERIFIED_POLICY_TARGET_CASH_DIFFERENCE")
     return dict(snapshot_id=(view or {}).get("snapshot_id"),issuer_id=issuer_id,
-        company_exposure=group,denominator_cny=(view or {}).get("issuer_exposure",{}).get("investment_denominator_cny"),
+        company_exposure=group,denominator_cny=(registered[0].policy_assets.denominator_cny
+                                              if registered is not None else source_exposure.get("investment_denominator_cny")),
         formal_discipline=formal_rules,confirmed_stage_targets=confirmed,proposed_stage_targets=proposed,system_defaults=defaults,
         target_confirmation_status="confirmed" if confirmed else "unverified" if proposed else "missing",
         warnings=warnings,authority="Only portfolio-bound local server configuration can confirm stage targets. Request proposals remain assumptions; targets do not overwrite formal discipline or authorize trades.")
@@ -171,7 +201,15 @@ def simulate(view, legs, *, amount_qualified=False, target=None):
     amount_qualified = (amount_qualified and qualified.get("context_current",False)
         and qualified.get("data_quality",{}).get("analysis_eligibility",{}).get("B",{}).get("allowed",False))
     exposure = view["issuer_exposure"]
-    denominator=dec(exposure["investment_denominator_cny"])
+    registered = registered_scenario_inputs(view)
+    if registered is not None:
+        projection, groups, amounts = registered
+        if projection.policy_assets.denominator_cny is None:
+            raise ValueError("INVESTMENT_DENOMINATOR_INVALID")
+        exposure = {**exposure, "companies":groups}
+        denominator = projection.policy_assets.denominator_cny
+    else:
+        denominator=dec(exposure["investment_denominator_cny"])
     if denominator<=0:
         raise ValueError("INVESTMENT_DENOMINATOR_INVALID")
     companies={g["issuer_id"]:dec(g["market_value_cny"]) for g in exposure["companies"]}
@@ -179,7 +217,16 @@ def simulate(view, legs, *, amount_qualified=False, target=None):
     totals=view.get("totals",{})
     assets=dec(totals["total_assets"]) if totals.get("total_assets") is not None else None
     debt=dec(totals["total_liabilities"]) if totals.get("total_liabilities") is not None else None
-    inputs=view.get("data_quality",{}).get("security_inputs",[])
+    quality = view.get("data_quality", {})
+    inputs = quality.get("security_inputs", [])
+    if registered is not None:
+        assets = projection.total_assets_cny
+        debt = (projection.liabilities_cny + projection.negative_cash_liability_cny
+                if projection.liabilities_cny is not None else None)
+        inputs = [dict(row, market_value_cny=amounts[f'position:{row["id"]}'])
+                  for row in quality.get("investable_security_inputs", inputs)
+                  if f'position:{row["id"]}' in amounts
+                  and row.get("broker_security_type") != "STABLECOIN"]
     fixed=sum((dec(i.get("market_value_cny") or 0) for i in inputs if i.get("economic_asset_class")=="FIXED_INCOME"),Decimal(0))
     cash=sum((dec(i.get("market_value_cny") or 0) for i in inputs if i.get("economic_asset_class")=="CASH"),Decimal(0))
     loans={i["id"]:i for i in view.get("views",{}).get("get_manual_wealth_items",{}).get("items",[])

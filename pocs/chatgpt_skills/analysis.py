@@ -317,22 +317,26 @@ async def analyze(path, portfolio_id, scenario, arguments, *, contract=None, syn
                 from app.asset_views import VIEW_TTL, _source_current, load_view, now
                 view = load_view(path, portfolio_id, request.snapshot_id, contract) if request.snapshot_id else None
                 estimate = None
-                if view is None or not _source_current(view['captured_at'], now(), VIEW_TTL):
+                if session.registered_assets or view is None or not _source_current(view['captured_at'], now(), VIEW_TTL):
                     estimate = read_allocation_estimate(portfolio_id, snapshot_id=request.snapshot_id,
                                                         database=path, contract=contract)
                 if estimate is not None:
                     session.ensure_current()
+                    denominator = estimate.get("denominator_cny")
+                    conclusion = (f'按当前政策的已登记非养老资产口径统计，分母为人民币 {denominator} 元。'
+                                  '未分类金额单列，资产统计不授予交易资格。' if session.registered_assets and denominator else
+                                  '按可核对的已存投资子集估算，人民币小计 ' + estimate['observed_subtotal_cny']
+                                  + ' 元。来源可能陈旧或仍缺时点，正式分母和风险资格为 UNKNOWN。')
                     return AnalysisResult(synthetic=synthetic, scenario=scenario, status='partial',
                         queried_at=datetime.now(timezone.utc).isoformat(), snapshot_id=request.snapshot_id,
                         scope={'policy_reference': session.context['policy_reference'],
                                'snapshot_id': request.snapshot_id, 'analysis_scope': 'investments',
                                **({'execution_timing_method': method} if method else {})},
-                        conclusion=('按可核对的已存投资子集估算，人民币小计 ' + estimate['observed_subtotal_cny']
-                                    + ' 元。来源可能陈旧或仍缺时点，正式分母和风险资格为 UNKNOWN。'
-                                    + (f'执行时机参考 v{method["version"]}：先核实既定调整需求与预算。此估算未取得情绪或合格总回报证据。'
+                        conclusion=(conclusion + (f'执行时机参考 v{method["version"]}：先核实既定调整需求与预算。此估算未取得情绪或合格总回报证据。'
                                        if method and method['status'] == 'PO_APPROVED' else '')),
                         evidence={'allocation': estimate}, issues=estimate['issues'],
-                        limitations=['各类别占比以可核对小计为分母，资产范围或身份缺证会影响结果。']
+                        limitations=['风险指标仍需各自证据核验。' if denominator and session.registered_assets else
+                                     '各类别占比以可核对小计为分母，资产范围或身份缺证会影响结果。']
                     ).model_dump(mode='json')
             result=await _analyze_owned(path,portfolio_id,scenario,arguments,contract=contract,synthetic=synthetic,
                 worker_process=worker_process,asset_view=asset_view,async_l1=async_l1,deadline_monotonic=deadline_monotonic,
@@ -503,6 +507,7 @@ async def _analyze_owned(path, portfolio_id, scenario, arguments, *, contract=No
             if 'ANALYSIS_ROUTE_MISMATCH' not in result.issues:
                 result.conclusion = '专业分析未完成；请根据来源与错误信息补齐条件后重试。'
         result.issues=sorted(set(result.issues+result.data_quality['issues']))
+        allocation_source_view = asset_view
         if asset_view:
             from app.asset_views import public_view
             from backend.services.allocation_scenarios import qualification_view
@@ -567,7 +572,9 @@ async def _analyze_owned(path, portfolio_id, scenario, arguments, *, contract=No
                     and request.analysis_scope == 'investments'
                     and policy_current(portfolio_id).mode == 'POLICY_ACTIVE'):
                 from backend.services.allocation_service import estimate_allocation
-                estimate = estimate_allocation(asset_view, snapshot_id=request.snapshot_id)
+                registered = policy_current(portfolio_id).registered_assets
+                estimate = estimate_allocation(allocation_source_view if registered else asset_view,
+                                               snapshot_id=request.snapshot_id, registered=registered)
                 if estimate is not None:
                     # Bind the calculation to the source at read time, not the requalified public projection.
                     estimate.pop('snapshot_sha256', None)

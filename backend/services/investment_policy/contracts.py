@@ -64,9 +64,12 @@ class Rule(Contract):
         return self
 
 
+REGISTERED_ASSETS = "REGISTERED_NON_PENSION_ASSETS"
+
+
 class Allocation(Contract):
     allow_dynamic_growth: ClassVar[bool] = False
-    denominator: Literal["QUALIFIED_INVESTABLE_ASSETS"]
+    denominator: Literal["QUALIFIED_INVESTABLE_ASSETS", "REGISTERED_NON_PENSION_ASSETS"]
     neutral: dict[str, Decimal]
     etf_internal: dict[str, Decimal]
     direct_equity: dict[str, Decimal]

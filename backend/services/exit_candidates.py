@@ -8,16 +8,20 @@ from copy import deepcopy
 
 def build_candidates(view, issuer_id, targets, *, amount_qualified=False, _prefix_legs=(), _include_priorities=True):
     from backend.services.allocation_service import simulate_exit_scenario
-    from backend.services.allocation_scenarios import IssuerTarget
+    from backend.services.allocation_scenarios import IssuerTarget, registered_scenario_inputs
     if targets:
         targets=deepcopy(targets)
         targets['issuers']=[IssuerTarget.model_validate(t).model_dump(mode='json') for t in targets.get('issuers',[])]
-    groups=(view or {}).get('issuer_exposure',{}).get('companies',[])
+    registered = registered_scenario_inputs(view)
+    groups = registered[1] if registered is not None else (view or {}).get('issuer_exposure',{}).get('companies',[])
     group=next((g for g in groups if g['issuer_id']==issuer_id),None)
     target=next((t for t in (targets or {}).get('issuers',[]) if t['issuer_id']==issuer_id),None)
     if not group or not target:
         return []
-    denominator=(view or {}).get('issuer_exposure',{}).get('investment_denominator_cny')
+    denominator = (registered[0].policy_assets.denominator_cny if registered is not None
+                   else (view or {}).get('issuer_exposure',{}).get('investment_denominator_cny'))
+    if registered is not None and denominator is not None:
+        denominator = float(denominator)
     if not denominator or denominator<=0:
         return []
     members=group['members']
@@ -29,7 +33,7 @@ def build_candidates(view, issuer_id, targets, *, amount_qualified=False, _prefi
         return (policies.get(m['account_ref']) or policies.get('broker:'+str(broker))
                 or (policies.get('broker:ibkr') if broker=='snowball' else None))
     prefix_calculation=simulate_exit_scenario(view,list(_prefix_legs),amount_qualified=amount_qualified,target=targets) if _prefix_legs else None
-    initial=prefix_calculation['steps'][-1]['company_weights'][issuer_id] if prefix_calculation else group['market_value_cny']/denominator
+    initial=prefix_calculation['steps'][-1]['company_weights'][issuer_id] if prefix_calculation else float(group['market_value_cny'])/denominator
     rounding_tolerance=.011/denominator
     goals=[target['target_weight']]+target.get('phases',[])
     default_staging=target.get('direction')=='gradual_exit' and target['target_weight']==0 and not target.get('phases')

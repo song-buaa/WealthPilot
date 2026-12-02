@@ -184,3 +184,10 @@ B3 直持明细复用 ACTIVE 条款 3.2 的目标及原 issuer 身份，按 D �
 **供 D 使用。** 消费相同快照与 PolicyReference 的 `known_lower_bound_cny`、`proven_upper_bound_pct`、`denominator_cny` 和 `repayment_threshold`。固定发行人敞口及价格、FX、ETF 权重和费用时，以 ACTIVE 通用人工复核阈值 `t` 计算 `I_critical = E/t` 和 `R_trigger = max(0, I_current-I_critical)`。这里只考虑净偿债从 D 等额流出。下限输入产生下限假设下的临界额，不能解释为安全还贷额度。D 的阶段值应重新计算并标明假设，不回写原快照或触发交易。独立 Fraction 金样及边界见 [C 测试](../tests/test_c_concentration.py)。
 
 C 的原 MCP Policy Context `scope=risk` 现在可显式传入既有 `snapshot_id`，复用 Allocation 的只读投影。原 PEER `review_portfolio` 对同一显式冻结 ID 且匹配政策引用的可用结果附加同一投影。正式资格不足时只保留 `CONDITIONAL_RISK`、冻结时点、来源及非执行假设，省略分母百分比及正式命中。此入口不调用准备、同步、行情或模型。历史 ETF 摘录仅作隔离证据。SPY、QQQ、SPMO 的真实 Owner 配置须另行确认规范身份、同日收盘披露、取证时点、独立哈希及有效期后授权安装。
+
+
+### 登记资产分母（按已生效政策选择）
+
+已签发政策的结构化分母为 `REGISTERED_NON_PENSION_ASSETS` 时，Allocation、组合只读估算及集中度使用同一个 Portfolio/Wealth 投影。以最近成功的券商库存与当前登记的手工资产为范围。独立行情按冻结的 #189 参考值核对，缺参考行情时披露券商估值口径。非养老资产保留在分母内，无法映射的金额单列。已登记养老、负债及负现金分别披露。生活、应急或偿债用途及公积金取用限制继续用于资金规划，纳入分母不授予资金使用或交易权限。
+
+取消外部账户、黄金、BTC、手工逐项用途及无重复人工证明门槛。系统内已知发布冲突、待归集成交、重复身份、无效金额或 FX 继续阻断正式分母；养老金存在真实重复标记时仍须验证关联。陈旧、源时点不明或仅有 Last-good 的情况披露为数据质量问题，风险指标各自保留时效与来源要求。无指明快照时使用现有只读一致性副本，读取不会生成新持久 U1；指明快照时按该原件计算并保留身份、哈希与当次政策引用。旧签发口径继续执行原规则。

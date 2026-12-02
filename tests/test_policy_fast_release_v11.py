@@ -256,3 +256,79 @@ def test_cli_one_confirmed_reference_routes_by_frozen_candidate(isolated, tmp_pa
     assert config_cli.main(cmd) == 0
     assert json.loads(capsys.readouterr().out) == receipt
     assert len(publisher.store.release_history(SCOPE)) == 4
+
+
+def test_l3_registered_scope_requires_exact_clause_and_signed_candidate(tmp_path, monkeypatch):
+    from backend.services.investment_policy.contracts import REGISTERED_ASSETS
+    from backend.services.investment_policy.external_content import REGISTERED_SCOPE_EDITS
+
+    from tests.test_policy_v3_targets import raw_amendment
+    from tests import test_policy_v3_targets
+    def scope_fixture(approval):
+        raw = raw_amendment(approval)
+        policy = raw["policy"].decode()
+        for section, replacements in REGISTERED_SCOPE_EDITS.items():
+            heading = next(line for line in policy.splitlines() if line.startswith(f"### {section} "))
+            policy = policy.replace(heading + "\n", heading + "\n" +
+                                    "\n".join(before for before, _ in replacements) + "\n", 1)
+        return raw | {"policy":policy.encode()}
+
+    monkeypatch.setattr(test_policy_v3_targets, "raw_amendment", scope_fixture)
+    evidence = isolated.__wrapped__(tmp_path, monkeypatch)
+    publisher, _, _, key, _ = evidence
+    prior = current(publisher)
+    philosophy, policy = sources_for(publisher)
+    proposed = policy
+    for edits_for_section in REGISTERED_SCOPE_EDITS.values():
+        for old, new in edits_for_section:
+            assert proposed.count(old.encode()) == 1
+            proposed = proposed.replace(old.encode(), new.encode(), 1)
+    draft = preview_content(publisher, SCOPE, (philosophy, proposed), code_sha=CODE)
+    assert draft["operation"] == "PUBLISH_L3" and draft["change_level"] == "L3"
+    assert draft["changes"]["registered_asset_scope"]["after"] == REGISTERED_ASSETS
+    assert current(publisher)["policy_reference"] == prior["policy_reference"]
+    bad = proposed.replace("现金总可投资资产2%以内".encode(), "现金总可投资资产3%以内".encode())
+    with pytest.raises(PolicyError, match="UNSUPPORTED_EXECUTABLE_POLICY_CHANGE"):
+        preview_content(publisher, SCOPE, (philosophy, bad), code_sha=CODE)
+    approval, _ = signed(draft, key)
+    l2 = approval | {"operation": "PUBLISH_L2"}
+    with pytest.raises(PolicyError, match="APPROVAL_TARGET_MISMATCH"):
+        run(evidence, tmp_path, draft, (philosophy, proposed), (l2, key.sign(canonical(l2).encode()).hex()))
+    result = run(evidence, tmp_path, draft, (philosophy, proposed))
+    assert result["status"] == "ACTIVATED_READBACK_PENDING"
+    next_snapshot = current(publisher)["snapshot"]
+    assert next_snapshot["allocation"]["denominator"] == REGISTERED_ASSETS
+    assert runtime.diagnose(7)["asset_issues"] == ["REGISTERED_INVENTORY_VIEW_UNAVAILABLE"]
+    assert next_snapshot["allocation"]["neutral"] == prior["snapshot"]["allocation"]["neutral"]
+    assert {r["rule_id"]:r["threshold"] for r in next_snapshot["rules"]} == {
+        r["rule_id"]:r["threshold"] for r in prior["snapshot"]["rules"]}
+
+    # Related consumers use this exact activated policy in the rehearsal only.
+    from backend.services import allocation_service
+    from tests.test_investable_assets import view as source_view
+    with pytest.MonkeyPatch.context() as blocked:
+        fixture = source_view.__wrapped__(blocked)
+    fixture["captured_at"] = utc_now()
+    fixture["data_quality"].pop("investable_scope_evidence")
+    fixture["data_quality"]["security_inputs"][0].update(economic_asset_class="CASH",
+        classification_verification_status="VERIFIED", classification_source="TEST_ONLY",
+        classification_version="canonical-v1")
+    fixture["views"]["get_manual_wealth_items"]["items"].extend([
+        dict(id=1, kind="asset", item_type="bank_cash", currency="CNY", current_value=80),
+        dict(id=2, kind="asset", item_type="housing_fund", currency="CNY", current_value=20),
+    ])
+    monkeypatch.setattr(allocation_service, "_read_allocation_view", lambda *a, **kw: fixture)
+    result = allocation_service.get_snapshot(7)
+    estimate = allocation_service.read_allocation_estimate(7)
+    assert result.total_investable_assets == 1100
+    assert result.unclassified_amount == 20
+    assert Decimal(estimate["denominator_cny"]) == 1100 and estimate["denominator_qualified"]
+    assert not result.policy_allocation["execution_authorized"]
+    assert result.policy_allocation["hierarchy"]["status"] != "QUALIFIED"
+
+    from backend.services.allocation_scenarios import registered_scenario_inputs
+    fixture["issuer_exposure"] = {"companies":[{"issuer_id":"TEST_ONLY", "weight_of_investments":1,
+        "members":[{"id":1, "market_value_cny":1}]}]}
+    _, groups, _ = registered_scenario_inputs(fixture)
+    assert groups[0]["weight_of_investments"] == pytest.approx(1000 / 1100)
+    assert fixture["issuer_exposure"]["companies"][0]["weight_of_investments"] == 1

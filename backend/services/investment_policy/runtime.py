@@ -13,7 +13,7 @@ from pydantic import Field
 
 from backend.services.instruments.issuers import policy_target_identity
 
-from .contracts import Contract, MetricEvidence, canonical, parse_snapshot
+from .contracts import Contract, MetricEvidence, canonical, digest, parse_snapshot
 from .evaluation import evaluate_snapshot
 from .parser import PolicyError
 from .service import PolicyService
@@ -53,6 +53,7 @@ class PolicyAssets(Contract):
     snapshot_id: str
     as_of: str
     denominator_cny: Decimal | None = None
+    denominator_basis: str = "QUALIFIED_INVESTABLE_ASSETS"
     denominator_qualified: bool = False
     complete_inventory: bool = False
     fx_qualified: bool = False
@@ -102,6 +103,11 @@ class PolicySession:
     def mode(self):
         return self.context["mode"]
 
+    @property
+    def registered_assets(self):
+        from .contracts import REGISTERED_ASSETS
+        return self.context.get("snapshot", {}).get("allocation", {}).get("denominator") == REGISTERED_ASSETS
+
     def ensure_current(self, *, allow_unavailable=False):
         actual = resolve(self.portfolio_id)
         if actual["mode"] != self.mode or actual.get("policy_reference") != self.context.get("policy_reference"):
@@ -128,6 +134,17 @@ class PolicySession:
         if self.assets and self.assets.snapshot_id!=view['snapshot_id']:
             raise PolicyError('POLICY_ASSET_SNAPSHOT_CONFLICT')
         if self.assets:
+            return
+        if self.registered_assets:
+            from backend.services.investable_assets import project_investable_assets
+            from .contracts import REGISTERED_ASSETS
+            projection = project_investable_assets(view, portfolio_id=self.portfolio_id,
+                snapshot_id=view["snapshot_id"], snapshot_sha256=digest(view), at=clock(utc_now()),
+                denominator_basis=REGISTERED_ASSETS)
+            self.assets = projection.policy_assets
+            if projection.valid_until:
+                self.allocation_source = {"snapshot_id":view["snapshot_id"], "as_of":view["captured_at"],
+                    "expires_at":projection.valid_until.isoformat(), "snapshot_sha256":projection.snapshot_sha256}
             return
         receipt=view.get('data_quality',{}).get('policy_asset_qualification')
         if receipt:
@@ -278,9 +295,11 @@ def diagnose(portfolio_id=None, *, issuer_symbol=None, behaviors=None):
         if level in actions:
             result["status"] = level
             break
+    missing_view = (["REGISTERED_INVENTORY_VIEW_UNAVAILABLE"] if session.registered_assets else [
+        "FULL_INVESTABLE_ASSET_DENOMINATOR_UNVERIFIED", "PENSION_DEDUP_FX_EXTERNAL_GOLD_BTC_COVERAGE_UNKNOWN"])
     result.update(policy_reference=raw["policy_reference"], mode=raw["mode"],
         asset_snapshot_id=assets.snapshot_id if assets else None,
-        asset_issues=assets.issues if assets else ["FULL_INVESTABLE_ASSET_DENOMINATOR_UNVERIFIED", "PENSION_DEDUP_FX_EXTERNAL_GOLD_BTC_COVERAGE_UNKNOWN"])
+        asset_issues=assets.issues if assets else missing_view)
     return result
 
 
@@ -296,9 +315,13 @@ def assets_qualified(session, *, complete=False):
         source = getattr(session, "allocation_source", {})
         expiry = (clock(source["expires_at"]) if source.get("snapshot_id") == assets.snapshot_id
                   and source.get("as_of") == assets.as_of else captured + timedelta(minutes=5))
+        from .contracts import REGISTERED_ASSETS
+        registered = getattr(session, "registered_assets", False)
+        if (assets.denominator_basis == REGISTERED_ASSETS) != registered:
+            return False
         return bool(assets.denominator_qualified and assets.denominator_cny is not None and assets.denominator_cny.is_finite()
-            and assets.denominator_cny>0 and assets.coverage_evidence and assets.fx_qualified
-            and assets.pension_exclusion_verified and assets.deduplication_verified and assets.external_assets_verified
+            and assets.denominator_cny>0 and (registered or assets.coverage_evidence) and assets.fx_qualified
+            and assets.pension_exclusion_verified and assets.deduplication_verified and (registered or assets.external_assets_verified)
             and (assets.complete_inventory or not complete)
             and captured <= now <= expiry)
     except PolicyError:
