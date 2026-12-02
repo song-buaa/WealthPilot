@@ -13,7 +13,7 @@ from pydantic import Field, model_validator
 
 from .contracts import Contract, canonical, digest
 from .parser import PolicyError
-from .store import clock, utc_now
+from .store import clock, read_policy_sources, utc_now
 
 HASH = r"^[0-9a-f]{64}$"
 CONSUMERS = {"web", "backend", "peer", "allocation", "discipline", "mcp"}
@@ -88,8 +88,7 @@ def verify_formal_release(store, db, bundle, release):
     if release.get("synthetic") is True:
         if bundle["snapshot"]["schema_version"] != "wp.policy.v1":
             raise PolicyError("VERSIONED_SCOPE_REQUIRES_FORMAL_RELEASE")
-        source = db.execute("SELECT philosophy,policy FROM policy_bundles WHERE scope=? AND bundle_id=?",
-                            (bundle["scope"], bundle["bundle_id"])).fetchone()
+        source = read_policy_sources(db, bundle["scope"], bundle["bundle_id"])
         if not all(bytes(source[k]).startswith(b"# SYNTHETIC ONLY") for k in ("philosophy", "policy")):
             raise PolicyError("REAL_SOURCE_CANNOT_USE_SYNTHETIC_RELEASE")
         return
@@ -158,7 +157,7 @@ class PolicyPublisher:
             if any(a and a.get("environment") != self.environment for a in authorizations):
                 raise PolicyError("MIXED_PUBLISH_ENVIRONMENTS_FORBIDDEN")
             if self.environment == "PRODUCTION":
-                raw = db.execute("SELECT philosophy,policy FROM policy_bundles WHERE scope=? AND bundle_id=?", (auth.scope,auth.bundle_id)).fetchone()
+                raw = read_policy_sources(db, auth.scope, auth.bundle_id)
                 if any(bytes(raw[k]).startswith(b"# SYNTHETIC ONLY") for k in ("philosophy","policy")):
                     raise PolicyError("SYNTHETIC_SOURCE_NOT_PRODUCTION_POLICY")
             prior = db.execute("SELECT * FROM policy_events WHERE scope=? AND request_id=?", (auth.scope, request_id)).fetchone()
