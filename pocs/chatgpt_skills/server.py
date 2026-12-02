@@ -263,7 +263,7 @@ def create_server(settings):
         if prepare_config:
             instructions.append(
                 "Call prepare_asset_analysis only when a new view is needed and the refresh is authorized. "
-                "Ordinary holdings, wealth, current portfolio risk, simulation, decision preview, reconciliation and historical reports do not call prepare. Reuse the same "
+                "Ordinary holdings, wealth and historical report queries do not call prepare. Current portfolio risk, simulation, decision previews and reconciliation also use stored assets without prepare. Reuse the same "
                 "analysis_request_id for pending or lost responses and the same snapshot_id once ready. "
                 "Stop on failed or expired prepare and explain the limitation."
             )
