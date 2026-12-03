@@ -1,6 +1,7 @@
 """Preparation tests: disposable databases, fake launchctl, no remote devices."""
 from contextlib import closing
 from datetime import date
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,14 @@ import deploy
 import runner
 import snapshot
 import access_check
+
+
+@pytest.mark.parametrize("payload", [b"", bytes(range(256)) * 8193], ids=["empty", "multiple-chunks"])
+def test_digest_without_python311_file_digest(tmp_path, monkeypatch, payload):
+    monkeypatch.delattr(hashlib, "file_digest", raising=False)
+    file = tmp_path / "artifact"
+    file.write_bytes(payload)
+    assert common.digest(file) == hashlib.sha256(payload).hexdigest()
 
 
 @pytest.fixture

@@ -181,7 +181,8 @@ def apply_plists(old, new):
 def user_run(*args, timeout=60):
     return run("/usr/bin/sudo", "-n", "-H", "-u", USER, "--", "/usr/bin/env", "-i",
                f"HOME={HOME}", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "GIT_TERMINAL_PROMPT=0",
-               "/usr/bin/python3", "-IB", str(TOOL / "unattended_release.py"), *args,
+               # The unprivileged preflight reads the live WAL using the service SQLite runtime.
+               SERVICE_PYTHON, "-IB", str(TOOL / "unattended_release.py"), *args,
                timeout=timeout).stdout
 
 
