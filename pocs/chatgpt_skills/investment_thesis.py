@@ -134,8 +134,8 @@ def register_portfolio_tools(server, path, portfolio_id, security_meta, client):
 
     @server.tool(meta=security_meta, annotations=read,
         description="Read private immutable combination decisions, historical revisions, due followups and persisted risks. "
-                    "For formal risk candidates pass source with an existing snapshot ID/hash and ACTIVE bundle hash. "
-                    "For reconciliation specify an existing newer U1 ID and hash; the last confirmed plan is read "
+                    "Pass source={} for current risk candidates or explicit original snapshot and Policy references for historical facts. "
+                    "Pass reconciliation={} for current comparison, or both existing U1 ID and hash for an explicit historical comparison. The last confirmed plan is read "
                     "automatically if its bundle is omitted. Only link existing exact stored order IDs for proof. "
                     "Report checkpoint observation and execution proof separately. No refresh, trade or write.")
     def get_portfolio_review_followups(request: PortfolioQuery | None = None,
@@ -153,8 +153,8 @@ def register_portfolio_tools(server, path, portfolio_id, security_meta, client):
         return
 
     @server.tool(meta=security_meta, annotations=read,
-        description="Preview exact combination items from original B/C/D inputs, no persistent write. Show every proposed "
-                    "disposition, dates, limits and evidence. In production recreate the preview in private Web for "
+        description="Preview current portfolio decisions without prepare or technical IDs. Pass D analysis_ref and selected_path to reuse precisely the reviewed simulation. For explicit historical analysis provide all original references. Show every proposed "
+                    "disposition, dates, limits and evidence. In production use the same analysis_ref when opening an applicable preview in private Web for "
                     "human selection and confirmation. Formal exceptions stay pending.")
     def preview_portfolio_review_decision(request: PortfolioPreviewRequest) -> dict:
         result = invoke(lambda: bridge.preview(request), "preview")

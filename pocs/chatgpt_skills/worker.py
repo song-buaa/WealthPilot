@@ -26,7 +26,7 @@ SAFE_ERRORS |= ASSET_ERRORS | PORTFOLIO_SOURCE_ERRORS | {
     "E1_PORTFOLIO_DECISION_NOT_FOUND", "E1_PORTFOLIO_SCENARIO_ARCHIVE_MISMATCH", "E1_RECORD_NOT_FOUND",
 }
 from backend.services.allocation_scenarios import TRANSITION_REJECTION_CODES
-SAFE_ERRORS |= TRANSITION_REJECTION_CODES | {"POLICY_VERSION_CONFLICT", "POLICY_CONTEXT_UNAVAILABLE",
+SAFE_ERRORS |= TRANSITION_REJECTION_CODES | {"REGISTERED_INVENTORY_VIEW_UNAVAILABLE", "POLICY_VERSION_CONFLICT", "POLICY_CONTEXT_UNAVAILABLE",
                                              "CONCENTRATION_POLICY_BINDING_MISMATCH"}
 from backend.services.portfolio_history.sources import ERRORS as HISTORY_ERRORS
 SAFE_ERRORS |= HISTORY_ERRORS
@@ -273,15 +273,23 @@ def main():
                     elif operation == 'get_investment_policy_context':
                         from backend.services.investment_policy.runtime import bind, context, current
                         portfolio_id = config['portfolio_id'] if config else args.portfolio_id
-                        with bind(current(portfolio_id)):
-                            result = context(portfolio_id, consumer='mcp', view=a.get('scope','portfolio'), symbol=a.get('symbol'))
-                            if a.get('snapshot_id'):
-                                if a.get('scope') != 'risk' or a.get('symbol') is not None:
-                                    raise ValueError('POLICY_RISK_SNAPSHOT_SCOPE_REQUIRED')
-                                from backend.services.allocation_service import read_frozen_concentration
-                                result['concentration'] = read_frozen_concentration(
-                                    config['database_path'] if config else path, portfolio_id, a['snapshot_id'],
-                                    config.get('database_contract_path') if config else None)
+                        scope = a.get('scope', 'portfolio')
+                        snapshot_id = a.get('snapshot_id')
+                        if snapshot_id and (scope != 'risk' or a.get('symbol') is not None):
+                            raise ValueError('POLICY_RISK_SNAPSHOT_SCOPE_REQUIRED')
+                        with bind(current(portfolio_id)) as session:
+                            if scope == 'risk' and not snapshot_id and session.registered_assets:
+                                from backend.services.allocation_service import read_risk_context
+                                result = read_risk_context(config['database_path'] if config else path, portfolio_id,
+                                                           contract=config.get('database_contract_path') if config else None,
+                                                           symbol=a.get('symbol'))
+                            else:
+                                result = context(portfolio_id, consumer='mcp', view=scope, symbol=a.get('symbol'))
+                                if snapshot_id:
+                                    from backend.services.allocation_service import read_frozen_concentration
+                                    result['concentration'] = read_frozen_concentration(
+                                        config['database_path'] if config else path, portfolio_id, snapshot_id,
+                                        config.get('database_contract_path') if config else None)
                     elif operation == "portfolio_reconciliation":
                         from backend.services.investment_thesis.portfolio_access import production_enabled, require_portfolio_access
                         from backend.services.investment_thesis.reconciliation import reconcile_portfolio

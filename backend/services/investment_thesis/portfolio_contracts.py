@@ -3,7 +3,7 @@ from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, Field, StrictBool, model_validator
 
-from backend.services.allocation_scenarios import TransitionRequest
+from backend.services.allocation_scenarios import AllocationSourceReference, TransitionRequest
 from .contracts import Record
 
 Hash = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -49,10 +49,8 @@ class DecisionItem(Record):
         return self
 
 
-class PortfolioSourceRequest(Record):
-    snapshot_id: Annotated[str, Field(pattern=r"^asset-view:v1:[1-9][0-9]{0,17}$")]
-    snapshot_sha256: Hash
-    policy_bundle_sha256: Hash
+class PortfolioSourceRequest(AllocationSourceReference):
+    pass
 
 
 class PortfolioPreviewRequest(PortfolioSourceRequest):
@@ -60,6 +58,7 @@ class PortfolioPreviewRequest(PortfolioSourceRequest):
     request_id: Key
     expected_revision: int = Field(ge=0, strict=True)
     scenario: TransitionRequest | None = None
+    analysis_ref: Hash | None = None
     selected_path: Literal["A", "B"] | None = None
     items: list[DecisionItem] = Field(min_length=1, max_length=24)
 
@@ -74,17 +73,19 @@ class PortfolioPreviewRequest(PortfolioSourceRequest):
             if (len(self.items) != 1 or not self.expected_revision or self.items[0].risk_key or self.scenario
                     or self.items[0].stage_index is not None):
                 raise ValueError("E1_PORTFOLIO_REVOCATION_SCOPE_INVALID")
-        if bool(self.scenario) != bool(self.selected_path):
+        if self.analysis_ref and (self.snapshot_id or self.scenario or any(item.kind == "REVOKE_DECISION" for item in self.items)):
+            raise ValueError("E1_PORTFOLIO_SCENARIO_SCOPE_MISMATCH")
+        if bool(self.scenario or self.analysis_ref) != bool(self.selected_path):
             raise ValueError("E1_PORTFOLIO_PATH_REQUIRED")
-        if self.scenario and (self.selected_path not in self.scenario.paths or
+        if self.scenario and (not self.snapshot_id or self.selected_path not in self.scenario.paths or
                 any(getattr(self.scenario, key) != getattr(self, key)
                     for key in ("snapshot_id", "snapshot_sha256", "policy_bundle_sha256"))):
             raise ValueError("E1_PORTFOLIO_SCENARIO_SCOPE_MISMATCH")
         for item in self.items:
-            if item.stage_index is not None and (not self.scenario or
+            if not self.analysis_ref and item.stage_index is not None and (not self.scenario or
                     item.stage_index > len(self.scenario.paths[self.selected_path])):
                 raise ValueError("E1_PORTFOLIO_STAGE_NOT_FOUND")
-            if item.alternative_path and (not self.scenario or item.alternative_path not in self.scenario.paths
+            if not self.analysis_ref and item.alternative_path and (not self.scenario or item.alternative_path not in self.scenario.paths
                                           or item.alternative_path == self.selected_path):
                 raise ValueError("E1_PORTFOLIO_ALTERNATIVE_NOT_FOUND")
         return self

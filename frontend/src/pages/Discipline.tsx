@@ -281,7 +281,8 @@ function ActiveDiscipline({ context }: { context: PolicyContext }) {
             : <p>当前纪律条款无法读取。</p>}
         </div>}
       </section>
-      {context.bundle_sha && <ActiveAllocation key={context.bundle_sha} policySha={context.bundle_sha} />}
+      {context.bundle_sha && <ActiveAllocation key={context.bundle_sha} policySha={context.bundle_sha}
+        currentAssets={context.targets?.denominator === 'REGISTERED_NON_PENSION_ASSETS'} />}
     </div>
   )
 }

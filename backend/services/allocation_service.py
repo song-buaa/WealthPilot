@@ -423,6 +423,39 @@ def read_frozen_concentration(database, portfolio_id, snapshot_id, contract=None
         return project_frozen_concentration(portfolio_id, view)
 
 
+def read_risk_context(database, portfolio_id, contract=None, *, consumer="mcp", symbol=None):
+    """Project risk from the same current registered inventory as Allocation."""
+    from backend.services.investment_policy.parser import PolicyError
+    from backend.services.investment_policy.runtime import bind, context, current
+
+    pinned = current(portfolio_id)
+    with bind(pinned):
+        if not pinned.registered_assets:
+            return context(portfolio_id, consumer=consumer, view="risk", symbol=symbol)
+        view = _read_allocation_view(portfolio_id, database=database, contract=contract, market_valuation=True)
+        if view is not None and pinned.mode == "POLICY_ACTIVE":
+            try:
+                with _assembled_policy_assets(portfolio_id, view["snapshot_id"], frozen_view=view, strategic=False) as assembled:
+                    result = context(portfolio_id, consumer=consumer, view="risk", symbol=symbol)
+                    return {**result, "concentration": assembled.allocation_concentration}
+            except PolicyError as error:
+                reason = str(error)
+                if reason not in {"POLICY_FULL_INVESTABLE_DENOMINATOR_UNVERIFIED", "POLICY_BUCKET_CLASSIFICATION_UNVERIFIED"}:
+                    raise
+            result = context(portfolio_id, consumer=consumer, view="risk", symbol=symbol)
+            # The inventory exists, even when it cannot qualify a formal denominator.
+            diagnostic = result["risk_diagnostic"]
+            diagnostic["asset_issues"] = [reason if issue == "REGISTERED_INVENTORY_VIEW_UNAVAILABLE" else issue
+                                          for issue in diagnostic.get("asset_issues", [])]
+            result["concentration"] = _conditional_concentration(portfolio_id, view, pinned, reason)
+            return result
+        result = context(portfolio_id, consumer=consumer, view="risk", symbol=symbol)
+        if view is None:
+            result["concentration"] = {"status": "UNKNOWN", "issues": ["REGISTERED_INVENTORY_VIEW_UNAVAILABLE"],
+                                       "execution_authorized": False}
+        return result
+
+
 def project_frozen_concentration(portfolio_id, view):
     """Original Allocation qualification for an explicitly selected server-owned U1 view."""
     from backend.services.investment_policy.parser import PolicyError
@@ -636,13 +669,27 @@ def simulate_exit_scenario(asset_view, legs, *, amount_qualified=False, target=N
 
 
 def read_frozen_transition(database, portfolio_id, request, contract=None):
-    """Common D entry point for explicit Web and MCP/PEER simulation requests."""
+    """Simulate on one current inventory by default, with strict explicit U1 compatibility."""
     from app.asset_views import load_view
+    from backend.services.investment_policy.parser import PolicyError
     from backend.services.investment_policy.runtime import current
+    from backend.services.investment_thesis.portfolio_sources import project_portfolio_sources
+    from backend.services.investment_thesis.transition_receipts import remember
 
     session = current(portfolio_id)
-    view = load_view(database, portfolio_id, request.snapshot_id, contract)
-    return project_frozen_transition(portfolio_id, view, request, session=session)
+    if request.snapshot_id:
+        view = load_view(database, portfolio_id, request.snapshot_id, contract)
+        return project_frozen_transition(portfolio_id, view, request, session=session)
+    session.ensure_current()
+    if not session.registered_assets:
+        raise PolicyError("POLICY_CONTEXT_UNAVAILABLE")
+    view = _read_allocation_view(portfolio_id, database=database, contract=contract, market_valuation=True)
+    if view is None:
+        raise PolicyError("REGISTERED_INVENTORY_VIEW_UNAVAILABLE")
+    source = project_portfolio_sources(portfolio_id, view, request, session, include_conditional=True, governance=False)
+    scenario = source["scenario"]
+    return {**{key: value for key, value in scenario.items() if key != "evidence_archive"},
+            "analysis_ref": remember(source), "source_mode": "CURRENT"}
 
 
 def project_frozen_transition(portfolio_id, view, request, *, session, at=None, freeze_evidence=False, etf_inputs=None):

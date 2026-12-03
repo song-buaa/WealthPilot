@@ -26,22 +26,22 @@ def _plan(store, db, request):
         row = db.execute("SELECT * FROM portfolio_decision_revisions WHERE portfolio_id=? AND bundle_id=? AND revision=?",
                          (store.portfolio_id, request.bundle_id, request.revision)).fetchone()
         return store.thesis_store._read(row), head
-    # Use each bundle's real head, omitting revoked and risk-only bundles.
+    # Current review can also compare a risk-only decision without checkpoints.
     row = db.execute(
         "SELECT r.* FROM portfolio_decision_revisions r JOIN "
         "(SELECT bundle_id, MAX(revision) AS revision FROM portfolio_decision_revisions "
         "WHERE portfolio_id=? GROUP BY bundle_id) h USING(bundle_id,revision) "
         "WHERE r.portfolio_id=? AND json_extract(r.payload,'$.bundle_state')='RECORDED' "
-        "AND json_array_length(r.payload,'$.expected_checkpoints')>0 "
+        "AND (? OR json_array_length(r.payload,'$.expected_checkpoints')>0) "
         "ORDER BY json_extract(r.payload,'$.recorded_at') DESC,r.rowid DESC LIMIT 1",
-        (store.portfolio_id, store.portfolio_id)).fetchone()
+        (store.portfolio_id, store.portfolio_id, request.snapshot_id is None)).fetchone()
     if not row:
-        raise ValueError("E1_PORTFOLIO_DECISION_NOT_FOUND")
+        return None, None
     value = store.thesis_store._read(row)
     return value, value
 
 def _current_sources(database, portfolio_id, request, view, contract):
-    from backend.services.investment_policy.runtime import current
+    from backend.services.investment_policy.runtime import bind, current
 
     session = current(portfolio_id)
     context = session.context
@@ -50,9 +50,11 @@ def _current_sources(database, portfolio_id, request, view, contract):
         # construct an ACTIVE reference or any risk clearances.
         return {"policy": {"reference": None}, "qualification": {"status": "UNKNOWN", "issues": ["POLICY_UNAVAILABLE"]},
                 "actual_allocation": {}, "actual_concentration": {}, "risk_facts": {}}
-    return read_portfolio_sources(database, portfolio_id, PortfolioSourceRequest(
-        snapshot_id=view["snapshot_id"], snapshot_sha256=request.snapshot_sha256,
-        policy_bundle_sha256=context["policy_reference"]["bundle_sha256"]), contract, include_conditional=True)
+    source_ref = (PortfolioSourceRequest(snapshot_id=request.snapshot_id, snapshot_sha256=request.snapshot_sha256,
+                   policy_bundle_sha256=context["policy_reference"]["bundle_sha256"])
+                  if request.snapshot_id else PortfolioSourceRequest())
+    with bind(session):
+        return read_portfolio_sources(database, portfolio_id, source_ref, contract, include_conditional=True, frozen_view=view)
 
 
 def _expected_stage(record, checkpoint):
@@ -234,15 +236,22 @@ def _risks(record, risk_heads, current, same_policy):
 
 def reconcile_portfolio(thesis_store, database, request, contract=None, *, at=None):
     from .contracts import now
-    from .portfolio_access import load_portfolio_view, require_portfolio_access, validate_view_origin
+    from .portfolio_access import (
+        load_portfolio_view, production_enabled, require_portfolio_access, require_production_scope, validate_view_origin,
+    )
+    from backend.services.allocation_service import _read_allocation_view
 
     require_portfolio_access("read")
-    at = at or now()
     store = PortfolioStore(thesis_store)
     portfolio_id = store.portfolio_id
     with store.connection() as db:
         db.execute("BEGIN")
         record, head = _plan(store, db, request)
+        if record is None:
+            if request.snapshot_id:
+                raise ValueError("E1_PORTFOLIO_DECISION_NOT_FOUND")
+            return {"schema_version": "wealthpilot.e1.portfolio-reconciliation.v1", "decision_state": "NO_REVIEW_OBJECT",
+                    "checkpoints": [], "execution_authorized": False}
         risk_heads = store.risk_heads(db)
     base_ref = record["base_snapshot_ref"]
     archived = record["evidence_archive"]["snapshot"]
@@ -250,9 +259,18 @@ def reconcile_portfolio(thesis_store, database, request, contract=None, *, at=No
             or digest(archived) != base_ref["sha256"]):
         raise ValueError("E1_PORTFOLIO_SCENARIO_ARCHIVE_MISMATCH")
     validate_view_origin(archived)
-    view = load_portfolio_view(database, portfolio_id, request.snapshot_id, contract)
-    if digest(view) != request.snapshot_sha256:
-        raise ValueError("E1_PORTFOLIO_SNAPSHOT_CHANGED")
+    if request.snapshot_id:
+        view = load_portfolio_view(database, portfolio_id, request.snapshot_id, contract)
+        if digest(view) != request.snapshot_sha256:
+            raise ValueError("E1_PORTFOLIO_SNAPSHOT_CHANGED")
+    else:
+        if production_enabled():
+            require_production_scope(database, portfolio_id, contract)
+        view = _read_allocation_view(portfolio_id, database=database, contract=contract, market_valuation=True)
+        if view is None:
+            raise ValueError("E1_PORTFOLIO_SOURCE_UNAVAILABLE")
+        validate_view_origin(view)
+    at = at or now()
     old, new = SnapshotFacts(archived), SnapshotFacts(view, at=at)
     recorded_at = instant(record["recorded_at"])
     if not old.captured or not new.captured or not recorded_at or not max(old.captured, recorded_at) < new.captured <= at:
@@ -269,7 +287,7 @@ def reconcile_portfolio(thesis_store, database, request, contract=None, *, at=No
               "decision_bundle_ref":record["decision_bundle_ref"], "decision_revision_ref":record["decision_revision_ref"],
               "decision_state":lifecycle, "plan_basis":record["qualification"]["status"],
               "operative_plan":lifecycle in {"REVIEW_DUE", "CURRENT"} and record["qualification"]["status"] == "QUALIFIED",
-              "base_snapshot_ref":base_ref, "latest_snapshot_ref":{"id":request.snapshot_id,"sha256":request.snapshot_sha256},
+              "base_snapshot_ref":base_ref, "latest_snapshot_ref":{"id":view["snapshot_id"],"sha256":digest(view)},
               "original_policy_reference":record["original_policy_reference"], "current_policy_reference":policy,
               "policy_changed":bool(policy and not same_policy), "review_due_at":record["review_due_at"],
               "selected_dispositions":record["decisions"], "execution_authorized":False}

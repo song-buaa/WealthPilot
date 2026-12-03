@@ -259,13 +259,10 @@ def test_cli_one_confirmed_reference_routes_by_frozen_candidate(isolated, tmp_pa
     assert len(publisher.store.release_history(SCOPE)) == 4
 
 
-def test_l3_registered_scope_requires_exact_clause_and_signed_candidate(tmp_path, monkeypatch, shared, capsys):
-    import sys
-
+def registered_candidate(tmp_path, monkeypatch, shared):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from backend.services.investment_policy.colocated import CoLocatedPolicyStore
     from backend.services.investment_policy.fast_release import fast_store_identity
-    from backend.services.investment_policy.contracts import REGISTERED_ASSETS
     from backend.services.investment_policy.external_content import REGISTERED_SCOPE_EDITS
 
     from tests.test_policy_v3_targets import raw_amendment
@@ -290,6 +287,26 @@ def test_l3_registered_scope_requires_exact_clause_and_signed_candidate(tmp_path
     trust = dict(code_sha=CODE, scope=SCOPE, approval_key=key.public_key().public_bytes_raw().hex(),
                  approved_by="TEST ONLY USER", environment=publisher.environment, store_identity=fast_store_identity(store))
     evidence = publisher, bundles, sources, key, trust
+    return evidence
+
+def registered_sources(philosophy, policy):
+    from backend.services.investment_policy.external_content import REGISTERED_SCOPE_EDITS
+
+    for edits_for_section in REGISTERED_SCOPE_EDITS.values():
+        for old, new in edits_for_section:
+            assert policy.count(old.encode()) == 1
+            policy = policy.replace(old.encode(), new.encode(), 1)
+    return philosophy, policy
+
+
+def test_l3_registered_scope_requires_exact_clause_and_signed_candidate(tmp_path, monkeypatch, shared, capsys):
+    import sys
+    from backend.services.investment_policy.contracts import REGISTERED_ASSETS
+
+    evidence = registered_candidate(tmp_path, monkeypatch, shared)
+    publisher, _, _, key, trust = evidence
+    database, contract, _ = shared
+    store = publisher.store
     prior = current(publisher)
     export = tmp_path / "export"
     prefix = ["--db", str(database), "--shared-contract", str(contract), "--scope", SCOPE,
@@ -298,11 +315,7 @@ def test_l3_registered_scope_requires_exact_clause_and_signed_candidate(tmp_path
     capsys.readouterr()
     philosophy, policy = ((tmp_path / f"export.{role}.md").read_bytes() for role in ("philosophy", "policy"))
     assert (philosophy, policy) == sources_for(publisher)
-    proposed = policy
-    for edits_for_section in REGISTERED_SCOPE_EDITS.values():
-        for old, new in edits_for_section:
-            assert proposed.count(old.encode()) == 1
-            proposed = proposed.replace(old.encode(), new.encode(), 1)
+    _, proposed = registered_sources(philosophy, policy)
     draft = preview_content(publisher, SCOPE, (philosophy, proposed), code_sha=CODE)
     assert draft["operation"] == "PUBLISH_L3" and draft["change_level"] == "L3"
     assert draft["changes"]["registered_asset_scope"]["after"] == REGISTERED_ASSETS
