@@ -68,7 +68,7 @@ class PolicyAssets(Contract):
     issues: list[str] = Field(default_factory=list)
 
 
-def resolve(portfolio_id):
+def resolve(portfolio_id, **selection):
     path = os.environ.get("WEALTHPILOT_POLICY_DB_PATH")
     scope = os.environ.get("WEALTHPILOT_POLICY_SCOPE")
     if not path:
@@ -80,7 +80,7 @@ def resolve(portfolio_id):
     try:
         from .colocated import configured_store
         store = configured_store(path, shared_contract=os.environ.get("WEALTHPILOT_POLICY_SHARED_CONTRACT"))
-        value = PolicyService(store).get_active_policy_context(scope)
+        value = PolicyService(store).get_active_policy_context(scope, **selection)
     except (ValueError, OSError):
         value = {"status": "UNAVAILABLE", "reason": "POLICY_STORE_UNAVAILABLE", "policy_reference": None}
     value["mode"] = {"ACTIVE": "POLICY_ACTIVE", "NOT_ACTIVE": "LEGACY"}.get(value["status"], "UNAVAILABLE")
@@ -89,9 +89,13 @@ def resolve(portfolio_id):
 
 
 class PolicySession:
-    def __init__(self, portfolio_id, *, assets=None):
+    def __init__(self, portfolio_id, *, assets=None, historical_at=None, expected_bundle_sha=None):
+        if (historical_at is None) != (expected_bundle_sha is None):
+            raise PolicyError("POLICY_HISTORY_BINDING_REQUIRED")
         self.portfolio_id = portfolio_id
-        self._payload = canonical(resolve(portfolio_id))
+        self.historical_at = historical_at
+        self.expected_bundle_sha = expected_bundle_sha
+        self._payload = canonical(self._resolve())
         self.assets = assets
         self.receipts = {}
 
@@ -104,12 +108,25 @@ class PolicySession:
         return self.context["mode"]
 
     @property
+    def denominator_basis(self):
+        return self.context.get("snapshot", {}).get("allocation", {}).get("denominator")
+
+    @property
     def registered_assets(self):
-        from .contracts import REGISTERED_ASSETS
-        return self.context.get("snapshot", {}).get("allocation", {}).get("denominator") == REGISTERED_ASSETS
+        from .contracts import REGISTERED_DENOMINATORS
+        return self.denominator_basis in REGISTERED_DENOMINATORS
+
+    def _resolve(self):
+        if self.historical_at is not None:
+            return resolve(self.portfolio_id, as_of=self.historical_at, expected_bundle_sha=self.expected_bundle_sha)
+        return resolve(self.portfolio_id)
+
+    def with_assets(self, assets):
+        return PolicySession(self.portfolio_id, assets=assets, historical_at=self.historical_at,
+                             expected_bundle_sha=self.expected_bundle_sha)
 
     def ensure_current(self, *, allow_unavailable=False):
-        actual = resolve(self.portfolio_id)
+        actual = self._resolve()
         if actual["mode"] != self.mode or actual.get("policy_reference") != self.context.get("policy_reference"):
             raise PolicyError("POLICY_VERSION_CONFLICT")
         if actual["status"] == "UNAVAILABLE" and not allow_unavailable:
@@ -137,10 +154,9 @@ class PolicySession:
             return
         if self.registered_assets:
             from backend.services.investable_assets import project_investable_assets
-            from .contracts import REGISTERED_ASSETS
             projection = project_investable_assets(view, portfolio_id=self.portfolio_id,
                 snapshot_id=view["snapshot_id"], snapshot_sha256=digest(view), at=clock(utc_now()),
-                denominator_basis=REGISTERED_ASSETS)
+                denominator_basis=self.denominator_basis)
             self.assets = projection.policy_assets
             if projection.valid_until:
                 self.allocation_source = {"snapshot_id":view["snapshot_id"], "as_of":view["captured_at"],
@@ -315,10 +331,10 @@ def assets_qualified(session, *, complete=False):
         source = getattr(session, "allocation_source", {})
         expiry = (clock(source["expires_at"]) if source.get("snapshot_id") == assets.snapshot_id
                   and source.get("as_of") == assets.as_of else captured + timedelta(minutes=5))
-        from .contracts import REGISTERED_ASSETS
-        registered = getattr(session, "registered_assets", False)
-        if (assets.denominator_basis == REGISTERED_ASSETS) != registered:
+        if assets.denominator_basis != (getattr(session, "denominator_basis", None) or "QUALIFIED_INVESTABLE_ASSETS"):
             return False
+        from .contracts import REGISTERED_DENOMINATORS
+        registered = assets.denominator_basis in REGISTERED_DENOMINATORS
         return bool(assets.denominator_qualified and assets.denominator_cny is not None and assets.denominator_cny.is_finite()
             and assets.denominator_cny>0 and (registered or assets.coverage_evidence) and assets.fx_qualified
             and assets.pension_exclusion_verified and assets.deduplication_verified and (registered or assets.external_assets_verified)

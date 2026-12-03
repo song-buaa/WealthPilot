@@ -65,11 +65,15 @@ class Rule(Contract):
 
 
 REGISTERED_ASSETS = "REGISTERED_NON_PENSION_ASSETS"
+REGISTERED_LIQUID_ASSETS = "REGISTERED_LIQUID_INVESTABLE_ASSETS"
+REGISTERED_DENOMINATORS = frozenset({REGISTERED_ASSETS, REGISTERED_LIQUID_ASSETS})
+Denominator = Literal["QUALIFIED_INVESTABLE_ASSETS", "REGISTERED_NON_PENSION_ASSETS",
+                      "REGISTERED_LIQUID_INVESTABLE_ASSETS"]
 
 
 class Allocation(Contract):
     allow_dynamic_growth: ClassVar[bool] = False
-    denominator: Literal["QUALIFIED_INVESTABLE_ASSETS", "REGISTERED_NON_PENSION_ASSETS"]
+    denominator: Denominator
     neutral: dict[str, Decimal]
     etf_internal: dict[str, Decimal]
     direct_equity: dict[str, Decimal]

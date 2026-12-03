@@ -11,7 +11,7 @@ from pydantic import field_validator, model_validator
 from backend.services.instruments.issuers import policy_target_identity
 
 from .configuration import ConfiguredSnapshot, ConfiguredStrategicScope, from_snapshot, pct
-from .contracts import REGISTERED_ASSETS, Rule, SnapshotV2, SourceClause, digest, parse_snapshot
+from .contracts import REGISTERED_ASSETS, REGISTERED_LIQUID_ASSETS, REGISTERED_DENOMINATORS, Rule, SnapshotV2, SourceClause, digest, parse_snapshot
 from .parser import Document, PolicyError
 
 SCHEMA = "wp.policy.external.v1"
@@ -45,10 +45,58 @@ REGISTERED_SCOPE_EDITS = {
 }
 
 
-def registered_scope_sections(old):
-    """The one supported scope transition, preserving unchanged source text."""
+LIQUID_SCOPE_EDITS = {
+    "1.2": (
+        (REGISTERED_SCOPE_EDITS["1.2"][0][1],
+         "所有战略配置比例、目标偏离、直接持仓比例、发行人集中度、BTC经济敞口、交易现金比例及组合调整分析，均以"
+         "**全部已登记、属于批准统计范围且具备合理交易或资金流动性的正资产**为分母。"
+         "当前范围为老虎证券、IBKR（雪盈证券）、国金证券、Binance、招商银行朝朝宝、汇丰One。"
+         "范围内真实证券、ETF、正交易现金、已登记数字资产与银行流动资金纳入；拟退出证券按实际持仓统计。"
+         "新增账户依已登记身份、账户类型、资产归属、用途和流动性证据判断，歧义人工复核。"
+         "每项真实资产仅计一次，系统外未登记资产不产生覆盖要求。"),
+        (REGISTERED_SCOPE_EDITS["1.2"][1][1],
+         "住房公积金、基本养老保险个人账户、企业年金、个人养老金及关联现金和投资产品、商业养老保险及其他独立退休保障资产"
+         "排除于投资配置分母，按原口径纳入相应个人财富统计。公积金实际提取到账后按真实归属重新判断。"
+         "养老资产即使位于投资平台也须排除及去重。统计范围内的生活现金、应急储备及偿债储备保持原用途。"
+         "负债、融资及负现金余额独立披露，不计入或抵减正资产分母。使用最近成功的券商数据与现有手工记录，"
+         "按现行行情和每日汇率规则估值；来源缺失、身份或发布冲突、实际重复及未完成成交归集仍须披露或阻断相应结论。"
+         "范围已确认且金额已知的未分类资产保留在分母；范围或金额未知按实际影响披露。"
+         "统计纳入不授权交易或资金使用。其他条款所称可投资资产、合格可投资资产及配置风险分母沿用本节定义。"
+         "分母变化时重新计算剩余资产实际占比。\n\n"
+         "一级实际金额等于增长及另类、稳健、已知非战略预算及未分类资产四项之和。增长及另类、稳健分别按完整分母"
+         "比较70%和30%目标，已知非战略预算资产单列、不设目标；未分类金额单列，资格与影响按现行证据合同。"
+         "严格超过5个百分点才触发同一合格快照一次组合人工复核。"),
+    ),
+    "5.1": (
+        (REGISTERED_SCOPE_EDITS["5.1"][0][1],
+         "银行流动资金、生活现金、应急储备及还款储备在符合第1.2节范围时纳入分母，保持原用途，"
+         "不自动占用投资账户闲置交易现金预算或归入稳健资产。"
+         "生活应急现金及还款储备按实际生活和到期债务需求独立规划。"
+         "不从投资账户的0%现金目标推断可以放弃应急储备。旧最低流动性比例及“极端子弹”机械要求不在新政策中继承。"),
+        ("已登记稳定币按其真实身份和估值纳入第1.2节分母。",
+         "已登记稳定币按其真实身份、估值及第1.2节范围判断统计纳入。统计纳入、资金使用、临时现金资格及BTC策略预算占用分别判断。"),
+        ("不能拿证券市值直接证明明日可以支付人民币贷款。",
+         "不能拿证券市值直接证明明日可以支付人民币贷款。未成交买单的资金占用不重复计入资产，未成交卖单不提前释放资金。"),
+    ),
+    "5.2": (
+        ("不因BTC低配自动出售其他资产、新增负债或调拨资金。",
+         "不因BTC低配自动出售其他资产、新增负债或调拨资金。\n\n"
+         "统计纳入本身不授予投资资金资格、调拨或交易权限。分母内资金划转、证券买卖及换汇仅反映实际费用、"
+         "汇率和估值损益，不形成虚构资产增减或重复认定新增本金。分母内资金偿债使投资资产和负债同时减少，"
+         "分母外资金偿债不直接减少投资分母。"),
+    ),
+    "8": (
+        ("偿还信用贷会减少可投资资产分母，使剩余美国直接个股的集中度被动上升。",
+         "使用分母内资金偿还信用贷才直接减少投资配置分母，并可能使剩余美国直接个股的集中度被动上升。"
+         "当前约20%的实际固收配置属于过渡安排，30%长期稳健目标不变，另无新增强制调仓规则。"),
+    ),
+}
+
+
+def registered_scope_sections(old, edits=REGISTERED_SCOPE_EDITS):
+    """Return exactly the authorized section replacements for this transition."""
     sections = {}
-    for key, replacements in REGISTERED_SCOPE_EDITS.items():
+    for key, replacements in edits.items():
         value = old.ref(key).text
         for previous, updated in replacements:
             if value.count(previous) != 1:
@@ -145,12 +193,20 @@ def derive_revision(base, previous_philosophy, previous_policy, philosophy, poli
                if old.ref(section).text.rstrip("\n") != new.ref(section).text.rstrip("\n")}
     denominator = base.allocation.denominator
     if changed:
-        if changed != set(REGISTERED_SCOPE_EDITS) or denominator == REGISTERED_ASSETS:
+        if denominator == REGISTERED_ASSETS and changed == set(LIQUID_SCOPE_EDITS):
+            edits, next_denominator = LIQUID_SCOPE_EDITS, REGISTERED_LIQUID_ASSETS
+        elif denominator not in REGISTERED_DENOMINATORS and changed == set(REGISTERED_SCOPE_EDITS):
+            edits, next_denominator = REGISTERED_SCOPE_EDITS, REGISTERED_ASSETS
+        else:
             raise PolicyError("UNSUPPORTED_EXECUTABLE_POLICY_CHANGE")
-        expected = registered_scope_sections(old)
+        expected = registered_scope_sections(old, edits)
         if any(new.ref(key).text.rstrip("\n") != expected[key] for key in changed):
             raise PolicyError("UNSUPPORTED_EXECUTABLE_POLICY_CHANGE")
-        denominator = REGISTERED_ASSETS
+        if next_denominator == REGISTERED_LIQUID_ASSETS and (
+                philosophy != previous_philosophy or old_raw != previous_policy
+                or ("11" in new.sections and ("11" not in old.sections or new.ref("11").text != old.ref("11").text))):
+            raise PolicyError("LIQUID_SCOPE_MUST_BE_STANDALONE")
+        denominator = next_denominator
     prior_rules = {rule.rule_id: rule for rule in base.rules}
     changed_rules = _issuer_thresholds(old, new, prior_rules)
     if changed and (changed_rules or philosophy != content_only(previous_philosophy)):

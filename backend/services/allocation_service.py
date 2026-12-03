@@ -34,6 +34,11 @@ def get_snapshot(portfolio_id: int, *, snapshot_id=None) -> AllocationSnapshot:
     """获取当前配置快照"""
     from backend.services.investment_policy.runtime import current, bind
     pinned = current(portfolio_id)
+    frozen = None
+    from backend.services.investment_policy.contracts import REGISTERED_LIQUID_ASSETS
+    if snapshot_id and pinned.assets is None and pinned.denominator_basis == REGISTERED_LIQUID_ASSETS:
+        frozen = _read_allocation_view(portfolio_id, snapshot_id=snapshot_id)
+        pinned = _historical_policy_for_view(pinned, frozen)
     if pinned.mode != 'LEGACY':
         if snapshot_id and pinned.assets and pinned.assets.snapshot_id != snapshot_id:
             from backend.services.investment_policy.parser import PolicyError
@@ -43,7 +48,7 @@ def get_snapshot(portfolio_id: int, *, snapshot_id=None) -> AllocationSnapshot:
             if pinned.mode == 'POLICY_ACTIVE' and pinned.assets is None:
                 from backend.services.investment_policy.parser import PolicyError
                 try:
-                    with _assembled_policy_assets(portfolio_id, snapshot_id):
+                    with _assembled_policy_assets(portfolio_id, snapshot_id, frozen_view=frozen):
                         return snapshot(portfolio_id)
                 except PolicyError as error:
                     if str(error) not in {'POLICY_FULL_INVESTABLE_DENOMINATOR_UNVERIFIED',
@@ -120,23 +125,25 @@ def read_allocation_estimate(portfolio_id, *, snapshot_id=None, database=None, c
                                  market_valuation=session.registered_assets)
     if view is None:
         return None
-    return estimate_allocation(view, snapshot_id=snapshot_id, registered=session.registered_assets)
+    return estimate_allocation(view, snapshot_id=snapshot_id, denominator_basis=session.denominator_basis)
 
 
-def estimate_allocation(view, *, snapshot_id=None, registered=False):
+def estimate_allocation(view, *, snapshot_id=None, registered=False, denominator_basis=None):
     """Read the active registered scope or preserve the old bounded subset."""
-    if registered:
+    from backend.services.investment_policy.contracts import REGISTERED_ASSETS, REGISTERED_DENOMINATORS, digest
+
+    if registered or denominator_basis in REGISTERED_DENOMINATORS:
         from backend.services.investable_assets import project_investable_assets
-        from backend.services.investment_policy.contracts import REGISTERED_ASSETS, digest
+        denominator_basis = denominator_basis or REGISTERED_ASSETS
         from app.asset_views import now
         projection = project_investable_assets(view, portfolio_id=view["portfolio_id"], snapshot_id=view["snapshot_id"],
-            snapshot_sha256=digest(view), at=now(), denominator_basis=REGISTERED_ASSETS)
+            snapshot_sha256=digest(view), at=now(), denominator_basis=denominator_basis)
         _, amounts, unclassified = _classified_amounts(view, projection, registered=True)
         denominator = projection.policy_assets.denominator_cny
         subtotal = sum(amounts.values()) + unclassified
         if not subtotal:
             return None
-        return dict(status="AVAILABLE" if denominator is not None else "PARTIAL", scope=REGISTERED_ASSETS,
+        return dict(status="AVAILABLE" if denominator is not None else "PARTIAL", scope=denominator_basis,
             snapshot_id=snapshot_id, snapshot_sha256=projection.snapshot_sha256, as_of=view["captured_at"],
             observed_subtotal_cny=str(subtotal), denominator_cny=str(denominator) if denominator is not None else None,
             denominator_qualified=denominator is not None, unclassified_amount_cny=str(unclassified),
@@ -362,8 +369,7 @@ def _assembled_policy_assets(portfolio_id, snapshot_id=None, *, frozen_view=None
             snapshot_id=view['snapshot_id'], snapshot_sha256=digest(view), at=evaluated_at, strategic=strategic,
             denominator_basis=policy_snapshot.allocation.denominator)
         # A new request-local session; never mutate a caller's pinned assets.
-        from backend.services.investment_policy.runtime import PolicySession
-        session = PolicySession(portfolio_id, assets=projection.policy_assets)
+        session = pinned.with_assets(projection.policy_assets)
         if session.context.get('policy_reference') != pinned.context.get('policy_reference'):
             raise PolicyError('POLICY_VERSION_CONFLICT')
         if projection.valid_until is None:
@@ -411,16 +417,54 @@ def _assembled_policy_assets(portfolio_id, snapshot_id=None, *, frozen_view=None
     return assembled()
 
 
-def read_frozen_concentration(database, portfolio_id, snapshot_id, contract=None, *, expected_policy=None):
+def _historical_policy_for_view(session, view, expected_bundle_sha=None):
+    """Reopen the verified bundle that was active at the server-owned view time."""
+    from backend.services.investment_policy.contracts import REGISTERED_LIQUID_ASSETS
+    from backend.services.investment_policy.parser import PolicyError
+    from backend.services.investment_policy.runtime import PolicySession, resolve
+
+    reference = session.context.get("policy_reference") or {}
+    if expected_bundle_sha and reference.get("bundle_sha256") == expected_bundle_sha:
+        return session
+    basis = session.context.get("snapshot", {}).get("allocation", {}).get("denominator")
+    if basis != REGISTERED_LIQUID_ASSETS:
+        if expected_bundle_sha:
+            raise PolicyError("POLICY_VERSION_CONFLICT")
+        return session
+    if not view:
+        raise PolicyError("POLICY_FULL_INVESTABLE_DENOMINATOR_UNVERIFIED")
+    at = view["captured_at"]
+    if not expected_bundle_sha:
+        resolved = resolve(session.portfolio_id, as_of=at).get("policy_reference") or {}
+        expected_bundle_sha = resolved.get("bundle_sha256")
+    if expected_bundle_sha:
+        historical = PolicySession(session.portfolio_id, historical_at=at,
+                                   expected_bundle_sha=expected_bundle_sha)
+        if historical.mode == "POLICY_ACTIVE":
+            return historical
+    raise PolicyError("POLICY_VERSION_CONFLICT")
+
+
+def read_frozen_concentration(database, portfolio_id, snapshot_id, contract=None, *, expected_policy=None,
+                              include_policy_context=False):
     from app.asset_views import load_view
-    from backend.services.investment_policy.runtime import bind, current
+    from backend.services.investment_policy.parser import PolicyError
+    from backend.services.investment_policy.runtime import bind, context, current
 
     session = current(portfolio_id)
-    with bind(session):
+    view = load_view(database, portfolio_id, snapshot_id, contract)
+    try:
+        session = _historical_policy_for_view(session, view, (expected_policy or {}).get("bundle_sha256"))
         if expected_policy is not None and session.context.get("policy_reference") != expected_policy:
-            return {"status": "UNKNOWN", "issues": ["POLICY_VERSION_CONFLICT"], "execution_authorized": False}
-        view = load_view(database, portfolio_id, snapshot_id, contract)
-        return project_frozen_concentration(portfolio_id, view)
+            raise PolicyError("POLICY_VERSION_CONFLICT")
+    except PolicyError:
+        unknown = {"status": "UNKNOWN", "issues": ["POLICY_VERSION_CONFLICT"], "execution_authorized": False}
+        return {"concentration": unknown, "policy_reference": None} if include_policy_context else unknown
+    with bind(session):
+        result = project_frozen_concentration(portfolio_id, view)
+        if include_policy_context:
+            return {**context(portfolio_id, consumer="mcp", view="risk"), "concentration": result}
+        return result
 
 
 def read_risk_context(database, portfolio_id, contract=None, *, consumer="mcp", symbol=None):
@@ -679,7 +723,8 @@ def read_frozen_transition(database, portfolio_id, request, contract=None):
     session = current(portfolio_id)
     if request.snapshot_id:
         view = load_view(database, portfolio_id, request.snapshot_id, contract)
-        return project_frozen_transition(portfolio_id, view, request, session=session)
+        historical = _historical_policy_for_view(session, view, request.policy_bundle_sha256)
+        return project_frozen_transition(portfolio_id, view, request, session=historical)
     session.ensure_current()
     if not session.registered_assets:
         raise PolicyError("POLICY_CONTEXT_UNAVAILABLE")
@@ -712,8 +757,8 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
     at = at or clock(utc_now())
     session.ensure_current()
     reference, policy = _pinned_policy(session, portfolio_id, at)
-    from backend.services.investment_policy.contracts import REGISTERED_ASSETS
-    registered = policy.allocation.denominator == REGISTERED_ASSETS
+    from backend.services.investment_policy.contracts import REGISTERED_DENOMINATORS
+    registered = policy.allocation.denominator in REGISTERED_DENOMINATORS
     if request.policy_bundle_sha256 != reference.bundle_sha256:
         raise PolicyError("POLICY_VERSION_CONFLICT")
     if request.snapshot_id != view["snapshot_id"] or request.snapshot_sha256 != digest(view):
@@ -767,6 +812,16 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
         rates[currency] = assumption
 
     holdings, cash, cash_sources, loans = {}, {}, {}, {}
+    from backend.services.investment_policy.contracts import REGISTERED_LIQUID_ASSETS
+    investment_accounts = {} if policy.allocation.denominator == REGISTERED_LIQUID_ASSETS else None
+    if investment_accounts is not None:
+        for item in projection.assets:
+            row = positions.get(item.source_ref)
+            account = row.get("account_ref") if row else None
+            if account and item.state == "INCLUDED":
+                investment_accounts[account] = True
+            elif account and item.state == "EXCLUDED" and item.reason == "RESTRICTED":
+                investment_accounts.setdefault(account, False)
     manual_classes = (owner or {}).get("manual_classes", {})
     def currency_unverified_reserve(row):
         return (row.get("currency") != "CNY" or manual_quality_issues(row)
@@ -931,7 +986,7 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
     paths = simulate_transition(request, holdings=holdings, cash=cash, loans=loans,
         total_debt=debt, net_assets=projection.net_assets_cny if wealth_observed and denominator is not None else None,
         denominator=denominator, rates=rates, accounts=accounts, instruments=instruments, evaluate=evaluate,
-        archive_stage_holdings=freeze_evidence)
+        archive_stage_holdings=freeze_evidence, investment_accounts=investment_accounts)
     session.ensure_current()
     records, pins, source_issue, caps, observations = evidence
     evaluation_sha256 = digest({
