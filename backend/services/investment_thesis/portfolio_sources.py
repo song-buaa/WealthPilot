@@ -54,7 +54,7 @@ def collect_policy_risks(portfolio_id, policy, allocation, concentration):
                 continue
             key = _risk_key(portfolio_id, rule.rule_id, subject)
             facts[key] = {"source": "ACTUAL_BC", "rule": rule.model_dump(mode="json"), "subject": subject,
-                          "hit": bool(hit), "known_lower_bound_pct": row.get("known_lower_bound_pct"),
+                          "hit": bool(hit), "known_lower_bound_pct": row.get("formal_lower_bound_pct", row.get("known_lower_bound_pct")),
                           "proved_upper_bound_pct": ceiling}
     review = allocation.get("strategic_review", {})
     if review.get("status") in {"HUMAN_REVIEW", "NO_RULE_TRIGGERED"} and review.get("policy_reference"):

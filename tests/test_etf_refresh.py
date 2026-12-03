@@ -336,6 +336,7 @@ def test_observations_aggregate_all_four_and_leave_formal_rules_unchanged(channe
     position(frozen, "GOOGL:US", 35)
     for ticker in refresh.SOURCES:
         position(frozen, f"{ticker}:US", 100, vehicle="ETF")
+    position(frozen, "510300:SH", 30, vehicle="ETF", currency="CNY")
     release.publish(channel, key, 7, {"SPY:US": record(value=".01")}, AT)
 
     def calculate():
@@ -351,6 +352,9 @@ def test_observations_aggregate_all_four_and_leave_formal_rules_unchanged(channe
         )
 
     original = calculate()
+    absent = original.pop("etf_observation")
+    assert absent["issuers"][ALPHABET]["unconfirmed_held_etfs"] == absent["held_stock_etfs"]
+    assert absent["issuers"][ALPHABET]["identified_indirect_observed_cny"] is None
     all_records = {f"{ticker}:US": observed(ticker, str(i+10), "a") for i, ticker in enumerate(refresh.SOURCES)}
     receipt, event = release.publish(channel, key, 7, {}, AT, observations=all_records, with_event=True)
     assert receipt.sequence == 2 and event
@@ -359,10 +363,16 @@ def test_observations_aggregate_all_four_and_leave_formal_rules_unchanged(channe
     assert result == original and result["issuers"][ALPHABET]["risk_status"] != "HUMAN_REVIEW"
     row = obs["issuers"][ALPHABET]
     assert row["direct_cny"] == "70"
-    assert {symbol: Decimal(amount) for symbol, amount in row["indirect_observed_cny"].items()} == {
+    assert {symbol: Decimal(amount) for symbol, amount in row["indirect_observed_cny"].items() if amount is not None} == {
         "SPY:US": 10, "QQQ:US": 11, "SPMO:US": 12, "VOO:US": 13,
     }
     assert Decimal(row["available_observed_cny"]) == 116 and row["coverage"] == "PARTIAL"
+    assert Decimal(row["direct_pct"]) == 7
+    assert Decimal(row["identified_indirect_observed_pct"]) == Decimal("4.6")
+    assert Decimal(row["available_observed_pct"]) == Decimal("11.6")
+    assert obs["held_direct_issuer_ids"] == [ALPHABET]
+    assert set(obs["held_stock_etfs"]) == {*all_records, "510300:SH"}
+    assert row["unconfirmed_held_etfs"] == ["510300:SH"] and row["indirect_observed_cny"]["510300:SH"] is None
     next_receipt, changed = release.publish(channel, key, 7, {}, AT, observations={"QQQ:US": observed("QQQ","15","b")},
                                             with_event=True)
     assert next_receipt.sequence == 3 and changed
@@ -372,6 +382,7 @@ def test_observations_aggregate_all_four_and_leave_formal_rules_unchanged(channe
     assert conditional["status"] == "CONDITIONAL_RISK" and conditional["etf_observation"]["status"] == "CONDITIONAL"
     assert conditional["issuers"][ALPHABET]["known_lower_bound_pct"] is None
     assert conditional["issuers"][ALPHABET]["policy_hits"] == []
+    assert conditional["etf_observation"]["issuers"][ALPHABET]["available_observed_pct"] is None
 
 
 def test_five_completed_sessions_boundary_and_rollback(channel, key):

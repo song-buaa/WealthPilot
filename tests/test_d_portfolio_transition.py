@@ -191,12 +191,13 @@ def test_etf_reuses_formal_scope_and_separate_observed_projection(oracle, monkey
     spy = holdings("SPY:US", {"GOOG:US": ".02", "GOOGL:US": ".03"})
     observation = ETFObservation.model_validate(dict(symbol="SPY:US", holdings_as_of=AT.date(), known_at=AT,
         source="https://example.invalid/test", source_sha256="c"*64, parser_version="test", issuer_version="test",
-        listing_sha256="d"*64, issuer_weights_pct={"SEC_CIK_0001652044": "20"}, disclosure_rows=3,
+        listing_sha256="d"*64, issuer_weights_pct={"SEC_CIK_0001652044": "20", TESLA: "5"}, disclosure_rows=3,
         unmapped_equity_weight_pct="1", disclosed_weight_pct="99"))
     monkeypatch.setattr(concentration_adapter, "_read_etf_evidence",
         lambda *a, **k: ({"SPY:US": spy}, {"SPY:US": digest(spy)}, None, {"SPY:US": D("100")}, {"SPY:US": observation}))
     source, _, paths = oracle
     source["data_quality"]["security_inputs"][-1].update(quantity="60914.50", fx_rate_to_cny="1")
+    paths["A"][0]["actions"][0]["position_ref"] = "position:6"
     paths["A"][0]["actions"][1]["symbol"] = "SPY:US"
     result = run(oracle)
     a0, a1, *_ = result["paths"]["A"]
@@ -207,6 +208,18 @@ def test_etf_reuses_formal_scope_and_separate_observed_projection(oracle, monkey
     est = a1["concentration"]["etf_observation"]["issuers"][issuer]
     assert D(est["indirect_observed_cny"]["SPY:US"]) == (D("60914.50") + D("77400")) * D(".20")
     assert est["indirect_observed_cny"]["QQQ:US"] is None
+    tsla_before = a0["concentration"]["etf_observation"]["issuers"][TESLA]
+    tsla_after = a1["concentration"]["etf_observation"]["issuers"][TESLA]
+    assert D(tsla_before["direct_cny"]) - D(tsla_after["direct_cny"]) == D("77400")
+    assert (D(tsla_after["indirect_observed_cny"]["SPY:US"])
+            - D(tsla_before["indirect_observed_cny"]["SPY:US"])) == D("3870")
+    assert not a1["concentration"]["issuers"][TESLA]["policy_hits"]
+    assert a1["concentration"]["etf_observation"]["percentage_basis"] == "QUALIFIED_SCENARIO_DENOMINATOR"
+    a3 = result["paths"]["A"][3]
+    after_repay = a3["concentration"]["etf_observation"]["issuers"][issuer]
+    assert est["available_observed_cny"] == after_repay["available_observed_cny"]
+    assert D(after_repay["available_observed_pct"]) > D(est["available_observed_pct"])
+    assert not a3["concentration"]["issuers"][issuer]["policy_hits"]
     assert source["data_quality"]["security_inputs"][-1]["symbol"] == "SPY:US"
 
 
