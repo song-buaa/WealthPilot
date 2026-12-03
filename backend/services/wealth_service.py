@@ -68,6 +68,46 @@ def owner_confirmation_expiry(owner, *, strategic):
     return clock(owner['valid_until'])
 
 
+def registered_bank_identity(item: WealthItem) -> str:
+    """Bind the existing wealth row and its account/purpose descriptors."""
+    from backend.services.investment_policy.contracts import digest
+
+    return digest({
+        **{field: getattr(item, field) for field in (
+            "id", "portfolio_id", "kind", "name", "item_type", "category", "source_type",
+            "sync_mode", "currency", "included_in_net_worth", "already_investment_accounted", "notes",
+        )},
+        "created_at": item.created_at.isoformat(),
+    })
+
+
+def _freeze_registered_bank_scope(view, raw, identities):
+    """Reuse an existing scoped disposition only for the same bank identity."""
+    from backend.services.investable_assets import Disposition, _evidenced
+    from pydantic import ValidationError
+
+    bindings = raw.get("registered_bank_identities", {})
+    if not isinstance(bindings, dict):
+        raise ValueError("invalid registered bank identities")
+    pension_links = raw.get("pension_links", {})
+    if not isinstance(pension_links, dict):
+        raise ValueError("invalid owner pension links")
+    matched = {}
+    for ref, identity in identities.items():
+        if bindings.get(ref) != identity or ref in pension_links:
+            continue
+        try:
+            disposition = Disposition.model_validate(raw["dispositions"].get(ref))
+        except ValidationError:
+            continue
+        if _evidenced(disposition.evidence_refs):
+            matched[ref] = disposition.model_dump(mode="json")
+    view.setdefault("internal", {})["registered_bank_scope"] = {
+        "portfolio_id": view["portfolio_id"], "snapshot_id": view["snapshot_id"],
+        "dispositions": matched,
+    }
+
+
 def freeze_investable_scope(view):
     """Original Wealth Owner's optional private evidence, frozen before publication.
 
@@ -85,6 +125,8 @@ def freeze_investable_scope(view):
     from backend.services.investment_policy.store import clock
     from pydantic import ValidationError
     path = os.environ.get('WEALTHPILOT_INVESTABLE_EVIDENCE_FILE')
+    identities = view.get('internal', {}).pop('registered_bank_identities', {})
+    view.get('internal', {}).pop('registered_bank_scope', None)
     view['data_quality'].pop('investable_scope_evidence', None)
     view['data_quality'].pop('investable_owner_evidence', None)
     if not path:
@@ -97,7 +139,7 @@ def freeze_investable_scope(view):
         raw = json.loads(file.read_text())
         allowed = {'schema_version', 'portfolio_id', 'inventory_sha256', 'confirmed_at',
                    'valid_until', 'dispositions', 'coverage', 'pension_links', 'manual_classes',
-                   'confirmation_mode', 'manual_baseline_confirmed_on'}
+                   'confirmation_mode', 'manual_baseline_confirmed_on', 'registered_bank_identities'}
         if set(raw) - allowed or raw['schema_version'] != 'wealthpilot.owner-scope.v1':
             raise ValueError('invalid owner evidence')
         at = clock(view['captured_at'])
@@ -115,8 +157,11 @@ def freeze_investable_scope(view):
             raise ValueError('invalid or expired owner evidence')
         if confirmed > at:
             raise ValueError('future owner evidence')
+        if raw['portfolio_id'] != view['portfolio_id']:
+            raise ValueError('owner portfolio changed')
+        _freeze_registered_bank_scope(view, raw, identities)
         inventory = investable_inventory_identity(view, include_liabilities=mode == 'EVENT_DRIVEN')
-        if raw['portfolio_id'] != view['portfolio_id'] or raw['inventory_sha256'] != inventory:
+        if raw['inventory_sha256'] != inventory:
             raise ValueError('inventory identity changed')
         # The old U1 investment reader can omit retirement/other segments.
         # An inventory assertion cannot silently hide those known source rows.
@@ -153,7 +198,7 @@ def freeze_investable_scope(view):
             coverage={k:{**v, 'as_of':view['captured_at']} for k,v in raw['coverage'].items()})
         view['data_quality']['investable_scope_evidence'] = scope.model_dump(mode='json')
         view['data_quality']['investable_owner_evidence'] = {
-            'sha256':digest(raw), 'inventory_sha256':raw['inventory_sha256'],
+            'sha256':digest({k: v for k, v in raw.items() if k != 'registered_bank_identities'}), 'inventory_sha256':raw['inventory_sha256'],
             'confirmed_at':raw['confirmed_at'],
             **({'confirmation_mode':mode, 'manual_baseline_confirmed_on':baseline}
                 if mode else {'valid_until':raw['valid_until']}),

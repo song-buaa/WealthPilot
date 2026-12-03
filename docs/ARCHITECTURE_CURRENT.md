@@ -245,7 +245,7 @@ PR #24 修复：原 Run context 在原子发布时记录实际 Position 投影�
 
 4.4 B3沿原只读Allocation快照追加ACTIVE分层差距。原Wealth/U1、A-min及PolicySession共同约束分母、身份、时点和政策版本，原五类输出保留。一级、八个二级桶与有限ETF产品层按逐项证据汇总，未归类留在D并披露，不发布不完整分层的当前权重或金额差距。详见[B3合同](U1_IMPLEMENTATION.md#44-b3-active分层配置差距)。
 
-政策结构化合同通过 PolicyReference 选择分母。旧版 `REGISTERED_NON_PENSION_ASSETS` 保留原语义。新版 `REGISTERED_LIQUID_INVESTABLE_ASSETS` 复用原资产投影，按注册账户身份、投资范围和用途证据纳入正资产，排除公积金与养老权益，单列负项。B3 分列增长、稳健、已知非战略预算及未分类金额，目标偏离使用完整分母。个人财富总表保留原口径。
+政策结构化合同通过 PolicyReference 选择分母。旧版 `REGISTERED_NON_PENSION_ASSETS` 保留原语义。新版 `REGISTERED_LIQUID_INVESTABLE_ASSETS` 复用原资产投影，按注册账户身份、投资范围和用途证据纳入正资产，排除公积金与养老权益，单列负项。B3 分列增长、稳健、已知非战略预算及未分类金额，目标偏离使用完整分母。个人财富总表保留原口径。新版银行用途凭据沿用私有 Owner 文件中的既有处置证明，按单项登记身份附加绑定。在原有完整库存核验通过时可继承已核实凭据。余额、行情或其他库存变化不使绑定失效，资产身份、用途或限制改变则重新判断。
 
 4.4 C 内核复用原发行人身份、U1/A-min 与固定 ACTIVE PolicySession，使用独立版本化 ETF 成分证据评估已知风险下限及有证上界。通过原 Allocation GET 和 Web 消费 B3 同源分类；MCP 风险读取与 PEER 组合复核可按已有冻结 ID 复用同一资格投影。详见[C 合同](U1_IMPLEMENTATION.md#44-c-发行人及-etf-穿透内核)。
 

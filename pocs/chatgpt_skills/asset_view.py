@@ -26,7 +26,7 @@ def capture(path, portfolio_id, internal, *, synthetic=False):
     from backend.services.instruments.issuers import exposure
     from backend.services import wealth_service, portfolio_service
     from app.database import get_session
-    from app.models import Position
+    from app.models import Position, WealthItem
     from services.broker_sync.models import PositionSnapshotRun
     from app.sync_status import _public_quality, public_sync_attempt
     from services.broker_sync.repository import publication_status
@@ -46,6 +46,10 @@ def capture(path, portfolio_id, internal, *, synthetic=False):
         investable_accounts = []
         with get_session() as session:
             from app.fill_sync import pending_accounts
+            banks = session.query(WealthItem).filter_by(portfolio_id=portfolio_id, kind="ASSET", item_type="bank_cash")
+            internal = {**internal, "registered_bank_identities": {
+                f"wealth:{item.id}": wealth_service.registered_bank_identity(item) for item in banks
+            }}
             unsettled = pending_accounts(session,portfolio_id)
             rows = session.query(Position).filter_by(portfolio_id=portfolio_id, segment="投资").all()
             all_rows = session.query(Position).filter_by(portfolio_id=portfolio_id).all()

@@ -272,3 +272,61 @@ def test_current_allocation_reads_one_stored_copy_without_scope_or_sync(active, 
     assert estimate['omitted_rows_by_reason']['PURPOSE_OR_DEDUP_UNVERIFIED'] == 1
     assert not pending.exists()
     assert not database_file.exists()
+
+
+@pytest.mark.parametrize("change,expected", [
+    ("security_class", "INCLUDED"), ("inventory", "INCLUDED"),
+    ("balance_fx", "INCLUDED"), ("purpose", "UNKNOWN"),
+    ("account", "UNKNOWN"), ("liquidity", "UNKNOWN"),
+    ("replacement", "UNKNOWN"), ("pension", "EXCLUDED"), ("new_pension_link", "UNKNOWN"),
+    ("missing_amount", "UNKNOWN"),
+])
+def test_registered_bank_proof_survives_only_unrelated_changes(source, tmp_path, monkeypatch, change, expected):
+    from app.models import WealthItem
+    from backend.services.investable_assets import project_investable_assets
+    from backend.services.investment_policy.contracts import REGISTERED_LIQUID_ASSETS
+
+    item = WealthItem(id=17, portfolio_id=7, kind="ASSET", name="Test bank account",
+        item_type="bank_cash", category="cash_deposits", source_type="MANUAL", sync_mode="MANUAL",
+        currency="CNY", included_in_net_worth=True, already_investment_accounted=False,
+        created_at=AT.replace(tzinfo=None))
+    identity = wealth_service.registered_bank_identity(item)
+    manual = dict(id=17, kind="asset", item_type="bank_cash", current_value="50", currency="CNY")
+    source["views"]["get_manual_wealth_items"]["items"] = [manual]
+    source["data_quality"]["investable_scope_evidence"]["dispositions"]["wealth:17"] = {
+        "state": "EXCLUDED", "reason": "LIVING_CASH", "evidence_refs": ["fixture:owner-purpose"],
+    }
+    additions = {"registered_bank_identities": {"wealth:17": identity}}
+    if change == "new_pension_link":
+        additions["pension_links"] = {"wealth:17": ["position:1"]}
+    owner_file(source, tmp_path/"owner.json", monkeypatch, **additions)
+    if change == "security_class":
+        source["data_quality"]["security_inputs"][0]["classification_version"] = "changed"
+    elif change == "inventory":
+        source["data_quality"]["security_inputs"].pop()
+    elif change == "balance_fx":
+        item.current_value, item.fx_rate_to_cny = 140, 7.1
+        manual.update(current_value="140", fx_rate_to_cny=7.1)
+    elif change == "purpose":
+        item.notes = "changed purpose"
+    elif change == "account":
+        item.name = "different account"
+    elif change == "liquidity":
+        item.notes = "locked balance"
+    elif change == "replacement":
+        item.created_at += timedelta(days=1)
+    elif change == "pension":
+        item.already_investment_accounted = True
+        manual["already_investment_accounted"] = True
+    elif change == "missing_amount":
+        manual["current_value"] = None
+    source.setdefault("internal", {})["registered_bank_identities"] = {
+        "wealth:17": wealth_service.registered_bank_identity(item),
+    }
+    wealth_service.freeze_investable_scope(source)
+    result = project_investable_assets(source, portfolio_id=7, snapshot_id=source["snapshot_id"],
+        snapshot_sha256=digest(source), at=AT, denominator_basis=REGISTERED_LIQUID_ASSETS)
+    bank = next(row for row in result.assets if row.source_ref == "wealth:17")
+    assert bank.state == expected
+    if expected == "INCLUDED":
+        assert bank.reason == "LIVING_CASH"
