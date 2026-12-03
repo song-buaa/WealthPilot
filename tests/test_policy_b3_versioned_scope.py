@@ -265,7 +265,12 @@ def test_qualified_v2_still_requires_complete_source(active_v2, b3, tmp_path, mo
         hierarchy = response.json()["policy_allocation"]["hierarchy"]
         assert hierarchy["strategic_review"]["status"] == "RULE_SCOPE_UNVERIFIED"
         assert not hierarchy["strategic_review"]["triggered_classes"]
-        assert hierarchy["strategic"]["stable_pool"]["current_ratio"] is None
+        assert hierarchy["status"] == "PARTIAL"
+        assert Decimal(hierarchy["strategic"]["stable_pool"]["current_ratio"]) == Decimal("0.3")
+        growth = hierarchy["strategic"]["growth_and_alternatives"]
+        assert growth["current_ratio"] is None
+        assert Decimal(growth["current_ratio_lower_bound"]) == Decimal("0.61")
+        assert Decimal(growth["current_ratio_upper_bound"]) == Decimal("0.7")
     else:
         view["data_quality"]["investable_scope_evidence"]["coverage"]["btc"]["status"] = "UNKNOWN"
         response = read(b3, tmp_path, monkeypatch, client)
