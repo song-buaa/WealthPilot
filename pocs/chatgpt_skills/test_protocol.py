@@ -525,3 +525,47 @@ with get_session() as s:
             assert rejected.is_error
     asyncio.run(run())
     assert hashlib.sha256(db.read_bytes()).hexdigest() == before
+
+
+def test_live_open_orders_discovery_and_protected_bridge(monkeypatch):
+    from types import SimpleNamespace
+    from pocs.chatgpt_skills.prepare import PrepareClient
+    from pocs.chatgpt_skills.server import create_server
+
+    calls = []
+    def call(_self, path, body=None, *, base=None, timeout=5):
+        calls.append((path, body, base, timeout))
+        if body["broker"] == "tiger":
+            raise ValueError("private-network-error")
+        return {"status": "OK", "brokers": [
+            {"broker": "ibkr", "scope": "AUTHORIZED_ACCOUNT", "status": "OK",
+             "coverage": "COMPLETE", "orders": []},
+        ]}
+
+    monkeypatch.setattr(PrepareClient, "__init__", lambda self, _: setattr(self, "base", "http://127.0.0.1:9000/api/asset-analysis"))
+    monkeypatch.setattr(PrepareClient, "_call", call)
+
+    async def run():
+        for settings, enabled in [
+            (SimpleNamespace(real_config="configured", web_base_url=""), False),
+            (SimpleNamespace(real_config=None, prepare_config="configured", web_base_url=""), False),
+            (SimpleNamespace(real_config="configured", prepare_config="configured", web_base_url=""), True),
+        ]:
+            async with Client(create_server(settings), mode="legacy") as client:
+                tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+                assert ("get_open_orders" in tools) is enabled
+                assert tools["get_trade_and_sync_status"].annotations.open_world_hint is False
+                if not enabled:
+                    continue
+                annotation = tools["get_open_orders"].annotations
+                assert annotation.read_only_hint and annotation.open_world_hint and not annotation.destructive_hint
+                rejected = await client.call_tool("get_open_orders", {"request": {"account_id": "private"}})
+                assert rejected.is_error and not calls
+                response = await client.call_tool("get_open_orders", {"request": {"broker": "ibkr", "symbol": "NVDA:US"}})
+                assert not response.is_error and response.structured_content["brokers"][0]["orders"] == []
+                assert calls[0][:3] == ("/open-orders", {"broker": "ibkr", "symbol": "NVDA:US"},
+                                       "http://127.0.0.1:9000/api/action")
+                response = await client.call_tool("get_open_orders", {"request": {"broker": "tiger"}})
+                assert not response.is_error and response.structured_content["brokers"][0]["orders"] is None
+                assert "private-network-error" not in json.dumps(response.structured_content)
+    asyncio.run(run())

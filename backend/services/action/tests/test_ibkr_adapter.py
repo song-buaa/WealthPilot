@@ -10,6 +10,7 @@ IBKRBrokerAdapter 单元测试 — M1 + M2 验证。
 import asyncio
 import inspect
 import threading
+import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -770,6 +771,23 @@ class TestReadOnlyOrderSnapshots:
         adapter._ib.openTrades.assert_not_called()
         adapter._ib.reqAutoOpenOrders.assert_not_called()
         adapter._ib.placeOrder.assert_not_called()
+
+    def test_advisory_snapshot_preserves_fractional_working_order_without_binding(self):
+        adapter = _make_adapter()
+        order = _make_mock_trade(filled=2.25, perm_id=12)
+        order.order.clientId = 0  # Order origin, not this API connection.
+        order.order.totalQuantity = 12.5
+        order.orderStatus.remaining = 10.25
+        order.contract.primaryExchange = "NASDAQ"
+        order.contract.secType = "STK"
+        adapter._ib.reqAllOpenOrdersAsync = AsyncMock(return_value=[order])
+        rows = adapter.list_active_order_facts(deadline=time.monotonic() + 2)
+        assert len(rows) == 1 and rows[0]["perm_id"] == 12
+        assert (rows[0]["quantity"], rows[0]["filled_quantity"], rows[0]["remaining_quantity"]) == (12.5, 2.25, 10.25)
+        assert "observed_account_id" not in rows[0]
+        adapter._ib.reqAutoOpenOrders.assert_not_called()
+        adapter._ib.placeOrder.assert_not_called()
+        adapter._ib.cancelOrder.assert_not_called()
 
     def test_readonly_legacy_poller_keeps_own_client_semantics(self, monkeypatch):
         monkeypatch.setattr("backend.services.action.brokers.ibkr.IBKR_READ_ONLY_MODE", True)

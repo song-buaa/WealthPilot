@@ -39,6 +39,7 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 | `get_manual_wealth_items` | 手工资产、负债及纳入范围 | Wealth（4.9） | [Reader](../pocs/chatgpt_skills/reader.py)、[WealthService](../backend/services/wealth_service.py) | 私有只读 | 生产 · KEEP |
 | `get_investment_details` | 已存持仓、仓位、盈亏和来源日期 | Portfolio（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[PortfolioService](../backend/services/portfolio_service.py) | 私有只读，按不透明账户引用；沿用只读估值来源 | 生产 · KEEP |
 | `get_trade_and_sync_status` | 已存订单、成交及持仓同步覆盖 | Trade / Sync（4.1） | [Trade Status](../app/trade_status.py) | 私有只读，无券商刷新 | 生产 · KEEP |
+| `get_open_orders` | 按需查当前活动委托，默认查已接入券商，可按券商及标准证券代码筛选 | Trade / Sync（4.1） | [活动委托投影](../backend/services/action/open_orders.py)、[受保护 Loopback 桥](../pocs/chatgpt_skills/prepare.py) | 私有外部只读，账户绑定；IBKR、Tiger 账户范围，Binance 限 BTCUSDT Spot，国金未接入。按券商区分空、失败及部分覆盖；无订单或同步写入 | 候选，需真实配置与 `--prepare-config`，生产 tools/list、ChatGPT 发现及真实读取待验收 |
 | `get_trade_history` | 已入库成交事实和确定性成本归因 | Portfolio History（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[历史事实](../backend/services/portfolio_history) | 私有只读，无导入或刷新 | 生产 · KEEP |
 | `get_instrument_tradability` | 账户与标的的可交易证据 | Instruments（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[Tradability](../backend/services/instruments/tradability.py) | 只读；可经受保护 prepare 桥查询券商合约元数据；证据不足保留 UNKNOWN | 生产 · IMPROVE |
 | `prepare_trade_confirmation_link` | 已明确参数生成 Web 预填链接 | Action / ExecutionBatch（4.5） | [链接适配](../pocs/chatgpt_skills/trade_link.py)、[Web 接力](../backend/services/execution_batch/link_handoff.py) | 参数校验和 URL 生成，无草稿落库或券商调用，确认在 Web | 生产 · KEEP |

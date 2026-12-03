@@ -194,7 +194,7 @@ Web `wealth_service.get_summary` 会记录聚合快照；MCP overview 通过 [re
 
 **成交与资产同步分权**：B0/U0/U1 原本没有成交后同步消费者，旧[模拟验证](GOVERNANCE_VALIDATION_REPORT.md)保留当时证据。U2 在原观察事务记录进度，原 OrderPoller 在订单事务结束后调用原 SyncExecutor，复用 Run claim/fence/Upsert；只有数量/身份与原币现金/实际费用覆盖核实才报告 SYNCED（第 14 节）。订单 filled 仍不等于资产已同步，未证实必须披露。
 
-生产U2的`get_trade_and_sync_status`只读投影已有订单和同步事实，不刷新券商、不重发；原Mock状态查询不能冒充生产只读合同。已有投资详情读取已发布持仓，不能据此承诺成交后即时更新或主动推送。
+生产U2的`get_trade_and_sync_status`只读投影已有订单和同步事实，不刷新券商、不重发；原Mock状态查询不能冒充生产只读合同。已有投资详情读取已发布持仓，不能据此承诺成交后即时更新或主动推送。 活动委托候选 `get_open_orders` 通过原受保护 Loopback 桥按需读取 IBKR、Tiger 及 Binance BTCUSDT Spot，沿用原账户绑定和只读客户端。结果按券商独立给出查询时点、范围、剩余量和覆盖，缺失与查询失败不得解释为空或成交。挂单只用于条件模拟，不能增加真实持仓或可用资金。
 
 ## 10. 架构扩展和变更规则
 

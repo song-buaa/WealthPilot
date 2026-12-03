@@ -1041,21 +1041,45 @@ class IBKRBrokerAdapter(BrokerAdapter):
         covers one client. Cash reservation needs all clients' active orders.
         Await the completed snapshot, never substitute the openTrades cache.
         """
-        self._ensure_connected()
+        def project(trade):
+            return {
+                **self._snapshot_trade(trade),
+                "side": str(trade.order.action or "").upper(),
+                "remaining_quantity": int(trade.orderStatus.remaining or 0),
+                "limit_price": self._finite_number(trade.order.lmtPrice),
+            }
+
+        return self._account_open_order_snapshot(project)
+
+    def list_active_order_facts(self, *, deadline):
+        """Detach only fields needed by advisory reads, preserving fractional quantities."""
+        def project(trade):
+            order, status, contract = trade.order, trade.orderStatus, trade.contract
+            return dict(
+                perm_id=order.permId or status.permId, side=order.action, order_type=order.orderType,
+                quantity=order.totalQuantity, filled_quantity=status.filled,
+                remaining_quantity=status.remaining, limit_price=order.lmtPrice,
+                average_fill_price=status.avgFillPrice, time_in_force=order.tif, status=status.status,
+                con_id=contract.conId, ticker=contract.symbol, sec_type=contract.secType,
+                primary_exchange=contract.primaryExchange, exchange=contract.exchange,
+                currency=contract.currency, is_whatif=order.whatIf,
+            )
+
+        return self._account_open_order_snapshot(project, deadline=deadline)
+
+    def _account_open_order_snapshot(self, project, *, deadline=None):
+        if deadline is None:
+            self._ensure_connected()
+        else:
+            self._ensure_connected(deadline=deadline)
+        timeout = None if deadline is None else deadline - time.monotonic()
+        if timeout is not None and timeout <= 0:
+            raise TimeoutError("IBKR_OPEN_ORDERS_TIMEOUT")
 
         async def read_on_loop():
-            trades = await self._read_open_trades(all_clients=True)
-            return [
-                {
-                    **self._snapshot_trade(trade),
-                    "side": str(trade.order.action or "").upper(),
-                    "remaining_quantity": int(trade.orderStatus.remaining or 0),
-                    "limit_price": self._finite_number(trade.order.lmtPrice),
-                }
-                for trade in trades
-            ]
+            return [project(trade) for trade in await self._read_open_trades(all_clients=True)]
 
-        return self._run_on_loop(read_on_loop)
+        return self._run_on_loop(read_on_loop, timeout=timeout) if timeout is not None else self._run_on_loop(read_on_loop)
 
     async def _read_open_trades(self, *, all_clients: bool):
         # ib_async shares the unnumbered "openOrders" future for both request

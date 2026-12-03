@@ -73,3 +73,11 @@ class PrepareClient:
         return self._call('/instrument-tradability',body,
             base=self.base.removesuffix('/asset-analysis')+'/action',
             timeout=IBKR_TRADABILITY_HTTP_SECONDS if body['broker']=='ibkr' else 5)
+
+
+    def open_orders(self, request):
+        from backend.services.action.open_orders import HTTP_SECONDS, OpenOrdersQuery
+
+        body = OpenOrdersQuery.model_validate(request).model_dump(mode="json")
+        return self._call("/open-orders", body, base=self.base.removesuffix("/asset-analysis") + "/action",
+                          timeout=HTTP_SECONDS)

@@ -73,6 +73,10 @@ class TigerSyncService:
 
         return ReadOnlyTradeClient(TradeClient(config))
 
+    def list_active_orders(self, *, limit: int):
+        """Use the original read-only SDK and propagate connection/API failures."""
+        return self._ensure_trade_client().get_open_orders(account=self.account_id, limit=limit)
+
     def fetch_positions(self) -> list[Position]:
         """拉取持仓 → 转换为统一 Position 列表。"""
         snapshot_time = datetime.now(timezone.utc)
