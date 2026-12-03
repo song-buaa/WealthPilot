@@ -43,10 +43,13 @@ def test_prepare_http_idempotency_and_original_read_tools(context):
     async def run():
         settings=SimpleNamespace(real_config=config['config'],prepare_config=config['prepare_config'],
             business_python=BUSINESS,portfolio_id=7,mock_database=None,web_base_url=base)
+        baseline = create_server(SimpleNamespace(**(vars(settings) | {"prepare_config": None})))
+        async with Client(baseline, mode="legacy") as client:
+            original_names = {tool.name for tool in (await client.list_tools()).tools}
         server=create_server(settings)
         async with Client(server,mode='legacy') as client:
             tools=(await client.list_tools()).tools
-            assert len(tools)==19
+            assert {tool.name for tool in tools} == original_names | {"prepare_asset_analysis", "get_open_orders"}
             assert all(t.annotations.read_only_hint for t in tools if t.name not in {'prepare_asset_analysis','save_research_evaluation','save_research_feedback','start_position_analysis'})
             prepare=next(t for t in tools if t.name=='prepare_asset_analysis')
             assert prepare.annotations.read_only_hint is False and prepare.annotations.idempotent_hint is True

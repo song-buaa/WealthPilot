@@ -38,8 +38,8 @@ def test_existing_tools_plus_policy_read_and_transition_without_writes(active,tm
         assert 'count=300' not in server.instructions
         async with Client(server, mode='legacy') as c:
             tools={t.name:t for t in (await c.list_tools()).tools}
-            assert len(original)==24 and len(tools)==26
-            assert set(tools)-original=={'get_investment_policy_context', 'simulate_portfolio_transition'}
+            assert 'get_open_orders' in original
+            assert set(tools) == original | {'get_investment_policy_context', 'simulate_portfolio_transition'}
             tool=tools['get_investment_policy_context']
             assert tool.annotations.read_only_hint and not tool.annotations.destructive_hint
             assert 'database_path' not in str(tool.input_schema) and 'portfolio_id' not in str(tool.input_schema)
