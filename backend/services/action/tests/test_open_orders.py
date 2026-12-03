@@ -222,7 +222,7 @@ def test_ibkr_catalog_uses_one_deadline_and_one_lookup_per_conid():
     adapter.list_active_order_facts.assert_called_once_with(deadline=deadline)
     calls = adapter.instrument_details.call_args_list
     assert [c.args for c in calls] == [({"con_id": 2001},), ({"con_id": 2002},)]
-    assert calls[0].kwargs["deadline"] == calls[1].kwargs["deadline"] < deadline
+    assert calls[0].kwargs["deadline"] == calls[1].kwargs["deadline"] <= deadline - 1.0
 
 
 def test_ibkr_existing_listing_and_trusted_london_etf_need_no_catalog():
