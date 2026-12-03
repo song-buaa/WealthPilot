@@ -396,8 +396,10 @@ F 只读原 E1 当前确认版或指定历史 revision，核对原 U1 摘要，�
 
 A/B/C/D/E/F 共用原 Allocation 当前一致性读取及 ACTIVE 的登记非养老资产口径。省略历史引用时，读取已入库的券商和手工资产，使用现有行情及日汇率。原临时 SQLite 副本服务单次计算，C/D/E 预览和 F 读取均不要求 prepare、写入 U1 或刷新券商。
 
+- B3 的部分分类统计保留合格分母和未分类金额。受影响的桶、核心股及 ETF 产品用已识别金额和边界字段披露，原精确字段留空。独立闭合的指标继续输出精确统计；正式 5pp 复核沿用整体资格门。
 - C 使用 `get_investment_policy_context(scope="risk")`。显式 `snapshot_id` 仍选择历史 U1。真实证据不足时，正式风险和 ETF 观察结果分别降级。
 - D 使用 `simulate_portfolio_transition(request={"paths": …})`。同一请求的所有路径和阶段共享资产、汇率、政策及 ETF 证据。当前结果的 `analysis_ref` 由服务端写入摘要绑定的私有分析缓存，五分钟内且仍存在时可供 E 引用。旧历史模式仍要求完整的 ID、快照 SHA 和政策 Bundle SHA；引用缺失或错误时拒绝。
+- D 当前模式对已匹配、完整的最近成功入库持仓提供条件性卖出研究。动作披露持仓及估值时点，卖出款与后续结算属于情景假设。期初现金可用性、资金范围、FX、金额守恒和执行权限仍按原规则判定。
 - E 使用 `preview_portfolio_review_decision` 直接预览当前资产，或以 `analysis_ref` + `selected_path` 复用 D。服务端校验组合、摘要及有效期；只在当前事实等价时接受 D 已审阅结果。报价取回时间与捕获时钟变化可通过，持仓、价格观察时点、FX、政策或有效风险证据变化需要重审。私有 Web 确认复核事实后，把原预览内容写入既有 `evidence_archive`。生产 MCP 继续仅可读或预览。
 - F 使用 `get_portfolio_review_followups(reconciliation={})` 读取最近未撤销决定并与当前资产比较，也支持指定历史决定和显式历史对照。没有决定时返回 `NO_REVIEW_OBJECT`。市值、现金及负债差异不构成成交或资金执行凭证。
 

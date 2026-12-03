@@ -737,6 +737,33 @@ def read_frozen_transition(database, portfolio_id, request, contract=None):
             "analysis_ref": remember(source), "source_mode": "CURRENT"}
 
 
+def _research_sale_identity(row, currency, economic, policy):
+    """Admit a verified, source-consistent listing, independently of its budget bucket."""
+    from backend.services.investment_policy.allocation_hierarchy import DIRECT_VEHICLES
+    from backend.services.instruments.issuers import extended_common_issuer
+    from backend.utils.symbol import parse_symbol, position_security_identity
+
+    vehicle = row.get("vehicle_type")
+    if not ((economic == "EQUITY" and vehicle in DIRECT_VEHICLES)
+            or (economic in {"EQUITY", "FIXED_INCOME", "COMMODITY"} and vehicle == "ETF")):
+        return False
+    symbol, security_currency = position_security_identity(row.get("symbol"), row.get("broker"),
+                                                           row.get("broker_security_type"), currency)
+    try:
+        ticker, market = parse_symbol(symbol)
+    except (TypeError, ValueError, AttributeError):
+        return False
+    if (symbol != f"{ticker}:{market}" or not currency
+            or row.get("security_symbol") not in (None, symbol)
+            or row.get("security_currency") not in (None, security_currency)):
+        return False
+    listings = getattr(policy, "listings", {})
+    if symbol in listings and extended_common_issuer(row, listings) is None:
+        return False
+    listing = getattr(policy, "etf_listings", {}).get(symbol)
+    return listing is None or (row.get("cusip") in (None, listing.cusip) and row.get("isin") in (None, listing.isin))
+
+
 def project_frozen_transition(portfolio_id, view, request, *, session, at=None, freeze_evidence=False, etf_inputs=None):
     from datetime import timedelta
     from decimal import Decimal, localcontext
@@ -785,8 +812,30 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
                 if account.get("publication_status") == "matched" and account.get("last_attempt_status") == "success"
                 and account.get("complete") is True and not account.get("fill_sync_pending")
                 and _source_current(account.get("account_synced_at"), at)}
-    if denominator is None:
-        # Historic or incomplete accounts can be used only as named scenario assumptions.
+    current_research = registered and view["snapshot_id"] == "current-observation"
+    research_sales = {} if current_research else None
+    research_accounts = set()
+    position_counts = {}
+    if current_research:
+        from collections import Counter
+
+        position_counts = Counter((row.get("account_ref"), row.get("symbol") or row.get("ticker"))
+                                  for row in positions.values())
+        account_counts = Counter(row["account_ref"] for row in
+                                 quality.get("investable_accounts", quality.get("accounts", [])))
+        for ref, account in account_rows.items():
+            try:
+                published_at = clock(account.get("account_synced_at"))
+            except (ValueError, TypeError):
+                continue
+            # Keep publication and scope evidence. Neither age nor the latest
+            # attempted refresh makes a last-good position an available balance.
+            if (account_counts[ref] == 1 and account.get("last_good_run_id") and published_at <= at
+                    and account.get("publication_status") == "matched"
+                    and account.get("complete") is True and not account.get("fill_sync_pending")):
+                research_accounts.add(ref)
+    elif denominator is None:
+        # Preserve the original historical research-assumption contract.
         accounts = set(account_rows)
     coverage = {domain: {"evidence_refs": [], "asset_refs": []} for domain in ("accounts", "gold", "btc")}
     try:
@@ -887,6 +936,21 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
             else:
                 holdings[ref] = ScenarioHolding(ref, amount, account, currency, row, economic,
                                                  tuple(evidence), amount)
+                if (research_sales is not None and item.state == "INCLUDED" and ref in positions
+                        and account in research_accounts and row.get("broker")
+                        and row["broker"] == account_rows[account].get("broker")
+                        and position_counts[(account, row.get("symbol") or row.get("ticker"))] == 1
+                        and _research_sale_identity(row, currency, economic, policy)):
+                    source = account_rows[account]
+                    research_sales[ref] = {
+                        "basis": "LAST_SUCCESSFUL_STORED_HOLDING",
+                        "account_synced_at": source["account_synced_at"],
+                        "latest_attempt_status": source.get("last_attempt_status"),
+                        "positions_as_of": row.get("positions_as_of"),
+                        "price_as_of": (row.get("market_valuation") or {}).get("price_as_of") or row.get("price_as_of"),
+                        "valuation_basis": item.valuation_basis,
+                        "actual_availability_verified": False,
+                    }
     if assumed_refs:
         raise TransitionRejected("SCENARIO_ASSUMED_ASSET_NOT_FOUND")
     unresolved_loans = set(request.assumed_loan_principal_cny)
@@ -986,7 +1050,8 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
     paths = simulate_transition(request, holdings=holdings, cash=cash, loans=loans,
         total_debt=debt, net_assets=projection.net_assets_cny if wealth_observed and denominator is not None else None,
         denominator=denominator, rates=rates, accounts=accounts, instruments=instruments, evaluate=evaluate,
-        archive_stage_holdings=freeze_evidence, investment_accounts=investment_accounts)
+        archive_stage_holdings=freeze_evidence, investment_accounts=investment_accounts,
+        research_accounts=research_accounts if current_research else None, research_sales=research_sales)
     session.ensure_current()
     records, pins, source_issue, caps, observations = evidence
     evaluation_sha256 = digest({
