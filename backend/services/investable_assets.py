@@ -389,9 +389,10 @@ def _reference_amount(row, currency, at):
     return converted
 
 
-def _registered_liquid_disposition(ref, row, accounts, scope):
+def _registered_liquid_disposition(ref, row, accounts, scope, bank_scope):
     """Admit positive registered assets from structural source and purpose evidence."""
-    disposition = scope.get("dispositions", {}).get(ref, {})
+    proof = bank_scope if row.get("item_type") == "bank_cash" and ref.startswith("wealth:") else scope
+    disposition = proof.get("dispositions", {}).get(ref, {})
     reason = disposition.get("reason")
     attested = _evidenced(disposition.get("evidence_refs", []))
     if attested and disposition.get("state") == "EXCLUDED" and reason in {"PENSION", "RESTRICTED"}:
@@ -479,6 +480,9 @@ def _project_registered(source, at, actual_hash, *, strategic, denominator_basis
 
     scoped_purpose = scope if (scope.get("portfolio_id") == source["portfolio_id"] and
                               scope.get("snapshot_id") == source["snapshot_id"]) else {}
+    bank_scope = source.get("internal", {}).get("registered_bank_scope", {})
+    if (bank_scope.get("portfolio_id"), bank_scope.get("snapshot_id")) != (source["portfolio_id"], source["snapshot_id"]):
+        bank_scope = {}
     amounts = Decimal(0)
     registered_total = Decimal(0)
     negative_cash = Decimal(0)
@@ -527,7 +531,7 @@ def _project_registered(source, at, actual_hash, *, strategic, denominator_basis
         else:
             negative = cash and amount is None and str(raw).startswith("-")
             if liquid and not negative:
-                state, reason = _registered_liquid_disposition(ref, row, account_map, scoped_purpose)
+                state, reason = _registered_liquid_disposition(ref, row, account_map, scoped_purpose, bank_scope)
                 if state == "UNKNOWN":
                     row_issues.append(reason)
                 elif state == "EXCLUDED":

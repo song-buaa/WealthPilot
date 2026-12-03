@@ -146,7 +146,9 @@ class AssetAnalysisPreparation:
             internal = {**internal, **copy_info}
             captured = self.capture(path, self.portfolio_id, "capture_asset_view", {"internal":internal, "market_valuation":bool(self.contract)},
                 frozen=True, synthetic=self.synthetic)
-            captured.update(snapshot_id=f"asset-view:v1:{row_id}", internal=internal)
+            bank_identities = captured.get("internal", {}).get("registered_bank_identities", {})
+            captured.update(snapshot_id=f"asset-view:v1:{row_id}",
+                            internal={**internal, "registered_bank_identities": bank_identities})
             from backend.services.wealth_service import freeze_investable_scope
             freeze_investable_scope(captured)
             encoded = dumps(captured)

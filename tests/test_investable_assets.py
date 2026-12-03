@@ -433,6 +433,10 @@ def test_liquid_registered_scope_reuses_bank_purpose_and_preserves_old_projectio
     quality["investable_scope_evidence"]["dispositions"]["wealth:2"] = {
         "state": "EXCLUDED", "reason": "LIVING_CASH", "evidence_refs": ["fixture:owner-purpose"],
     }
+    view.setdefault("internal", {})["registered_bank_scope"] = {
+        "portfolio_id": view["portfolio_id"], "snapshot_id": view["snapshot_id"],
+        "dispositions": {"wealth:2": quality["investable_scope_evidence"]["dispositions"]["wealth:2"]},
+    }
     old = project(view, denominator_basis=REGISTERED_ASSETS)
     new = project(view, denominator_basis=REGISTERED_LIQUID_ASSETS)
     assert old.policy_assets.denominator_cny == Decimal(1180)
@@ -445,7 +449,7 @@ def test_liquid_registered_scope_reuses_bank_purpose_and_preserves_old_projectio
     assert dispositions["wealth:2"] == ("INCLUDED", "LIVING_CASH")
     assert dispositions["position:4"] == ("EXCLUDED", "PENSION")
     assert dispositions["position:2"][0] == "INCLUDED"
-    del quality["investable_scope_evidence"]["dispositions"]["wealth:2"]
+    del view["internal"]["registered_bank_scope"]["dispositions"]["wealth:2"]
     uncertain = project(view, denominator_basis=REGISTERED_LIQUID_ASSETS)
     assert uncertain.policy_assets.denominator_cny is None
     assert "wealth:2:REGISTERED_LIQUID_SCOPE_REVIEW_REQUIRED" in uncertain.policy_assets.issues
