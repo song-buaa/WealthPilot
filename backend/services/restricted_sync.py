@@ -148,6 +148,18 @@ class SyncExecutor:
             raise
         return jobs, busy
 
+    def reserve_account(self, broker, account_id, request_id, authorize):
+        """Bind a human-authorized request under the original durable claim lock."""
+        if broker not in self.enabled or getattr(self.factory, "restricted", True):
+            raise ValueError("ACCOUNT_SYNC_NOT_CONFIGURED")
+        with self.session_factory() as db:
+            db.info["portfolio_id"] = self.portfolio_id
+            account = self.account_resolver(db, broker)
+            run = PositionSnapshotRepository(db).create_run(broker, account,
+                account_request=(request_id, account_id, authorize))
+            self.claims[run.id] = db.info["sync_claims"][run.id]
+            return run.id
+
     def _fail(self, run_id, code):
         with self.session_factory() as db:
             db.info.update(portfolio_id=self.portfolio_id, sync_claims={run_id:self.claims.get(run_id)})

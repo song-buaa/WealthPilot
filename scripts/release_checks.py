@@ -37,6 +37,8 @@ AREAS = (
     ("backend/services/consumption/", ("backend/services/consumption/tests",)),
     ("backend/api/consumption_mcp.py", ("backend/services/consumption/tests",)),
     ("backend/services/action/", ("backend/services/action/tests",)),
+    ("backend/services/restricted_sync.py", ("tests/test_account_on_demand_sync.py", "tests/test_u1_asset_views.py",
+                                                "tests/test_sync_status_projection.py")),
     ("backend/services/broker_sync/", ("backend/services/broker_sync/tests", "tests/test_portfolio_sync_corrections.py")),
     ("docs/PATTERN_EVIDENCE_V1_REVIEW_GOVERNANCE_ACCEPTANCE.md", ("tests/technical_patterns",)),
     ("docs/pattern_review/", ("tests/technical_patterns",)),

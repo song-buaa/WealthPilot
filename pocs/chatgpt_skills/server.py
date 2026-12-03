@@ -22,9 +22,9 @@ from mcp.types import ToolAnnotations
 from pydantic import StrictBool, Field, ValidationError
 from backend.services.instruments.tradability import TradabilityQuery
 from backend.services.action.open_orders import OpenOrdersQuery, OpenOrdersResult
-from pocs.chatgpt_skills.contracts import TradabilityResult
+from pocs.chatgpt_skills.contracts import AccountSyncReceipt, AccountSyncStart, TradabilityResult
 from typing import Annotated
-from pocs.chatgpt_skills.contracts import Details, ExplicitOrder, TradeResult, PrepareResult, TradeSyncQuery, TradeSyncResult, TradeHistoryQuery, TradeHistoryResult
+from pocs.chatgpt_skills.contracts import Details, ExplicitOrder, TradeResult, PrepareResult, TradeSyncMCPQuery, TradeSyncResult, TradeHistoryQuery, TradeHistoryResult
 from pocs.chatgpt_skills.trade_link import IBKRLinkOrder, LinkOrder, TradeLinkResult, prepare_link
 from pocs.chatgpt_skills.worker import SAFE_ERRORS, MODEL_ENV_KEYS, OWNER_EVIDENCE_ENV_KEY
 from pocs.chatgpt_skills.analysis import AnalysisRequest, AnalysisResult
@@ -85,7 +85,7 @@ class BusinessClient:
                     record(diagnostic(identifier, stage)) if identifier else None
                     env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR", "TIKTOKEN_CACHE_DIR", "WEALTHPILOT_ANALYSIS_CACHE_DIR", "WEALTHPILOT_STAGE_TARGETS_PATH") if k in os.environ}
                     env.update({k:os.environ[k] for k in MODEL_ENV_KEYS | TIME_ENV_KEYS | {"WEALTHPILOT_L1_RESEARCH_V2",
-                                "WEALTHPILOT_L1_VALUATION_SOURCE_ROOT"} if k in os.environ})
+                                "WEALTHPILOT_L1_VALUATION_SOURCE_ROOT", "BINANCE_HTTPS_CONNECT_PORT"} if k in os.environ})
                     from backend.services.investment_policy.runtime import POLICY_ENV_KEYS
                     evidence_keys = {"WEALTHPILOT_ETF_EVIDENCE_FILE", "WEALTHPILOT_ETF_EVIDENCE_SHA256",
                                      "WEALTHPILOT_ETF_RELEASE_DIRECTORY", "WEALTHPILOT_ETF_RELEASE_PUBLIC_KEY",
@@ -449,10 +449,41 @@ def create_server(settings):
     def get_investment_details(account_ref: str | None = None, symbol: str | None = None, snapshot_id: str | None = None) -> Details:
         return Details.model_validate(client.call("get_investment_details", dict(account_ref=account_ref, symbol=symbol, snapshot_id=snapshot_id)))
 
+    account_sync_enabled = bool(settings.real_config and prepare_config and
+                                os.environ.get("WEALTHPILOT_ACCOUNT_SYNC_ENABLED") == "1")
+    if account_sync_enabled:
+        @server.tool(meta=security_meta, annotations=ToolAnnotations(
+            read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True),
+            description="Refresh exactly one configured broker account after the owner issues a private, request-bound approval. "
+                        "Reads the broker and writes the original account sync Run, holdings and supported executions. "
+                        "No prepare, analysis snapshot, research, or orders. A chat boolean does not authorize a refresh. "
+                        "On timeout use get_trade_and_sync_status with account_sync.request_id. A busy result points to another active Run and did not accept this request. "
+                        "Read that Run without automatically retrying the start.")
+        def start_account_sync(request: AccountSyncStart) -> AccountSyncReceipt:
+            try:
+                return AccountSyncReceipt.model_validate(prepare_client.account_sync("/start", request.model_dump()))
+            except ValidationError:
+                raise ToolError("ACCOUNT_SYNC_RESULT_UNCERTAIN_QUERY_REQUEST_ID") from None
+            except ValueError as exc:
+                if str(exc) == "ANALYSIS_PREPARE_UNAVAILABLE":
+                    raise ToolError("ACCOUNT_SYNC_RESULT_UNCERTAIN_QUERY_REQUEST_ID") from None
+                raise ToolError(str(exc)) from None
+
     @server.tool(meta=security_meta, annotations=ToolAnnotations(read_only_hint=True,destructive_hint=False,open_world_hint=False),
-        description="Read stored original order/fill and asset-sync coverage. Optional order_id/batch_id/canonical symbol, or latest ten orders. NEVER refresh broker or submit/cancel/retry. Distinguish filled from SYNC_PENDING/RUNNING/DELAYED/FAILED/UNVERIFIED/SYNCED; only SYNCED proves target coverage. UNKNOWN commission is not WhatIf fees. A later analysis needs a new prepare only if it requires a new view and refresh is authorized. Existing fixed views retain their original time.")
-    def get_trade_and_sync_status(request: TradeSyncQuery) -> TradeSyncResult:
-        return TradeSyncResult.model_validate(client.call("get_trade_and_sync_status",request.model_dump()))
+        description="Read stored original order/fill and asset-sync coverage. Optional order_id/batch_id/canonical symbol, or latest ten orders. NEVER refresh broker or submit/cancel/retry. Distinguish filled from SYNC_PENDING/RUNNING/DELAYED/FAILED/UNVERIFIED/SYNCED; only SYNCED proves target coverage. UNKNOWN commission is not WhatIf fees. A later analysis needs a new prepare only if it requires a new view and refresh is authorized. Existing fixed views retain their original time. When account sync is enabled, the mutually exclusive account_sync branch reads stored account Runs and Last-good, including a specific run_id or request_id. Execution coverage comes from actual stored import evidence.")
+    def get_trade_and_sync_status(request: TradeSyncMCPQuery) -> TradeSyncResult:
+        if request.account_sync is not None:
+            if not account_sync_enabled:
+                raise ToolError("ACCOUNT_SYNC_NOT_CONFIGURED")
+            try:
+                result = prepare_client.account_sync("/status", request.account_sync.model_dump())
+                return TradeSyncResult.model_validate(result)
+            except ValidationError:
+                raise ToolError("ACCOUNT_SYNC_UNAVAILABLE") from None
+            except ValueError as exc:
+                raise ToolError(str(exc)) from None
+        return TradeSyncResult.model_validate(client.call("get_trade_and_sync_status",
+            request.model_dump(exclude={"account_sync"})))
 
     @server.tool(meta=security_meta, annotations=ToolAnnotations(read_only_hint=True,destructive_hint=False,open_world_hint=False),
         description="Read imported broker execution history and deterministic moving-weighted-cost attribution. Never refresh/import or trade. Optional opaque history account_ref, canonical symbol/conid, inclusive start/exclusive end and snapshot_id. Reuse the current analysis snapshot_id; dates filter displayed facts, not reset cost basis. Actual fees may be UNKNOWN. Distinguish current broker book P&L, broker-reported realized P&L, system-calculated realized/unrealized, and holding return; missing opening/coverage/FX blocks unsupported conclusions. No portfolio TWR/MWR or synthetic dividends/interest. Returns separate account/security/currency groups and coverage evidence.")

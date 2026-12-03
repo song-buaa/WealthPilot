@@ -1,22 +1,25 @@
 """Thin opt-in bridge to a fixed protected loopback prepare endpoint. No DB writes."""
 import json
-from pathlib import Path
 import re
 import time
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHandler
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from backend.services.action.brokers.base import IBKR_TRADABILITY_HTTP_SECONDS
 
 
 def _private(path):
     import os, stat
-    path = Path(path)
-    info = path.lstat()
-    if (path.is_symlink() or not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 16384):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 16384):
+            raise ValueError("ANALYSIS_PREPARE_NOT_CONFIGURED")
+        data = source.read(16385)
+    if len(data) > 16384:
         raise ValueError("ANALYSIS_PREPARE_NOT_CONFIGURED")
-    return path.read_text()
+    return data.decode("utf-8")
 
 
 def private_token(path):
@@ -44,7 +47,7 @@ class PrepareClient:
         self.token = private_token(config["token_file"])
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
 
-    def _call(self, path, body=None, *, base=None, timeout=5):
+    def _call(self, path, body=None, *, base=None, timeout=5, safe_errors=frozenset()):
         request = Request((base or self.base)+path, data=json.dumps(body).encode() if body is not None else None,
             headers={"Authorization":"Bearer "+self.token,"Content-Type":"application/json"})
         try:
@@ -53,7 +56,16 @@ class PrepareClient:
                 if len(data) > 4*1024*1024:
                     raise ValueError("ANALYSIS_PREPARE_UNAVAILABLE")
                 return json.loads(data)
-        except (OSError, HTTPError, URLError, ValueError):
+        except HTTPError as exc:
+            with exc:
+                try:
+                    detail = json.loads(exc.read(4096)).get("detail")
+                except (ValueError, AttributeError, OSError):
+                    detail = None
+            if isinstance(detail, str) and detail in safe_errors:
+                raise ValueError(detail) from None
+            raise ValueError("ANALYSIS_PREPARE_UNAVAILABLE") from None
+        except (OSError, ValueError):
             raise ValueError("ANALYSIS_PREPARE_UNAVAILABLE") from None
 
     def prepare(self, request_id):
@@ -81,3 +93,12 @@ class PrepareClient:
         body = OpenOrdersQuery.model_validate(request).model_dump(mode="json")
         return self._call("/open-orders", body, base=self.base.removesuffix("/asset-analysis") + "/action",
                           timeout=HTTP_SECONDS)
+
+
+    def account_sync(self, action, body):
+        # A timeout can hide an accepted Run. The caller must query the same request ID.
+        safe = {"ACCOUNT_SYNC_NOT_CONFIGURED", "ACCOUNT_SYNC_SCOPE_MISMATCH", "ACCOUNT_SYNC_REQUEST_CONFLICT",
+                "ACCOUNT_SYNC_APPROVAL_REQUIRED", "ACCOUNT_SYNC_APPROVAL_EXPIRED", "ACCOUNT_SYNC_APPROVAL_MISMATCH",
+                "ACCOUNT_PORTFOLIO_AMBIGUOUS", "ACCOUNT_SYNC_RUN_NOT_FOUND", "ACCOUNT_SYNC_UNAVAILABLE"}
+        base = self.base.removesuffix("/asset-analysis") + "/broker-sync/account-sync"
+        return self._call(action, body, base=base, safe_errors=safe)

@@ -23,6 +23,16 @@ class Configuration:
     https_connect_port: int | None = None
 
 
+CONNECT_PORT_ENV = "BINANCE_HTTPS_CONNECT_PORT"
+
+
+def connect_port():
+    port = normalized_optional_env(CONNECT_PORT_ENV)
+    if port is not None and (not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535):
+        raise ValueError("BINANCE_CONNECT_PROXY_INVALID")
+    return int(port) if port is not None else None
+
+
 def configuration():
     """Consume the existing startup-loaded environment; never open .env here."""
     values = [normalized_optional_env(name) for name in
@@ -33,10 +43,7 @@ def configuration():
     if (not re.fullmatch(r"[1-9][0-9]{0,29}", uid)
             or not all(re.fullmatch(r"[A-Za-z0-9]{16,256}", v) for v in (key, secret))):
         raise ValueError("BINANCE_CONFIGURATION_INVALID")
-    port = normalized_optional_env("BINANCE_HTTPS_CONNECT_PORT")
-    if port is not None and (not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535):
-        raise ValueError("BINANCE_CONNECT_PROXY_INVALID")
-    return Configuration(uid, key, secret, int(port) if port is not None else None)
+    return Configuration(uid, key, secret, connect_port())
 
 
 def verify_spot_identity(response, account_id):
@@ -70,7 +77,7 @@ class BinanceReadonlyClient:
 
     @classmethod
     def public_market_data(cls, *, timeout=2):
-        return cls(Configuration("", "", ""), timeout=timeout, attempts=1)
+        return cls(Configuration("", "", "", connect_port()), timeout=timeout, attempts=1)
 
     def _send(self, path, query, headers):
         if self.config.https_connect_port is not None:

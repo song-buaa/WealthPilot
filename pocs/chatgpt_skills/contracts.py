@@ -49,12 +49,66 @@ class PrepareResult(BaseModel):
     web_view_url: str | None = None
 
 
+SyncBroker = Literal["binance", "tiger", "futu", "ibkr", "snowball", "guojin"]
+SYNC_REQUEST_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
+ACCOUNT_REF_PATTERN = r"^account_[0-9a-f]{20}$"
+
+
+class AccountSyncStart(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(pattern=SYNC_REQUEST_PATTERN)
+    broker: SyncBroker | None = None
+    account_ref: str | None = Field(default=None, pattern=ACCOUNT_REF_PATTERN)
+
+    @model_validator(mode="after")
+    def one_target(self):
+        if (self.broker is None) == (self.account_ref is None):
+            raise ValueError("ACCOUNT_SYNC_SINGLE_SCOPE_REQUIRED")
+        return self
+
+
+class AccountSyncReceipt(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    run_id: int
+    broker: SyncBroker
+    account_ref: str = Field(pattern=ACCOUNT_REF_PATTERN)
+    state: Literal["running", "success", "failed", "busy"]
+    accepted_at: str | None
+    finished_at: str | None
+    reason_code: str | None
+
+
+class AccountSyncQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    broker: SyncBroker | None = None
+    account_ref: str | None = Field(default=None, pattern=ACCOUNT_REF_PATTERN)
+    run_id: int | None = Field(default=None, gt=0, strict=True, le=9223372036854775807)
+    request_id: str | None = Field(default=None, pattern=SYNC_REQUEST_PATTERN)
+    execution_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._:-]{1,128}$")
+
+    @model_validator(mode="after")
+    def one_target(self):
+        if sum(value is not None for value in (self.broker, self.account_ref, self.run_id, self.request_id)) != 1:
+            raise ValueError("ACCOUNT_SYNC_SINGLE_SCOPE_REQUIRED")
+        return self
+
+
 class TradeSyncQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
     order_id: str | None = Field(default=None,pattern=r"^[A-Za-z0-9_-]{1,64}$")
     batch_id: str | None = Field(default=None,pattern=r"^[A-Za-z0-9_-]{1,64}$")
     symbol: str | None = Field(default=None,pattern=r"^[A-Za-z0-9:._-]{1,50}$")
     limit: int = Field(default=10,ge=1,le=20,strict=True)
+
+
+class TradeSyncMCPQuery(TradeSyncQuery):
+    account_sync: AccountSyncQuery | None = None
+
+    @model_validator(mode="after")
+    def exclusive_branch(self):
+        if self.account_sync is not None and self.model_fields_set.intersection({"order_id", "batch_id", "symbol", "limit"}):
+            raise ValueError("ACCOUNT_SYNC_ORDER_FILTER_CONFLICT")
+        return self
 
 
 class TradeSyncResult(BaseModel):

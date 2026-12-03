@@ -56,6 +56,9 @@ def load_analysis_environment(path, *, model_policy_only=False, sec_identity_onl
     if not isinstance(values, dict):
         raise ValueError("ANALYSIS_CONFIGURATION_INVALID")
     if market_data_only:
+        if "BINANCE_HTTPS_CONNECT_PORT" in values:
+            port = values["BINANCE_HTTPS_CONNECT_PORT"]
+            os.environ["BINANCE_HTTPS_CONNECT_PORT"] = str(port) if type(port) in {int, str} else "invalid"
         from backend.services.market_data.av_fundamentals_service import AV_KEY_NAMES
         for key in AV_KEY_NAMES:
             os.environ.pop(key, None)

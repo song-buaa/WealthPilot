@@ -79,3 +79,9 @@ BTC 缺报价时使用 Position 已有 nullable 列。本次没有迁移。切�
 - [官方REST概述及错误/限流](https://developers.binance.com/en/docs/products/spot/rest-api)
 - [账户与成交接口](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/account)
 - [市场成交与价格接口](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/market)
+
+### MCP 公开行情路由
+
+BTCUSDT 报价与 1 分钟历史 K 线共用原 Binance 公开客户端。若网络依赖已经验证的本机 CONNECT，在现有 MCP Business Worker 环境白名单或私有 analysis-env 中配置 `BINANCE_HTTPS_CONNECT_PORT`。填原端口值，保持官方域名及 TLS 校验。无此配置时沿用直接连接。公开 client 不消费账户 UID、API Key 或 Secret。发布验收分别检查报价和既有 1 分钟 K 线，保留真实源时间，沿用原缓存与请求预算。
+
+账户同步先验证账户和余额，再读取 BTCUSDT 增量成交，最后读取可选的稳定币参考与资产行情。成交查询一旦收到真实限流就停止同批可选报价请求，保留 Retry-After，不能把历史缺失解释成零成交。行情失败可以继续使用原 partial 数量发布。FX 完全缺失时，原事务回滚并保留 Last-good。BTCUSDT 覆盖只证明该交易对的 Spot 成交，不覆盖其他钱包、资金划转或期初。

@@ -19,7 +19,7 @@
 
 ## 专项入口与公开合同
 
-Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_sync.py)、[来源Adapter](../backend/services/broker_sync/binance/sync_service.py)、原U0/U1/B2、Classification和FX；BTC/USDT及原生USD余额、BTCUSDT成交，原Web/MCP与B3/C消费；账户TRD_GRP不作Key权限判断，缺报价资产的数量/UNKNOWN留在原Run，observed_rows保留Last-good。成本 UNKNOWN、四列 nullable 迁移与原首次接入门禁见[接入合同](BINANCE_SPOT.md)。凭据复用原`.env`加载与`BINANCE_UID/BINANCE_API_KEY/BINANCE_API_SECRET`，Portfolio归属沿原Owner；无交易Adapter、独立账本或新增MCP。
+Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_sync.py)、[来源Adapter](../backend/services/broker_sync/binance/sync_service.py)、原U0/U1/B2、Classification和FX；BTC/USDT及原生USD余额、BTCUSDT成交，原Web/MCP与B3/C消费；账户TRD_GRP不作Key权限判断，缺报价资产的数量/UNKNOWN留在原Run，observed_rows保留Last-good。成本 UNKNOWN、四列 nullable 迁移与原首次接入门禁见[接入合同](BINANCE_SPOT.md)。凭据复用原`.env`加载与`BINANCE_UID/BINANCE_API_KEY/BINANCE_API_SECRET`，Portfolio归属沿原Owner；无交易Adapter、独立账本。
 
 历史 S3 P2 本地研究候选沿[原Financial Research](../backend/services/market_data/financial_research.py)增加显式同EPS窗口的经营流量桥，复用[原估值/排序](../backend/services/market_data/quality_valuation.py)和[归档](../backend/services/quality_valuation_research.py)；[薄研究适配](../backend/services/s3_operating_research.py)消费公司特定经营dossier，提供五年收入/利润率/below-line/股份路径、联合敏感性、反推和新旧对照，不改变原事实信任Owner、四底线或旧方法。仅显式内部CLI，非生产MCP；实装边界、独立复算和未知见[S3 P2说明](v4.3/S3_P2_OPERATING_RESEARCH.md)。P2.1增量在原SEC Owner增加opt-in `asfiled_annual_eps()`及原S3适配中的披露时钟/稀疏年度PE校准，已知未桥接跨类别权益事件拒绝可比回报，默认财务事实链不变；沿同一说明与CLI，不新增入口平台。本地工程和专业评分单独留证，不表示完整盈利预测、8分达标或交易资格。
 
@@ -38,7 +38,8 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 | `get_wealth_overview` | 综合财务资产负债摘要，支持既有固定视图 | Wealth（4.9） | [PoC02 只读计算](../pocs/poc02_wealth_mcp/reader.py)、[固定视图](../app/asset_views.py) | 只读，CNY 最小单位 | 生产 · KEEP |
 | `get_manual_wealth_items` | 手工资产、负债及纳入范围 | Wealth（4.9） | [Reader](../pocs/chatgpt_skills/reader.py)、[WealthService](../backend/services/wealth_service.py) | 私有只读 | 生产 · KEEP |
 | `get_investment_details` | 已存持仓、仓位、盈亏和来源日期 | Portfolio（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[PortfolioService](../backend/services/portfolio_service.py) | 私有只读，按不透明账户引用；沿用只读估值来源 | 生产 · KEEP |
-| `get_trade_and_sync_status` | 已存订单、成交及持仓同步覆盖 | Trade / Sync（4.1） | [Trade Status](../app/trade_status.py) | 私有只读，无券商刷新 | 生产 · KEEP |
+| `get_trade_and_sync_status` | 已存订单、成交及持仓同步覆盖，另可读取指定账户或 Run | Trade / Sync（4.1） | [Trade Status](../app/trade_status.py)、[Account Run](../backend/services/broker_sync/account_sync.py) | 默认订单语义兼容，账户分支显式启用，均只读存量 | 生产 · KEEP，账户分支待验收 |
+| `start_account_sync` | 按用户批准刷新一个配置账户 | Broker Sync（4.1） | [原 Executor](../backend/services/restricted_sync.py) | 私有桥、独立本机授权、请求 ID、外部只读请求与本地持久化 | 候选 · 待生产授权与验收 |
 | `get_open_orders` | 按需查当前活动委托，默认查已接入券商，可按券商及标准证券代码筛选 | Trade / Sync（4.1） | [活动委托投影](../backend/services/action/open_orders.py)、[受保护 Loopback 桥](../pocs/chatgpt_skills/prepare.py) | 私有外部只读，账户绑定；IBKR、Tiger 账户范围，Binance 限 BTCUSDT Spot，国金未接入。按券商区分空、失败及部分覆盖；无订单或同步写入 | 候选，需真实配置与 `--prepare-config`，生产 tools/list、ChatGPT 发现及真实读取待验收 |
 | `get_trade_history` | 已入库成交事实和确定性成本归因 | Portfolio History（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[历史事实](../backend/services/portfolio_history) | 私有只读，无导入或刷新 | 生产 · KEEP |
 | `get_instrument_tradability` | 账户与标的的可交易证据 | Instruments（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[Tradability](../backend/services/instruments/tradability.py) | 只读；可经受保护 prepare 桥查询券商合约元数据；证据不足保留 UNKNOWN | 生产 · IMPROVE |
