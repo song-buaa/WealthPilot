@@ -245,8 +245,8 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
     risk_denominator = (None if registered and source_issues & {
         "STALE_ANALYSIS_VIEW", "PRICE_STALE", "STALE_ACCOUNT_SYNC", "ACCOUNT_LAST_GOOD_OR_INVENTORY_UNVERIFIED"}
         else denominator)
-    local_direct_evidence = (scenario is None and denominator is not None and risk_denominator is None
-                             and "STALE_ANALYSIS_VIEW" not in source_issues)
+    qualify_direct = (registered and scenario is None and denominator is not None
+                      and "STALE_ANALYSIS_VIEW" not in source_issues)
     accounts = {a["account_ref"]: a for a in quality.get("investable_accounts", quality.get("accounts", []))}
 
     if registered and "STALE_ANALYSIS_VIEW" in projection.policy_assets.issues:
@@ -289,10 +289,13 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
         # a proven breach when B3 cannot assign a bucket, unless facts conflict.
         if issuer and not _direct_conflict(ref, issuer, coverage, assignment):
             direct[issuer] += amount
-            if local_direct_evidence:
+            if qualify_direct:
                 expiry = _direct_position_expiry(row, accounts.get(row.get("account_ref"), {}), item, at)
                 if expiry is not None:
                     fresh_direct[issuer].append((amount, expiry))
+                else:
+                    coverage_issues.add("DIRECT_RISK_EVIDENCE_UNVERIFIED")
+                    unknown_cny += amount
             members[issuer].append({"source_ref": ref, "symbol": row.get("symbol"),
                                     "security_symbol": row.get("security_symbol") or row.get("symbol"),
                                     "currency": row.get("original_currency") or row.get("currency"),
@@ -375,21 +378,28 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
                       and not (issuer in exceptions and r.rule_id == "issuer.warning.default")]
         applicable += exceptions.get(issuer, [])
         lower = direct[issuer] + indirect[issuer]
-        risk, hits = _risk(applicable, lower, risk_denominator, complete)
-        proof = {}
-        repayment = _critical(lower, risk_denominator, review.threshold, complete)
-        if fresh_direct[issuer]:
-            proved_lower = sum((amount for amount, _ in fresh_direct[issuer]), ZERO)
+        qualified_members = fresh_direct.get(issuer, ())
+        proved_direct = sum((amount for amount, _ in qualified_members), ZERO) if qualify_direct else direct[issuer]
+        proved_lower = proved_direct + (indirect[issuer] if risk_denominator is not None else ZERO)
+        formal_denominator = risk_denominator
+        risk, hits = _risk(applicable, proved_lower, formal_denominator, complete)
+        if formal_denominator is None and qualified_members:
             local_risk, local_hits = _risk(applicable, proved_lower, denominator, False)
             if local_hits:
-                evidence_expiry = min(expiry for _, expiry in fresh_direct[issuer])
-                expires_at = min(expires_at, evidence_expiry)
-                risk, hits = local_risk, local_hits
-                proof = {"formal_lower_bound_cny": proved_lower,
-                         "formal_lower_bound_pct": _percent(proved_lower, denominator),
-                         "risk_evidence_basis": "QUALIFIED_DIRECT_HOLDINGS_ONLY",
-                         "risk_evidence_expires_at": evidence_expiry}
-                repayment = _critical(proved_lower, denominator, review.threshold, False)
+                risk, hits, formal_denominator = local_risk, local_hits, denominator
+        evidence_expiry = min((expiry for _, expiry in qualified_members), default=None)
+        if evidence_expiry is not None and (hits or complete):
+            expires_at = min(expires_at, evidence_expiry)
+        proof = {}
+        if hits and (risk_denominator is None or proved_lower != lower):
+            proof = {
+                "formal_lower_bound_cny": proved_lower,
+                "formal_lower_bound_pct": _percent(proved_lower, formal_denominator),
+                "risk_evidence_basis": ("QUALIFIED_HOLDINGS_AND_ETF_EVIDENCE" if risk_denominator is not None
+                                        and indirect[issuer] else "QUALIFIED_DIRECT_HOLDINGS_ONLY"),
+                "risk_evidence_expires_at": expires_at if evidence_expiry is None else min(expires_at, evidence_expiry),
+            }
+        repayment = _critical(proved_lower, formal_denominator, review.threshold, complete)
         issuer_rows[issuer] = {
             "issuer_name": listing_names.get(issuer) or ISSUERS[issuer][0],
             "direct_cny": direct[issuer], "direct_pct": _percent(direct[issuer], denominator),

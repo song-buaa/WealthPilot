@@ -348,6 +348,9 @@ def test_policy_etf_without_owner_constituents_keeps_issuer_coverage_unknown(fro
     ("80", "stale_price", "CONDITIONAL_RISK"),
     ("80", "stale_view", "CONDITIONAL_RISK"),
     ("80", "unknown_denominator", "CONDITIONAL_RISK"),
+    ("80", "missing_price_time", "UNKNOWN"),
+    ("80", "missing_position_time", "UNKNOWN"),
+    ("80", "no_global_issue", "HUMAN_REVIEW"),
 ])
 def test_direct_lower_bound_uses_only_qualified_members(frozen, active, amount, blocker, expected):
     from backend.services.investment_policy.contracts import REGISTERED_LIQUID_ASSETS, parse_snapshot
@@ -361,7 +364,12 @@ def test_direct_lower_bound_uses_only_qualified_members(frozen, active, amount, 
         account.update(broker="tiger", last_good_run_id=1)
     for row in q["security_inputs"]:
         row.update(broker="tiger", segment="投资")
-    second["account_synced_at"] = (AT - timedelta(days=3)).isoformat()
+    # In the bypass cases the second account clears the strategic window but
+    # contributes no formally qualified direct exposure.
+    account_age = timedelta(minutes=6) if blocker in {
+        "missing_price_time", "missing_position_time", "no_global_issue"
+    } else timedelta(days=3)
+    second["account_synced_at"] = (AT - account_age).isoformat()
     q["issues"] = ["STALE_ACCOUNT_SYNC", "PRICE_STALE"]
     if blocker == "stale_position":
         fresh["positions_as_of"] = (AT - timedelta(minutes=6)).isoformat()
@@ -375,16 +383,28 @@ def test_direct_lower_bound_uses_only_qualified_members(frozen, active, amount, 
         frozen["captured_at"] = (AT - timedelta(seconds=VIEW_TTL + 1)).isoformat()
     elif blocker == "unknown_denominator":
         fresh["market_value_cny"] = None
+    elif blocker == "missing_price_time":
+        fresh.pop("price_as_of")
+        q["issues"] = ["PRICE_TIME_UNKNOWN"]
+    elif blocker == "missing_position_time":
+        fresh.pop("positions_as_of")
+        q["issues"] = ["POSITION_TIME_UNKNOWN_OR_STALE"]
+    elif blocker == "no_global_issue":
+        q["issues"] = []
     raw = active.context["snapshot"]
     raw["allocation"]["denominator"] = REGISTERED_LIQUID_ASSETS
     active.context["policy_reference"]["structured_sha256"] = digest(parse_snapshot(raw))
     projection = project_investable_assets(frozen, portfolio_id=7, snapshot_id=frozen["snapshot_id"],
         snapshot_sha256=digest(frozen), at=AT, denominator_basis=REGISTERED_LIQUID_ASSETS)
+    if blocker in {"missing_price_time", "missing_position_time"}:
+        assert not set(projection.policy_assets.issues) & {
+            "STALE_ANALYSIS_VIEW", "PRICE_STALE", "STALE_ACCOUNT_SYNC", "ACCOUNT_LAST_GOOD_OR_INVENTORY_UNVERIFIED"}
+        assert projection.policy_assets.denominator_qualified, projection.policy_assets.issues
     result = run(frozen, active, projection=projection)
     row = result["issuers"][TESLA]
     assert row["risk_status"] == expected
     assert row["proven_upper_bound_pct"] is None and row["unknown_coverage"]
-    assert bool(row["policy_hits"]) == (expected != "CONDITIONAL_RISK")
+    assert bool(row["policy_hits"]) == (expected in {"HUMAN_REVIEW", "WARNING"})
     if row["policy_hits"]:
         assert result["denominator_cny"] == 1000
         assert row["formal_lower_bound_cny"] == D(amount)
@@ -394,3 +414,6 @@ def test_direct_lower_bound_uses_only_qualified_members(frozen, active, amount, 
         assert row["risk_evidence_expires_at"] == AT + timedelta(minutes=5)
     else:
         assert "formal_lower_bound_cny" not in row
+    if blocker in {"missing_price_time", "missing_position_time"}:
+        assert result["denominator_cny"] == 1000
+        assert "DIRECT_RISK_EVIDENCE_UNVERIFIED" in result["issues"]
