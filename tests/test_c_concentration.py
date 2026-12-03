@@ -337,3 +337,60 @@ def test_policy_etf_without_owner_constituents_keeps_issuer_coverage_unknown(fro
     result = run(frozen, active)
     row = next(value for value in result["etfs"].values() if value["symbol"] == "VOO:US")
     assert row["freshness_status"] == "UNAVAILABLE"
+
+
+@pytest.mark.parametrize("amount,blocker,expected", [
+    ("80", None, "HUMAN_REVIEW"),
+    ("79", None, "WARNING"),
+    ("60", None, "CONDITIONAL_RISK"),
+    ("80", "stale_position", "CONDITIONAL_RISK"),
+    ("80", "stale_account", "CONDITIONAL_RISK"),
+    ("80", "stale_price", "CONDITIONAL_RISK"),
+    ("80", "stale_view", "CONDITIONAL_RISK"),
+    ("80", "unknown_denominator", "CONDITIONAL_RISK"),
+])
+def test_direct_lower_bound_uses_only_qualified_members(frozen, active, amount, blocker, expected):
+    from backend.services.investment_policy.contracts import REGISTERED_LIQUID_ASSETS, parse_snapshot
+
+    fresh = position(frozen, "TSLA:US", amount)
+    position(frozen, "TSLA:US", "135", other_account=True)
+    position(frozen, "SPY:US", "50", vehicle="ETF", other_account=True)
+    q = frozen["data_quality"]
+    first, second = q["accounts"]
+    for account in q["accounts"]:
+        account.update(broker="tiger", last_good_run_id=1)
+    for row in q["security_inputs"]:
+        row.update(broker="tiger", segment="投资")
+    second["account_synced_at"] = (AT - timedelta(days=3)).isoformat()
+    q["issues"] = ["STALE_ACCOUNT_SYNC", "PRICE_STALE"]
+    if blocker == "stale_position":
+        fresh["positions_as_of"] = (AT - timedelta(minutes=6)).isoformat()
+    elif blocker == "stale_account":
+        first["account_synced_at"] = (AT - timedelta(minutes=6)).isoformat()
+    elif blocker == "stale_price":
+        fresh["price_as_of"] = (AT - timedelta(days=3)).date().isoformat()
+    elif blocker == "stale_view":
+        from app.asset_views import VIEW_TTL
+
+        frozen["captured_at"] = (AT - timedelta(seconds=VIEW_TTL + 1)).isoformat()
+    elif blocker == "unknown_denominator":
+        fresh["market_value_cny"] = None
+    raw = active.context["snapshot"]
+    raw["allocation"]["denominator"] = REGISTERED_LIQUID_ASSETS
+    active.context["policy_reference"]["structured_sha256"] = digest(parse_snapshot(raw))
+    projection = project_investable_assets(frozen, portfolio_id=7, snapshot_id=frozen["snapshot_id"],
+        snapshot_sha256=digest(frozen), at=AT, denominator_basis=REGISTERED_LIQUID_ASSETS)
+    result = run(frozen, active, projection=projection)
+    row = result["issuers"][TESLA]
+    assert row["risk_status"] == expected
+    assert row["proven_upper_bound_pct"] is None and row["unknown_coverage"]
+    assert bool(row["policy_hits"]) == (expected != "CONDITIONAL_RISK")
+    if row["policy_hits"]:
+        assert result["denominator_cny"] == 1000
+        assert row["formal_lower_bound_cny"] == D(amount)
+        assert row["formal_lower_bound_pct"] == D(amount) / 10
+        assert row["known_lower_bound_cny"] > row["formal_lower_bound_cny"]
+        assert row["risk_evidence_basis"] == "QUALIFIED_DIRECT_HOLDINGS_ONLY"
+        assert row["risk_evidence_expires_at"] == AT + timedelta(minutes=5)
+    else:
+        assert "formal_lower_bound_cny" not in row

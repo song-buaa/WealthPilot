@@ -91,13 +91,15 @@ def observation_freshness(symbol, day, known_at, at, latest):
     return ("STALE" if lag > MAX_LAG else "OBSERVED"), lag, expiry
 
 
-def project_observations(records, *, at, snapshot_at, denominator, formal_issuers, funds, listing_names):
+def project_observations(records, *, at, snapshot_at, denominator, formal_issuers, funds, listing_names,
+                         scenario=False, assumed_denominator=None):
     try:
         latest = latest_completed_session(at)
     except ValueError:
         latest = None
     sources, estimates = {}, {}
-    for symbol in ETF_IDENTITIES:
+    symbols = sorted(set(ETF_IDENTITIES) | funds.keys())
+    for symbol in symbols:
         received = records.get(symbol)
         state, lag, expiry = "UNAVAILABLE", None, None
         if received:
@@ -127,23 +129,43 @@ def project_observations(records, *, at, snapshot_at, denominator, formal_issuer
             )
         estimates[symbol] = ({issuer: exposure[0] * weight / 100
                               for issuer, weight in received.issuer_weights_pct.items()} if state == "OBSERVED" else {})
+    percentage_denominator = denominator if denominator is not None else assumed_denominator
+    percentage_basis = (
+        "QUALIFIED_SCENARIO_DENOMINATOR" if denominator is not None and scenario else
+        "QUALIFIED_PORTFOLIO_DENOMINATOR" if denominator is not None else
+        "ILLUSTRATIVE_ASSUMED_DENOMINATOR" if assumed_denominator is not None else "UNAVAILABLE"
+    )
+
+    def percent(amount):
+        return amount * 100 / percentage_denominator if amount is not None and percentage_denominator else None
+
     issuer_ids = set(formal_issuers).union(*(values.keys() for values in estimates.values()))
+    held_direct = [issuer for issuer in sorted(formal_issuers) if formal_issuers[issuer].get("direct_members")]
     issuers = {}
     for issuer in sorted(issuer_ids):
         formal = formal_issuers.get(issuer, {})
         direct = formal.get("direct_cny") if formal.get("direct_members") else None
         # Missing constituent identity/coverage never stands for zero.
-        indirect = {symbol: estimates[symbol].get(issuer) for symbol in ETF_IDENTITIES}
-        available = [amount for amount in (direct, *indirect.values()) if amount is not None]
+        indirect = {symbol: estimates[symbol].get(issuer) for symbol in symbols}
+        known_indirect = [amount for amount in indirect.values() if amount is not None]
+        indirect_subtotal = sum(known_indirect, Decimal(0)) if known_indirect else None
+        available = [amount for amount in (direct, indirect_subtotal) if amount is not None]
+        combined = sum(available, Decimal(0)) if available else None
         issuers[issuer] = {
             "issuer_name": listing_names.get(issuer) or ISSUERS.get(issuer, (issuer,))[0],
             "direct_cny": direct,
+            "direct_pct": percent(direct),
             "indirect_observed_cny": indirect,
-            "available_observed_cny": sum(available, Decimal(0)) if available else None,
+            "identified_indirect_observed_cny": indirect_subtotal,
+            "identified_indirect_observed_pct": percent(indirect_subtotal),
+            "available_observed_cny": combined,
+            "available_observed_pct": percent(combined),
+            "unconfirmed_held_etfs": sorted(symbol for symbol in funds if indirect[symbol] is None),
             "coverage": "PARTIAL",
         }
     return {
         "basis": "OFFICIAL_DISCLOSURE_ESTIMATE", "status": "CONDITIONAL" if denominator is None else "OBSERVATION_ONLY",
-        "snapshot_at": snapshot_at, "latest_completed_session": latest,
+        "snapshot_at": snapshot_at, "latest_completed_session": latest, "percentage_basis": percentage_basis,
+        "held_direct_issuer_ids": held_direct, "held_stock_etfs": sorted(funds),
         "max_lag_sessions": MAX_LAG, "sources": sources, "issuers": issuers,
     }

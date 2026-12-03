@@ -1,6 +1,7 @@
 """C issuer and BTC diagnostics on an already frozen Portfolio and ACTIVE policy."""
 
 from collections import defaultdict
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation, localcontext
 
 from backend.services.instruments.classification import CLASSIFICATION_VERSION
@@ -88,6 +89,31 @@ def _direct_conflict(ref, issuer, coverage, assignment):
     return (bool(assignment and assignment["bucket"] != expected)
             or any(f"{ref}:{fact}" in refs for fact in opposite_claims)
             or any(ref in coverage.get(domain, {}).get("asset_refs", []) for domain in ("gold", "btc")))
+
+
+def _direct_position_expiry(row, account, item, at):
+    """Prove freshness on this member using the existing strict inventory and price gates."""
+    from app.asset_views import _source_current, _stored_fx_current
+    from backend.services.execution_plan.market_hours import valuation_quality
+    from backend.services.investable_assets import _inventory_current
+
+    if (item.issues or not row.get("broker") or row["broker"] != account.get("broker")
+            or not _inventory_current(account, at, strategic=False)
+            or not _source_current(row.get("positions_as_of"), at)
+            or not _stored_fx_current(row, at)):
+        return None
+    symbol = row.get("security_symbol") or row.get("symbol") or ""
+    market = symbol.rpartition(":")[2]
+    price_at, basis = row.get("price_as_of"), row.get("price_time_basis")
+    if item.valuation_basis == "FROZEN_MARKET_REFERENCE":
+        quote = row["market_valuation"]
+        price_at = quote["price_as_of"]
+        basis = "close" if quote["freshness"] == "RECENT_CLOSE" else None
+    price = valuation_quality(price_at, market, at=at, basis=basis, for_allocation=True)
+    if price["reason_code"] is not None:
+        return None
+    expiry = min(clock(row["positions_as_of"]), clock(account["account_synced_at"])) + timedelta(minutes=5)
+    return min(expiry, price.get("valid_until") or expiry)
 
 
 def _issuer_rules(snapshot):
@@ -196,6 +222,7 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
     if len(refs) != len(set(refs)) or set(refs) != set(rows):
         raise ValueError("CONCENTRATION_INVENTORY_BINDING_MISMATCH")
     direct, indirect = defaultdict(lambda: ZERO), defaultdict(lambda: ZERO)
+    fresh_direct = defaultdict(list)
     members, indirect_members, etfs = defaultdict(list), defaultdict(list), {}
     observed_funds = {}
     coverage_issues = set()
@@ -214,6 +241,14 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
         owner_until = None if registered else owner_confirmation_expiry(quality["investable_owner_evidence"], strategic=True)
         expires_at = min(owner_until or projection.valid_until, projection.valid_until)
     btc_complete = (denominator is not None and btc_coverage.get("status") in {"ABSENT", "PRESENT"})
+    source_issues = set(projection.policy_assets.issues)
+    risk_denominator = (None if registered and source_issues & {
+        "STALE_ANALYSIS_VIEW", "PRICE_STALE", "STALE_ACCOUNT_SYNC", "ACCOUNT_LAST_GOOD_OR_INVENTORY_UNVERIFIED"}
+        else denominator)
+    local_direct_evidence = (scenario is None and denominator is not None and risk_denominator is None
+                             and "STALE_ANALYSIS_VIEW" not in source_issues)
+    accounts = {a["account_ref"]: a for a in quality.get("investable_accounts", quality.get("accounts", []))}
+
     if registered and "STALE_ANALYSIS_VIEW" in projection.policy_assets.issues:
         coverage_issues.add("CONCENTRATION_VIEW_STALE")
     principal = ZERO
@@ -254,21 +289,28 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
         # a proven breach when B3 cannot assign a bucket, unless facts conflict.
         if issuer and not _direct_conflict(ref, issuer, coverage, assignment):
             direct[issuer] += amount
+            if local_direct_evidence:
+                expiry = _direct_position_expiry(row, accounts.get(row.get("account_ref"), {}), item, at)
+                if expiry is not None:
+                    fresh_direct[issuer].append((amount, expiry))
             members[issuer].append({"source_ref": ref, "symbol": row.get("symbol"),
                                     "security_symbol": row.get("security_symbol") or row.get("symbol"),
                                     "currency": row.get("original_currency") or row.get("currency"),
                                     "account_ref": row.get("account_ref"), "amount_cny": amount})
             continue
-        if (verified and row.get("vehicle_type") == "ETF" and row.get("economic_asset_class") == "EQUITY"
-                and (row.get("original_currency") or row.get("currency")) == "USD"):
-            symbol = row.get("symbol")
+        stock_etf = verified and row.get("vehicle_type") == "ETF" and row.get("economic_asset_class") == "EQUITY"
+        symbol = row.get("symbol")
+        currency = row.get("original_currency") or row.get("currency")
+        identity_conflict = ((classified_assets is not None and (not assignment or assignment["bucket"] != "us_etf"))
+                             or row.get("security_symbol") not in (None, symbol)
+                             or row.get("security_currency") not in (None, "USD", "CNY"))
+        if stock_etf and symbol:
+            observed_symbol = row.get("security_symbol") or symbol
+            subtotal, qualified = observed_funds.get(observed_symbol, (ZERO, True))
+            observed_funds[observed_symbol] = (subtotal + amount, qualified and (
+                observed_symbol not in ETF_IDENTITIES or currency == "USD" and not identity_conflict))
+        if stock_etf and currency == "USD":
             evidence = etf_evidence.get(symbol)
-            identity_conflict = ((classified_assets is not None and (not assignment or assignment["bucket"] != "us_etf"))
-                    or row.get("security_symbol") not in (None, symbol)
-                    or row.get("security_currency") not in (None, "USD", "CNY"))
-            if observations and symbol in ETF_IDENTITIES:
-                subtotal, qualified = observed_funds.get(symbol, (ZERO, True))
-                observed_funds[symbol] = (subtotal + amount, qualified and not identity_conflict)
             if identity_conflict or new_security:
                 # A hypothetical purchase has no verified share count or valuation.
                 evidence = None
@@ -326,12 +368,7 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
 
     if denominator is not None and principal != denominator:
         raise ValueError("CONCENTRATION_DENOMINATOR_NOT_CLOSED")
-    complete = denominator is not None and not coverage_issues
-    # Ratios remain available from the common denominator; stale source data
-    # cannot emit a current formal policy hit merely because D is computable.
-    risk_denominator = (None if registered and set(projection.policy_assets.issues) & {
-        "STALE_ANALYSIS_VIEW", "PRICE_STALE", "STALE_ACCOUNT_SYNC", "ACCOUNT_LAST_GOOD_OR_INVENTORY_UNVERIFIED"}
-        else denominator)
+    complete = risk_denominator is not None and not coverage_issues
     issuer_rows = {}
     for issuer in sorted(direct.keys() | indirect.keys()):
         applicable = [r for r in issuer_rules if not r.subject
@@ -339,6 +376,20 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
         applicable += exceptions.get(issuer, [])
         lower = direct[issuer] + indirect[issuer]
         risk, hits = _risk(applicable, lower, risk_denominator, complete)
+        proof = {}
+        repayment = _critical(lower, risk_denominator, review.threshold, complete)
+        if fresh_direct[issuer]:
+            proved_lower = sum((amount for amount, _ in fresh_direct[issuer]), ZERO)
+            local_risk, local_hits = _risk(applicable, proved_lower, denominator, False)
+            if local_hits:
+                evidence_expiry = min(expiry for _, expiry in fresh_direct[issuer])
+                expires_at = min(expires_at, evidence_expiry)
+                risk, hits = local_risk, local_hits
+                proof = {"formal_lower_bound_cny": proved_lower,
+                         "formal_lower_bound_pct": _percent(proved_lower, denominator),
+                         "risk_evidence_basis": "QUALIFIED_DIRECT_HOLDINGS_ONLY",
+                         "risk_evidence_expires_at": evidence_expiry}
+                repayment = _critical(proved_lower, denominator, review.threshold, False)
         issuer_rows[issuer] = {
             "issuer_name": listing_names.get(issuer) or ISSUERS[issuer][0],
             "direct_cny": direct[issuer], "direct_pct": _percent(direct[issuer], denominator),
@@ -348,7 +399,7 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
             "known_lower_bound_cny": lower, "known_lower_bound_pct": _percent(lower, denominator),
             "proven_upper_bound_pct": _percent(lower, denominator) if complete else None,
             "risk_status": risk, "policy_hits": hits, "unknown_coverage": not complete,
-            "repayment_threshold": _critical(lower, risk_denominator, review.threshold, complete),
+            "repayment_threshold": repayment, **proof,
         }
     btc_risk, btc_hits = _risk(btc_rules, btc_amount, risk_denominator, btc_complete)
     if scenario is not None:
@@ -372,7 +423,7 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
         "issuers": issuer_rows, "etfs": etfs,
         "btc": {"known_spot_cny": btc_amount, "known_lower_bound_pct": _percent(btc_amount, denominator),
                 "risk_status": btc_risk if scenario is None else "SCENARIO_ONLY", "policy_hits": btc_hits,
-                "unknown_coverage": not btc_complete, **btc_scenario},
+                "unknown_coverage": not btc_complete or risk_denominator is None, **btc_scenario},
         "execution_authorized": False,
     }
     if scenario is not None:
@@ -380,9 +431,10 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
         if scenario[1] is not None and not scenario[2]:
             for details in issuer_rows.values():
                 details["illustrative_lower_bound_pct"] = _percent(details["known_lower_bound_cny"], scenario[1])
-    if observations:
+    if observations or observed_funds:
         result["etf_observation"] = project_observations(
             observations, at=at, snapshot_at=view["captured_at"], denominator=denominator,
             formal_issuers=issuer_rows, funds=observed_funds, listing_names=listing_names,
+            scenario=scenario is not None, assumed_denominator=scenario[1] if scenario and not scenario[2] else None,
         )
     return result
