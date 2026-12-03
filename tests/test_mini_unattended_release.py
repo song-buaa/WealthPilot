@@ -46,7 +46,7 @@ def test_user_commands_drop_privileges_before_python(monkeypatch):
     assert mini.user_run("local-health") == "OK"
     assert submitted[:7] == ["/usr/bin/sudo", "-n", "-H", "-u", "songbin", "--", "/usr/bin/env"]
     assert submitted[7] == "-i"
-    assert submitted[-4:] == ["/usr/bin/python3", "-IB", str(mini.TOOL / "unattended_release.py"), "local-health"]
+    assert submitted[-4:] == [mini.SERVICE_PYTHON, "-IB", str(mini.TOOL / "unattended_release.py"), "local-health"]
 
 
 def test_protected_pin_refuses_symlink(tmp_path):
