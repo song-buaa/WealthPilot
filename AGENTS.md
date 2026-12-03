@@ -36,7 +36,7 @@ MacBook 的 WealthPilot 活跃开发仅使用 `~/Developer/WealthPilot/` 正式�
 
 风险工作流和质量矩阵以[治理文档](docs/PROJECT_GOVERNANCE.md#9-标准开发流程与风险分级)为唯一详细规则：L0 文档、L1 局部修复、L2 跨模块/口径、L3 生产/交易/迁移。简单 Bug 不需要独立架构评审；不能据此豁免原有代码 Gate。
 
-- **个人 Mini 连接**：只使用原生 SSH + Tailscale 的 `wealthpilot-poc03-mini` 和本人密码建立的 ControlMaster（`ControlPersist yes`）；先 `ssh -O check wealthpilot-poc03-mini`，有效时直接复用，连接失效后由本人在 Terminal 重新认证。**禁止 WealthPilot 使用公司的 `sshm` Skill、公司 SSH Agent 或公司公钥**；不探索替代认证。现有 `MacBook-MacMini-SSH-SOP.md` 的定位与边界见[个人 Mac Mini 连接](docs/PROJECT_GOVERNANCE.md#个人-mac-mini-连接)。
+- **个人 Mini 连接**：例行生产部署使用原生 SSH + Tailscale 的 `wealthpilot-mini-deploy` 专用密钥和固定受限的免密切换入口。现有 `wealthpilot-poc03-mini` 保留日常只读诊断和人工维护。继续使用严格主机校验及原任务授权，不使用公司的 `sshm` Skill、SSH Agent 或公钥。详见[个人 Mac Mini 连接](docs/PROJECT_GOVERNANCE.md#个人-mac-mini-连接)。
 - MacBook = Dev，Mac Mini = Prod。日常开发优先用已授权真实只读 API/数据及必要本机调试；生产数据库可按既有权限只读诊断，测试写入仅用临时 SQLite/隔离副本。自动化回归/CI 显式禁用 dotenv、Mock broker、冻结/禁用外部 Provider，不使用真实凭据。不要为审计/测试启动完整生产 backend；lifespan 会启动原调度和订单任务。
 - 既有授权、权限、成本范围内的真实只读 Provider、正常模型调用及生产只读调查无需逐次审批；不绕过速率/预算或扩大账户范围。生产同步写入、安装/重启/切换、迁移、恢复和调度启用按明确任务级授权执行，可一次覆盖完整闭环；代码/文档 PR 不隐含生产授权。
 - 券商连接不等于交易授权。IBKR 默认 Gateway Read-Only API、`IBKR_READ_ONLY_MODE=true`、`ENABLE_IBKR_LIVE_TRADING=false`；禁止未经逐次明确授权的 place/submit/cancel/modify/replace 及等价 mutation。最终人工确认必须保留在原 Web，打开预填链接或 Mock 成交不是实盘验收。
