@@ -191,3 +191,101 @@ def test_slow_source_does_not_discard_other_brokers_or_queue_retries(service, mo
             assert second.brokers[0].issues == ["BROKER_QUERY_BUSY"]
     finally:
         release.set()
+
+
+def ibkr_contract_fact(con_id=2001, perm_id=11, **changes):
+    row = equity(con_id=con_id)
+    row.pop("native_id")
+    row.pop("symbol")
+    return row | dict(perm_id=perm_id, sec_type="STK", primary_exchange="", exchange="SMART", is_whatif=False) | changes
+
+
+def ibkr_catalog(con_id=2001, **changes):
+    return {"instrument": dict(con_id=con_id, symbol="NVDA", local_symbol="NVDA",
+                               sec_type="STK", currency="USD", exchange="SMART",
+                               primary_exchange="NASDAQ") | changes}
+
+
+def test_ibkr_catalog_uses_one_deadline_and_one_lookup_per_conid():
+    adapter = Mock()
+    adapter.list_active_order_facts.return_value = [
+        ibkr_contract_fact(perm_id=11), ibkr_contract_fact(perm_id=12),
+        ibkr_contract_fact(perm_id=13, ticker="OTHER"),
+        ibkr_contract_fact(2002, perm_id=14),
+    ]
+    adapter.instrument_details.side_effect = [ibkr_catalog(), ibkr_catalog(2002)]
+    deadline = time.monotonic() + 8
+    rows, truncated = open_orders._ibkr_rows(adapter, deadline)
+    assert not truncated
+    assert [r["symbol"] for r in rows] == ["NVDA:US", "NVDA:US", None, "NVDA:US"]
+    assert [r["native_id"] for r in rows] == [11, 12, 13, 14]
+    adapter.list_active_order_facts.assert_called_once_with(deadline=deadline)
+    calls = adapter.instrument_details.call_args_list
+    assert [c.args for c in calls] == [({"con_id": 2001},), ({"con_id": 2002},)]
+    assert calls[0].kwargs["deadline"] == calls[1].kwargs["deadline"] < deadline
+
+
+def test_ibkr_existing_listing_and_trusted_london_etf_need_no_catalog():
+    adapter = Mock()
+    adapter.list_active_order_facts.return_value = [
+        ibkr_contract_fact(primary_exchange="NASDAQ"),
+        ibkr_contract_fact(354802220, ticker="IB01"),
+        ibkr_contract_fact(2003, primary_exchange="NYSE", exchange="SEHK"),
+        ibkr_contract_fact(0),
+        ibkr_contract_fact(2004, status="Filled"),
+        ibkr_contract_fact(2005, is_whatif=True),
+    ]
+    rows, _ = open_orders._ibkr_rows(adapter, time.monotonic() + 8)
+    assert [r["symbol"] for r in rows] == ["NVDA:US", "IB01:LSE", None, None, None]
+    adapter.instrument_details.assert_not_called()
+
+
+@pytest.mark.parametrize("details", [
+    {},
+    {"instrument": ["ambiguous"]},
+    ibkr_catalog(2002),
+    ibkr_catalog(symbol="OTHER", local_symbol="OTHER"),
+    ibkr_catalog(sec_type="OPT"),
+    ibkr_catalog(currency="HKD"),
+    ibkr_catalog(primary_exchange=""),
+    ibkr_catalog(primary_exchange="SMART"),
+])
+def test_ibkr_catalog_unknown_or_conflicting_identity_remains_partial(details):
+    adapter = Mock()
+    adapter.list_active_order_facts.return_value = [ibkr_contract_fact()]
+    adapter.instrument_details.return_value = details
+    rows, _ = open_orders._ibkr_rows(adapter, time.monotonic() + 8)
+    assert len(rows) == 1 and rows[0]["symbol"] is None
+
+
+def test_ibkr_catalog_timeout_keeps_orders_and_filter_coverage(service):
+    sessions, _ = service
+    adapter = Mock(broker_name="ibkr", _account_id="snowball-private-account")
+    adapter.list_active_order_facts.return_value = [
+        ibkr_contract_fact(2001, 11), ibkr_contract_fact(2001, 12),
+        ibkr_contract_fact(2002, 13), ibkr_contract_fact(2003, 14, ticker="OTHER", primary_exchange="NASDAQ"),
+    ]
+    def lookup(identity, *, deadline):
+        if identity["con_id"] == 2001:
+            raise TimeoutError
+        return ibkr_catalog(2002)
+
+    adapter.instrument_details.side_effect = lookup
+    with sessions() as db:
+        full = open_orders.query(db, open_orders.OpenOrdersQuery(broker="ibkr"),
+                                 lambda: adapter, deadline=time.monotonic() + 8).brokers[0]
+        assert full.status == "PARTIAL" and len(full.orders) == 4 and "ORDER_FACTS_PARTIAL" in full.issues
+        assert [row.symbol for row in full.orders] == [None, None, "NVDA:US", "OTHER:US"]
+        assert adapter.instrument_details.call_count == 2
+        scoped = open_orders.query(db, open_orders.OpenOrdersQuery(broker="ibkr", symbol="NVDA:US"),
+                                   lambda: adapter, deadline=time.monotonic() + 8).brokers[0]
+    assert scoped.status == "PARTIAL" and [item.symbol for item in scoped.orders] == ["NVDA:US"]
+    assert scoped.issues == ["SYMBOL_FILTER_COVERAGE_UNVERIFIED"]
+
+
+def test_ibkr_near_deadline_returns_snapshot_without_new_lookup():
+    adapter = Mock()
+    adapter.list_active_order_facts.return_value = [ibkr_contract_fact(), ibkr_contract_fact(primary_exchange="NASDAQ")]
+    rows, _ = open_orders._ibkr_rows(adapter, time.monotonic() + 1)
+    assert [r["symbol"] for r in rows] == [None, "NVDA:US"]
+    adapter.instrument_details.assert_not_called()
