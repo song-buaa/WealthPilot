@@ -124,8 +124,12 @@ def _symbol(ticker, market):
     return normalize_symbol(ticker, {"UK": "LSE", "LSEETF": "LSE"}.get(market, market))
 
 
+def _ibkr_ticker(value):
+    return _label(str(value or "").strip().upper().replace(" ", "."), r"[A-Z0-9][A-Z0-9.-]{0,29}")
+
+
 def _ibkr_symbol(row):
-    ticker = _label(str(row["ticker"] or "").strip().upper().replace(" ", "."), r"[A-Z0-9][A-Z0-9.-]{0,29}")
+    ticker = _ibkr_ticker(row["ticker"])
     if row["sec_type"] not in {"STK", "ETF"} or not ticker:
         return None
     primary = EXCHANGE_MARKET.get(row["primary_exchange"])
@@ -166,9 +170,44 @@ def _order(broker, order_namespace, row):
     )
 
 
+def _ibkr_catalog_symbol(row, instrument):
+    ticker = _ibkr_ticker(row["ticker"])
+    primary = instrument.get("primary_exchange")
+    if (not ticker or type(instrument.get("con_id")) is not int or instrument["con_id"] != row["con_id"]
+            or ticker not in {_ibkr_ticker(instrument.get("symbol")), _ibkr_ticker(instrument.get("local_symbol"))}
+            or instrument.get("sec_type") != row["sec_type"]
+            or not row["currency"] or instrument.get("currency") != row["currency"]
+            or not isinstance(primary, str) or primary not in EXCHANGE_MARKET):
+        return None
+    return _ibkr_symbol({**row, "primary_exchange": primary})
+
+
 def _ibkr_rows(adapter, deadline):
-    return [dict(row, symbol=_ibkr_symbol(row), native_id=row["perm_id"])
-            for row in adapter.list_active_order_facts(deadline=deadline) if not row["is_whatif"]], False
+    rows = adapter.list_active_order_facts(deadline=deadline)
+    # The adapter's future wait can extend 1s beyond its SDK deadline.
+    # Reserve that time plus projection time so a failed lookup won't hide the snapshot.
+    catalog_deadline = deadline - 1.25
+    catalog = {}
+    result = []
+    for row in rows:
+        if row["is_whatif"]:
+            continue
+        symbol = _ibkr_symbol(row)
+        con_id = row["con_id"]
+        if (symbol is None and not row["primary_exchange"] and row["status"] not in TERMINAL
+                and row["sec_type"] in {"STK", "ETF"} and _ibkr_ticker(row["ticker"])
+                and row["currency"] and type(con_id) is int and con_id > 0):
+            if con_id not in catalog and time.monotonic() < catalog_deadline:
+                try:
+                    details = adapter.instrument_details({"con_id": con_id}, deadline=catalog_deadline)
+                    instrument = details.get("instrument")
+                    catalog[con_id] = instrument if isinstance(instrument, dict) else {}
+                except Exception:
+                    catalog[con_id] = {}
+            if con_id in catalog:
+                symbol = _ibkr_catalog_symbol(row, catalog[con_id])
+        result.append(dict(row, symbol=symbol, native_id=row["perm_id"]))
+    return result, False
 
 
 def _sdk_field(obj, name):
