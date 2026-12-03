@@ -94,10 +94,10 @@ def registered_scenario_inputs(view, *, at=None):
     if not session.registered_assets or not view.get("snapshot_id"):
         return None
     from backend.services.investable_assets import project_investable_assets
-    from backend.services.investment_policy.contracts import REGISTERED_ASSETS, digest
+    from backend.services.investment_policy.contracts import digest
     session.ensure_current()
     p = project_investable_assets(view, portfolio_id=session.portfolio_id, snapshot_id=view["snapshot_id"],
-        snapshot_sha256=digest(view), at=at or datetime.now(timezone.utc), denominator_basis=REGISTERED_ASSETS)
+        snapshot_sha256=digest(view), at=at or datetime.now(timezone.utc), denominator_basis=session.denominator_basis)
     amounts = {row.source_ref:row.amount_cny for row in p.assets if row.state == "INCLUDED"}
     groups = []
     for group in view.get("issuer_exposure", {}).get("companies", []):
@@ -356,7 +356,7 @@ def saved_view_analysis(view, *, legs=(), symbol=None, analysis_scope="investmen
         else:
             session = current(view["portfolio_id"])
             result["portfolio_summary"] = view["views"]["portfolio_summary"]
-            estimate = estimate_allocation(view, snapshot_id=view["snapshot_id"], registered=session.registered_assets)
+            estimate = estimate_allocation(view, snapshot_id=view["snapshot_id"], denominator_basis=session.denominator_basis)
             if estimate is not None:
                 result["allocation"] = estimate
     if legs and levels.get("B", {}).get("allowed"):
@@ -530,16 +530,19 @@ class TransitionRejected(ValueError):
 
 
 def simulate_transition(request, *, holdings, cash, loans, total_debt, net_assets,
-                        denominator, rates, accounts, instruments, evaluate, archive_stage_holdings=False):
+                        denominator, rates, accounts, instruments, evaluate, archive_stage_holdings=False,
+                        investment_accounts=None):
     """Evaluate independent paths from one immutable baseline. All money is Decimal."""
     with localcontext() as ctx:
         ctx.prec = 60
         return _simulate_transition(request, holdings, cash, loans, total_debt, net_assets,
-                                    denominator, rates, accounts, instruments, evaluate, archive_stage_holdings)
+                                    denominator, rates, accounts, instruments, evaluate, archive_stage_holdings,
+                                    investment_accounts)
 
 
 def _simulate_transition(request, holdings, cash, loans, total_debt, net_assets,
-                         denominator, rates, accounts, instruments, evaluate, archive_stage_holdings):
+                         denominator, rates, accounts, instruments, evaluate, archive_stage_holdings,
+                         investment_accounts):
     def investable(securities, balances):
         return (sum((row.amount_cny for row in securities.values()), ZERO)
                 + sum((lot.cny for lot in balances.values() if lot.included), ZERO))
@@ -566,7 +569,8 @@ def _simulate_transition(request, holdings, cash, loans, total_debt, net_assets,
             events = []
             opening = investable(securities, balances)
             for action in stage.actions if stage else ():
-                event = _transition_action(action, securities, balances, debts, rates, accounts, instruments)
+                event = _transition_action(action, securities, balances, debts, rates, accounts, instruments,
+                                           investment_accounts=investment_accounts)
                 events.append(event)
                 debt = debt - event["principal_repaid_cny"] if debt is not None else None
                 if nw is not None:
@@ -608,7 +612,7 @@ def _simulate_transition(request, holdings, cash, loans, total_debt, net_assets,
     return paths
 
 
-def _transition_action(action, securities, balances, debts, rates, accounts, instruments):
+def _transition_action(action, securities, balances, debts, rates, accounts, instruments, *, investment_accounts=None):
     result = {"action_id": action.action_id, "kind": action.kind, "assumption": action.assumption,
               "outcome": action.outcome, "cash_state": action.outcome, "cost_cny": ZERO,
               "fx_effect_cny": ZERO, "investment_change_cny": ZERO, "principal_repaid_cny": ZERO, "external_contribution_cny": ZERO,
@@ -665,8 +669,11 @@ def _transition_action(action, securities, balances, debts, rates, accounts, ins
                 or action.destination_account not in accounts
                 or ((action.destination_account, action.destination_currency) == (lot.account, lot.currency) and not completing)):
             raise TransitionRejected("SCENARIO_TRANSFER_DESTINATION_OR_FX_INVALID")
-        if lot.account not in accounts or not lot.included:
+        if lot.account not in accounts or (investment_accounts is None and not lot.included):
             raise TransitionRejected("SCENARIO_TRANSFER_SOURCE_INVALID")
+        if investment_accounts is not None and (
+                lot.account not in investment_accounts or action.destination_account not in investment_accounts):
+            raise TransitionRejected("SCENARIO_TRANSFER_SCOPE_UNVERIFIED")
         if action.outcome == "IN_FLIGHT":
             # Keep source currency while in flight. No conversion proceeds
             # or destination balance exists until explicit simulated arrival.
@@ -678,8 +685,10 @@ def _transition_action(action, securities, balances, debts, rates, accounts, ins
         else:
             converted = amount * action.destination_per_source
             state = "AVAILABLE" if action.outcome == "APPLIED" else "SETTLED_RESTRICTED"
+            included = (lot.included if investment_accounts is None
+                        else investment_accounts[action.destination_account])
             balances[cash_id] = CashLot(action.destination_account, action.destination_currency, converted,
-                                        destination_rate, lot.included, state)
+                                        destination_rate, included, state)
             result.update(cash_state=state, fx_effect_cny=converted * destination_rate - amount * rate)
     else:
         if action.outcome != "APPLIED" or (lot and lot.currency != "CNY"):
@@ -694,7 +703,11 @@ def _transition_action(action, securities, balances, debts, rates, accounts, ins
         balances[action.cash_ref] = replace(lot, amount=lot.amount - amount - fee,
                                             frozen_cny=lot.cny - (amount + fee) * lot.rate)
     investment_change = ZERO
-    if lot and lot.included:
+    if isinstance(action, Transfer) and investment_accounts is not None:
+        arrival = balances[cash_id]
+        investment_change = (arrival.cny if arrival.included else ZERO) - (
+            (amount + fee) * rate if lot.included else ZERO)
+    elif lot and lot.included:
         investment_change = result["fx_effect_cny"] - fee * rate - result["principal_repaid_cny"]
     result.update(cost_cny=fee * rate, investment_change_cny=investment_change,
                   net_cny=amount * rate + result["fx_effect_cny"])

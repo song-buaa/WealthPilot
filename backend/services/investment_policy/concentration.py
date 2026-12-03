@@ -37,8 +37,8 @@ def _denominator(view, projection, at):
             or assets.as_of != view["captured_at"] or projection.snapshot_sha256 != digest(view)
             or not captured <= evaluated <= at):
         raise ValueError("CONCENTRATION_SNAPSHOT_BINDING_MISMATCH")
-    from .contracts import REGISTERED_ASSETS
-    if assets.denominator_basis == REGISTERED_ASSETS:
+    from .contracts import REGISTERED_DENOMINATORS
+    if assets.denominator_basis in REGISTERED_DENOMINATORS:
         return (assets.denominator_cny if projection.status == "QUALIFIED" and assets.denominator_qualified
                 and assets.denominator_cny is not None and assets.denominator_cny > 0
                 and evaluated == at and projection.valid_until and at <= projection.valid_until else None)
@@ -173,8 +173,8 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
     reference, snapshot = _pinned_policy(session, view["portfolio_id"], at)
     listings = getattr(snapshot, "listings", {})
     listing_names = {item.issuer_id: item.issuer_name for item in listings.values()}
-    from .contracts import REGISTERED_ASSETS
-    registered = snapshot.allocation.denominator == REGISTERED_ASSETS
+    from .contracts import REGISTERED_DENOMINATORS
+    registered = snapshot.allocation.denominator in REGISTERED_DENOMINATORS
     if projection.policy_assets.denominator_basis != snapshot.allocation.denominator:
         raise PolicyError("CONCENTRATION_POLICY_BINDING_MISMATCH")
     original_denominator = _denominator(view, projection, at)

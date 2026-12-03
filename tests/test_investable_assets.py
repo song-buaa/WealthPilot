@@ -411,3 +411,41 @@ def test_registered_scope_keeps_real_blockers(view, failure):
         view["views"]["get_manual_wealth_items"]["items"].append(dict(id=3, kind="asset",
            item_type="personal_pension", currency="CNY", current_value=500, already_investment_accounted=True))
     assert project(view, denominator_basis=REGISTERED_ASSETS).policy_assets.denominator_cny is None
+
+
+def test_liquid_registered_scope_reuses_bank_purpose_and_preserves_old_projection(view):
+    from backend.services.investment_policy.contracts import REGISTERED_ASSETS, REGISTERED_LIQUID_ASSETS
+
+    quality = view["data_quality"]
+    a, row = quality["accounts"][0], quality["security_inputs"][0]
+    a.update(broker="fixture_existing_adapter", last_good_run_id=10)
+    row.update(broker=a["broker"], segment="投资")
+    quality["accounts"].append({**a, "account_ref": "new_account", "broker": "future_adapter"})
+    quality["security_inputs"].extend([
+        {**row, "id": 2, "account_ref": "new_account", "broker": "future_adapter", "market_value_cny": "30"},
+        {**row, "id": 3, "symbol": "CASH:USD", "market_value_cny": "-10"},
+        {**row, "id": 4, "symbol": "RETIREMENT:US", "segment": "养老", "market_value_cny": "300"},
+    ])
+    view["views"]["get_manual_wealth_items"]["items"] = [
+        dict(id=1, kind="asset", item_type="housing_fund", current_value="100", currency="CNY"),
+        dict(id=2, kind="asset", item_type="bank_cash", current_value="50", currency="CNY"),
+    ]
+    quality["investable_scope_evidence"]["dispositions"]["wealth:2"] = {
+        "state": "EXCLUDED", "reason": "LIVING_CASH", "evidence_refs": ["fixture:owner-purpose"],
+    }
+    old = project(view, denominator_basis=REGISTERED_ASSETS)
+    new = project(view, denominator_basis=REGISTERED_LIQUID_ASSETS)
+    assert old.policy_assets.denominator_cny == Decimal(1180)
+    assert new.policy_assets.denominator_cny == Decimal(1080)
+    assert new.negative_cash_liability_cny == Decimal(10)
+    assert new.total_assets_cny == Decimal(view["totals"]["total_assets"])
+    assert new.net_assets_cny == Decimal(view["totals"]["net_worth"])
+    dispositions = {row.source_ref: (row.state, row.reason) for row in new.assets}
+    assert dispositions["wealth:1"] == ("EXCLUDED", "HOUSING_FUND")
+    assert dispositions["wealth:2"] == ("INCLUDED", "LIVING_CASH")
+    assert dispositions["position:4"] == ("EXCLUDED", "PENSION")
+    assert dispositions["position:2"][0] == "INCLUDED"
+    del quality["investable_scope_evidence"]["dispositions"]["wealth:2"]
+    uncertain = project(view, denominator_basis=REGISTERED_LIQUID_ASSETS)
+    assert uncertain.policy_assets.denominator_cny is None
+    assert "wealth:2:REGISTERED_LIQUID_SCOPE_REVIEW_REQUIRED" in uncertain.policy_assets.issues

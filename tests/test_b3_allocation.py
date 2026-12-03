@@ -305,3 +305,49 @@ def test_direct_policy_targets_merge_alphabet_and_keep_unassigned_budget(active,
     assert D(alpha['amount_cny']) == 300 and D(alpha['gap_pp']) == 25
     assert all(r['target_kind'] == 'NEUTRAL_POLICY' for r in result['issuers'].values())
     assert result['unallocated'] == {'status':'UNASSIGNED', 'target_kind':'NEUTRAL_POLICY', 'target_ratio':'0.03'}
+
+
+@pytest.mark.parametrize("growth,stable,unknown,expected_hits", [
+    ("650", "300", "0", []),
+    ("649.999", "300", "0", ["growth_and_alternatives"]),
+    ("600", "300", "25", None),
+])
+def test_liquid_b3_closes_with_non_budget_cash(active, growth, stable, unknown, expected_hits):
+    from types import SimpleNamespace
+    from backend.services.investment_policy.allocation_hierarchy import build_hierarchy, formal_strategic_review
+    from backend.services.investment_policy.contracts import REGISTERED_LIQUID_ASSETS, parse_snapshot
+
+    raw = runtime.resolve(7)["snapshot"]
+    clause = raw["contextual_clauses"]["6.3"]
+    policy = parse_snapshot({**raw, "schema_version":"wp.policy.v2", "parser_version":"approved-markdown-v2",
+        "allocation": {**raw["allocation"], "denominator": REGISTERED_LIQUID_ASSETS},
+        "strategic_review_scope": {"nodes":{"growth_and_alternatives":"0.70","stable_pool":"0.30"},
+            "review_unit":"PORTFOLIO_PER_SNAPSHOT", "cash":"QUALIFIED_TEMPORARY_INVESTMENT_CASH_IN_STABLE_POOL",
+            "product_decision_ref":"fixture", "content_status":"APPROVED_CONTENT",
+            "content_approval_ref":"fixture", "source_clause":clause}})
+    bank = D(1000) - D(growth) - D(stable) - D(unknown)
+    rows = [
+        ("position:1", growth, dict(symbol="AAPL:US", vehicle_type="COMMON_STOCK", currency="USD"), "EQUITY"),
+        ("position:2", stable, dict(symbol="IB01:LSE", vehicle_type="ETF", currency="USD"), "FIXED_INCOME"),
+        ("wealth:1", bank, dict(item_type="bank_cash"), "CASH"),
+        ("position:3", unknown, {}, None),
+    ]
+    hierarchy = build_hierarchy(policy, denominator=D(1000), coverage={},
+        included=[(SimpleNamespace(source_ref=ref, amount_cny=D(amount)), row, economic, ["fixture"])
+                  for ref, amount, row, economic in rows])
+    assert D(hierarchy["non_strategic_amount_cny"]) == bank
+    assert D(hierarchy["unclassified_amount_cny"]) == D(unknown)
+    assert hierarchy["strategic_review"]["candidate_hit_classes"] == expected_hits
+    assert hierarchy["execution_authorized"] is False
+
+    original_context = runtime.resolve(7)
+    reference = original_context["policy_reference"] | {"structured_sha256": digest(policy)}
+    release = {"synthetic": False, "environment": "ISOLATED_REHEARSAL",
+               "scope": reference["scope"], "bundle_id": reference["bundle_id"],
+               "bundle_sha256": reference["bundle_sha256"]}
+    context = original_context | {"policy_reference":reference, "release":release}
+    review = formal_strategic_review(policy, hierarchy, policy_context=context, portfolio_id=7,
+                                     snapshot_sha256="a" * 64, denominator=D(1000))
+    if expected_hits is not None:
+        assert review["status"] == ("HUMAN_REVIEW" if expected_hits else "NO_RULE_TRIGGERED")
+        assert review["triggered_classes"] == expected_hits

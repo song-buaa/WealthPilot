@@ -283,13 +283,14 @@ def main():
                                 result = read_risk_context(config['database_path'] if config else path, portfolio_id,
                                                            contract=config.get('database_contract_path') if config else None,
                                                            symbol=a.get('symbol'))
+                            elif snapshot_id:
+                                from backend.services.allocation_service import read_frozen_concentration
+                                result = read_frozen_concentration(
+                                    config['database_path'] if config else path, portfolio_id, snapshot_id,
+                                    config.get('database_contract_path') if config else None,
+                                    include_policy_context=True)
                             else:
                                 result = context(portfolio_id, consumer='mcp', view=scope, symbol=a.get('symbol'))
-                                if snapshot_id:
-                                    from backend.services.allocation_service import read_frozen_concentration
-                                    result['concentration'] = read_frozen_concentration(
-                                        config['database_path'] if config else path, portfolio_id, snapshot_id,
-                                        config.get('database_contract_path') if config else None)
                     elif operation == "portfolio_reconciliation":
                         from backend.services.investment_thesis.portfolio_access import production_enabled, require_portfolio_access
                         from backend.services.investment_thesis.reconciliation import reconcile_portfolio

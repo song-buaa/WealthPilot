@@ -23,7 +23,8 @@ ACCOUNT_FACTS = {
 }
 
 
-FACT_SUFFIXES = tuple(':' + key for key in (*ACCOUNT_FACTS, 'GOLD_EXPOSURE', 'BTC_SPOT_UNLEVERED'))
+FACT_SUFFIXES = tuple(':' + key for key in (*ACCOUNT_FACTS, 'GOLD_EXPOSURE', 'BTC_SPOT_UNLEVERED',
+                                               'TEMPORARY_INVESTMENT_CASH'))
 
 
 def _owner_attests(ref, fact, refs):
@@ -173,7 +174,8 @@ def formal_strategic_review(snapshot, hierarchy, *, policy_context, portfolio_id
     totals = {node: sum(Fraction(row["amount_cny"]) for row in hierarchy["classified_assets"].values()
                         if row["bucket"] in STRATEGIC_BUCKETS[node]) for node in nodes}
     base = Fraction(denominator)
-    if sum(totals.values()) != base:
+    known_non_budget = Fraction(hierarchy.get("non_strategic_amount_cny", "0"))
+    if sum(totals.values()) + known_non_budget != base:
         return candidate
     rule = next(rule for rule in snapshot.rules if rule.rule_id == "allocation.deviation")
     hits = [node for node, target in nodes.items()
@@ -201,9 +203,10 @@ def formal_strategic_review(snapshot, hierarchy, *, policy_context, portfolio_id
 
 def build_hierarchy(snapshot: Snapshot, *, denominator, included, coverage):
     """Use B2-qualified CNY amounts and canonical economic classes from one freeze."""
-    from .contracts import REGISTERED_ASSETS
+    from .contracts import REGISTERED_DENOMINATORS, REGISTERED_LIQUID_ASSETS
     allocation = snapshot.allocation
-    registered = allocation.denominator == REGISTERED_ASSETS
+    registered = allocation.denominator in REGISTERED_DENOMINATORS
+    liquid = allocation.denominator == REGISTERED_LIQUID_ASSETS
     listings = getattr(snapshot, "listings", {})
     etf_listings = getattr(snapshot, "etf_listings", {})
     target_issuers = getattr(snapshot, "target_issuers", {})
@@ -227,12 +230,26 @@ def build_hierarchy(snapshot: Snapshot, *, denominator, included, coverage):
     products = dict.fromkeys(allocation.etf_internal, Decimal(0))
     assigned, unknown = {}, []
     unclassified = Decimal(0)
+    non_strategic = Decimal(0)
     other_etf = Decimal(0)
     for item, row, economic, classification_refs in included:
         if item.amount_cny == 0:
             continue
         ref = item.source_ref
         match = _identity(ref, row, economic, coverage, direct_symbols, listings, etf_listings, registered=registered)
+        if liquid and economic == "CASH":
+            refs = coverage.get("accounts", {}).get("evidence_refs", [])
+            bank = row.get("item_type") == "bank_cash"
+            stablecoin = row.get("broker_security_type") == "STABLECOIN"
+            temporary = (ref.startswith("position:") and bool(row.get("cash_as_of"))
+                         and _owner_attests(ref, "TEMPORARY_INVESTMENT_CASH", refs))
+            if stablecoin and temporary:
+                match = ("cash", None, refs)
+            if bank or (stablecoin and not temporary) or (match and match[0] == "cash" and not temporary):
+                assigned[ref] = {'bucket': 'non_strategic', 'product': None, 'amount_cny': str(item.amount_cny),
+                                 'evidence_sha256': digest(classification_refs)}
+                non_strategic += item.amount_cny
+                continue
         if match is None:
             unknown.append(ref)
             unclassified += item.amount_cny
@@ -251,7 +268,7 @@ def build_hierarchy(snapshot: Snapshot, *, denominator, included, coverage):
             products[product] += item.amount_cny
         elif bucket == 'us_etf':
             other_etf += item.amount_cny
-    if sum(amounts.values()) + unclassified != denominator or sum(products.values()) + other_etf != amounts['us_etf']:
+    if sum(amounts.values()) + non_strategic + unclassified != denominator or sum(products.values()) + other_etf != amounts['us_etf']:
         raise PolicyError('POLICY_ASSET_WEIGHTS_NOT_CLOSED')
 
     complete = not unknown
@@ -305,6 +322,7 @@ def build_hierarchy(snapshot: Snapshot, *, denominator, included, coverage):
             'rule_id': rule.rule_id, 'operator': rule.operator,
             'threshold_pp': str(rule.threshold * 100), 'source_clause': rule.source_clause.model_dump(),
         },
+        **({'non_strategic_amount_cny': str(non_strategic)} if liquid else {}),
         'classified_assets': assigned, 'unclassified_asset_refs': unknown,
         'unclassified_amount_cny': str(unclassified), 'execution_authorized': False,
     }

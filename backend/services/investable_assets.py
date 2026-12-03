@@ -12,7 +12,7 @@ from typing import Literal
 from pydantic import Field, ValidationError
 
 from app.asset_views import VIEW_TTL, decode, dumps, snapshot_number, _source_current, manual_quality_issues, _stored_fx_current
-from backend.services.investment_policy.contracts import REGISTERED_ASSETS, Contract, digest
+from backend.services.investment_policy.contracts import REGISTERED_ASSETS, REGISTERED_DENOMINATORS, REGISTERED_LIQUID_ASSETS, Contract, digest
 from backend.services.investment_policy.runtime import PolicyAssets
 
 
@@ -145,14 +145,14 @@ def project_investable_assets(view, *, portfolio_id, snapshot_id, snapshot_sha25
             or source.get('portfolio_id') != portfolio_id
             or source.get('snapshot_id') != snapshot_id or source.get('state') != 'ready'):
         raise ValueError('INVESTABLE_SNAPSHOT_SCOPE_MISMATCH')
-    registered = denominator_basis == REGISTERED_ASSETS
+    registered = denominator_basis in REGISTERED_DENOMINATORS
     if snapshot_id != "current-observation" or not registered:
         snapshot_number(snapshot_id)
     actual_hash = digest(source)
     if snapshot_sha256 != actual_hash:
         raise ValueError('INVESTABLE_SNAPSHOT_HASH_MISMATCH')
     if registered:
-        return _project_registered(source, at, actual_hash, strategic=strategic)
+        return _project_registered(source, at, actual_hash, strategic=strategic, denominator_basis=denominator_basis)
     quality = source.get('data_quality', {})
     view_age = VIEW_TTL if strategic else 300
     inventory_age = ACCOUNT_INVENTORY_MAX_AGE if strategic else 300
@@ -389,7 +389,30 @@ def _reference_amount(row, currency, at):
     return converted
 
 
-def _project_registered(source, at, actual_hash, *, strategic):
+def _registered_liquid_disposition(ref, row, accounts, scope):
+    """Admit positive registered assets from structural source and purpose evidence."""
+    disposition = scope.get("dispositions", {}).get(ref, {})
+    reason = disposition.get("reason")
+    attested = _evidenced(disposition.get("evidence_refs", []))
+    if attested and disposition.get("state") == "EXCLUDED" and reason in {"PENSION", "RESTRICTED"}:
+        return "EXCLUDED", reason
+    if row.get("segment") == "公积金" or row.get("item_type") == "housing_fund":
+        return "EXCLUDED", "HOUSING_FUND"
+    if ref.startswith("position:"):
+        account = accounts.get(row.get("account_ref")) or {}
+        if (row.get("segment") == "投资" and row.get("broker")
+                and account.get("broker") == row["broker"] and account.get("last_good_run_id")):
+            return "INCLUDED", "FREE_INVESTMENT"
+    elif row.get("item_type") == "bank_cash" and attested:
+        if ((reason in {"LIVING_CASH", "EMERGENCY_RESERVE", "DEBT_RESERVE"}
+                and disposition.get("state") in {"INCLUDED", "EXCLUDED"})
+                or (reason == "FREE_INVESTMENT" and disposition.get("state") == "INCLUDED")):
+            return "INCLUDED", reason
+    return "UNKNOWN", "REGISTERED_LIQUID_SCOPE_REVIEW_REQUIRED"
+
+
+def _project_registered(source, at, actual_hash, *, strategic, denominator_basis):
+    liquid = denominator_basis == REGISTERED_LIQUID_ASSETS
     from backend.services.wealth_service import registered_pension_refs
     from backend.utils.symbol import parse_symbol
 
@@ -454,6 +477,8 @@ def _project_registered(source, at, actual_hash, *, strategic):
             linked.update(links)
     pension_refs |= linked
 
+    scoped_purpose = scope if (scope.get("portfolio_id") == source["portfolio_id"] and
+                              scope.get("snapshot_id") == source["snapshot_id"]) else {}
     amounts = Decimal(0)
     registered_total = Decimal(0)
     negative_cash = Decimal(0)
@@ -500,6 +525,21 @@ def _project_registered(source, at, actual_hash, *, strategic):
                 else:
                     registered_total += amount
         else:
+            negative = cash and amount is None and str(raw).startswith("-")
+            if liquid and not negative:
+                state, reason = _registered_liquid_disposition(ref, row, account_map, scoped_purpose)
+                if state == "UNKNOWN":
+                    row_issues.append(reason)
+                elif state == "EXCLUDED":
+                    # Explicit exclusions never turn missing excluded values into
+                    # an investable denominator failure. Wealth totals stay distinct.
+                    projected.append(ProjectedAsset(source_ref=ref, state=state, reason=reason,
+                        amount_cny=amount, valuation_basis=basis, issues=row_issues))
+                    if amount is not None and not row_issues:
+                        registered_total += amount
+                    else:
+                        pension_values_known = False
+                    continue
             if (not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3,5}", currency)
                     or currency != "CNY" and (not _amount(row.get("fx_rate_to_cny")) or not _stored_fx_current(row, at))):
                 row_issues.append("FX_STORED_VALUATION_UNVERIFIED")
@@ -536,13 +576,24 @@ def _project_registered(source, at, actual_hash, *, strategic):
     pension_ok = "PENSION_HOLDING_LINK_UNVERIFIED" not in blockers
     qualified = not blockers
     receipt = PolicyAssets(portfolio_id=source["portfolio_id"], snapshot_id=source["snapshot_id"], as_of=clock,
-        denominator_basis=REGISTERED_ASSETS, denominator_cny=amounts if qualified else None,
+        denominator_basis=denominator_basis, denominator_cny=amounts if qualified else None,
         denominator_qualified=qualified, complete_inventory=qualified, fx_qualified=fx_ok,
         pension_exclusion_verified=pension_ok, deduplication_verified=pension_ok and not any(
             "ASSET_DUPLICATE_HOLDING" in code for code in blockers), issues=sorted(blockers | warnings))
+    totals = source.get("totals", {})
+    wealth_assets = _amount(totals.get("total_assets")) if liquid else (
+        registered_total if qualified and pension_values_known else None)
+    if liquid:
+        try:
+            wealth_net = Decimal(str(totals.get("net_worth")))
+            wealth_net = wealth_net if wealth_net.is_finite() else None
+        except InvalidOperation:
+            wealth_net = None
+    else:
+        wealth_net = wealth_assets - debt - negative_cash if wealth_assets is not None and debt is not None else None
     return InvestableProjection(snapshot_sha256=actual_hash, evaluated_at=at.isoformat(),
         status="QUALIFIED" if qualified else "UNKNOWN", valid_until=expiry if qualified else None,
-        policy_assets=receipt, assets=projected, total_assets_cny=registered_total if qualified and pension_values_known else None,
-        liabilities_cny=debt, net_assets_cny=registered_total-debt-negative_cash if qualified and pension_values_known and debt is not None else None,
-        wealth_totals_status="OBSERVED" if qualified and pension_values_known and debt is not None else "UNKNOWN",
+        policy_assets=receipt, assets=projected, total_assets_cny=wealth_assets,
+        liabilities_cny=debt, net_assets_cny=wealth_net,
+        wealth_totals_status="OBSERVED" if wealth_assets is not None and wealth_net is not None and debt is not None else "UNKNOWN",
         known_registered_assets_cny=registered_total, negative_cash_liability_cny=negative_cash)
