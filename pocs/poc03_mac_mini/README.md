@@ -4,6 +4,7 @@
 
 通过 GitHub PR 的 Release validation 后，Mini 用新版 `deploy.py install-github` 拉取正式合并的完整 main SHA。安装器核对 PR、workflow、实际受验 Git Tree 与目标 Tree，复用哈希锁定的依赖制品和同锁同解释器的环境。安装不切换当前版本或启动服务。离线包只作应急。迁移时从已验收发布提交的受信副本启动新版安装器。依赖目录 `release-dependencies` 存在安装引用期间不能回收。Web 输入 Tree 一致且旧制品哈希核对通过时，沿用同一个构建入口并指定 `build --revision <SHA> --reuse-from <旧 SHA>`，可直接复用 Web 制品。
 
+例行生产切换使用受保护安装的 [unattended_release.py](unattended_release.py)，通过[个人 Mini 连接](../../docs/PROJECT_GOVERNANCE.md#个人-mac-mini-连接)的专用 SSH 入口，沿用上述同树检查。私有连接操作见本机 SOP。
 完整步骤与第二阶段交接：[Mac Mini 执行说明](../../docs/WealthPilot_4x_Phase1_PoC03_MacMini_Deployment.md)。验收状态：[PoC 03 报告](../../docs/WealthPilot_4x_Phase1_PoC03_Report.md)。
 
 | 文件 | 用途 |

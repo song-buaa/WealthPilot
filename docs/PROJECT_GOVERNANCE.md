@@ -23,9 +23,9 @@ Product Owner 明确要求效率优先、实用优先、维护成本优先。适
 
 ### 个人 Mac Mini 连接
 
-WealthPilot 是个人项目；个人生产 Mini 只沿既有 **Tailscale + macOS 原生 SSH + 本人交互密码建立 ControlMaster** 连接。固定 alias `wealthpilot-poc03-mini`，目标 `songbin@100.97.137.119:22`，ControlPath `~/.ssh/wpmini-poc03/c.sock`，使用 `ControlPersist yes`，无空闲超时。每次先执行 `ssh -O check wealthpilot-poc03-mini`，有效时直接复用。连接主动关闭、设备重启或网络连接实际失效后，由本人在 MacBook Terminal 按 SOP 重新认证。首次建立命令继承别名配置，省略命令行的时长覆盖。现有 master 沿用启动时的设置，更新从下次建立时生效。Codex 不索取密码或尝试替代身份。
+WealthPilot 个人 Mini 通过 **Tailscale + macOS 原生 SSH** 连接。正常生产发布使用 `wealthpilot-mini-deploy` 专用 Ed25519 身份，严格校验已确认的主机指纹。专用密钥只接入部署分发器，支持状态、探针、非特权制品准备与受限切换。禁用密码提示、公司身份及 Agent 转发。新连接无需 ControlMaster 或 sudo 缓存。首次安装由个人 Mac mini 原生管理员授权。
 
-**禁止在 WealthPilot 使用公司的 `sshm` Skill、公司 SSH Agent 或公司公钥。** 严格主机校验及原 SOP 固定指纹继续生效；主机记录缺失不等于密码问题，不关闭校验、不接受新指纹、不擅改 SSH/生产配置。连接成功不扩大当前任务的生产权限。
+原 `wealthpilot-poc03-mini` 保留只读诊断和人工维护。既有 ControlMaster 可继续复用，`ControlPersist yes`；必要人工密码只在本人 Terminal 输入。WealthPilot 不使用公司的 `sshm` Skill、公司 SSH Agent 或公司公钥。设备连接和免密切换权限均不代替任务级授权。
 
 唯一详细操作指南是现有本机 `MacBook-MacMini-SSH-SOP.md`，当前迁移位置：`/Users/songbin/Developer/_archives/2026-11-01/Documents/Codex/2026-10-30/task/MacBook-MacMini-SSH-SOP.md`。旧 Documents 路径只作追溯；文件再次迁移时按文件名在已验证 Developer 根下定位，不重建旧入口。本节只维护规范和指针，不复制连接指南或保存凭证。
 
@@ -78,7 +78,7 @@ main 保持线性历史，禁止删除及非快进推送，要求候选跟上 ma
 
 1. 核对最新 main、候选 SHA、Git Tree 和实际 PR 验证。按授权合并，确认 PR 与最终 main SHA 的对应关系，并核对最终 Tree 与受验 Tree 完全一致。证据记录 PR、Run、SHA 与 Tree。干净的本地 main 可快进更新，保留其他 worktree 的工作。
 2. 纯文档不部署。任务级授权包含发布时，沿原 Mini `install-github` 安装精确的 main ancestor。使用已升级安装器，它核查目标关联的正式合并 PR、固定仓库的 workflow、最新运行、实际 checkout 和相同 Tree。异常树、失败或缺失证据停止安装。离线包只用于应急。
-3. 复用哈希锁定的依赖制品及现有合格备份。安装不切换运行版本，调用方仍负责必要的启动入口备份和实际切换。普通可逆代码按影响核对实际运行版本、轻量 Web/服务健康及本次变更。数据迁移或不可逆操作按风险取得一致性备份及必要恢复证据。代码回退前核对 Schema 和已写入数据兼容性。
+3. 常规可逆代码发布通过固定 SSH 部署入口准备非活动制品，随后由 root 所有、服务用户不可写的入口核对官方发布证据后切换。候选代码与 Web 构建以服务用户运行；root 入口只管理固定服务和版本配置。生产变更只按已有任务授权执行。复用哈希锁定的依赖制品及现有合格备份。安装不切换运行版本，调用方仍负责必要的启动入口备份和实际切换。普通可逆代码按影响核对实际运行版本、轻量 Web/服务健康及本次变更。数据迁移或不可逆操作按风险取得一致性备份及必要恢复证据。代码回退前核对 Schema 和已写入数据兼容性。
 6. 代码回滚前核对数据/schema兼容性，不盲目覆盖共享 WAL。数据库回滚不能撤销券商已接订单；撤单/重试等 mutation 另行授权。常驻恢复、代理网络、每个数据源和真实成交逐项留证，不从 CI/health 推导全部 PASS。
 
 ## 7. 当前已知限制与技术债
