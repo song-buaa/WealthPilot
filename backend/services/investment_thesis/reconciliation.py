@@ -326,15 +326,22 @@ def reconcile_portfolio(thesis_store, database, request, contract=None, *, at=No
                        for checkpoint, (path, steps) in zip(record["expected_checkpoints"], planned)]
         allocation, concentration = current["actual_allocation"], current["actual_concentration"]
         denominator = decimal(current["qualification"].get("investable_denominator_cny"))
+        prior_basis = record["evidence_archive"]["policy"]["structured_bundle"].get("allocation", {}).get("denominator")
+        current_basis = current["policy"].get("structured_bundle", {}).get("allocation", {}).get("denominator")
+        denominator_basis_changed = bool(prior_basis and current_basis and prior_basis != current_basis)
+        if denominator_basis_changed:
+            result["denominator_basis_change"] = {"previous": prior_basis, "current": current_basis,
+                                                  "comparison": "DIFFERENT_POLICY_BASIS"}
         for stage in checkpoints:
             expected_denominator = decimal(stage["expected_denominator_cny"])
             stage["current_minus_planned_denominator_cny"] = (
-                denominator-expected_denominator if denominator is not None and expected_denominator is not None else None)
+                denominator-expected_denominator if not denominator_basis_changed
+                and denominator is not None and expected_denominator is not None else None)
             stage["budget_amount_differences_cny"] = {}
             for bucket, expected in (stage["expected_budget_gaps"] or {}).items():
                 latest = allocation.get("secondary", {}).get(bucket, {})
                 left, right = decimal(expected["amount_cny"]), decimal(latest.get("amount_cny"))
-                stage["budget_amount_differences_cny"][bucket] = right-left if left is not None and right is not None else None
+                stage["budget_amount_differences_cny"][bucket] = right-left if not denominator_basis_changed and left is not None and right is not None else None
         # Evaluation time is not an observed fact. Expiry and the source as-of
         # remain in the projection, so qualification changes change the receipt.
         concentration = {key:value for key,value in concentration.items() if key != "evaluated_at"}

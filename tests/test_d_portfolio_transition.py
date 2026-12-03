@@ -359,3 +359,24 @@ def test_frozen_dynamic_etf_buy_rejects_unqualified_identity(dynamic_etf_oracle,
         session.context["policy_reference"]["structured_sha256"] = digest(parse_snapshot(frozen))
     with pytest.raises(TransitionRejected, match="SCENARIO_BUY_IDENTITY_OR_CASH_INVALID"):
         run(dynamic_etf_oracle)
+
+
+def test_liquid_scope_transfer_conserves_membership_and_external_repayment():
+    from backend.services.allocation_scenarios import CashLot, Repay, Transfer, _transition_action
+
+    cash = {"start": CashLot("inside", "CNY", Decimal(100), Decimal(1), True, "AVAILABLE")}
+    tx = dict(kind="TRANSFER_CASH", action_id="out", cash_ref="start", destination_account="outside",
+              destination_currency="CNY", destination_per_source=1, amount=20, fee=1,
+              outcome="APPLIED", assumption="fixture known account boundary")
+    accounts = {"inside": True, "outside": False}
+    args = ({}, cash, {"debt": Decimal(50)}, {"CNY": Decimal(1)}, set(accounts), {})
+    event = _transition_action(Transfer(**tx), *args, investment_accounts=accounts)
+    assert event["investment_change_cny"] == Decimal(-21)
+    assert event["external_contribution_cny"] == Decimal(0)
+    reverse = Transfer(**(tx | {"action_id": "in", "cash_ref": "action:out",
+                               "destination_account": "inside", "amount": 10, "fee": 0}))
+    assert _transition_action(reverse, *args, investment_accounts=accounts)["investment_change_cny"] == Decimal(10)
+    repay = Repay(kind="REPAY_DEBT_FROM_CASH", action_id="repay", cash_ref="action:out",
+                  loan_ref="debt", amount=5, fee=0, outcome="APPLIED", assumption="fixture funds")
+    event = _transition_action(repay, *args, investment_accounts=accounts)
+    assert event["investment_change_cny"] == 0 and event["principal_repaid_cny"] == Decimal(5)
