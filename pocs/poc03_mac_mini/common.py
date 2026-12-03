@@ -50,8 +50,11 @@ def write_json(path, value):
 
 
 def digest(path):
+    sha256 = hashlib.sha256()
     with Path(path).open("rb") as data:
-        return hashlib.file_digest(data, "sha256").hexdigest()
+        for chunk in iter(lambda: data.read(1024 * 1024), b""):
+            sha256.update(chunk)
+    return sha256.hexdigest()
 
 
 def run(argv, **kwargs):
