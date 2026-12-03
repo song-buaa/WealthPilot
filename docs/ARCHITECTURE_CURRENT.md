@@ -188,7 +188,7 @@ Web `wealth_service.get_summary` 会记录聚合快照；MCP overview 通过 [re
 | [Typed Trade Intent](../backend/services/trade_intent) / [ExecutionBatchService](../backend/services/execution_batch/service.py) | 结构化理解确认、Batch/Leg、可信合约、报价/WhatIf、原币现金/费用/安全垫、版本哈希、顺序及幂等/恢复 | 不替代 OrderManager，不从财富总额推算购买力，不宣称多腿 broker 提交具备数据库原子回滚 |
 | [OrderManager](../backend/services/action/order_manager.py) / OrderRecord | 草稿/策略/订单生命周期、原适配器提交；B0 durable claim 与 `apply_broker_observation` 统一订单/累计成交及 Leg/Batch 投影，详见第 11 节 | 不等于持仓同步服务，订单成交数量不得直接合成账户现金和持仓真值 |
 | [OrderPoller](../backend/services/action/order_poller.py) | 按订单 owner/券商恢复，包含无 ID 的 SUBMITTED/UNKNOWN；每单提交，缺 ID/NOT_FOUND 不撤销或补单 | 不是完整账户同步；`scan_orphan_orders` 是启动恢复动作，启动完整 backend 不是无副作用只读检查 |
-| [SnowballSyncService](../backend/services/broker_sync/snowball/sync_service.py) / [PositionUpsertService](../backend/services/broker_sync/position_upsert_service.py) | IBKR 分支读取真实持仓及现金，存成功 snapshot，再按账户/来源对账写业务 Position | 读券商并不代表只读本地 DB；失败不得先清空业务表；不在 MCP 中直接触发生产同步 |
+| [SnowballSyncService](../backend/services/broker_sync/snowball/sync_service.py) / [PositionUpsertService](../backend/services/broker_sync/position_upsert_service.py) | IBKR 分支读取真实持仓及现金，存成功 snapshot，再按账户/来源对账写业务 Position | 读券商并不代表只读本地 DB；失败不得先清空业务表；MCP 按需同步须经私有 Backend 桥和明确账户授权 |
 
 当前存在两种执行入口，共用原底层订单权威：普通 ActionDraft → SymbolStrategy → OrderManager；Typed Intent / IB01 budget → ExecutionBatch / ExecutionLeg → SymbolStrategy → OrderManager。二者是现有职责分工；本轮不合并或新增交易体系。B3已完成交易交互交付；实际交易资格仍按当前账户/标的证据及原最终人工授权逐次判断，不能只证明Batch对象存在。
 
@@ -219,6 +219,46 @@ OrderManager 的 `place_order` 在独立短事务提交 durable UNKNOWN 认领�
 ## 12. U0 统一同步底座（已合入）
 
 原完整 backend、手动 API、北京时间 22:00 调度和 restricted 入口复用 [SyncExecutor](../backend/services/restricted_sync.py) → 原四券商 `sync_and_persist` → [PositionSnapshotRepository](../backend/services/broker_sync/repository.py) → 原 Upsert。未创建新调度器、任务队列或资产库。完整 backend 通过原 IBKR adapter 的只读 facade 取数，不更改其已授权交易开关；restricted 保留原严格只读进程前提。
+
+`start_account_sync` 使用原私有 prepare 保护桥及原完整 Backend 的显式券商启用范围。候选入口默认关闭。只有 MCP 启动环境设置 `WEALTHPILOT_ACCOUNT_SYNC_ENABLED=1`、已有 real/prepare 配置，并且 Backend 指定 `WEALTHPILOT_ACCOUNT_SYNC_APPROVAL_FILE`、配置 `WEALTHPILOT_ENABLED_SYNC_BROKERS` 时才能使用。MCP 仍不持有私人账户凭据。
+
+每次操作先用 `get_trade_and_sync_status` 的 `account_sync` 分支读取目标账户及规范不透明引用。操作者在受信本机发行私有批准文件，仅供 Backend 读取，使用既有私有文件约束（同 OS 用户、普通文件、0600、私有父目录）。文件按实际时钟填写 `operation="account_sync"`、`portfolio_id`、规范 `broker`、`account_ref`、`request_id`、`approved_at` 和 `expires_at`（ISO 8601 时区时间，有效期最长五分钟）。交易账户组显示为 IBKR 时，已经核实实际 IBKR 配置才允许 `ibkr` 作为输入，Run 和授权使用原 `snowball` 存储标识。批准文件经本机受信操作者写入，Chat 或 MCP 没有签发或修改接口。用固定私有路径并原子替换，不将批准文件加入 Git。
+
+以下命令由操作者在可信本机终端运行。配置路径及目标参数使用当次核对值。终端确认一项新请求，写入同目录临时文件再原子替换。该文件不交给 Chat。
+
+```bash
+python3 - "$WEALTHPILOT_ACCOUNT_SYNC_APPROVAL_FILE" "$PORTFOLIO_ID" "$BROKER" "$ACCOUNT_REF" "$REQUEST_ID" <<'PY'
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+from tempfile import NamedTemporaryFile
+
+target, portfolio, broker, account_ref, request_id = sys.argv[1:]
+target = Path(target)
+parent = target.parent.resolve(strict=True)
+info = parent.stat()
+if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+    raise SystemExit("Approval directory must be owned by the operator with mode 0700")
+target = parent / target.name
+print(f"Approve one sync: Portfolio {portfolio} / {broker} / {account_ref} / {request_id}")
+with open("/dev/tty") as tty:
+    print("Type APPROVE to issue the five-minute grant: ", end="", flush=True)
+    if tty.readline().strip() != "APPROVE":
+        raise SystemExit("No approval issued")
+now = datetime.now(timezone.utc)
+with NamedTemporaryFile(mode="w", dir=parent, delete=False) as file:
+    json.dump(dict(operation="account_sync", portfolio_id=int(portfolio), broker=broker,
+                   account_ref=account_ref, request_id=request_id, approved_at=now.isoformat(),
+                   expires_at=(now + timedelta(minutes=5)).isoformat()), file)
+os.replace(file.name, target)
+PY
+```
+
+新请求在原 claim 事务内校验批准并绑定 Run。一旦受理，同 ID 与同账户返回原 Run（含租约过期，过期从只读投影可见），跨范围返回冲突。busy 表示本请求未受理，返回并行 Run ID，accepted_at 为空。读取原并行 Run，不自动重试。启动结果未知时仅按原 request_id 查询。B2 成交覆盖验证必须有同账户事件与原 import 收据。旧 Run 缺新增查询时钟或 Run 到 import 的引用时保留 UNKNOWN。既有 22:00 调度不依赖此能力，不新增 Schema、调度或余额账本。
+
 
 原 PositionSnapshotRun 在短事务内认领 Portfolio/broker/account/source，提交 token/300 秒租约后才外部 I/O。跨连接唯一索引限制同 owner 一个 running；发布重新锁库、重读 owner/token/租约，原子写快照、Position 与 success。过期旧 worker 不得覆盖新结果；崩溃 run 仅可在租约过期后由后续请求替换，旧 NULL context 必须人工核实。没有新增 queued/retry_wait 状态或后台持久重试扫描器。
 

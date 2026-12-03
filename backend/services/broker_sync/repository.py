@@ -29,6 +29,14 @@ def context(run):
     return json.loads(run.context_json or "{}")
 
 
+def account_request_run(session, portfolio_id, request_id):
+    from sqlalchemy import func
+
+    return session.query(PositionSnapshotRun).filter_by(portfolio_id=portfolio_id, sync_source="api").filter(
+        func.json_extract(PositionSnapshotRun.context_json, "$.account_sync_request_id") == request_id
+    ).one_or_none()
+
+
 def published_positions(session, run):
     """Fingerprint the actual scoped business projection, never a second calculation.
 
@@ -91,7 +99,7 @@ class PositionSnapshotRepository:
                 PositionSnapshotRun.portfolio_id != portfolio_id).first()):
             raise ValueError("ACCOUNT_PORTFOLIO_AMBIGUOUS")
 
-    def create_run(self, broker, account_id, sync_source="api", triggered_by="manual", *, freshness_seconds=None, fill_only=False):
+    def create_run(self, broker, account_id, sync_source="api", triggered_by="manual", *, freshness_seconds=None, fill_only=False, account_request=None):
         portfolio_id = self._portfolio_id()
         existing_id = self.session.info.get("sync_run_id")
         if existing_id is not None:
@@ -104,6 +112,8 @@ class PositionSnapshotRepository:
         self._begin()
         now = datetime.now(timezone.utc)
         if not account_id or account_id in {"pending", "unknown", "__unconfigured__"}:
+            if account_request is not None:
+                raise ValueError("ACCOUNT_SYNC_SCOPE_MISMATCH")
             run = PositionSnapshotRun(portfolio_id=portfolio_id, broker=broker,
                 account_id="__unconfigured__", sync_source=sync_source, triggered_by=triggered_by,
                 status="failed", started_at=now, finished_at=now, error_message="SYNC_ACCOUNT_UNCONFIGURED")
@@ -114,6 +124,16 @@ class PositionSnapshotRepository:
         except Exception:
             self.session.rollback()
             raise
+        if account_request is not None:
+            request_id, expected_account, authorize = account_request
+            if triggered_by != "manual" or account_id != expected_account:
+                raise ValueError("ACCOUNT_SYNC_SCOPE_MISMATCH")
+            prior = account_request_run(self.session, portfolio_id, request_id)
+            if prior is not None:
+                if (prior.broker, prior.account_id) != (broker, account_id):
+                    raise ValueError("ACCOUNT_SYNC_REQUEST_CONFLICT")
+                raise SyncReusable(prior.id)
+            authorize()
         active = self.session.query(PositionSnapshotRun).filter_by(portfolio_id=portfolio_id,
             broker=broker, account_id=account_id, sync_source=sync_source, status="running").first()
         if active:
@@ -148,7 +168,8 @@ class PositionSnapshotRepository:
             sync_source=sync_source, triggered_by=triggered_by, status="running", started_at=now,
             context_json=json.dumps({"version":1, "token":token,
                 "lease_until":(now+timedelta(seconds=self.LEASE_SECONDS)).isoformat(),
-                "quality":"pending", "issues":[]}))
+                "quality":"pending", "issues":[],
+                **({"account_sync_request_id": request_id} if account_request is not None else {})}))
         self.session.add(run)
         self.session.flush()
         from app.fill_sync import bind_targets
@@ -229,7 +250,9 @@ class PositionSnapshotRepository:
         meta.update(quality="unavailable", issues=[error_message.split(":",1)[0]])
         if source_metadata:
             meta.update({k:source_metadata[k] for k in ("unsupported_assets", "retry_after_seconds", "unvalued_assets", "balance_inventory",
-                         "account_permission_groups", "permission_semantics", "balance_validation_error")
+                         "account_permission_groups", "permission_semantics", "balance_validation_error",
+                         "account_response_at", "account_update_time", "history_query", "history_coverage",
+                         "history_reason_code", "price_as_of", "price_time_basis", "asset_price_times", "source")
                          if k in source_metadata})
         run.context_json = json.dumps(meta)
         run.finished_at, run.status = datetime.now(timezone.utc), "failed"

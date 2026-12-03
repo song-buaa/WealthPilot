@@ -10,11 +10,12 @@ from typing import Literal, Optional
 
 import os
 import pytz
-from fastapi import APIRouter, BackgroundTasks
+from fastapi import APIRouter, BackgroundTasks, Header
 from pydantic import BaseModel
 from sqlalchemy import desc
 
 from app.database import get_session
+from pocs.chatgpt_skills.contracts import AccountSyncQuery, AccountSyncStart
 # Preserve the existing API import surface while sharing framework-free logic.
 from app.sync_status import SAFE_SYNC_CODES, safe_sync_reason, public_sync_attempt, _public_quality
 
@@ -264,3 +265,73 @@ def trigger_sync(req: TriggerRequest, background_tasks: BackgroundTasks):
 @router.get("/status", response_model=SyncStatusResponse)
 def sync_status_endpoint():
     return get_sync_status()
+
+
+def _account_error(exc):
+    from fastapi import HTTPException
+    from backend.services.broker_sync.account_sync import ERRORS
+
+    code = str(exc) if str(exc) in ERRORS else "ACCOUNT_SYNC_UNAVAILABLE"
+    if code == "ACCOUNT_SYNC_RUN_NOT_FOUND":
+        status_code = 404
+    elif code.startswith("ACCOUNT_SYNC_APPROVAL_"):
+        status_code = 403
+    elif code in {"ACCOUNT_SYNC_UNAVAILABLE", "ACCOUNT_SYNC_NOT_CONFIGURED"}:
+        status_code = 503
+    else:
+        status_code = 409
+    return HTTPException(status_code, code)
+
+
+def _account_executor(authorization):
+    from fastapi import HTTPException
+    from backend.api.asset_analysis import _authorized
+    from backend.core.demo_mode import PUBLIC_DEMO_MODE
+    from backend.services.broker_sync.account_sync import APPROVAL_ENV
+
+    _authorized(authorization)
+    if (PUBLIC_DEMO_MODE or not os.environ.get(APPROVAL_ENV)
+            or not os.environ.get("WEALTHPILOT_ENABLED_SYNC_BROKERS")):
+        raise HTTPException(503, "ACCOUNT_SYNC_NOT_CONFIGURED")
+    return _executor()
+
+
+@router.post("/account-sync/start")
+def start_account_sync(request: AccountSyncStart, tasks: BackgroundTasks,
+                       authorization: str | None = Header(default=None)):
+    from backend.services.broker_sync.account_sync import authorize, receipt, scope
+    from services.broker_sync.models import PositionSnapshotRun
+    from services.broker_sync.repository import SyncBusy, SyncReusable
+
+    executor = _account_executor(authorization)
+    try:
+        with get_session() as db:
+            db.info["portfolio_id"] = executor.portfolio_id
+            broker, account, ref = scope(db, executor, broker=request.broker, account_ref=request.account_ref)
+        state = None
+        try:
+            run_id = executor.reserve_account(broker, account, request.request_id,
+                lambda: authorize(executor.portfolio_id, broker, ref, request.request_id))
+        except SyncReusable as exc:
+            run_id = exc.run_id
+        except SyncBusy as exc:
+            run_id, state = exc.run_id, "busy"
+        else:
+            tasks.add_task(executor.execute, broker, run_id)
+        with get_session() as db:
+            return receipt(db.get(PositionSnapshotRun, run_id), ref, state=state)
+    except ValueError as exc:
+        raise _account_error(exc) from None
+
+
+@router.post("/account-sync/status")
+def account_sync_status(request: AccountSyncQuery, authorization: str | None = Header(default=None)):
+    from backend.services.broker_sync.account_sync import status
+
+    executor = _account_executor(authorization)
+    try:
+        with get_session() as db:
+            db.info["portfolio_id"] = executor.portfolio_id
+            return status(db, executor, request)
+    except ValueError as exc:
+        raise _account_error(exc) from None

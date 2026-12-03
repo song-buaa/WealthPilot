@@ -569,3 +569,57 @@ def test_live_open_orders_discovery_and_protected_bridge(monkeypatch):
                 assert not response.is_error and response.structured_content["brokers"][0]["orders"] is None
                 assert "private-network-error" not in json.dumps(response.structured_content)
     asyncio.run(run())
+
+
+def test_account_sync_opt_in_and_compatible_read_branch(monkeypatch):
+    from types import SimpleNamespace
+    from pocs.chatgpt_skills.prepare import PrepareClient
+    from pocs.chatgpt_skills.server import BusinessClient, create_server
+
+    calls = []
+    status = dict(schema_version="wealthpilot.trade-sync.v1", synthetic=False,
+        queried_at="2026-12-03T10:00:00Z", status="partial", scope="fixture", items=[])
+
+    def orders(_self, operation, body):
+        calls.append(("stored", operation, body))
+        return status
+
+    def bridge(_self, path, body):
+        calls.append(("bridge", path, body))
+        if path == "/start":
+            if body["request_id"] == "lost":
+                raise ValueError("ANALYSIS_PREPARE_UNAVAILABLE")
+            return dict(run_id=5, broker="binance", account_ref="account_" + "0"*20,
+                state="running", accepted_at="2026-12-03T10:00:00Z", finished_at=None, reason_code=None)
+        return status
+
+    monkeypatch.setattr(BusinessClient, "call", orders)
+    monkeypatch.setattr(PrepareClient, "__init__", lambda self, _: None)
+    monkeypatch.setattr(PrepareClient, "account_sync", bridge)
+
+    async def run():
+        settings = SimpleNamespace(real_config="configured", prepare_config="configured", web_base_url="")
+        for enabled in ("0", "1"):
+            monkeypatch.setenv("WEALTHPILOT_ACCOUNT_SYNC_ENABLED", enabled)
+            async with Client(create_server(settings), mode="legacy") as client:
+                tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+                assert ("start_account_sync" in tools) == (enabled == "1")
+                read = "get_trade_and_sync_status"
+                assert tools[read].annotations.read_only_hint and not tools[read].annotations.open_world_hint
+                assert not (await client.call_tool(read, {"request": {}})).is_error
+                assert calls[-1] == ("stored", read, {"order_id": None, "batch_id": None, "symbol": None, "limit": 10})
+                assert (await client.call_tool(read, {"request": {"account_sync": {"run_id": 5}, "symbol": "BTC"}})).is_error
+                queried = await client.call_tool(read, {"request": {"account_sync": {"request_id": "lost"}}})
+                assert queried.is_error == (enabled == "0")
+                if enabled == "1":
+                    assert not tools["start_account_sync"].annotations.read_only_hint
+                    assert tools["start_account_sync"].annotations.open_world_hint
+                    assert calls[-1][0:2] == ("bridge", "/status")
+                    body = {"broker": "binance", "request_id": "ready"}
+                    bad = await client.call_tool("start_account_sync", {"request": body | {"confirmed": True}})
+                    assert bad.is_error and calls[-1][1] == "/status"
+                    started = await client.call_tool("start_account_sync", {"request": body})
+                    assert started.structured_content["run_id"] == 5
+                    uncertain = await client.call_tool("start_account_sync", {"request": body | {"request_id": "lost"}})
+                    assert uncertain.is_error and "QUERY_REQUEST_ID" in str(uncertain.content)
+    asyncio.run(run())

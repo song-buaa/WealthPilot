@@ -251,7 +251,7 @@ def test_complete_zero_balance_and_incremental_cursor(context):
     with c.sessions() as db:
         assert all(p.quantity == 0 for p in db.query(Position).all())
         assert db.query(HistoryEvent).count() == 2
-    assert source.calls[-1][1]["fromId"] == "1"
+    assert [params["fromId"] for path, params in source.calls if path == "/api/v3/myTrades"][-1] == "1"
 
 
 @pytest.mark.parametrize("endpoint", ["/api/v3/order", "/api/v3/order/test", "/sapi/v1/capital/withdraw/apply",
@@ -478,7 +478,9 @@ def test_history_rate_limit_publishes_new_balance_without_unproven_history(conte
         assert db.query(HistoryEvent).count() == 1
         assert db.query(Position).filter_by(symbol="USDT:CRYPTO").one().quantity == 90
         meta = json.loads(db.get(PositionSnapshotRun, run_id).context_json)
-        assert meta["complete"] is True
+        assert meta["complete"] is False
+        assert meta["history_query"]["status"] == "failed"
+        assert not meta["history_query"]["terminal_page"]
         assert meta["history_coverage"] == "UNAVAILABLE_FOR_CURRENT_RUN"
         assert meta["history_reason_code"] == "BINANCE_RATE_LIMITED"
         assert meta["history_cursor"] == 0
@@ -514,7 +516,7 @@ def test_reference_rate_limit_halts_followup_and_publishes_verified_inventory(co
         return original(path, query, headers)
     source.transport = limited
     run_id = publish(context, source)
-    assert [p for p, _ in source.calls] == ['/api/v3/time', '/api/v3/account', '/api/v3/ticker/price']
+    assert [p for p, _ in source.calls] == ['/api/v3/time', '/api/v3/account', '/api/v3/myTrades', '/api/v3/ticker/price']
     with context.sessions() as db:
         btc = db.query(Position).filter_by(symbol="BTC:CRYPTO").one()
         assert btc.quantity == pytest.approx(0.00123457)
@@ -523,7 +525,8 @@ def test_reference_rate_limit_halts_followup_and_publishes_verified_inventory(co
         assert run.status == 'success'
         meta = json.loads(run.context_json)
         assert meta['retry_after_seconds'] == 90
-        assert meta['history_coverage'] == 'UNAVAILABLE_FOR_CURRENT_RUN'
+        assert meta['history_query']['status'] == 'completed_with_events'
+        assert meta['history_import_id']
 
 
 def test_enabled_status_before_first_run(context, monkeypatch):
@@ -945,7 +948,7 @@ def test_extra_market_quotes_remain_bounded_and_history_is_btc_only(context):
         source.client().get('/api/v3/aggTrades', {'symbol': 'ETH/USDT'})
 
 
-def test_extra_asset_rate_limit_stops_before_history_and_retains_verified_cash(context):
+def test_extra_asset_rate_limit_happens_after_history_and_retains_verified_cash(context):
     from app.models import Position
     source = cash_source()
     publish(context, source)
@@ -959,7 +962,7 @@ def test_extra_asset_rate_limit_stops_before_history_and_retains_verified_cash(c
         return original(path, query, headers)
     source.transport = limited
     publish(context, source)
-    assert not any(p == '/api/v3/myTrades' for p, _ in source.calls)
+    assert [p for p, _ in source.calls][-3:] == ['/api/v3/myTrades', '/api/v3/ticker/price', '/api/v3/aggTrades']
     with context.sessions() as db:
         assert db.query(Position).count() == 3
         assert db.query(Position).filter_by(currency='USD').one().quantity == 33
@@ -1121,3 +1124,91 @@ def test_open_orders_requires_signed_btcusdt_get_only():
     _, values, headers = calls[-1]
     assert values["symbol"] == "BTCUSDT" and values["signature"]
     assert headers["X-MBX-APIKEY"] == CONFIG.api_key
+
+
+def test_trade_receipt_distinguishes_import_and_empty_terminal_page(context):
+    from backend.services.broker_sync.account_sync import status
+    from backend.services.restricted_sync import SyncExecutor
+    from pocs.chatgpt_skills.contracts import AccountSyncQuery
+
+    source = Source()
+    run = publish(context, source)
+    next_run = publish(context, source)
+    executor = SyncExecutor(["binance"], 7, session_factory=context.sessions,
+        account_resolver=lambda db, broker: CONFIG.account_id)
+    with context.sessions() as db:
+        first = status(db, executor, AccountSyncQuery(run_id=run, execution_id="BTCUSDT:0"))["items"][0]
+        latest = status(db, executor, AccountSyncQuery(broker="binance", execution_id="BTCUSDT:0"))["items"][0]
+        unknown = status(db, executor, AccountSyncQuery(run_id=run, execution_id="BTCUSDT:99"))["items"][0]
+        assert first["execution_coverage"]["status"] == "IMPORTED_BY_THIS_RUN"
+        assert first["execution_coverage"]["executed_at"]
+        assert first["run_data"]["history_query"] | {"finished_at": None} == dict(
+            pair="BTCUSDT", status="completed_with_events", terminal_page=True, from_id=0,
+            last_returned_id=0, pages_scanned=1, finished_at=None)
+        assert first["run_data"]["cash_as_of"] is None
+        assert first["run_data"]["account_update_time"] == 1
+        assert latest["run"]["run_id"] == next_run
+        assert latest["run_data"]["history_query"]["status"] == "completed_empty"
+        assert latest["run_data"]["history_query"]["from_id"] == 1
+        assert latest["run_data"]["history_query"]["finished_at"]
+        assert latest["execution_coverage"]["status"] == "IMPORTED_IN_ACCOUNT"
+        assert latest["execution_coverage"]["import_run_id"] == run
+        assert latest["last_good_data"]["balances"] == [
+            dict(asset="BTC", free="0.00123456", locked="1E-8", quantity="0.00123457"),
+            dict(asset="USDT", free="100.00", locked="20.00", quantity="120.00"),
+        ]
+        assert unknown["execution_coverage"] == {"status": "UNKNOWN"}
+
+
+def test_public_quote_and_kline_reuse_connect_without_signing(monkeypatch):
+    from backend.services.broker_sync.binance import client
+    from backend.services.market_data.public_kline import binance_rows
+    from backend.services.market_data.quote_service import _binance
+
+    monkeypatch.setenv("BINANCE_HTTPS_CONNECT_PORT", "7892")
+    monkeypatch.setenv("BINANCE_API_KEY", "synthetic-key-not-for-market")
+    monkeypatch.setenv("BINANCE_API_SECRET", "synthetic-secret-not-for-market")
+    stamp = int(datetime.now(timezone.utc).timestamp() * 1000)
+    payload = {"/api/v3/time": {"serverTime": stamp}, "/api/v3/aggTrades": [{"p": "10000", "T": stamp - 100}],
+               "/api/v3/ticker/24hr": {}, "/api/v3/klines": [[stamp, "1", "1", "1", "1", "1", stamp+59999]]}
+    calls = []
+
+    def connect(self, path, query, headers):
+        calls.append(path)
+        assert self.config.https_connect_port == 7892
+        assert self.config.api_key == self.config.api_secret == ""
+        assert "signature" not in query and "X-MBX-APIKEY" not in headers
+        return 200, {}, json.dumps(payload[path]).encode()
+
+    monkeypatch.setattr(client.BinanceReadonlyClient, "_send_via_connect", connect)
+    assert _binance()[0]
+    assert not binance_rows(1, None, None).bars.empty
+    assert calls == ["/api/v3/time", "/api/v3/aggTrades", "/api/v3/ticker/24hr", "/api/v3/time", "/api/v3/klines"]
+    with pytest.raises(ValueError, match="BINANCE_READONLY_ENDPOINT_REQUIRED"):
+        client.BinanceReadonlyClient.public_market_data().get("/api/v3/account")
+    monkeypatch.setenv("BINANCE_HTTPS_CONNECT_PORT", "65536")
+    with pytest.raises(ValueError, match="BINANCE_CONNECT_PROXY_INVALID"):
+        client.BinanceReadonlyClient.public_market_data()
+
+
+def test_incomplete_history_after_full_page_never_imports_partial_results(context):
+    from services.broker_sync.repository import context as run_context
+
+    source = Source()
+    source.fills = [fill(i) for i in range(1000)]
+    original = source.transport
+
+    def intermittent(path, query, headers):
+        if path == "/api/v3/myTrades" and dict(parse_qsl(query))["fromId"] == "1000":
+            return 429, {"Retry-After": "45"}, b'{"code":-1003}'
+        return original(path, query, headers)
+
+    source.transport = intermittent
+    run = publish(context, source)
+    with context.sessions() as db:
+        row = run_context(db.get(context.Run, run))
+        receipt = row["history_query"]
+        assert receipt["status"] == "incomplete" and receipt["pages_scanned"] == 1
+        assert receipt["last_returned_id"] is None and not receipt["terminal_page"]
+        assert "history_import_id" not in row
+    assert all(p not in {"/api/v3/ticker/price", "/api/v3/aggTrades"} for p, _ in source.calls)

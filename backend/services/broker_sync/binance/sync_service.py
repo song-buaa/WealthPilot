@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 
+from app.sync_status import SAFE_SYNC_CODES
 from . import valid_asset_code
 from .client import BinanceReadonlyClient, configuration, verify_spot_identity
 from backend.services.broker_sync.schema import Position, cash_position
@@ -159,7 +160,9 @@ class BinanceSyncService:
             unvalued_assets=[], asset_price_times={})
         for asset in sorted(getattr(self, "previous_assets", set()) - balances.keys()):
             self._unvalued(asset, None, None, "PREVIOUS_BALANCE_MISSING")
-        self.metadata["retry_after_seconds"] = self.client.retry_after
+        return balances, received
+
+    def _parity_reference(self):
         try:
             peg = self.client.get("/api/v3/ticker/price", {"symbol": "USDCUSDT"})
             if peg.get("symbol") != "USDCUSDT":
@@ -175,7 +178,6 @@ class BinanceSyncService:
             if str(exc) == "BINANCE_RATE_LIMITED":
                 self.market_data_limited = True
             self.metadata["issues"].append("USDT_PARITY_REFERENCE_UNVERIFIED")
-        return balances, received
 
     def _unvalued(self, asset, free, locked, reason):
         self.metadata["unvalued_assets"].append(dict(asset=asset, symbol="CASH-USD:US" if asset == "USD" else asset + ":CRYPTO",
@@ -243,7 +245,9 @@ class BinanceSyncService:
                         raise PriceUnavailable("BINANCE_RATE_LIMITED")
                     price, proof = self._price(asset)
                 except ValueError as exc:
-                    reason = getattr(exc, "predicate", "QUOTE_UNAVAILABLE")
+                    reason = getattr(exc, "predicate", None)
+                    if reason is None:
+                        reason = str(exc) if str(exc) in SAFE_SYNC_CODES else "QUOTE_UNAVAILABLE"
                     if str(exc) == "BINANCE_RATE_LIMITED":
                         self.market_data_limited = True
                         reason = "BINANCE_RATE_LIMITED"
@@ -283,8 +287,8 @@ class BinanceSyncService:
             self.metadata.update(price_pair="BTCUSDT", price_quote_asset="USDT")
         return result
 
-    def _history(self, start_id):
-        rows, seen = [], {}
+    def _history(self, start_id, *, receipt=None):
+        seen = {}
         cursor = start_id
         for _ in range(10):
             page = self.client.get("/api/v3/myTrades", {"symbol": "BTCUSDT", "fromId": cursor, "limit": 1000})
@@ -297,7 +301,8 @@ class BinanceSyncService:
                 if identifier in seen and row != seen[identifier]:
                     raise ValueError("HISTORY_EVENT_CONFLICT")
                 seen[identifier] = row
-            rows.extend(page)
+            if receipt is not None:
+                receipt["pages_scanned"] += 1
             if len(page) < 1000:
                 return trade_events(list(seen.values()))
             cursor = max(row["id"] for row in page) + 1
@@ -330,21 +335,29 @@ class BinanceSyncService:
 
         def fetch():
             balances, received = self._balances()
-            positions = self._positions(balances, received)
             self.events = []
             self.metadata["history_coverage"] = "BTCUSDT_EXECUTIONS_ONLY_NO_TRANSFERS_OR_OPENING"
+            history = self.metadata["history_query"] = dict(pair="BTCUSDT", from_id=cursor,
+                terminal_page=False, last_returned_id=None, pages_scanned=0)
             try:
-                if self.market_data_limited:
-                    raise ValueError("BINANCE_RATE_LIMITED")
-                self.events = self._history(cursor)
+                self.events = self._history(cursor, receipt=history)
+                history.update(terminal_page=True,
+                    status="completed_with_events" if self.events else "completed_empty",
+                    last_returned_id=max((e["source_trade_id"] for e in self.events), default=None))
             except ValueError as exc:
                 self.metadata["history_coverage"] = "UNAVAILABLE_FOR_CURRENT_RUN"
                 self.metadata["issues"].append("BINANCE_HISTORY_UNAVAILABLE")
-                if str(exc) in {"BINANCE_RATE_LIMITED", "BINANCE_HISTORY_PAGE_INVALID", "BINANCE_HISTORY_LIMIT",
-                                "BINANCE_TRADE_VALUE_CONFLICT", "BINANCE_RESPONSE_INVALID"}:
-                    self.metadata["history_reason_code"] = str(exc)
+                reason = str(exc) if str(exc) in SAFE_SYNC_CODES else "BINANCE_HISTORY_UNAVAILABLE"
+                self.metadata["history_reason_code"] = reason
+                history.update(status="incomplete" if history["pages_scanned"] else "failed", reason_code=reason)
+                self.market_data_limited = reason == "BINANCE_RATE_LIMITED"
+            history["finished_at"] = datetime.now(timezone.utc).isoformat()
             self.metadata["history_cursor"] = max([cursor - 1] + [e["source_trade_id"] for e in self.events])
-            return positions
+            if self.market_data_limited:
+                self.metadata["issues"].append("USDT_PARITY_REFERENCE_UNVERIFIED")
+            else:
+                self._parity_reference()
+            return self._positions(balances, received)
 
         def reconcile(session, upsert, snapshots):
             if self.metadata.get("complete") is False:
@@ -368,10 +381,14 @@ class BinanceSyncService:
                     instrument_keys=["listing:BTC:CRYPTO:USD:CRYPTO_SPOT"],
                     evidence_ref="Binance Spot BTCUSDT executions; transfers and opening unproven")
                 raw = json.dumps(self.events, sort_keys=True).encode()
-                import_batch(session, portfolio_id, "binance", self.account_id,
+                imported = import_batch(session, portfolio_id, "binance", self.account_id,
                     "binance_spot", hashlib.sha256(raw).hexdigest(), self.events, coverage,
                     source_metadata=dict(account_id=self.account_id, source_timezone="UTC",
                         issues=["OPENING_AND_TRANSFERS_UNPROVEN"]), commit=False)
+                run = session.get(PositionSnapshotRun, session.info["sync_publish_run_id"])
+                meta = json.loads(run.context_json)
+                meta["history_import_id"] = imported["import_id"]
+                run.context_json = json.dumps(meta)
 
         def metadata():
             return {**self.metadata, "retry_after_seconds": self.client.retry_after}
