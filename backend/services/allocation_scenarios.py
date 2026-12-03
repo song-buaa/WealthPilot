@@ -531,18 +531,18 @@ class TransitionRejected(ValueError):
 
 def simulate_transition(request, *, holdings, cash, loans, total_debt, net_assets,
                         denominator, rates, accounts, instruments, evaluate, archive_stage_holdings=False,
-                        investment_accounts=None):
+                        investment_accounts=None, research_accounts=None, research_sales=None):
     """Evaluate independent paths from one immutable baseline. All money is Decimal."""
     with localcontext() as ctx:
         ctx.prec = 60
         return _simulate_transition(request, holdings, cash, loans, total_debt, net_assets,
                                     denominator, rates, accounts, instruments, evaluate, archive_stage_holdings,
-                                    investment_accounts)
+                                    investment_accounts, research_accounts, research_sales)
 
 
 def _simulate_transition(request, holdings, cash, loans, total_debt, net_assets,
                          denominator, rates, accounts, instruments, evaluate, archive_stage_holdings,
-                         investment_accounts):
+                         investment_accounts, research_accounts, research_sales):
     def investable(securities, balances):
         return (sum((row.amount_cny for row in securities.values()), ZERO)
                 + sum((lot.cny for lot in balances.values() if lot.included), ZERO))
@@ -570,7 +570,8 @@ def _simulate_transition(request, holdings, cash, loans, total_debt, net_assets,
             opening = investable(securities, balances)
             for action in stage.actions if stage else ():
                 event = _transition_action(action, securities, balances, debts, rates, accounts, instruments,
-                                           investment_accounts=investment_accounts)
+                                           investment_accounts=investment_accounts,
+                                           research_accounts=research_accounts, research_sales=research_sales)
                 events.append(event)
                 debt = debt - event["principal_repaid_cny"] if debt is not None else None
                 if nw is not None:
@@ -612,7 +613,8 @@ def _simulate_transition(request, holdings, cash, loans, total_debt, net_assets,
     return paths
 
 
-def _transition_action(action, securities, balances, debts, rates, accounts, instruments, *, investment_accounts=None):
+def _transition_action(action, securities, balances, debts, rates, accounts, instruments, *,
+                       investment_accounts=None, research_accounts=None, research_sales=None):
     result = {"action_id": action.action_id, "kind": action.kind, "assumption": action.assumption,
               "outcome": action.outcome, "cash_state": action.outcome, "cost_cny": ZERO,
               "fx_effect_cny": ZERO, "investment_change_cny": ZERO, "principal_repaid_cny": ZERO, "external_contribution_cny": ZERO,
@@ -625,8 +627,12 @@ def _transition_action(action, securities, balances, debts, rates, accounts, ins
     cash_id = "action:" + action.action_id
     if isinstance(action, Sell):
         holding = securities.get(action.position_ref)
-        if holding is None or holding.account not in accounts:
+        eligible = (action.position_ref in research_sales if research_sales is not None
+                    else holding is not None and holding.account in accounts)
+        if holding is None or not eligible:
             raise TransitionRejected("SCENARIO_POSITION_UNAVAILABLE")
+        if research_sales is not None:
+            result["holding_basis"] = research_sales[action.position_ref]
         rate = rates.get(holding.currency)
         if rate is None or fee >= amount or amount * rate > holding.amount_cny:
             raise TransitionRejected("SCENARIO_SALE_AMOUNT_OR_FX_INVALID")
@@ -653,9 +659,14 @@ def _transition_action(action, securities, balances, debts, rates, accounts, ins
     if lot is not None and (amount + fee > lot.amount or (amount + fee) * lot.rate > lot.cny):
         raise TransitionRejected("SCENARIO_INSUFFICIENT_CASH")
     rate = lot.rate if lot else Decimal(1)  # External payroll assumption is CNY.
+    # Only hypothetical proceeds get research-account treatment. An existing
+    # opening cash lot still needs the original account and availability gates.
+    action_accounts = accounts
+    if research_accounts is not None and lot and lot.availability_basis == "SCENARIO_ACTION_OUTCOME":
+        action_accounts = accounts | research_accounts
     if isinstance(action, Buy):
         instrument = instruments.get(action.symbol)
-        if action.outcome != "APPLIED" or lot.currency != "USD" or not lot.included or lot.account not in accounts or instrument is None:
+        if action.outcome != "APPLIED" or lot.currency != "USD" or not lot.included or lot.account not in action_accounts or instrument is None:
             raise TransitionRejected("SCENARIO_BUY_IDENTITY_OR_CASH_INVALID")
         row, economic, evidence = instrument
         securities[cash_id] = ScenarioHolding(cash_id, amount * rate, lot.account, lot.currency,
@@ -666,10 +677,10 @@ def _transition_action(action, securities, balances, debts, rates, accounts, ins
         if action.destination_currency == lot.currency and action.destination_per_source != 1:
             raise TransitionRejected("SCENARIO_SAME_CURRENCY_FX_INVALID")
         if (action.outcome not in {"APPLIED", "IN_FLIGHT", "RESTRICTED"} or destination_rate is None
-                or action.destination_account not in accounts
+                or action.destination_account not in action_accounts
                 or ((action.destination_account, action.destination_currency) == (lot.account, lot.currency) and not completing)):
             raise TransitionRejected("SCENARIO_TRANSFER_DESTINATION_OR_FX_INVALID")
-        if lot.account not in accounts or (investment_accounts is None and not lot.included):
+        if lot.account not in action_accounts or (investment_accounts is None and not lot.included):
             raise TransitionRejected("SCENARIO_TRANSFER_SOURCE_INVALID")
         if investment_accounts is not None and (
                 lot.account not in investment_accounts or action.destination_account not in investment_accounts):

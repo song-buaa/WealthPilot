@@ -160,8 +160,16 @@ def test_unproven_product_preserves_b2_without_precise_hierarchy(active, b3, tmp
     assert h['strategic_review']['status'] == 'RULE_SCOPE_UNVERIFIED'
     assert h['strategic_review']['candidate_hit_classes'] is None
     assert h['strategic_review']['triggered_classes'] == []
-    assert h['etf']['products']['SPY']['current_ratio_of_d'] is None
-    assert h['secondary']['us_etf']['amount_gap_cny'] is None
+    spy = h['etf']['products']['SPY']
+    assert spy['current_ratio_of_d'] is None
+    assert D(spy['identified_ratio_of_d']) == 0
+    etf_bucket = h['secondary']['us_etf']
+    assert etf_bucket['amount_gap_cny'] is None
+    assert D(etf_bucket['identified_amount_cny']) == 210
+    assert D(etf_bucket['amount_upper_bound_cny']) == 300
+    assert D(etf_bucket['gap_pp_lower_bound']) == -9
+    assert h['etf']['denominator_cny'] is None
+    assert D(h['etf']['identified_denominator_cny']) == 210
 
 
 def test_bundle_change_during_u1_read_is_409(active, b3, tmp_path, monkeypatch, client):
@@ -327,10 +335,10 @@ def test_liquid_b3_closes_with_non_budget_cash(active, growth, stable, unknown, 
             "content_approval_ref":"fixture", "source_clause":clause}})
     bank = D(1000) - D(growth) - D(stable) - D(unknown)
     rows = [
-        ("position:1", growth, dict(symbol="AAPL:US", vehicle_type="COMMON_STOCK", currency="USD"), "EQUITY"),
+        ("position:1", growth, dict(symbol="AAPL:US", vehicle_type="COMMON_STOCK", currency="USD", economic_asset_class="EQUITY"), "EQUITY"),
         ("position:2", stable, dict(symbol="IB01:LSE", vehicle_type="ETF", currency="USD"), "FIXED_INCOME"),
         ("wealth:1", bank, dict(item_type="bank_cash"), "CASH"),
-        ("position:3", unknown, {}, None),
+        ("position:3", unknown, dict(symbol="510300:SH", vehicle_type="ETF", currency="CNY"), "EQUITY"),
     ]
     hierarchy = build_hierarchy(policy, denominator=D(1000), coverage={},
         included=[(SimpleNamespace(source_ref=ref, amount_cny=D(amount)), row, economic, ["fixture"])
@@ -339,6 +347,16 @@ def test_liquid_b3_closes_with_non_budget_cash(active, growth, stable, unknown, 
     assert D(hierarchy["unclassified_amount_cny"]) == D(unknown)
     assert hierarchy["strategic_review"]["candidate_hit_classes"] == expected_hits
     assert hierarchy["execution_authorized"] is False
+    direct = hierarchy["direct_equity"]
+    assert direct["status"] == "QUALIFIED"
+    assert D(next(row["amount_cny"] for name, row in direct["issuers"].items() if name.startswith("AAPL"))) == D(growth)
+    assert D(hierarchy["secondary"]["ib01"]["current_ratio"]) == D(stable) / 1000
+    if D(unknown):
+        growth_row = hierarchy["strategic"]["growth_and_alternatives"]
+        assert D(growth_row["identified_amount_cny"]) + D(stable) + bank + D(unknown) == 1000
+        assert D(growth_row["current_ratio_lower_bound"]) == D(growth) / 1000
+        assert D(growth_row["current_ratio_upper_bound"]) == (D(growth) + D(unknown)) / 1000
+        assert D(hierarchy["unclassified_ratio"]) == D(unknown) / 1000
 
     original_context = runtime.resolve(7)
     reference = original_context["policy_reference"] | {"structured_sha256": digest(policy)}
@@ -351,3 +369,19 @@ def test_liquid_b3_closes_with_non_budget_cash(active, growth, stable, unknown, 
     if expected_hits is not None:
         assert review["status"] == ("HUMAN_REVIEW" if expected_hits else "NO_RULE_TRIGGERED")
         assert review["triggered_classes"] == expected_hits
+
+
+def test_unknown_direct_identity_does_not_block_complete_etf(active, b3, tmp_path, monkeypatch, client):
+    view, _ = b3
+    view['data_quality']['security_inputs'][4].update(symbol='UNVERIFIED:US')
+    response = read(b3, tmp_path, monkeypatch, client)
+    assert response.status_code == 200, response.text
+    hierarchy = response.json()['policy_allocation']['hierarchy']
+    assert hierarchy['status'] == 'PARTIAL'
+    assert D(hierarchy['etf']['denominator_cny']) == 300
+    assert D(hierarchy['etf']['products']['QQQ']['current_ratio']) == D('.5')
+    apple = next(row for name, row in hierarchy['direct_equity']['issuers'].items() if name.startswith('AAPL'))
+    assert apple['amount_cny'] is None
+    assert D(apple['identified_amount_cny']) == 0
+    assert D(apple['amount_upper_bound_cny']) == 300
+    assert hierarchy['strategic_review']['triggered_classes'] == []

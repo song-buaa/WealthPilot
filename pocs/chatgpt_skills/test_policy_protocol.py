@@ -391,7 +391,7 @@ def test_current_cdef_through_live_mcp_protocol(tmp_path, monkeypatch):
     subprocess.run([os.environ["WP_BUSINESS_PYTHON"], "-c", """
 from pathlib import Path
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
 import sys
@@ -420,7 +420,7 @@ with pytest.MonkeyPatch.context() as env:
         position.classification_verification_status = "VERIFIED"
         position.classification_source, position.classification_version = "TEST_ONLY", "canonical-v1"
         run_record = PositionSnapshotRun(portfolio_id=7, broker="tiger", account_id="TEST_ONLY",
-            sync_source="api", started_at=at, finished_at=at, status="success")
+            sync_source="api", started_at=at - timedelta(hours=1), finished_at=at - timedelta(hours=1), status="success")
         db.add(run_record)
         db.flush()
         db.expire_all()
@@ -491,6 +491,11 @@ with pytest.MonkeyPatch.context() as env:
             assert simulation["source_mode"] == "CURRENT"
             assert simulation["paths"]["A"][0]["investment_assets_cny"] == allocation["evidence"]["allocation"]["denominator_cny"]
             assert simulation["paths"]["A"][0] == simulation["paths"]["B"][0]
+            research_sale = simulation["paths"]["A"][1]["actions"][0]["holding_basis"]
+            assert research_sale["basis"] == "LAST_SUCCESSFUL_STORED_HOLDING"
+            assert datetime.fromisoformat(research_sale["account_synced_at"]) < now - timedelta(minutes=5)
+            assert research_sale["actual_availability_verified"] is False
+            assert not simulation["execution_authorized"]
             assert simulation["paths"]["B"][1]["actions"][0]["blocked_reason"] == "SCENARIO_ACTION_FAILED"
             approved = {**proposal, "analysis_ref": simulation["analysis_ref"], "selected_path": "A"}
             await call("preview_portfolio_review_decision", {"request": approved})

@@ -1,5 +1,6 @@
 """TEST_ONLY frozen PRD §7 oracle and D/B3/C compatibility checks."""
 from copy import deepcopy
+from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -380,3 +381,102 @@ def test_liquid_scope_transfer_conserves_membership_and_external_repayment():
                   loan_ref="debt", amount=5, fee=0, outcome="APPLIED", assumption="fixture funds")
     event = _transition_action(repay, *args, investment_accounts=accounts)
     assert event["investment_change_cny"] == 0 and event["principal_repaid_cny"] == Decimal(5)
+
+
+@pytest.fixture
+def liquid_tesla(frozen, active):
+    from backend.services.investment_policy.contracts import REGISTERED_LIQUID_ASSETS, parse_snapshot
+
+    at = AT - timedelta(hours=4)
+    source = frozen
+    source["snapshot_id"] = "current-observation"
+    q = source["data_quality"]
+    q["accounts"][0].update(broker="tiger", last_good_run_id=1, account_synced_at=at.isoformat())
+    tesla = position(source, "TSLA:US", 700)
+    for row in q["security_inputs"]:
+        row.update(broker="tiger", segment="投资")
+    tesla.update(positions_as_of=at.isoformat())
+    snapshot = deepcopy(active.context["snapshot"])
+    snapshot["allocation"]["denominator"] = REGISTERED_LIQUID_ASSETS
+    snapshot["allocation"]["etf_internal"] = {"SPY":".3", "QQQ":".5", "SPMO":".2"}
+    policy = parse_snapshot(snapshot)
+    active.context["snapshot"] = policy.model_dump(mode="json")
+    active.context["policy_reference"]["structured_sha256"] = digest(policy)
+    active.ensure_current = lambda: None
+    return source, active, tesla, q["accounts"][0]
+
+
+def run_current(fixture, *actions):
+    source, session, _, _ = fixture
+    request = TransitionRequest.model_validate({"paths": {"A": [stage("S1", *actions)]}})
+    request = request.model_copy(update={"snapshot_id": source["snapshot_id"],
+        "snapshot_sha256": digest(source), "policy_bundle_sha256": "a"*64})
+    return project_frozen_transition(7, source, request, session=session, at=AT)
+
+
+@pytest.mark.parametrize("latest", ["success", "failed"])
+def test_current_liquid_last_good_tesla_can_fund_spmo_hypothetically(liquid_tesla, latest):
+    _, _, _, account = liquid_tesla
+    account["last_attempt_status"] = latest
+    result = run_current(liquid_tesla,
+        action("SELL_TO_CASH", "sale", 40, position_ref="position:2", fee="1"),
+        action("BUY_WITH_CASH", "buy", 38, cash_ref="action:sale", symbol="SPMO:US", fee="1"))
+    assert result["basis"] == "QUALIFIED_BASELINE_SCENARIO"
+    s0, s1 = result["paths"]["A"]
+    assert D(s0["investment_assets_cny"]) == 1000
+    assert D(s1["investment_assets_cny"]) == 986
+    assert D(s1["allocation"]["etf"]["products"]["SPMO"]["amount_cny"]) == 266
+    assert s1["actions"][0]["holding_basis"]["account_synced_at"] == account["account_synced_at"]
+    assert s1["actions"][0]["holding_basis"]["latest_attempt_status"] == latest
+    assert s1["actions"][0]["holding_basis"]["actual_availability_verified"] is False
+    assert not result["execution_authorized"] and not result["order_created"]
+
+
+def test_current_research_survives_unrelated_unknown_value(liquid_tesla):
+    source, _, row, _ = liquid_tesla
+    source["data_quality"]["security_inputs"].append(
+        {**row, "id": 3, "symbol": "SPY:US", "vehicle_type": "ETF", "market_value_cny": None})
+    result = run_current(liquid_tesla,
+        action("SELL_TO_CASH", "sale", 40, position_ref="position:2"),
+        action("BUY_WITH_CASH", "buy", 40, cash_ref="action:sale", symbol="SPMO:US"))
+    assert result["basis"] == "ILLUSTRATIVE_ASSUMPTION"
+    assert result["paths"]["A"][1]["investment_assets_cny"] is None
+    assert result["paths"]["A"][1]["concentration"]["status"] == "CONDITIONAL_RISK"
+    assert not result["execution_authorized"]
+
+
+@pytest.mark.parametrize("reason,error", [
+    ("identity_conflict", "SCENARIO_POSITION_UNAVAILABLE"),
+    ("missing_amount", "SCENARIO_POSITION_UNAVAILABLE"),
+    ("publication_conflict", "SCENARIO_POSITION_UNAVAILABLE"),
+    ("duplicate_position", "SCENARIO_POSITION_UNAVAILABLE"),
+    ("oversell", "SCENARIO_SALE_AMOUNT_OR_FX_INVALID"),
+    ("invalid_transfer", "SCENARIO_TRANSFER_DESTINATION_OR_FX_INVALID"),
+])
+def test_current_liquid_research_does_not_bypass_protections(liquid_tesla, reason, error):
+    source, _, row, account = liquid_tesla
+    if reason == "identity_conflict":
+        row["security_symbol"] = "AAPL:US"
+    elif reason == "missing_amount":
+        row["market_value_cny"] = None
+    elif reason == "publication_conflict":
+        account["publication_status"] = "diverged"
+    elif reason == "duplicate_position":
+        source["data_quality"]["security_inputs"].append({**row, "id": 3})
+    steps = [action("SELL_TO_CASH", "sale", 101 if reason == "oversell" else 40,
+                    position_ref="position:2")]
+    if reason == "invalid_transfer":
+        steps.append(action("TRANSFER_CASH", "transfer", 1, cash_ref="action:sale",
+                            destination_account="unknown_account", destination_currency="USD", destination_per_source="1"))
+    with pytest.raises(TransitionRejected, match=error):
+        run_current(liquid_tesla, *steps)
+
+
+def test_current_liquid_unknown_opening_cash_does_not_fund_transfer(liquid_tesla):
+    result = run_current(liquid_tesla,
+        action("TRANSFER_CASH", "transfer", 20, cash_ref="position:1",
+               destination_account="account_fixture", destination_currency="USD", destination_per_source=".14"))
+    s0, s1 = result["paths"]["A"]
+    assert s0["cash"]["position:1"]["state"] == "UNKNOWN"
+    assert s1["actions"][0]["blocked_reason"] == "SCENARIO_CASH_NOT_AVAILABLE"
+    assert s1["investment_assets_cny"] == s0["investment_assets_cny"]

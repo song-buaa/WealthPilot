@@ -140,6 +140,41 @@ def _gap(amount, base, target):
             'amount_gap_cny': str(difference) if base else None}
 
 
+def _possible_buckets(economic, vehicle):
+    """Negative evidence only. A possible bucket never assigns an unresolved row."""
+    if economic == 'EQUITY':
+        if vehicle == 'ETF':
+            return {'us_etf'}
+        if vehicle in DIRECT_VEHICLES:
+            return {'us_direct', 'china'}
+        return {'us_etf', 'us_direct', 'china'}
+    return {
+        'CASH': {'cash'}, 'FIXED_INCOME': {'ib01', 'cbu3'},
+        'COMMODITY': {'gold'}, 'ALTERNATIVE': {'btc'},
+    }.get(economic, set().union(*STRATEGIC_BUCKETS.values()))
+
+
+def _bounded_gap(amount, base, target, possible, *, extra_base=Decimal(0)):
+    if not (possible or extra_base):
+        return _gap(amount, base, target)
+    row = {**_gap(None, base, target), 'statistics_status': 'PARTIAL',
+           'identified_amount_cny': str(amount), 'amount_upper_bound_cny': str(amount + possible)}
+    if not (base or extra_base):
+        return row
+    # The complete D is fixed. ETF sleeve ratios instead allow the entire
+    # unresolved sleeve amount in the denominator, including on the upper side
+    # when it could belong to the product being measured.
+    lower = amount / (base + extra_base)
+    upper = ((amount + possible) / (base + extra_base) if extra_base
+             else (amount + possible) / base)
+    row.update(current_ratio_lower_bound=str(lower), current_ratio_upper_bound=str(upper),
+               gap_pp_lower_bound=str(100 * (lower - target)),
+               gap_pp_upper_bound=str(100 * (upper - target)))
+    if not extra_base:
+        row.update(identified_ratio=str(lower), identified_amount_gap_cny=str(amount - base * target))
+    return row
+
+
 def formal_strategic_review(snapshot, hierarchy, *, policy_context, portfolio_id, snapshot_sha256, denominator, scenario=False):
     """Qualify the existing B3 calculation using the verified PolicyService context."""
     candidate = hierarchy["strategic_review"]
@@ -225,13 +260,17 @@ def build_hierarchy(snapshot: Snapshot, *, denominator, included, coverage):
     direct_symbols.update(symbol.removesuffix(":US") for symbol, listing in listings.items()
                           if listing.issuer_id in policy_issuers)
     direct_amounts = dict.fromkeys(policy_issuers, Decimal(0))
-    direct_complete = True
+    direct_unresolved = dict.fromkeys(policy_issuers, Decimal(0))
     amounts = dict.fromkeys(allocation.neutral, Decimal(0))
     products = dict.fromkeys(allocation.etf_internal, Decimal(0))
     assigned, unknown = {}, []
     unclassified = Decimal(0)
     non_strategic = Decimal(0)
     other_etf = Decimal(0)
+    # Amounts can contribute to several alternative upper bounds, but are
+    # counted only once within each row or strategic node.
+    unresolved = []
+    unidentified_etf_product = Decimal(0)
     for item, row, economic, classification_refs in included:
         if item.amount_cny == 0:
             continue
@@ -253,6 +292,12 @@ def build_hierarchy(snapshot: Snapshot, *, denominator, included, coverage):
         if match is None:
             unknown.append(ref)
             unclassified += item.amount_cny
+            possible = _possible_buckets(economic, row.get('vehicle_type') if classification_refs else None)
+            unresolved.append((item.amount_cny, possible))
+            if 'us_direct' in possible:
+                issuer = extended_common_issuer(row, listings) if economic == 'EQUITY' else None
+                for candidate in (policy_issuers if issuer is None else policy_issuers & {issuer}):
+                    direct_unresolved[candidate] += item.amount_cny
             continue
         bucket, product, identity_refs = match
         assigned[ref] = {'bucket': bucket, 'product': product, 'amount_cny': str(item.amount_cny),
@@ -263,17 +308,30 @@ def build_hierarchy(snapshot: Snapshot, *, denominator, included, coverage):
             if issuer in direct_amounts:
                 direct_amounts[issuer] += item.amount_cny
             if issuer is None:
-                direct_complete = False
+                for candidate in direct_unresolved:
+                    direct_unresolved[candidate] += item.amount_cny
         if product in products:
             products[product] += item.amount_cny
         elif bucket == 'us_etf':
             other_etf += item.amount_cny
+            if product is None:
+                symbol = row.get('security_symbol') or row.get('symbol')
+                # A verified distinct canonical listing cannot be the target
+                # product, even when admitted by Owner bucket evidence alone.
+                if not (isinstance(symbol, str) and re.fullmatch(r'[A-Z0-9][A-Z0-9.-]*:US', symbol)
+                        and symbol.removesuffix(':US') not in products
+                        and (row.get('security_currency') or row.get('original_currency') or row.get('currency')) == 'USD'
+                        and row.get('symbol') in (None, symbol)):
+                    unidentified_etf_product += item.amount_cny
     if sum(amounts.values()) + non_strategic + unclassified != denominator or sum(products.values()) + other_etf != amounts['us_etf']:
         raise PolicyError('POLICY_ASSET_WEIGHTS_NOT_CLOSED')
 
     complete = not unknown
     targets = {'growth_and_alternatives': allocation.growth_total, 'stable_pool': allocation.stable_total}
-    secondary = {key: _gap(amounts[key] if complete else None, denominator, target)
+    def possible_amount(buckets):
+        return sum((amount for amount, options in unresolved if options.intersection(buckets)), Decimal(0))
+
+    secondary = {key: _bounded_gap(amounts[key], denominator, target, possible_amount({key}))
                  for key, target in allocation.neutral.items()}
     strategic = {}
     rule = next(r for r in snapshot.rules if r.rule_id == 'allocation.deviation')
@@ -281,40 +339,54 @@ def build_hierarchy(snapshot: Snapshot, *, denominator, included, coverage):
     for key, buckets in STRATEGIC_BUCKETS.items():
         amount = sum(amounts[bucket] for bucket in buckets)
         target = targets[key]
-        strategic[key] = _gap(amount if complete else None, denominator, target)
+        strategic[key] = _bounded_gap(amount, denominator, target, possible_amount(buckets))
         # Compare CNY amounts before division so equality cannot round into a trigger.
         if complete and abs(amount - denominator * target) > denominator * rule.threshold:
             candidate_hits.append(key)
 
     etf_base = amounts['us_etf']
+    extra_etf = possible_amount({'us_etf'})
     etf_rows = {}
     for key, target in allocation.etf_internal.items():
+        amount = products[key]
+        possible = extra_etf + unidentified_etf_product
         d_target = allocation.neutral['us_etf'] * target
+        portfolio_gap = _bounded_gap(amount, denominator, d_target, possible)
         etf_rows[key] = {
-            **_gap(products[key] if complete else None, etf_base, target),
+            **_bounded_gap(amount, etf_base, target, possible, extra_base=extra_etf),
             'target_ratio_of_d': str(d_target),
-            'current_ratio_of_d': str(products[key] / denominator) if complete else None,
-            'amount_gap_to_d_target_cny': str(products[key] - denominator * d_target) if complete else None,
+            'current_ratio_of_d': portfolio_gap['current_ratio'],
+            'amount_gap_to_d_target_cny': portfolio_gap['amount_gap_cny'],
+            **({
+                'identified_ratio_of_d': portfolio_gap['identified_ratio'],
+                'ratio_of_d_upper_bound': portfolio_gap['current_ratio_upper_bound'],
+                'identified_amount_gap_to_d_target_cny': portfolio_gap['identified_amount_gap_cny'],
+            } if possible else {}),
         }
     issuer_ids = [issuer for issuer, _ in direct_targets.values()]
-    direct_qualified = complete and direct_complete and None not in issuer_ids and len(set(issuer_ids)) == len(issuer_ids)
+    identified_issuers = {issuer for issuer in policy_issuers if issuer_ids.count(issuer) == 1}
+    direct_qualified = len(identified_issuers) == len(issuer_ids) and not any(direct_unresolved.values())
     direct_rows = {
-        name: {**_gap(direct_amounts[issuer] if direct_qualified else None, denominator, target),
-               'issuer_id': issuer}
+        name: {**(_bounded_gap(direct_amounts[issuer], denominator, target, direct_unresolved[issuer])
+                  if issuer in identified_issuers else _gap(None, denominator, target)), 'issuer_id': issuer}
         for name, (issuer, target) in direct_targets.items()
     }
     unallocated = allocation.direct_equity.get('unallocated')
     return {
-        'direct_equity': {'status': 'QUALIFIED' if direct_qualified else 'UNKNOWN',
+        'direct_equity': {'status': 'QUALIFIED' if direct_qualified else 'PARTIAL' if identified_issuers else 'UNKNOWN',
                           'issuers': direct_rows, 'unallocated': {
                               'status': 'UNASSIGNED', 'target_kind': 'NEUTRAL_POLICY',
                               'target_ratio': str(unallocated),
                           } if unallocated is not None else None},
         'status': 'QUALIFIED' if complete else 'PARTIAL' if assigned else 'UNKNOWN',
         'strategic': strategic, 'secondary': secondary,
-        'etf': {'status': ('QUALIFIED' if etf_base else 'NO_ETF_HOLDINGS') if complete else 'UNKNOWN',
-                'denominator_cny': str(etf_base) if complete else None,
-                'other_etf_amount_cny': str(other_etf) if complete else None, 'products': etf_rows},
+        'etf': {'status': 'PARTIAL' if extra_etf or unidentified_etf_product else
+                          'QUALIFIED' if etf_base else 'NO_ETF_HOLDINGS',
+                'denominator_cny': None if extra_etf else str(etf_base),
+                **({'identified_denominator_cny': str(etf_base),
+                    'denominator_upper_bound_cny': str(etf_base + extra_etf)} if extra_etf else {}),
+                'other_etf_amount_cny': str(other_etf) if not (extra_etf or unidentified_etf_product) else None,
+                'products': etf_rows},
         'strategic_review': {
             # The ACTIVE contract has the rule scope but no authorized node IDs.
             'status': 'RULE_SCOPE_UNVERIFIED', 'triggered_classes': [],
@@ -324,5 +396,7 @@ def build_hierarchy(snapshot: Snapshot, *, denominator, included, coverage):
         },
         **({'non_strategic_amount_cny': str(non_strategic)} if liquid else {}),
         'classified_assets': assigned, 'unclassified_asset_refs': unknown,
-        'unclassified_amount_cny': str(unclassified), 'execution_authorized': False,
+        'unclassified_amount_cny': str(unclassified),
+        'unclassified_ratio': str(unclassified / denominator) if denominator else None,
+        'execution_authorized': False,
     }
