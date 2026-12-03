@@ -288,10 +288,14 @@ def ensure_idle():
     state = run("/bin/launchctl", "print", "gui/501/com.wealthpilot.guojin-native-twice-daily").stdout
     require("active count = 0" in state and "state = not running" in state, "GUOJIN_ACTIVE")
     login = run("/bin/ps", "-axo", "command=").stdout.splitlines()
+    # The standing MCP listener advertises this configuration even when idle.
+    # Strip only that argument; continue matching worker markers on the same line.
+    prepare_config = re.escape(f" --prepare-config {ROOT / 'config/analysis-prepare.json'}")
+    commands = (re.sub(prepare_config + r"(?=\s|$)", "", row) for row in login)
     require(not any(str(ROOT) in row and re.search(
         r"analysis-prepare|refresh_etf_evidence\.py(?!.*--watch)|"
         r"execute_once|run_broker_sync|run_consumption_sync|position-analysis|company-pool-", row)
-        for row in login), "ACTIVE_WORK_OR_MAINTENANCE")
+        for row in commands), "ACTIVE_WORK_OR_MAINTENANCE")
 
 
 @contextmanager

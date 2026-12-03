@@ -56,3 +56,21 @@ def test_protected_pin_refuses_symlink(tmp_path):
     link.symlink_to(source)
     with pytest.raises(ValueError, match="UNTRUSTED_PIN"):
         mini.bytes_for(link, source.stat().st_uid)
+
+
+@pytest.mark.parametrize("worker", ["", " /jobs/analysis-prepare", " /jobs/run_broker_sync"])
+def test_idle_mcp_listener_is_not_a_prepare_job(monkeypatch, worker):
+    def capture(*args, **kwargs):
+        if args[0] == "/bin/launchctl":
+            output = "active count = 0\nstate = not running"
+        else:
+            output = (f"/usr/bin/python3 {mini.ROOT}/current/code/server.py"
+                      f" --prepare-config {mini.ROOT}/config/analysis-prepare.json{worker}")
+        return subprocess.CompletedProcess(args, 0, output, "")
+
+    monkeypatch.setattr(mini, "run", capture)
+    if worker:
+        with pytest.raises(ValueError, match="ACTIVE_WORK_OR_MAINTENANCE"):
+            mini.ensure_idle()
+    else:
+        mini.ensure_idle()
