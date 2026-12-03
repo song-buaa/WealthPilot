@@ -89,9 +89,12 @@ def _freeze_registered_bank_scope(view, raw, identities):
     bindings = raw.get("registered_bank_identities", {})
     if not isinstance(bindings, dict):
         raise ValueError("invalid registered bank identities")
+    pension_links = raw.get("pension_links", {})
+    if not isinstance(pension_links, dict):
+        raise ValueError("invalid owner pension links")
     matched = {}
     for ref, identity in identities.items():
-        if bindings.get(ref) != identity:
+        if bindings.get(ref) != identity or ref in pension_links:
             continue
         try:
             disposition = Disposition.model_validate(raw["dispositions"].get(ref))

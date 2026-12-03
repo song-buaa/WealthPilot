@@ -278,7 +278,8 @@ def test_current_allocation_reads_one_stored_copy_without_scope_or_sync(active, 
     ("security_class", "INCLUDED"), ("inventory", "INCLUDED"),
     ("balance_fx", "INCLUDED"), ("purpose", "UNKNOWN"),
     ("account", "UNKNOWN"), ("liquidity", "UNKNOWN"),
-    ("replacement", "UNKNOWN"), ("pension", "EXCLUDED"), ("missing_amount", "UNKNOWN"),
+    ("replacement", "UNKNOWN"), ("pension", "EXCLUDED"), ("new_pension_link", "UNKNOWN"),
+    ("missing_amount", "UNKNOWN"),
 ])
 def test_registered_bank_proof_survives_only_unrelated_changes(source, tmp_path, monkeypatch, change, expected):
     from app.models import WealthItem
@@ -295,7 +296,10 @@ def test_registered_bank_proof_survives_only_unrelated_changes(source, tmp_path,
     source["data_quality"]["investable_scope_evidence"]["dispositions"]["wealth:17"] = {
         "state": "EXCLUDED", "reason": "LIVING_CASH", "evidence_refs": ["fixture:owner-purpose"],
     }
-    owner_file(source, tmp_path/"owner.json", monkeypatch, registered_bank_identities={"wealth:17": identity})
+    additions = {"registered_bank_identities": {"wealth:17": identity}}
+    if change == "new_pension_link":
+        additions["pension_links"] = {"wealth:17": ["position:1"]}
+    owner_file(source, tmp_path/"owner.json", monkeypatch, **additions)
     if change == "security_class":
         source["data_quality"]["security_inputs"][0]["classification_version"] = "changed"
     elif change == "inventory":
