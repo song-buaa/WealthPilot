@@ -1100,3 +1100,24 @@ def test_quote_age_uses_binance_clock_and_keeps_strict_window(age_ms, predicate)
         proof = service.metadata["asset_price_times"]["BTC:CRYPTO"]
         assert proof["age_at_validation_ms"] == age_ms
         assert proof["price_time_basis"] == "last_trade"
+
+
+def test_open_orders_requires_signed_btcusdt_get_only():
+    calls = []
+
+    def transport(path, query, headers):
+        calls.append((path, dict(parse_qsl(query)), headers))
+        if path == "/api/v3/time":
+            return 200, {}, b'{"serverTime":1000000}'
+        return 200, {}, b'[]'
+
+    adapter = BinanceReadonlyClient(CONFIG, clock=lambda: 1000, transport=transport)
+    for arguments in ({}, {"symbol": "USDCUSDT"}, {"symbol": "BTCUSDT", "orderId": 7}):
+        with pytest.raises(ValueError, match="BINANCE_(SYMBOL_UNSUPPORTED|PARAMETER_REJECTED)"):
+            adapter.get("/api/v3/openOrders", arguments)
+    assert calls == []
+    assert adapter.get("/api/v3/openOrders", {"symbol": "BTCUSDT"}) == []
+    assert [path for path, _, _ in calls] == ["/api/v3/time", "/api/v3/openOrders"]
+    _, values, headers = calls[-1]
+    assert values["symbol"] == "BTCUSDT" and values["signature"]
+    assert headers["X-MBX-APIKEY"] == CONFIG.api_key

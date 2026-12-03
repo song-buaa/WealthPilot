@@ -21,6 +21,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import StrictBool, Field, ValidationError
 from backend.services.instruments.tradability import TradabilityQuery
+from backend.services.action.open_orders import OpenOrdersQuery, OpenOrdersResult
 from pocs.chatgpt_skills.contracts import TradabilityResult
 from typing import Annotated
 from pocs.chatgpt_skills.contracts import Details, ExplicitOrder, TradeResult, PrepareResult, TradeSyncQuery, TradeSyncResult, TradeHistoryQuery, TradeHistoryResult
@@ -401,6 +402,21 @@ def create_server(settings):
                 return PrepareResult.model_validate(result)
             except ValueError as exc:
                 raise ToolError(str(exc)) from None
+
+    if settings.real_config and prepare_config:
+        @server.tool(meta=security_meta,
+            annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True),
+            description="Read current activity for authorized IBKR and Tiger accounts or Binance BTCUSDT spot only. Default all supported brokers, or choose a broker. "
+                "Call only for live open orders or when the user asks to include them in a what-if allocation. An optional canonical symbol filters the completed account snapshot. "
+                "Use get_trade_and_sync_status for stored order/fill state, or get_trade_history for imported executions. "
+                "This queries broker APIs on demand and does not sync, write, research, bind or trade. Guojin is not connected. UNAVAILABLE is unknown, not no orders. "
+                "Use remaining quantities only as conditional exposure. Orders disappearing from this snapshot do not establish fills, holdings or available funds.")
+        def get_open_orders(request: OpenOrdersQuery) -> OpenOrdersResult:
+            try:
+                return OpenOrdersResult.model_validate(prepare_client.open_orders(request.model_dump()))
+            except ValueError:
+                from backend.services.action.open_orders import unavailable
+                return unavailable(request, "BROKER_QUERY_BRIDGE_UNAVAILABLE")
 
     @server.tool(meta=security_meta, annotations=ToolAnnotations(read_only_hint=True,destructive_hint=False,open_world_hint=True),
         description="Read account-scoped stock/ETF tradability evidence (YES/NO/UNKNOWN). Reuse opaque account_ref from holdings (stored snowball means IBKR); never pass raw accounts/Portfolio/credentials. With the existing protected prepare bridge, query original broker contract metadata read-only; otherwise stored identity only. Contract existence, past fills, trade=True or successful WhatIf do NOT prove account BUY permission. Missing authoritative account permission returns UNKNOWN. Fees remain UNKNOWN without a real estimate; never place/test/cancel an order or assume mutual fund subscription support.")

@@ -26,6 +26,7 @@ from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request, Header
 from pocs.chatgpt_skills.contracts import TradeSyncQuery
+from backend.services.action.open_orders import OpenOrdersQuery, OpenOrdersResult
 
 from app.database import get_session
 from backend.services.action.order_manager import OrderManager
@@ -72,6 +73,20 @@ def instrument_tradability(body: dict, authorization: str | None = Header(defaul
         # A transport or SDK failure is not a definitive account rejection.
         if result is None:raise HTTPException(503, 'TRADABILITY_UNAVAILABLE') from None
         return result | {'issues': result['issues'] + ['BROKER_QUERY_UNAVAILABLE']}
+
+
+@router.post("/open-orders")
+def open_orders(body: OpenOrdersQuery, authorization: str | None = Header(default=None)) -> OpenOrdersResult:
+    from backend.api.asset_analysis import _authorized
+    from backend.core.demo_mode import PUBLIC_DEMO_MODE
+    from backend.services.action.open_orders import QUERY_SECONDS, query, unavailable
+
+    _authorized(authorization)
+    if PUBLIC_DEMO_MODE:
+        return unavailable(body, "LIVE_BROKER_NOT_CONFIGURED")
+    deadline = time.monotonic() + QUERY_SECONDS
+    with get_session() as db:
+        return query(db, body, _get_ibkr_adapter, deadline=deadline)
 
 
 @router.get("/trade-and-sync-status")

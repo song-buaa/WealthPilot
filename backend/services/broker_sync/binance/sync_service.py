@@ -6,7 +6,7 @@ import json
 import re
 
 from . import valid_asset_code
-from .client import BinanceReadonlyClient, configuration
+from .client import BinanceReadonlyClient, configuration, verify_spot_identity
 from backend.services.broker_sync.schema import Position, cash_position
 from backend.services.instruments.classification import (
     AssetClassificationEvidence, classify_instrument, broker_position_classification_fields,
@@ -113,14 +113,7 @@ class BinanceSyncService:
         self.client.server_time()
         response = self.client.get("/api/v3/account", {"omitZeroBalances": "false"})
         received = datetime.now(timezone.utc)
-        if not isinstance(response, dict):
-            raise ValueError("BINANCE_ACCOUNT_RESPONSE_INVALID")
-        if response.get("uid") is None:
-            raise ValueError("BINANCE_UID_MISSING")
-        if str(response["uid"]) != self.account_id:
-            raise ValueError("BINANCE_UID_MISMATCH")
-        if response.get("accountType") != "SPOT":
-            raise ValueError("BINANCE_ACCOUNT_TYPE_NOT_SPOT")
+        verify_spot_identity(response, self.account_id)
         # Account trading groups are not the separately verified API Key scopes.
         groups = response.get("permissions")
         groups = [v for v in groups if isinstance(v, str) and

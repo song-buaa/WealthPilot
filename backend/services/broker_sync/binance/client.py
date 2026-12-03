@@ -39,6 +39,17 @@ def configuration():
     return Configuration(uid, key, secret, int(port) if port is not None else None)
 
 
+def verify_spot_identity(response, account_id):
+    if not isinstance(response, dict):
+        raise ValueError("BINANCE_ACCOUNT_RESPONSE_INVALID")
+    if response.get("uid") is None:
+        raise ValueError("BINANCE_UID_MISSING")
+    if str(response["uid"]) != account_id:
+        raise ValueError("BINANCE_UID_MISMATCH")
+    if response.get("accountType") != "SPOT":
+        raise ValueError("BINANCE_ACCOUNT_TYPE_NOT_SPOT")
+
+
 class NoRedirect(request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -47,7 +58,7 @@ class NoRedirect(request.HTTPRedirectHandler):
 class BinanceReadonlyClient:
     HOST = "https://api.binance.com"
     PUBLIC = {"/api/v3/time", "/api/v3/ticker/price", "/api/v3/aggTrades", "/api/v3/ticker/24hr", "/api/v3/klines"}
-    SIGNED = {"/api/v3/account", "/api/v3/myTrades"}
+    SIGNED = {"/api/v3/account", "/api/v3/myTrades", "/api/v3/openOrders"}
 
     def __init__(self, config, *, transport=None, clock=time.time, sleep=time.sleep, timeout=6, attempts=2):
         self.config = config
@@ -117,12 +128,15 @@ class BinanceReadonlyClient:
         allowed = {
             "/api/v3/time": set(), "/api/v3/account": {"omitZeroBalances"},
             "/api/v3/myTrades": {"symbol", "fromId", "limit"},
+            "/api/v3/openOrders": {"symbol"},
             "/api/v3/ticker/price": {"symbol"}, "/api/v3/aggTrades": {"symbol", "limit"},
             "/api/v3/ticker/24hr": {"symbol"},
             "/api/v3/klines": {"symbol", "interval", "limit", "startTime", "endTime"},
         }[path]
         if set(params) - allowed:
             raise ValueError("BINANCE_PARAMETER_REJECTED")
+        if path == "/api/v3/openOrders" and params.get("symbol") != "BTCUSDT":
+            raise ValueError("BINANCE_SYMBOL_UNSUPPORTED")
         if "symbol" in params:
             symbol = params["symbol"]
             allowed_symbol = isinstance(symbol, str) and (
