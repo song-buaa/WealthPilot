@@ -220,44 +220,9 @@ OrderManager 的 `place_order` 在独立短事务提交 durable UNKNOWN 认领�
 
 原完整 backend、手动 API、北京时间 22:00 调度和 restricted 入口复用 [SyncExecutor](../backend/services/restricted_sync.py) → 原四券商 `sync_and_persist` → [PositionSnapshotRepository](../backend/services/broker_sync/repository.py) → 原 Upsert。未创建新调度器、任务队列或资产库。完整 backend 通过原 IBKR adapter 的只读 facade 取数，不更改其已授权交易开关；restricted 保留原严格只读进程前提。
 
-`start_account_sync` 使用原私有 prepare 保护桥及原完整 Backend 的显式券商启用范围。候选入口默认关闭。只有 MCP 启动环境设置 `WEALTHPILOT_ACCOUNT_SYNC_ENABLED=1`、已有 real/prepare 配置，并且 Backend 指定 `WEALTHPILOT_ACCOUNT_SYNC_APPROVAL_FILE`、配置 `WEALTHPILOT_ENABLED_SYNC_BROKERS` 时才能使用。MCP 仍不持有私人账户凭据。
+`start_account_sync` 使用原私有 prepare 保护桥。MCP 启动环境须设置 `WEALTHPILOT_ACCOUNT_SYNC_ENABLED=1` 并具备 real/prepare 配置，Backend 须配置 `WEALTHPILOT_ENABLED_SYNC_BROKERS`。用户要求刷新、查询最新券商数据或核实新成交时，ChatGPT 可直接指定一家已启用券商或一个现有不透明账户引用，并生成和保留请求 ID。服务端核验账户归属。IBKR 沿用 `snowball` 存储标识，显式 `ibkr` 仅适用于已配置的 IBKR 账户。普通存量读取始终只读。
 
-每次操作先用 `get_trade_and_sync_status` 的 `account_sync` 分支读取目标账户及规范不透明引用。操作者在受信本机发行私有批准文件，仅供 Backend 读取，使用既有私有文件约束（同 OS 用户、普通文件、0600、私有父目录）。文件按实际时钟填写 `operation="account_sync"`、`portfolio_id`、规范 `broker`、`account_ref`、`request_id`、`approved_at` 和 `expires_at`（ISO 8601 时区时间，有效期最长五分钟）。交易账户组显示为 IBKR 时，已经核实实际 IBKR 配置才允许 `ibkr` 作为输入，Run 和授权使用原 `snowball` 存储标识。批准文件经本机受信操作者写入，Chat 或 MCP 没有签发或修改接口。用固定私有路径并原子替换，不将批准文件加入 Git。
-
-以下命令由操作者在可信本机终端运行。配置路径及目标参数使用当次核对值。终端确认一项新请求，写入同目录临时文件再原子替换。该文件不交给 Chat。
-
-```bash
-python3 - "$WEALTHPILOT_ACCOUNT_SYNC_APPROVAL_FILE" "$PORTFOLIO_ID" "$BROKER" "$ACCOUNT_REF" "$REQUEST_ID" <<'PY'
-from datetime import datetime, timedelta, timezone
-import json
-import os
-from pathlib import Path
-import stat
-import sys
-from tempfile import NamedTemporaryFile
-
-target, portfolio, broker, account_ref, request_id = sys.argv[1:]
-target = Path(target)
-parent = target.parent.resolve(strict=True)
-info = parent.stat()
-if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-    raise SystemExit("Approval directory must be owned by the operator with mode 0700")
-target = parent / target.name
-print(f"Approve one sync: Portfolio {portfolio} / {broker} / {account_ref} / {request_id}")
-with open("/dev/tty") as tty:
-    print("Type APPROVE to issue the five-minute grant: ", end="", flush=True)
-    if tty.readline().strip() != "APPROVE":
-        raise SystemExit("No approval issued")
-now = datetime.now(timezone.utc)
-with NamedTemporaryFile(mode="w", dir=parent, delete=False) as file:
-    json.dump(dict(operation="account_sync", portfolio_id=int(portfolio), broker=broker,
-                   account_ref=account_ref, request_id=request_id, approved_at=now.isoformat(),
-                   expires_at=(now + timedelta(minutes=5)).isoformat()), file)
-os.replace(file.name, target)
-PY
-```
-
-新请求在原 claim 事务内校验批准并绑定 Run。一旦受理，同 ID 与同账户返回原 Run（含租约过期，过期从只读投影可见），跨范围返回冲突。busy 表示本请求未受理，返回并行 Run ID，accepted_at 为空。读取原并行 Run，不自动重试。启动结果未知时仅按原 request_id 查询。B2 成交覆盖验证必须有同账户事件与原 import 收据。旧 Run 缺新增查询时钟或 Run 到 import 的引用时保留 UNKNOWN。既有 22:00 调度不依赖此能力，不新增 Schema、调度或余额账本。
+新请求在原 claim 事务内绑定 Run。一旦受理，同 ID 与同账户返回原 Run（含租约过期，过期从只读投影可见），跨范围返回冲突。busy 表示本请求未受理，返回并行 Run ID，accepted_at 为空。读取原并行 Run，不自动重试。启动结果未知时仅按原 request_id 查询。B2 成交覆盖验证必须有同账户事件与原 import 收据。旧 Run 缺新增查询时钟或 Run 到 import 的引用时保留 UNKNOWN。既有 22:00 调度不依赖此能力，不新增 Schema、调度或余额账本。
 
 
 原 PositionSnapshotRun 在短事务内认领 Portfolio/broker/account/source，提交 token/300 秒租约后才外部 I/O。跨连接唯一索引限制同 owner 一个 running；发布重新锁库、重读 owner/token/租约，原子写快照、Position 与 success。过期旧 worker 不得覆盖新结果；崩溃 run 仅可在租约过期后由后续请求替换，旧 NULL context 必须人工核实。没有新增 queued/retry_wait 状态或后台持久重试扫描器。

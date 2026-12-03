@@ -98,7 +98,6 @@ class PrepareClient:
     def account_sync(self, action, body):
         # A timeout can hide an accepted Run. The caller must query the same request ID.
         safe = {"ACCOUNT_SYNC_NOT_CONFIGURED", "ACCOUNT_SYNC_SCOPE_MISMATCH", "ACCOUNT_SYNC_REQUEST_CONFLICT",
-                "ACCOUNT_SYNC_APPROVAL_REQUIRED", "ACCOUNT_SYNC_APPROVAL_EXPIRED", "ACCOUNT_SYNC_APPROVAL_MISMATCH",
                 "ACCOUNT_PORTFOLIO_AMBIGUOUS", "ACCOUNT_SYNC_RUN_NOT_FOUND", "ACCOUNT_SYNC_UNAVAILABLE"}
         base = self.base.removesuffix("/asset-analysis") + "/broker-sync/account-sync"
         return self._call(action, body, base=base, safe_errors=safe)

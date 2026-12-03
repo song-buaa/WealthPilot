@@ -622,4 +622,9 @@ def test_account_sync_opt_in_and_compatible_read_branch(monkeypatch):
                     assert started.structured_content["run_id"] == 5
                     uncertain = await client.call_tool("start_account_sync", {"request": body | {"request_id": "lost"}})
                     assert uncertain.is_error and "QUERY_REQUEST_ID" in str(uncertain.content)
+                    count = len(calls)
+                    recovered = await client.call_tool(read, {"request": {"account_sync": {"request_id": "lost"}}})
+                    assert not recovered.is_error
+                    assert len(calls) == count + 1 and calls[-1][0:2] == ("bridge", "/status")
+                    assert calls[-1][2]["request_id"] == "lost"
     asyncio.run(run())

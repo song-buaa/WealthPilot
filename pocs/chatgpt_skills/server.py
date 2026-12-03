@@ -454,10 +454,12 @@ def create_server(settings):
     if account_sync_enabled:
         @server.tool(meta=security_meta, annotations=ToolAnnotations(
             read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True),
-            description="Refresh exactly one configured broker account after the owner issues a private, request-bound approval. "
-                        "Reads the broker and writes the original account sync Run, holdings and supported executions. "
-                        "No prepare, analysis snapshot, research, or orders. A chat boolean does not authorize a refresh. "
-                        "On timeout use get_trade_and_sync_status with account_sync.request_id. A busy result points to another active Run and did not accept this request. "
+            description="Use the private connection to refresh exactly one configured account when the user asks to refresh, "
+                        "asks for current broker data, or wants to verify a new fill. Generate a unique request_id yourself "
+                        "and retain it for the same request. Reads the broker and writes the original account Run, holdings "
+                        "and supported executions. No prepare, analysis snapshot, research, or orders. "
+                        "For stored data use the read tools. On timeout query get_trade_and_sync_status with account_sync.request_id. "
+                        "A busy result points to another active Run and did not accept this request. "
                         "Read that Run without automatically retrying the start.")
         def start_account_sync(request: AccountSyncStart) -> AccountSyncReceipt:
             try:

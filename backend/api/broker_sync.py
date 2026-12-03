@@ -274,8 +274,6 @@ def _account_error(exc):
     code = str(exc) if str(exc) in ERRORS else "ACCOUNT_SYNC_UNAVAILABLE"
     if code == "ACCOUNT_SYNC_RUN_NOT_FOUND":
         status_code = 404
-    elif code.startswith("ACCOUNT_SYNC_APPROVAL_"):
-        status_code = 403
     elif code in {"ACCOUNT_SYNC_UNAVAILABLE", "ACCOUNT_SYNC_NOT_CONFIGURED"}:
         status_code = 503
     else:
@@ -287,11 +285,9 @@ def _account_executor(authorization):
     from fastapi import HTTPException
     from backend.api.asset_analysis import _authorized
     from backend.core.demo_mode import PUBLIC_DEMO_MODE
-    from backend.services.broker_sync.account_sync import APPROVAL_ENV
 
     _authorized(authorization)
-    if (PUBLIC_DEMO_MODE or not os.environ.get(APPROVAL_ENV)
-            or not os.environ.get("WEALTHPILOT_ENABLED_SYNC_BROKERS")):
+    if PUBLIC_DEMO_MODE or not os.environ.get("WEALTHPILOT_ENABLED_SYNC_BROKERS"):
         raise HTTPException(503, "ACCOUNT_SYNC_NOT_CONFIGURED")
     return _executor()
 
@@ -299,7 +295,7 @@ def _account_executor(authorization):
 @router.post("/account-sync/start")
 def start_account_sync(request: AccountSyncStart, tasks: BackgroundTasks,
                        authorization: str | None = Header(default=None)):
-    from backend.services.broker_sync.account_sync import authorize, receipt, scope
+    from backend.services.broker_sync.account_sync import receipt, scope
     from services.broker_sync.models import PositionSnapshotRun
     from services.broker_sync.repository import SyncBusy, SyncReusable
 
@@ -310,8 +306,7 @@ def start_account_sync(request: AccountSyncStart, tasks: BackgroundTasks,
             broker, account, ref = scope(db, executor, broker=request.broker, account_ref=request.account_ref)
         state = None
         try:
-            run_id = executor.reserve_account(broker, account, request.request_id,
-                lambda: authorize(executor.portfolio_id, broker, ref, request.request_id))
+            run_id = executor.reserve_account(broker, account, request.request_id)
         except SyncReusable as exc:
             run_id = exc.run_id
         except SyncBusy as exc:

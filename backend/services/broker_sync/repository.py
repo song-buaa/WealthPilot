@@ -125,7 +125,7 @@ class PositionSnapshotRepository:
             self.session.rollback()
             raise
         if account_request is not None:
-            request_id, expected_account, authorize = account_request
+            request_id, expected_account = account_request
             if triggered_by != "manual" or account_id != expected_account:
                 raise ValueError("ACCOUNT_SYNC_SCOPE_MISMATCH")
             prior = account_request_run(self.session, portfolio_id, request_id)
@@ -133,7 +133,6 @@ class PositionSnapshotRepository:
                 if (prior.broker, prior.account_id) != (broker, account_id):
                     raise ValueError("ACCOUNT_SYNC_REQUEST_CONFLICT")
                 raise SyncReusable(prior.id)
-            authorize()
         active = self.session.query(PositionSnapshotRun).filter_by(portfolio_id=portfolio_id,
             broker=broker, account_id=account_id, sync_source=sync_source, status="running").first()
         if active:

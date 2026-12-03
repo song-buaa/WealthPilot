@@ -1,56 +1,22 @@
 """Scope and safe projections for the original account sync writer and Run."""
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import json
-import os
 from types import SimpleNamespace
-from typing import Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from sqlalchemy import text
 
 from app.models import Position
 from app.sync_status import _public_quality, safe_sync_reason
 from backend.services.action.ownership import stored_account_ref
 from backend.services.portfolio_history.models import HistoryEvent, HistoryImport
-from pocs.chatgpt_skills.contracts import ACCOUNT_REF_PATTERN, SYNC_REQUEST_PATTERN, SyncBroker
-from pocs.chatgpt_skills.prepare import _private
 from services.broker_sync.models import PositionSnapshotRun
 from services.broker_sync.repository import account_request_run, context
 
 
-APPROVAL_ENV = "WEALTHPILOT_ACCOUNT_SYNC_APPROVAL_FILE"
-MAX_APPROVAL_AGE = timedelta(minutes=5)
 ERRORS = {
     "ACCOUNT_SYNC_NOT_CONFIGURED", "ACCOUNT_SYNC_SCOPE_MISMATCH", "ACCOUNT_SYNC_REQUEST_CONFLICT",
-    "ACCOUNT_SYNC_APPROVAL_REQUIRED", "ACCOUNT_SYNC_APPROVAL_EXPIRED", "ACCOUNT_SYNC_APPROVAL_MISMATCH",
     "ACCOUNT_PORTFOLIO_AMBIGUOUS", "ACCOUNT_SYNC_RUN_NOT_FOUND",
 }
-
-
-class Approval(BaseModel):
-    """Operator-owned capability. The MCP caller supplies only the request ID."""
-    model_config = ConfigDict(extra="forbid", strict=True)
-    operation: Literal["account_sync"]
-    request_id: str = Field(pattern=SYNC_REQUEST_PATTERN)
-    portfolio_id: int = Field(gt=0)
-    broker: SyncBroker
-    account_ref: str = Field(pattern=ACCOUNT_REF_PATTERN)
-    approved_at: AwareDatetime
-    expires_at: AwareDatetime
-
-
-def authorize(portfolio_id, broker, account_ref, request_id):
-    try:
-        approval = Approval.model_validate_json(_private(os.environ[APPROVAL_ENV]))
-    except (KeyError, OSError, ValueError):
-        raise ValueError("ACCOUNT_SYNC_APPROVAL_REQUIRED") from None
-    if (approval.portfolio_id, approval.broker, approval.account_ref, approval.request_id) != (
-        portfolio_id, broker, account_ref, request_id
-    ):
-        raise ValueError("ACCOUNT_SYNC_APPROVAL_MISMATCH")
-    now = datetime.now(timezone.utc)
-    if not approval.approved_at <= now < approval.expires_at <= approval.approved_at + MAX_APPROVAL_AGE:
-        raise ValueError("ACCOUNT_SYNC_APPROVAL_EXPIRED")
 
 
 def scope(db, executor, *, broker=None, account_ref=None):
