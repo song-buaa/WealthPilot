@@ -55,8 +55,9 @@ def main():
         if os.environ.get('IBKR_READ_ONLY_MODE','true').lower()!='true' or os.environ.get('ENABLE_IBKR_LIVE_TRADING','false').lower()!='false':
             fail('HISTORY_OWNER_UNPROVEN')
         from backend.services.action.brokers.factory import get_broker_adapter
+        from backend.services.restricted_sync import ReadonlyIBKRClient
         with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
-            events=recent_ibkr(get_broker_adapter('ibkr'),args.account_id)
+            events=recent_ibkr(ReadonlyIBKRClient(get_broker_adapter('ibkr')),args.account_id)
         source_sha=hashlib.sha256(dumps(events).encode()).hexdigest();source_name='ibkr_recent'
     if args.historical_fx:
         from app.fx_service import fx_service

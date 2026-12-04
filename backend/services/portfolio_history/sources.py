@@ -17,7 +17,7 @@ MAX_EVENTS = 10000
 MAX_REPORT = 10 * 1024 * 1024
 ERRORS = {'HISTORY_INVALID_REPORT', 'HISTORY_IDENTITY_CONFLICT', 'HISTORY_OWNER_UNPROVEN',
           'HISTORY_ACCOUNT_AMBIGUOUS', 'HISTORY_EVENT_CONFLICT', 'HISTORY_CORRECTION_REQUIRES_REVIEW',
-          'HISTORY_COVERAGE_INVALID', 'HISTORY_SCHEMA_REQUIRED', 'HISTORY_QUERY_LIMIT', 'HISTORY_ACCOUNT_NOT_FOUND'}
+          'HISTORY_COVERAGE_INVALID', 'HISTORY_SOURCE_TIME_UNPROVEN', 'HISTORY_SCHEMA_REQUIRED', 'HISTORY_QUERY_LIMIT', 'HISTORY_ACCOUNT_NOT_FOUND'}
 
 
 def fail(code='HISTORY_INVALID_REPORT'):
@@ -137,6 +137,39 @@ def instrument(row):
     return f'listing:{symbol}:{market}:{currency}:{sec_type}', symbol+':'+market, currency, sec_type
 
 
+def ibkr_execution_identity(execution, row, held_listings=None):
+    """Canonicalize only using an explicit listing or a verified owned position."""
+    native = str(row.get("native_symbol") or row["symbol"]).upper()
+    execution["native_symbol"] = native.split(":", 1)[0]
+    venue = row.get("execution_venue") or row.get("exchange")
+    if venue:
+        execution["execution_venue"] = str(venue).upper()
+    listing = (held_listings or {}).get(execution["instrument_key"])
+    market = None
+    exchange = row.get("primary_exchange") or row.get("listingExchange")
+    if exchange and execution["sec_type"] in {"STK", "ETF"}:
+        from backend.services.broker_sync.snowball.adapter import IBKRPortfolioAdapter
+        try:
+            market = IBKRPortfolioAdapter._market(dict(primary_exchange=exchange, currency=execution["currency"]))
+        except ValueError as exc:
+            if str(exc) == "LISTING_CURRENCY_MISMATCH":
+                fail("HISTORY_IDENTITY_CONFLICT")
+    if listing is not None:
+        symbol, currency, sec_type = listing
+        if ((symbol.split(":")[0], currency, sec_type) !=
+                (execution["native_symbol"], execution["currency"], execution["sec_type"])
+                or (market and symbol.rsplit(":", 1)[-1] != market)):
+            fail("HISTORY_IDENTITY_CONFLICT")
+        execution["symbol"] = symbol
+    elif market:
+        if ":" not in execution["symbol"]:
+            execution["symbol"] += ":" + market
+        elif execution["symbol"].rsplit(":", 1)[-1] != market:
+            fail("HISTORY_IDENTITY_CONFLICT")
+    execution["quote_quantity"] = number(Decimal(execution["quantity"]) * Decimal(execution["price"])
+                                         * Decimal(execution["multiplier"]), positive=True)
+
+
 def event(row, kind, external_id, executed_at):
     key, symbol, currency, sec_type = instrument(row)
     if not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', str(external_id or '')):fail()
@@ -218,7 +251,8 @@ def parse_flex(data, account, *, zone):
             taxes=number(-Decimal(number(row['taxes']))) if row.get('taxes') not in (None,'') else None,
             broker_realized_pnl=number(row['fifoPnlRealized']) if row.get('fifoPnlRealized') not in (None,'') else None,
             broker_cost_basis=number(row['costBasis']) if row.get('costBasis') not in (None,'') else None,
-            broker_order_id=row.get('ibOrderID') or None,perm_id=None,order_ref=row.get('orderReference') or None)
+            broker_order_id=row.get('ibOrderID') if row.get('ibOrderID') not in (None,'','0') else None,perm_id=None,order_ref=row.get('orderReference') or None)
+        ibkr_execution_identity(e, row)
         events.append(e)
     for row in cash:
         types={'Dividends':'DIVIDEND','Withholding Tax':'INCOME_TAX','Broker Interest Received':'INTEREST',
@@ -241,24 +275,56 @@ def parse_flex(data, account, *, zone):
         report_bounds_utc=bounds,issues=sorted(issues))
 
 
-def recent_ibkr(adapter, account):
+def recent_ibkr(adapter, account, *, receipt=None, held_listings=None):
     """Reuse account-filtered B0 adapter. Recent API response is NEVER full coverage."""
-    if getattr(adapter,'_account_id',None)!=account:fail('HISTORY_OWNER_UNPROVEN')
+    if getattr(adapter, "_account_id", None) != account:
+        fail("HISTORY_OWNER_UNPROVEN")
     rows = adapter.list_execution_details()
-    if len(rows)>MAX_EVENTS:fail('HISTORY_QUERY_LIMIT')
-    result=[]
+    if receipt is not None:
+        receipt.update(queried_count=len(rows), exec_details_end=True)
+    if len(rows) > MAX_EVENTS:
+        fail("HISTORY_QUERY_LIMIT")
+    if any(row.get("observed_account_id") != account for row in rows):
+        fail("HISTORY_OWNER_UNPROVEN")
+    result = []
     for row in rows:
-        if row.get('observed_account_id')!=account:fail('HISTORY_OWNER_UNPROVEN')
-        if row.get('pending_price_revision'):fail('HISTORY_CORRECTION_REQUIRES_REVIEW')
-        e=event(row,'EXECUTION',row.get('exec_id'),timestamp(row.get('timestamp')))
-        e.update(source_dates(row.get('timestamp'),None))
-        side={'BOT':'BUY','SLD':'SELL','BUY':'BUY','SELL':'SELL'}.get(row.get('side'))
-        if not side:fail()
-        e.update(side=side,quantity=number(row.get('shares'),positive=True),price=number(row.get('price'),positive=True),
-            multiplier=number(row.get('multiplier') or 1,positive=True),commission=number(row['commission']) if row.get('commission') is not None else None,
-            commission_currency=row.get('commission_currency'),taxes=None,broker_realized_pnl=None,
-            broker_cost_basis=None,broker_order_id=str(row.get('order_id') or '') or None,
-            perm_id=str(row.get('perm_id') or '') or None,order_ref=row.get('order_ref') or None)
+        if row.get("pending_price_revision"):
+            fail("HISTORY_CORRECTION_REQUIRES_REVIEW")
+        e = event(row, "EXECUTION", row.get("exec_id"), timestamp(row.get("timestamp")))
+        e.update(source_dates(row.get("timestamp"), None))
+        raw = row.get("native_time")
+        if receipt is not None:
+            e.update(source_time_raw=None, source_timezone=None, source_local_date=None)
+        if raw:
+            match = re.fullmatch(r"(\d{8})[ -]+(\d{2}:\d{2}:\d{2}(?:\.\d+)?) +([A-Za-z0-9_+:/-]+)", raw.strip())
+            utc = re.fullmatch(r"(\d{8})-(\d{2}:\d{2}:\d{2}(?:\.\d+)?)", raw.strip())
+            if match or utc:
+                parts = match or utc
+                zone = match[3] if match else "UTC"
+                try:
+                    local = date.fromisoformat(parts[1]).isoformat() + "T" + parts[2]
+                except ValueError:
+                    fail("HISTORY_SOURCE_TIME_UNPROVEN")
+                if timestamp(local, zone) != e["executed_at"]:
+                    fail("HISTORY_EVENT_CONFLICT")
+                e.update(source_dates(local, zone))
+                e["source_time_precision"] = "fractional_second" if "." in parts[2] else "second"
+            elif receipt is not None:
+                fail("HISTORY_SOURCE_TIME_UNPROVEN")
+            e["source_time_raw"] = raw
+        side = {"BOT":"BUY", "SLD":"SELL", "BUY":"BUY", "SELL":"SELL"}.get(row.get("side"))
+        if not side:
+            fail()
+        fee_currency = row.get("commission_currency")
+        fee = row.get("commission") if fee_currency else None
+        e.update(side=side, quantity=number(row.get("native_shares") or row.get("shares"), positive=True),
+            price=number(row.get("native_price") or row.get("price"), positive=True),
+            multiplier=number(row.get("multiplier") or 1, positive=True),
+            commission=number(fee) if fee is not None else None,
+            commission_currency=fee_currency if fee is not None else None, taxes=None, broker_realized_pnl=None,
+            broker_cost_basis=None, broker_order_id=str(row["order_id"]) if row.get("order_id") else None,
+            perm_id=str(row["perm_id"]) if row.get("perm_id") else None, order_ref=row.get("order_ref") or None)
+        ibkr_execution_identity(e, row, held_listings)
         result.append(e)
     return result
 

@@ -253,13 +253,17 @@ class PositionSnapshotRepository:
                          "account_response_at", "account_update_time", "history_query", "history_coverage",
                          "history_reason_code", "price_as_of", "price_time_basis", "asset_price_times", "source")
                          if k in source_metadata})
+        if isinstance(meta.get("history_query"), dict) and "committed" in meta["history_query"]:
+            meta["history_query"] = {**meta["history_query"], "committed": False,
+                "inserted_count": 0, "existing_count": 0, "fee_enriched_count": 0,
+                "persistence_status": "rolled_back"}
         run.context_json = json.dumps(meta)
         run.finished_at, run.status = datetime.now(timezone.utc), "failed"
         run.error_message, run.retry_count = error_message[:5000], retry_count
         self.session.commit()
 
     def synchronize(self, broker, account_id, fetch, *, triggered_by="manual", metadata=None,
-                    reconcile=None, retries=2, retry_delay=5, observed_rows_only=False):
+                    reconcile=None, after_upsert=None, retries=2, retry_delay=5, observed_rows_only=False):
         """Reuse original Snapshot+Upsert commit for every sync entrypoint."""
         from app.fx_service import fx_service, FXRateUnavailable, use_daily_valuation
         from services.broker_sync.position_upsert_service import PositionUpsertService
@@ -307,6 +311,8 @@ class PositionSnapshotRepository:
                     report = upsert.upsert_from_snapshots(snapshots, broker=broker, account_id=account_id,
                         sync_source="api", commit=False, complete_snapshot=True, run_id=run_id)
                     if report["errors"]: raise ValueError("SYNC_BUSINESS_UPSERT_FAILED")
+                if after_upsert is not None:
+                    after_upsert(self.session, run_id)
                 from services.broker_sync.position_upsert_service import backfill_bare_names
                 backfill_bare_names(self.session, portfolio_id=self._portfolio_id(),
                     broker=broker, account_id=account_id, commit=False)
@@ -329,12 +335,13 @@ class PositionSnapshotRepository:
                 # Stable codes only: provider messages can contain credentials/account IDs.
                 code = str(exc) if str(exc) in {"EMPTY_SOURCE_REQUIRES_REVIEW", "INCOMPLETE_SOURCE",
                     "FX_RATE_UNAVAILABLE", "DUPLICATE_SNAPSHOT_IDENTITY", "MIXED_SNAPSHOT_SCOPE",
+                    "HISTORY_OWNER_UNPROVEN", "HISTORY_ACCOUNT_AMBIGUOUS",
                     "SYNC_CLAIM_EXPIRED_OR_REPLACED", "ACCOUNT_PORTFOLIO_AMBIGUOUS",
                     "SOURCE_ACCOUNT_UNPROVEN", "BINANCE_ACCOUNT_RESPONSE_INVALID", "BINANCE_UID_MISSING",
                     "BINANCE_UID_MISMATCH", "BINANCE_ACCOUNT_TYPE_NOT_SPOT", "CASH_IDENTITY_COLLISION_REQUIRES_REVIEW",
                     "NATIVE_BATCH_INCOMPLETE", "NATIVE_BATCH_INVALID", "NATIVE_ACCOUNT_UNPROVEN",
                     "NATIVE_RECONCILIATION_FAILED", "NATIVE_BATCH_STALE", "NATIVE_LEGACY_REVIEW_REQUIRED", 'BINANCE_UNSUPPORTED_ASSETS', 'BINANCE_PRICE_UNAVAILABLE', 'BINANCE_CONNECTION_UNAVAILABLE', 'BINANCE_PERMISSION_DENIED', 'BINANCE_SIGNATURE_INVALID', 'BINANCE_CLOCK_SKEW', 'BINANCE_RATE_LIMITED', 'BINANCE_SOURCE_UNAVAILABLE', 'BINANCE_RESPONSE_INVALID', 'BINANCE_PRECISION_UNSUPPORTED', 'BINANCE_HISTORY_LIMIT', 'BINANCE_TRADE_VALUE_CONFLICT', 'BINANCE_HISTORY_PAGE_INVALID', 'BINANCE_SCHEMA_REQUIRED'} else "SYNC_SOURCE_FAILED"
-                self.mark_run_failed(run_id, code, attempt, metadata() if broker == "binance" and metadata else None)
+                self.mark_run_failed(run_id, code, attempt, metadata() if metadata and (broker == "binance" or after_upsert is not None) else None)
                 raise ValueError(code) from None
 
     def get_latest_successful_run(self, broker, account_id):

@@ -101,6 +101,10 @@ NOT_FOUND_RETRY_DELAYS = [1, 2]  # 指数退避秒数
 
 # ── 自定义异常 ────────────────────────────────────────────────
 
+class IBKRAccountIdentityError(RuntimeError):
+    """Managed accounts contradict the configured IBKR owner."""
+
+
 def _validate_account_prefix(account_id: str, context: str = "") -> None:
     """闸门 1 正向校验：账户类型必须与连接意图一致。
 
@@ -194,6 +198,7 @@ class IBKRBrokerAdapter(BrokerAdapter):
         self._connected = False
         self._connection_guard = threading.Lock()
         self._connection_task: asyncio.Task | None = None
+        self._execution_read_lock: asyncio.Lock | None = None
         self._closing = False
         self._shutdown_complete = threading.Event()
         self._active_calls: set[asyncio.Task] = set()
@@ -357,7 +362,7 @@ class IBKRBrokerAdapter(BrokerAdapter):
         if self._account_id:
             # config 指定了账户 → 必须在 managedAccounts 中
             if self._account_id not in accounts:
-                raise RuntimeError(
+                raise IBKRAccountIdentityError(
                     f"IBKR_ACCOUNT={self._account_id} 不在 Gateway 的"
                     f"managedAccounts 中: {accounts}"
                 )
@@ -1118,44 +1123,118 @@ class IBKRBrokerAdapter(BrokerAdapter):
                 selected.append(trade)
             return selected
 
-    def list_execution_details(self) -> list[dict]:
+    def list_execution_details(self, *, strict_owner=False) -> list[dict]:
         """Return detached execution evidence for read-only reconciliation."""
-        self._ensure_connected()
+        try:
+            self._ensure_connected()
+        except ConnectionError as exc:
+            if strict_owner and isinstance(exc.__cause__, IBKRAccountIdentityError):
+                raise ValueError("HISTORY_OWNER_UNPROVEN") from None
+            raise
 
         async def read_on_loop():
             from ib_async import ExecutionFilter
 
-            fills = await asyncio.wait_for(self._ib.reqExecutionsAsync(
-                ExecutionFilter(acctCode=self._account_id)), self._timeout)
-            return [
-                {
-                    "order_id": int(fill.execution.orderId or 0),
-                    "perm_id": int(fill.execution.permId or 0),
-                    "order_ref": str(fill.execution.orderRef or ""),
-                    "exec_id": str(fill.execution.execId or ""),
-                    "observed_account_id": str(fill.execution.acctNumber),
-                    "currency": str(fill.contract.currency or ""),
-                    "cum_quantity": self._finite_number(fill.execution.cumQty),
-                    "pending_price_revision": getattr(fill.execution, "pendingPriceRevision", False) is True,
-                    "avg_price": self._finite_number(fill.execution.avgPrice),
-                    "client_id": int(fill.execution.clientId or 0),
-                    "commission": (self._finite_number(fill.commissionReport.commission)
-                        if fill.commissionReport.execId == fill.execution.execId
-                        and fill.commissionReport.currency else None),
-                    "commission_currency": (fill.commissionReport.currency
-                        if fill.commissionReport.execId == fill.execution.execId else None),
-                    "con_id": int(fill.contract.conId or 0),
-                    "sec_type": str(getattr(fill.contract, "secType", "") or ""),
-                    "multiplier": str(getattr(fill.contract, "multiplier", "") or "1"),
-                    "symbol": fill.contract.localSymbol or fill.contract.symbol or "",
-                    "side": str(fill.execution.side or "").upper(),
-                    "shares": self._finite_number(fill.execution.shares) or 0,
-                    "price": self._finite_number(fill.execution.price),
-                    "timestamp": str(fill.execution.time or ""),
-                }
-                for fill in fills
-                if str(fill.execution.acctNumber or "") == self._account_id
-            ]
+            if self._execution_read_lock is None:
+                self._execution_read_lock = asyncio.Lock()
+            async with self._execution_read_lock:
+                connection = self._ib
+                decoder = getattr(connection.client, "decoder", None) if getattr(connection, "client", None) else None
+                interpret = getattr(decoder, "interpret", None)
+                native = {}
+                request_id = None
+                rejected = False
+
+                def on_error(req_id, code, _message, _contract):
+                    nonlocal rejected
+                    if req_id == request_id and code not in {2104, 2106, 2158}:
+                        rejected = True
+
+                def capture(fields):
+                    # ib_async 2.1 execution message includes the unnormalized
+                    # time. Keep only frames from this request and account.
+                    if (request_id is not None and len(fields) > 20
+                            and fields[:2] == ["11", str(request_id)] and fields[16] == self._account_id):
+                        native[fields[14]] = (fields[15], fields[19], fields[20])
+                    return interpret(fields)
+
+                if strict_owner and interpret is not None:
+                    decoder.interpret = capture
+                if strict_owner:
+                    connection.errorEvent += on_error
+                try:
+                    pending = connection.reqExecutionsAsync(ExecutionFilter(acctCode=self._account_id))
+                    if strict_owner and interpret is not None:
+                        request_id = next((key for key, value in connection.wrapper._futures.items()
+                                           if value is pending), None)
+                    try:
+                        fills = await asyncio.wait_for(pending, self._timeout)
+                    except Exception:
+                        if rejected:
+                            raise ConnectionError("IBKR_EXECUTION_QUERY_REJECTED") from None
+                        raise
+                    if rejected:
+                        raise ConnectionError("IBKR_EXECUTION_QUERY_REJECTED")
+                finally:
+                    if strict_owner:
+                        connection.errorEvent -= on_error
+                    if strict_owner and interpret is not None:
+                        decoder.interpret = interpret
+                if strict_owner and any(str(fill.execution.acctNumber or "") != self._account_id for fill in fills):
+                    raise ValueError("HISTORY_OWNER_UNPROVEN")
+            results = []
+            for fill in fills:
+                execution, contract = fill.execution, fill.contract
+                if str(execution.acctNumber or "") != self._account_id:
+                    continue
+                exec_id = str(execution.execId or "")
+                raw_time, raw_shares, raw_price = native.get(exec_id, (None, None, None))
+                fee, currency = None, None
+                reports = [fill.commissionReport]
+                if strict_owner:
+                    # The SDK updates wrapper.fills even when a repeat
+                    # reqExecutions response returns a different Fill instance.
+                    cached = connection.wrapper.fills.get(exec_id)
+                    if cached is not None and cached.execution.acctNumber == self._account_id:
+                        reports.append(cached.commissionReport)
+                for report in reports:
+                    if report.execId == exec_id and report.currency:
+                        value = self._finite_number(report.commission)
+                        if value is not None and abs(value) <= 1e20:
+                            fee, currency = value, report.currency
+                            break
+                results.append({
+                    "order_id": int(execution.orderId or 0),
+                    "perm_id": int(execution.permId or 0),
+                    "order_ref": str(execution.orderRef or ""),
+                    "exec_id": exec_id,
+                    "observed_account_id": str(execution.acctNumber),
+                    "currency": str(contract.currency or ""),
+                    "cum_quantity": self._finite_number(execution.cumQty),
+                    "pending_price_revision": getattr(execution, "pendingPriceRevision", False) is True,
+                    "avg_price": self._finite_number(execution.avgPrice),
+                    "client_id": int(execution.clientId or 0),
+                    "commission": fee,
+                    "commission_currency": currency,
+                    "con_id": int(contract.conId or 0),
+                    "sec_type": str(getattr(contract, "secType", "") or ""),
+                    "multiplier": str(getattr(contract, "multiplier", "") or "1"),
+                    "symbol": contract.localSymbol or contract.symbol or "",
+                    "side": str(execution.side or "").upper(),
+                    "shares": self._finite_number(execution.shares) or 0,
+                    "price": self._finite_number(execution.price),
+                    "timestamp": str(execution.time or ""),
+                })
+                if strict_owner:
+                    results[-1].update({
+                        "native_time": raw_time,
+                        "native_shares": raw_shares,
+                        "native_price": raw_price,
+                        "execution_venue": str(getattr(execution, "exchange", "") or "") or None,
+                        "primary_exchange": str(getattr(contract, "primaryExchange", "") or "") or None,
+                        "native_symbol": str(getattr(contract, "symbol", "") or "") or None,
+                    })
+            return results
 
         return self._run_on_loop(read_on_loop, timeout=self._timeout + 5)
 

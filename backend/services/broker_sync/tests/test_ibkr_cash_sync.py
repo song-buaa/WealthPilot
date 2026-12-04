@@ -9,7 +9,8 @@ from backend.services.broker_sync.tests.test_sync_service_persistence import db_
 
 
 def client():
-    c=MagicMock(broker_name='ibkr')
+    c=MagicMock(broker_name='ibkr', _account_id='U1234567')
+    c.list_execution_details.return_value=[]
     c.get_account_info.return_value={'account_id':'U1234567','account_snapshot_complete':True,'cash_balances':[
         {'currency':'USD','amount':120},{'currency':'CNH','amount':30},{'currency':'BASE','amount':125}]}
     c.get_positions.return_value=[]

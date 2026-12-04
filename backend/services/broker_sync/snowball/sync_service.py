@@ -125,7 +125,31 @@ class SnowballSyncService:
 
     def sync_and_persist(self, db_session, triggered_by="manual"):
         from services.broker_sync.repository import PositionSnapshotRepository
+        if self._source_channel != "ibkr":
+            return PositionSnapshotRepository(db_session).synchronize(
+                "snowball", self.account_id, self.fetch_positions, triggered_by=triggered_by,
+                metadata=lambda:getattr(self, "_source_metadata", {}),
+                retries=self.MAX_RETRIES, retry_delay=self.RETRY_DELAY_SECONDS)
+
+        from services.broker_sync.snowball.execution_history import ExecutionHistory
+
+        history = None
+
+        def fetch():
+            nonlocal history
+            self._source_metadata = {}
+            positions = self.fetch_positions()
+            history = ExecutionHistory(self._client, self.account_id)
+            self._source_metadata.update(history_query=history.receipt,
+                                         history_coverage="IBKR_RECENT_OBSERVED_EXECUTIONS_ONLY")
+            history.fetch(positions)
+            self._source_metadata["history_reason_code"] = history.receipt.get("reason_code")
+            return positions
+
+        def publish(session, run_id):
+            history.publish(session, run_id)
+
         return PositionSnapshotRepository(db_session).synchronize(
-            "snowball", self.account_id, self.fetch_positions, triggered_by=triggered_by,
-            metadata=lambda:getattr(self, "_source_metadata", {}),
+            "snowball", self.account_id, fetch, triggered_by=triggered_by,
+            metadata=lambda:self._source_metadata, after_upsert=publish,
             retries=self.MAX_RETRIES, retry_delay=self.RETRY_DELAY_SECONDS)
