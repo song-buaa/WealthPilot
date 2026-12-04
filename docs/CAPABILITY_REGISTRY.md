@@ -222,7 +222,7 @@ PR #24 修复仍复用原 owner：Run context 的原子发布指纹用于复用�
 
 - Owner：[原 Portfolio 域历史事实/算法](../backend/services/portfolio_history)，复用原 IBKR list_execution_details、Position/Run/订单 Owner、FXService、U1 frozen_input；原当前持仓收益算法不改。
 - 来源：显式私有 IBKR Flex XML / 单 Trades 节 CSV EXECUTION；近期 Gateway 永远不冒充完整历史。稳定 execution 身份幂等，费用缺失/异币、历史缺口、修正/Owner 冲突 fail closed，不从持仓反推历史。Tiger/国金原生历史报表待真实样例/权限核实。
-- 近期 IBKR 同步沿原定时/按需 Run 读取同一账户的逐笔执行及实际佣金，库存维持 `snowball`，B2 维持 `ibkr`。成交查询与持久化回执分别记录，预期成交冲突经 savepoint 回滚，原 FX、归属及 fence 错误继续阻断整次发布。详见 [IBKR 近期同步合同](B2_IMPLEMENTATION.md)。
+- 近期 IBKR 同步沿原定时/按需 Run 读取同一账户的逐笔执行及实际佣金，库存维持 `snowball`，B2 维持 `ibkr`。成交查询与持久化回执分别记录，预期成交冲突经 savepoint 回滚，原 FX、归属及 fence 错误继续阻断整次发布。Flex 配置就绪时共用此入口滚动回查，单列覆盖、失败及外汇兑换排除回执。详见 [IBKR 近期同步合同](B2_IMPLEMENTATION.md)。
 - 查询：原 MCP 新增 get_trade_history（只读），Web /api/portfolio/trade-history 和 PEER historical_attribution；按 Portfolio 与已证实账户隔离、返回不透明引用，不接受 raw account_id/Portfolio/导入/刷新/force。固定 ID 使用旧冻结库，不读新导入。
 - 复用/限制：系统唯一历史收益法为 long-only 移动加权，与券商原口径对账；不覆盖成本、订单或财富。精确归因/HPR/年化的完整性门限及两表必要性见 [B2](B2_IMPLEMENTATION.md)。不新增任务/订单状态机、现金总账或全组合 TWR/MWR。
 - 覆盖/日期：沿原 evidence_json 校验 v2 报表与独立期初附件，纯日期按来源时区整日处理，FX 采用已证实业务/结算日；共同归因截止与旧收盘价时间分离，缺证保持未知，无新增 Schema。合同见 [B2 第 7 节](B2_IMPLEMENTATION.md#7-pr-29-定向修复后的覆盖日期与截止合同)。

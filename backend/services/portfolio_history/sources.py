@@ -179,6 +179,30 @@ def event(row, kind, external_id, executed_at):
     return result
 
 
+def ibkr_fx_execution(row, *, asset_type, external_id, observed_at, side, quantity,
+                      price, commission, commission_currency):
+    """Separate broker-typed currency conversions from security cost basis."""
+    if (asset_type or "").upper() != "CASH":
+        if (asset_type or "").upper() not in {"STK", "ETF", "OPT", "FOP", "FUT", "BOND", "FUND", "WAR", "CFD", "BILL", "IOPT", "CRYPTO", "CMDTY"}:
+            fail("HISTORY_INVALID_REPORT")
+        return None
+    symbol = row.get("symbol") or ""
+    currency = row.get("currency") or ""
+    if (not re.fullmatch(r"[A-Z]{3}\.[A-Z]{3}", symbol) or symbol[:3] == symbol[4:]
+            or currency != symbol[4:]
+            or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", str(external_id or ""))):
+        fail("HISTORY_IDENTITY_CONFLICT")
+    if side not in {"BUY", "SELL"}:
+        fail()
+    if commission_currency and not re.fullmatch(r"[A-Z]{3}", commission_currency):
+        fail()
+    return dict(kind="FX_CONVERSION", reason_code="EXCLUDED_FROM_SECURITY_EXECUTIONS",
+                external_id=external_id, pair=symbol, executed_at=observed_at, side=side,
+                quantity=number(quantity, positive=True), price=number(price, positive=True),
+                commission=number(commission) if commission is not None else None,
+                commission_currency=commission_currency)
+
+
 def parse_flex(data, account, *, zone):
     """XML or plain single-section CSV at EXECUTION detail, exact account filter.
 
@@ -233,21 +257,29 @@ def parse_flex(data, account, *, zone):
     except (ET.ParseError, csv.Error, ValueError, TypeError):fail()
     if not found:fail('HISTORY_OWNER_UNPROVEN')
     if len(rows)+len(cash)>MAX_EVENTS:fail('HISTORY_QUERY_LIMIT')
-    events = []
+    events, fx_conversions = [], []
     for row in rows:
         if row.get('levelOfDetail','').upper()!='EXECUTION':fail()
         if any(row.get(k) not in (None,'','0') for k in ('origTradeID','origOrderID')) or row.get('transactionType','ExchTrade') not in {'ExchTrade','Trade'}:
             fail('HISTORY_CORRECTION_REQUIRES_REVIEW')
-        e = event(row,'EXECUTION',row.get('ibExecID'),timestamp(row.get('dateTime'),zone))
-        e.update(source_dates(row.get('dateTime'),zone,settlement=row.get('settleDateTarget')))
+        observed_at = timestamp(row.get('dateTime'), zone)
         side = str(row.get('buySell','')).upper()
         if side not in {'BUY','SELL'}:fail()
         qty = Decimal(number(row.get('quantity')))
         if qty==0 or (side=='BUY' and qty<0):fail()
+        commission = number(-Decimal(number(row['ibCommission']))) if row.get('ibCommission') not in (None,'') else None
+        commission_currency = row.get('ibCommissionCurrency') or None
+        fx = ibkr_fx_execution(row, asset_type=row.get("assetCategory"), external_id=row.get("ibExecID"),
+            observed_at=observed_at, side=side, quantity=abs(qty), price=row.get("tradePrice"),
+            commission=commission, commission_currency=commission_currency)
+        if fx:
+            fx_conversions.append(fx)
+            continue
+        e = event(row, 'EXECUTION', row.get('ibExecID'), observed_at)
+        e.update(source_dates(row.get('dateTime'), zone, settlement=row.get('settleDateTarget')))
         e.update(side=side,quantity=number(abs(qty),positive=True),price=number(row.get('tradePrice'),positive=True),
             multiplier=number(row.get('multiplier') or 1,positive=True),
-            commission=number(-Decimal(number(row['ibCommission']))) if row.get('ibCommission') not in (None,'') else None,
-            commission_currency=row.get('ibCommissionCurrency') or None,
+            commission=commission, commission_currency=commission_currency,
             taxes=number(-Decimal(number(row['taxes']))) if row.get('taxes') not in (None,'') else None,
             broker_realized_pnl=number(row['fifoPnlRealized']) if row.get('fifoPnlRealized') not in (None,'') else None,
             broker_cost_basis=number(row['costBasis']) if row.get('costBasis') not in (None,'') else None,
@@ -272,10 +304,10 @@ def parse_flex(data, account, *, zone):
         timestamp((b+timedelta(days=1)).isoformat()+'T00:00:00',zone)) for a,b in periods]
     return events,dict(source_sha256=hashlib.sha256(data).hexdigest(),account_id=account,source_timezone=zone,
         format=report_format,sections_present=sorted(sections or []),report_periods=[(a.isoformat(),b.isoformat()) for a,b in periods],
-        report_bounds_utc=bounds,issues=sorted(issues))
+        report_bounds_utc=bounds,issues=sorted(issues), fx_conversions=fx_conversions, trade_row_count=len(rows))
 
 
-def recent_ibkr(adapter, account, *, receipt=None, held_listings=None):
+def recent_ibkr(adapter, account, *, receipt=None, held_listings=None, fx_conversions=None):
     """Reuse account-filtered B0 adapter. Recent API response is NEVER full coverage."""
     if getattr(adapter, "_account_id", None) != account:
         fail("HISTORY_OWNER_UNPROVEN")
@@ -290,7 +322,11 @@ def recent_ibkr(adapter, account, *, receipt=None, held_listings=None):
     for row in rows:
         if row.get("pending_price_revision"):
             fail("HISTORY_CORRECTION_REQUIRES_REVIEW")
-        e = event(row, "EXECUTION", row.get("exec_id"), timestamp(row.get("timestamp")))
+        side = {"BOT":"BUY", "SLD":"SELL", "BUY":"BUY", "SELL":"SELL"}.get(row.get("side"))
+        fee_currency = row.get("commission_currency")
+        fee = row.get("commission")
+        executed_at = timestamp(row.get("timestamp"))
+        e = dict(executed_at=executed_at)
         e.update(source_dates(row.get("timestamp"), None))
         raw = row.get("native_time")
         if receipt is not None:
@@ -312,11 +348,20 @@ def recent_ibkr(adapter, account, *, receipt=None, held_listings=None):
             elif receipt is not None:
                 fail("HISTORY_SOURCE_TIME_UNPROVEN")
             e["source_time_raw"] = raw
-        side = {"BOT":"BUY", "SLD":"SELL", "BUY":"BUY", "SELL":"SELL"}.get(row.get("side"))
+        fx = ibkr_fx_execution(row, asset_type=row.get("sec_type"), external_id=row.get("exec_id"),
+            observed_at=executed_at, side=side, quantity=row.get("native_shares") or row.get("shares"),
+            price=row.get("native_price") or row.get("price"), commission=fee,
+            commission_currency=fee_currency)
+        if fx:
+            if fx_conversions is not None:
+                fx_conversions.append({**fx, "source_time_raw": e.get("source_time_raw"),
+                                       "source_timezone": e.get("source_timezone"),
+                                       "execution_venue": row.get("execution_venue") or row.get("exchange")})
+            continue
+        e = event(row, "EXECUTION", row.get("exec_id"), executed_at) | e
         if not side:
             fail()
-        fee_currency = row.get("commission_currency")
-        fee = row.get("commission") if fee_currency else None
+        fee = fee if fee_currency else None
         e.update(side=side, quantity=number(row.get("native_shares") or row.get("shares"), positive=True),
             price=number(row.get("native_price") or row.get("price"), positive=True),
             multiplier=number(row.get("multiplier") or 1, positive=True),

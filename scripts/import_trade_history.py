@@ -5,6 +5,7 @@ No order calls. Production apply/read-only broker access require separate approv
 """
 import argparse
 import contextlib
+from datetime import date
 import hashlib
 import io
 import json
@@ -18,13 +19,31 @@ sys.path.insert(0,str(ROOT));sys.path.append(str(ROOT/'backend'))
 
 
 def main():
+    if "--download-flex-recent" in sys.argv[1:]:
+        from services.broker_sync.snowball.flex_history import FlexHistory
+
+        download = argparse.ArgumentParser(description="Archive a 30-day IBKR Activity Flex report without database access.")
+        download.add_argument("--download-flex-recent", action="store_true", required=True)
+        download.add_argument("--flex-through", type=date.fromisoformat,
+                              help="Override the report end date when a newer formal statement is available.")
+        args = download.parse_args()
+        account = os.environ.get("IBKR_ACCOUNT")
+        if not account:
+            raise ValueError("HISTORY_OWNER_UNPROVEN")
+        history = FlexHistory(account)
+        history.fetch(days=30, through=args.flex_through)
+        print(json.dumps(history.receipt))
+        return 0 if history.coverage else 1
+
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session
     from app.shared_sqlite import verify, private_file, writer_connection
     from pocs.poc02_wealth_mcp.reader import readonly_snapshot
     from backend.services.portfolio_history.imports import Coverage, owner_scope, import_batch, build_evidence, qualified_coverage
     from backend.services.portfolio_history.sources import parse_flex, recent_ibkr, historical_fx, dumps, MAX_REPORT, fail
-    parser=argparse.ArgumentParser(description=__doc__)
+    parser=argparse.ArgumentParser(description=__doc__, epilog=(
+        "Run with --download-flex-recent [--flex-through YYYY-MM-DD] to archive a 30-day report using private runtime environment. "
+        "This mode does not open the database."))
     parser.add_argument('--database',required=True);parser.add_argument('--contract',required=True)
     parser.add_argument('--portfolio-id',type=int,required=True);parser.add_argument('--account-id',required=True)
     source=parser.add_mutually_exclusive_group(required=True)
@@ -57,7 +76,10 @@ def main():
         from backend.services.action.brokers.factory import get_broker_adapter
         from backend.services.restricted_sync import ReadonlyIBKRClient
         with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
-            events=recent_ibkr(ReadonlyIBKRClient(get_broker_adapter('ibkr')),args.account_id)
+            fx_conversions = []
+            events=recent_ibkr(ReadonlyIBKRClient(get_broker_adapter('ibkr')),args.account_id,
+                               fx_conversions=fx_conversions)
+        metadata['fx_conversions'] = fx_conversions
         source_sha=hashlib.sha256(dumps(events).encode()).hexdigest();source_name='ibkr_recent'
     if args.historical_fx:
         from app.fx_service import fx_service
@@ -69,7 +91,8 @@ def main():
     result=dict(status='validated_only',events=len(events),source=source_name,
         coverage_quality='complete' if qualified['complete_executions'] and qualified['complete_cashflows'] and qualified['opening_zero_keys'] else 'partial',
         coverage_issues=reasons,
-        no_order_or_position_mutation=True,source_issues=metadata.get('issues',[]))
+        no_order_or_position_mutation=True,source_issues=metadata.get('issues',[]),
+        excluded_fx_count=len(metadata.get('fx_conversions', [])))
     if args.apply:
         engine=create_engine('sqlite://',creator=lambda:writer_connection(args.database,args.contract))
         try:
@@ -85,7 +108,7 @@ def main():
 
 if __name__=='__main__':
     logging.getLogger().handlers=[logging.NullHandler()]
-    try:main()
+    try:sys.exit(main())
     except Exception as exc:
         from backend.services.portfolio_history.sources import ERRORS
         code=str(exc) if str(exc) in ERRORS else 'HISTORY_IMPORT_REFUSED'

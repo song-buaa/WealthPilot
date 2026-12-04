@@ -76,6 +76,8 @@ def _data(run, *, published=False):
         "time_evidence", "fx", "fetched_at", "history_coverage", "history_reason_code", "retry_after_seconds",
     )}
     data["history_query"] = value.get("history_query")
+    if "flex_history_query" in value:
+        data["flex_history_query"] = value["flex_history_query"]
     data["unvalued_assets"] = [{key: item.get(key) for key in ("asset", "valuation", "reason_code")}
         for item in value.get("unvalued_assets", []) if item.get("asset") == "BTC"]
     data["balances"] = [{key: item[key] for key in ("asset", "free", "locked", "quantity")}
@@ -93,7 +95,7 @@ def _execution(db, runs, selected, external_id):
         return {"status": "UNKNOWN"}
     event = db.query(HistoryEvent).filter_by(portfolio_id=selected.portfolio_id,
         broker=broker, account_id=selected.account_id, kind="EXECUTION", external_id=external_id).one_or_none()
-    if event is None:
+    if event is None or (broker == "ibkr" and json.loads(event.payload_json).get("sec_type") == "CASH"):
         return {"status": "UNKNOWN"}
     original = db.query(HistoryImport).filter_by(id=event.import_id, portfolio_id=selected.portfolio_id,
         broker=broker, account_id=selected.account_id).filter(HistoryImport.source.in_(sources)).one_or_none()
@@ -101,14 +103,18 @@ def _execution(db, runs, selected, external_id):
         return {"status": "UNKNOWN"}
     # A zero-increment Run can coexist with an earlier, proven B2 import.
     run = runs.filter_by(status="success").filter(
-        text("json_extract(context_json, '$.history_import_id') = :account_history_import")
+        text("(json_extract(context_json, '$.history_import_id') = :account_history_import OR "
+             "json_extract(context_json, '$.flex_history_query.import_id') = :account_history_import)")
     ).params(account_history_import=original.id).order_by(PositionSnapshotRun.id).first()
     status = "IMPORTED_BY_THIS_RUN" if run and run.id == selected.id else "IMPORTED_IN_ACCOUNT"
     if broker == "ibkr" and selected.status == "success" and status != "IMPORTED_BY_THIS_RUN":
-        import_id = context(selected).get("history_import_id")
-        evidence = db.query(HistoryImport).filter_by(id=import_id, portfolio_id=selected.portfolio_id,
-            broker=broker, account_id=selected.account_id, source="ibkr_recent").one_or_none()
-        if evidence and ["EXECUTION", external_id] in json.loads(evidence.evidence_json).get("event_identities", []):
+        meta = context(selected)
+        ids = [meta.get("history_import_id"), (meta.get("flex_history_query") or {}).get("import_id")]
+        evidence = db.query(HistoryImport).filter_by(portfolio_id=selected.portfolio_id,
+            broker=broker, account_id=selected.account_id).filter(
+                HistoryImport.id.in_(ids), HistoryImport.source.in_(sources))
+        if any(["EXECUTION", external_id] in json.loads(row.evidence_json).get("event_identities", [])
+               for row in evidence):
             status = "CONFIRMED_BY_THIS_RUN"
     return dict(status=status, import_run_id=run.id if run else None, executed_at=event.executed_at)
 

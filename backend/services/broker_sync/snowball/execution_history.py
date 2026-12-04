@@ -21,6 +21,7 @@ class ExecutionHistory:
                             exec_details_end=False, deduplicated_count=0, unprocessed_count=0,
                             failed_or_conflict_count=0, committed=False, **dict.fromkeys(COUNT_KEYS, 0))
         self.events = []
+        self.fx_conversions = []
         self.coverage = None
 
     def fetch(self, positions):
@@ -34,7 +35,11 @@ class ExecutionHistory:
             if not callable(getattr(self.client, "list_execution_details", None)):
                 self.receipt.update(status="unavailable", reason_code="IBKR_EXECUTION_QUERY_UNAVAILABLE")
                 return
-            events = recent_ibkr(self.client, self.account, receipt=self.receipt, held_listings=held_listings)
+            events = recent_ibkr(self.client, self.account, receipt=self.receipt, held_listings=held_listings,
+                                 fx_conversions=self.fx_conversions)
+            self.receipt["excluded_fx_count"] = len(self.fx_conversions)
+            if self.fx_conversions:
+                self.receipt["exclusion_reason_code"] = "EXCLUDED_FROM_SECURITY_EXECUTIONS"
             if not events:
                 self.receipt["status"] = "completed_empty"
                 return
@@ -65,24 +70,34 @@ class ExecutionHistory:
     def publish(self, session, run_id):
         run = session.get(PositionSnapshotRun, run_id)
         meta = context(run)
-        result = dict(self.receipt)
-        if self.events:
-            try:
-                with session.begin_nested():
-                    imported = import_batch(session, run.portfolio_id, "ibkr", self.account, "ibkr_recent",
-                        hashlib.sha256(dumps(self.events).encode()).hexdigest(), self.events,
-                        self.coverage.model_dump(), commit=False)
-            except ValueError as exc:
-                if str(exc) not in EVIDENCE_ERRORS:
-                    raise
-                result.update(persistence_status="evidence_rejected", reason_code=str(exc),
-                              failed_or_conflict_count=1, unprocessed_count=len(self.events) - 1)
-            else:
-                meta["history_import_id"] = imported["import_id"]
-                result.update({key: imported[key] for key in COUNT_KEYS})
-                result.update(persistence_status="reconciled", committed=True, unprocessed_count=0)
-        else:
-            result["persistence_status"] = "no_events" if result["status"] == "completed_empty" else "not_attempted"
+        result = publish_history(session, run, "ibkr_recent", self.receipt, self.events, self.coverage,
+                                 hashlib.sha256(dumps(self.events).encode()).hexdigest())
+        if result["committed"]:
+            meta["history_import_id"] = result["import_id"]
+        if self.fx_conversions:
+            meta["ibkr_gateway_fx_exclusions"] = self.fx_conversions
         meta["history_query"] = result
         meta["history_reason_code"] = result.get("reason_code")
         run.context_json = dumps(meta)
+
+
+def publish_history(session, run, source, receipt, events, coverage, source_sha, metadata=None):
+    """Run owns the outer transaction. Expected source conflicts roll back only this import."""
+    result = dict(receipt)
+    if coverage is None:
+        result["persistence_status"] = "no_events" if result["status"] == "completed_empty" else "not_attempted"
+        return result
+    try:
+        with session.begin_nested():
+            imported = import_batch(session, run.portfolio_id, "ibkr", run.account_id, source,
+                source_sha, events, coverage.model_dump(), metadata, commit=False)
+    except ValueError as exc:
+        if str(exc) not in EVIDENCE_ERRORS:
+            raise
+        result.update(persistence_status="evidence_rejected", reason_code=str(exc),
+                      failed_or_conflict_count=1, unprocessed_count=max(0, len(events) - 1))
+    else:
+        result.update({key: imported[key] for key in COUNT_KEYS})
+        result.update(import_id=imported["import_id"], persistence_status="reconciled",
+                      committed=True, unprocessed_count=0)
+    return result
