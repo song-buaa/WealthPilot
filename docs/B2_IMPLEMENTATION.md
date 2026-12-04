@@ -129,3 +129,12 @@ python scripts/import_trade_history.py --database … --contract … --portfolio
 Run 的 `history_query` 投影查询完成信号、Gateway 可见范围、查询时钟、`queried_count`、`deduplicated_count`、`inserted_count`、`existing_count`、`fee_enriched_count`、`failed_or_conflict_count`、`unprocessed_count` 与 `committed`。补费计数包含在已有计数内。批次证据拒绝时计一次失败，未处理数记录其他未提交输入。查询成功的零行和无完成信号的查询失败分别披露。正面回执以外层 Run 成功提交为准。近期查询仅覆盖 Gateway 实际可见的执行。完整收益资格继续依赖原 Flex 报表、连续覆盖、独立期初、费用和汇率证据。
 
 现有 `get_trade_history` 读取 B2，`get_trade_and_sync_status` 的账户分支读取 Run 和经过 B2 导入收据验证的目标执行。`start_account_sync` 继续由已启用的私有连接直接触发指定账户同步。生产验收独立核对现役客户端可见性。若原执行超出 Gateway 窗口，可经单独授权用冻结证据或同账户 Flex XML 回补。回补与现役 API 覆盖分别记录，验收复用已存在成交。
+
+
+### Activity Flex 自动补证
+
+- 完整 Backend 的原 22:00 调度和 `start_account_sync` 共用 IBKR Run。完成 Gateway 库存及近期执行读取后，在数据库写事务外使用 Flex v3 生成报表并用原 ReferenceCode 轮询。进程级请求间隔、35 秒下载预算、受控轮询及 1018 退避复用同一下载流程。过期凭据、报告生成中、网络失败与缺少配置分别返回安全原因。官方接口见 [IBKR Flex Web Service](https://www.interactivebrokers.com/docs/web-api/flex-web-service/introduction/)。
+- 从报表时区的上一个日历日起，向前取含结束日的 7 天。北京时间 22:00 对应纽约上午，当前纽约交易日仍由 Gateway 覆盖。以 Flex 实际返回区间为准，要求报表属于同一已配置账户且存在逐笔成交章节。报告尚未就绪时继续发布已验证的 Gateway 及库存事实。Flex 获取、B2 导入、排除、实际覆盖区间与续接缺口由 `flex_history_query` 独立回执。成功历史使用各自的 savepoint，数据库、owner 或 fence 异常遵守原外层回滚。最多保留最近 16 个不相交报告区间并披露截断；滚动窗口外缺口通过另行授权的私有历史补取处理，不自动宣称完整覆盖。
+- 在原 Backend 私有环境提供 `IBKR_FLEX_TOKEN`、`IBKR_FLEX_QUERY_ID` 和 `IBKR_FLEX_ARCHIVE_DIR`。归档目录由运行用户预先创建，权限为 0700，路径须为非符号链接的规范绝对路径。原始 UTF-8 XML 按 SHA256 以 0600 保存。报表时区默认为 `America/New_York`，如模板另有经过证据验证的时区，使用 `IBKR_FLEX_SOURCE_TIMEZONE`。Token 仅由执行同步的 Backend 进程消费，不传给 MCP Worker。部署预检确认原启动器传递对应键、正式账户匹配及归档权限；本次 PR 不更改现役配置。
+- 首次初始化在获得独立授权后，用私有运行环境执行 `python scripts/import_trade_history.py --download-flex-recent`，下载并归档最近 30 个自然日的正式报告，不打开数据库。默认截止至报表时区前一日。已知当日正式报表已生成时，可用 `--flex-through YYYY-MM-DD` 指定截止日期。复用原 `--flex-file` 与 reviewed coverage 流程，先默认预检，再按单独批准决定是否 `--apply`。以真实 Run/导入回执核对 Execution ID、实际零佣金与缺佣金、有证日期和仍缺的期初。生产 Flex 通过不能代替 Gateway 原生非零成交验收。
+- IBKR 来源的真实 `CASH` 币对逐笔归为 `FX_CONVERSION`，保留执行、费用及排除依据。Flex 以私有 XML 和 B2 证据元数据保留，Gateway 以原私有 Run 证据保留。历史遗留的 IBKR `CASH` 执行在证券读取与收益中排除并披露原因，持久记录保持原样。异常或未知类型报告拒绝原因。逐笔金额与佣金仍用原 Decimal，缺完整期初、转仓、公司行动及窗口证据时成本/收益资格保留 UNKNOWN。

@@ -133,10 +133,12 @@ class SnowballSyncService:
 
         from services.broker_sync.snowball.execution_history import ExecutionHistory
 
-        history = None
+        from services.broker_sync.snowball.flex_history import FlexHistory
+
+        history = flex = None
 
         def fetch():
-            nonlocal history
+            nonlocal history, flex
             self._source_metadata = {}
             positions = self.fetch_positions()
             history = ExecutionHistory(self._client, self.account_id)
@@ -144,10 +146,14 @@ class SnowballSyncService:
                                          history_coverage="IBKR_RECENT_OBSERVED_EXECUTIONS_ONLY")
             history.fetch(positions)
             self._source_metadata["history_reason_code"] = history.receipt.get("reason_code")
+            flex = FlexHistory(self.account_id)
+            self._source_metadata["flex_history_query"] = flex.receipt
+            flex.fetch()
             return positions
 
         def publish(session, run_id):
             history.publish(session, run_id)
+            flex.publish(session, run_id)
 
         return PositionSnapshotRepository(db_session).synchronize(
             "snowball", self.account_id, fetch, triggered_by=triggered_by,

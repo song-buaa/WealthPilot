@@ -134,6 +134,9 @@ def query(db, portfolio_id, *, account_ref=None, symbol=None, start=None, end=No
                 listing_keys[scope] = {position_key(position) for position in candidates}
             if r.instrument_key not in listing_keys[scope]:
                 continue
+        if r.broker == 'ibkr' and r.kind == 'EXECUTION' and e.get('sec_type') == 'CASH':
+            result['issues'].append('IBKR_FX_CONVERSION_EXCLUDED')
+            continue
         group=(r.broker,r.account_id,r.instrument_key)
         until=window_membership(e,end=end)
         visible=window_membership(e,start=start,end=end)
