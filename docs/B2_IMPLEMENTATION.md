@@ -119,3 +119,13 @@ python scripts/import_trade_history.py --database … --contract … --portfolio
 1 月 2 日收盘估值与 1 月 3 日纯日期分红不能组合成标记为 1 月 2 日的总收益。若有 1 月 3 日实际现金流 instant 且早于可信持仓截止，可按共同截止计算，同时以 `RECENT_CLOSE_PRICE_PRECEDES_COMMON_CUTOFF` 披露旧价。无法形成完整区间时仍展示已证明的 execution、分红、费用及相应分项；不偷偷刷新或改变 U1 snapshot_id。
 
 正式安全回归：[PR29 review regressions](../tests/test_b2_review_regressions.py) 覆盖原 5 个缺陷场景、2 个独立控制、缺证/过滤/旧收据、午夜/日内/DST、1170.4 CNY 正确 FX 金样及共同截止；原成本、Owner、跨连接、MCP 和固定视图回归保留。真实 Flex/Owner/原始独立附件及生产数据订正仍需另行授权核验。
+
+## IBKR P1 近期执行同步
+
+同一已配置 IBKR 账户的定时与按需同步复用 ReadonlyIBKRClient、原 Adapter、SyncExecutor、Repository 和 Run。先验证库存与现金，再有界读取 Gateway 可见的逐笔执行。B2 继续用 `ibkr` 和完整 Execution ID 归集，库存的 `snowball` 标识沿用。执行场所与主上市市场分别保存。ConID、证券类型、币种及已证实上市关系用于证券关联。原生时钟存在时与规范化 UTC 交叉校验，缺少原生字段保留为空。佣金以相同执行与账户的官方回包为准，迟到费用可在后续查询或 Flex 同一执行中补齐。
+
+成交捕获在数据库写锁外发生。`import_batch(commit=False)` 的外层调用者负责提交及回滚。IBKR 预期历史证据冲突仅回滚 B2 savepoint。账户身份、数据库、fence 与必要 FX 异常防止当次发布。Binance 继续使用原外层原子提交。成交订正族或已知经济字段冲突待人工核实。外部成交可独立读取，缺少对应本地订单时保持空关联。
+
+Run 的 `history_query` 投影查询完成信号、Gateway 可见范围、查询时钟、`queried_count`、`deduplicated_count`、`inserted_count`、`existing_count`、`fee_enriched_count`、`failed_or_conflict_count`、`unprocessed_count` 与 `committed`。补费计数包含在已有计数内。批次证据拒绝时计一次失败，未处理数记录其他未提交输入。查询成功的零行和无完成信号的查询失败分别披露。正面回执以外层 Run 成功提交为准。近期查询仅覆盖 Gateway 实际可见的执行。完整收益资格继续依赖原 Flex 报表、连续覆盖、独立期初、费用和汇率证据。
+
+现有 `get_trade_history` 读取 B2，`get_trade_and_sync_status` 的账户分支读取 Run 和经过 B2 导入收据验证的目标执行。`start_account_sync` 继续由已启用的私有连接直接触发指定账户同步。生产验收独立核对现役客户端可见性。若原执行超出 Gateway 窗口，可经单独授权用冻结证据或同账户 Flex XML 回补。回补与现役 API 覆盖分别记录，验收复用已存在成交。

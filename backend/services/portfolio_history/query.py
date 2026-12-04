@@ -104,10 +104,36 @@ def query(db, portfolio_id, *, account_ref=None, symbol=None, start=None, end=No
     groups={};shown=[];contradicted_execution=set();contradicted_cash=set()
     allowed=set(allowed)
     uncertain_groups=set()
+    listing_keys = {}
+    ibkr_native_keys = set()
+    if symbol and ':' not in symbol:
+        for row in events:
+            if ((row.broker, row.account_id) in allowed and row.broker == 'ibkr'
+                    and row.instrument_key.startswith('conid:')
+                    and row.symbol.split(':', 1)[0] == symbol):
+                ibkr_native_keys.add(row.instrument_key)
+        if len(ibkr_native_keys) > 1:
+            result['issues'].append('HISTORY_IDENTITY_CONFLICT')
     for r in events:
         if (r.broker,r.account_id) not in allowed:continue
         e=json.loads(r.payload_json)
-        if symbol and symbol not in {r.symbol,r.instrument_key}:continue
+        if symbol and ':' not in symbol and r.broker == 'ibkr' and r.symbol.split(':', 1)[0] == symbol:
+            if ibkr_native_keys != {r.instrument_key}:
+                continue
+        elif symbol and symbol not in {r.symbol,r.instrument_key}:
+            # A legacy IBKR row may carry the broker's bare symbol.
+            # Resolve a qualified symbol only with this account's proven ConID.
+            if (r.broker != 'ibkr' or ':' in r.symbol or not r.instrument_key.startswith('conid:')
+                    or symbol.split(':', 1)[0] != r.symbol or ':' not in symbol):
+                continue
+            from app.models import Position
+            scope = (r.account_id, r.currency)
+            if scope not in listing_keys:
+                candidates = db.query(Position).filter_by(portfolio_id=portfolio_id, broker='snowball',
+                    broker_account_id=r.account_id, symbol=symbol, currency=r.currency).all()
+                listing_keys[scope] = {position_key(position) for position in candidates}
+            if r.instrument_key not in listing_keys[scope]:
+                continue
         group=(r.broker,r.account_id,r.instrument_key)
         until=window_membership(e,end=end)
         visible=window_membership(e,start=start,end=end)
@@ -120,8 +146,8 @@ def query(db, portfolio_id, *, account_ref=None, symbol=None, start=None, end=No
         groups.setdefault(group,[]).append(e)
         if visible!='inside':continue
         public={k:e.get(k) for k in ('kind','external_id','instrument_key','symbol','currency','sec_type',
-            'executed_at','time_precision','source_time_raw','source_timezone','source_local_date','source_date_semantics','source_time_evidence','fx_date','fx_date_basis','side','quantity','price','multiplier','commission','commission_currency',
-            'quote_asset','quote_quantity','valuation_convention','source_channel','source_trade_id','taxes','broker_realized_pnl','broker_cost_basis','broker_order_id','perm_id','amount','fx')}
+            'executed_at','time_precision','source_time_raw','source_timezone','source_time_precision','source_local_date','source_date_semantics','source_time_evidence','fx_date','fx_date_basis','side','quantity','price','multiplier','commission','commission_currency',
+            'quote_asset','quote_quantity','native_symbol','execution_venue','valuation_convention','source_channel','source_trade_id','taxes','broker_realized_pnl','broker_cost_basis','broker_order_id','perm_id','amount','fx')}
         public.update(account_ref=history_account_ref(portfolio_id,r.broker,r.account_id),broker=r.broker,
             commission_status='KNOWN' if e.get('commission') is not None and e.get('commission_currency') else 'UNKNOWN',
             taxes_status='KNOWN' if e.get('taxes') is not None else 'UNKNOWN',

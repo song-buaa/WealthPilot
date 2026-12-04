@@ -23,6 +23,13 @@ class ReadonlyIBKRClient:
     def __init__(self, adapter):
         self._adapter = adapter
 
+    @property
+    def _account_id(self):
+        return self._adapter._account_id
+
+    def list_execution_details(self):
+        return self._adapter.list_execution_details(strict_owner=True)
+
     def get_positions(self):
         return self._adapter.get_positions()
 

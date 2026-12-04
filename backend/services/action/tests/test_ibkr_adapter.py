@@ -99,6 +99,7 @@ def _make_adapter(**kwargs):
     adapter._ib = MagicMock()
     adapter._ib.reqAllOpenOrdersAsync = AsyncMock(return_value=[])
     adapter._ib.reqCompletedOrdersAsync = AsyncMock(return_value=[])
+    adapter._execution_read_lock = None
     adapter._ib.reqExecutionsAsync = AsyncMock(return_value=[])
     adapter._error_codes = kwargs.get("error_codes", {})  # M2.5
     adapter._open_order_evidence = kwargs.get("open_order_evidence", {})
@@ -1521,3 +1522,42 @@ class TestM25ErrorCodeDualSource:
         )
         mapped, extras = adapter._map_status(trade)
         assert mapped == "cancelled"  # Cancelled 直接走 IB_TO_V32_STATUS，不进 _map_inactive
+
+
+def test_strict_history_reads_late_fee_from_sdk_cache_and_retains_wire_clock():
+    from types import SimpleNamespace
+    from ib_async import CommissionReport, Execution
+    from eventkit import Event
+
+    adapter = _make_adapter()
+    execution = Execution(execId="fixture.01", acctNumber=adapter._account_id, shares=2, price=15.25,
+                          time=datetime(2025, 1, 2, 15, tzinfo=timezone.utc), exchange="DRCTEDGE")
+    contract = SimpleNamespace(symbol="NVDA", localSymbol="NVDA", secType="STK",
+                               currency="USD", conId=4815747, multiplier="1")
+    fresh = SimpleNamespace(execution=execution, contract=contract, commissionReport=CommissionReport())
+    cache = SimpleNamespace(execution=execution, commissionReport=CommissionReport())
+    decoder = SimpleNamespace(interpret=lambda fields: None)
+    wrapper = SimpleNamespace(_futures={}, fills={"fixture.01": cache})
+    adapter._ib.client = SimpleNamespace(decoder=decoder)
+    adapter._ib.wrapper = wrapper
+    adapter._ib.errorEvent = Event()
+
+    def request(_):
+        loop = asyncio.get_running_loop()
+        pending = wrapper._futures[4] = loop.create_future()
+        fields = [""] * 21
+        fields[:2] = ["11", "4"]
+        fields[14:17] = [execution.execId, "20250102 10:00:00 US/Eastern", adapter._account_id]
+        fields[19:21] = ["2", "15.25"]
+        loop.call_soon(lambda: decoder.interpret(fields))
+        loop.call_soon(pending.set_result, [fresh])
+        return pending
+
+    adapter._ib.reqExecutionsAsync = request
+    original = decoder.interpret
+    first, = adapter.list_execution_details(strict_owner=True)
+    assert first["commission"] is None and first["native_time"] == "20250102 10:00:00 US/Eastern"
+    cache.commissionReport = CommissionReport(execId=execution.execId, commission=1.25, currency="USD")
+    second, = adapter.list_execution_details(strict_owner=True)
+    assert second["commission"] == 1.25 and second["commission_currency"] == "USD"
+    assert decoder.interpret is original

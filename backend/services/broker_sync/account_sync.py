@@ -85,22 +85,32 @@ def _data(run, *, published=False):
 
 def _execution(db, runs, selected, external_id):
     """Verify original B2 identity and matched import evidence, never infer from a cursor."""
-    if selected.broker != "binance" or not external_id.startswith("BTCUSDT:"):
+    if selected.broker == "binance" and external_id.startswith("BTCUSDT:"):
+        broker, sources = "binance", {"binance_spot"}
+    elif selected.broker == "snowball" and context(selected).get("source") == "ibkr_account_download":
+        broker, sources = "ibkr", {"ibkr_recent", "ibkr_flex"}
+    else:
         return {"status": "UNKNOWN"}
     event = db.query(HistoryEvent).filter_by(portfolio_id=selected.portfolio_id,
-        broker=selected.broker, account_id=selected.account_id, kind="EXECUTION", external_id=external_id).one_or_none()
+        broker=broker, account_id=selected.account_id, kind="EXECUTION", external_id=external_id).one_or_none()
     if event is None:
         return {"status": "UNKNOWN"}
     original = db.query(HistoryImport).filter_by(id=event.import_id, portfolio_id=selected.portfolio_id,
-        broker=selected.broker, account_id=selected.account_id, source="binance_spot").one_or_none()
+        broker=broker, account_id=selected.account_id).filter(HistoryImport.source.in_(sources)).one_or_none()
     if original is None or ["EXECUTION", external_id] not in json.loads(original.evidence_json).get("event_identities", []):
         return {"status": "UNKNOWN"}
     # A zero-increment Run can coexist with an earlier, proven B2 import.
     run = runs.filter_by(status="success").filter(
         text("json_extract(context_json, '$.history_import_id') = :account_history_import")
     ).params(account_history_import=original.id).order_by(PositionSnapshotRun.id).first()
-    return dict(status="IMPORTED_BY_THIS_RUN" if run and run.id == selected.id else "IMPORTED_IN_ACCOUNT",
-        import_run_id=run.id if run else None, executed_at=event.executed_at)
+    status = "IMPORTED_BY_THIS_RUN" if run and run.id == selected.id else "IMPORTED_IN_ACCOUNT"
+    if broker == "ibkr" and selected.status == "success" and status != "IMPORTED_BY_THIS_RUN":
+        import_id = context(selected).get("history_import_id")
+        evidence = db.query(HistoryImport).filter_by(id=import_id, portfolio_id=selected.portfolio_id,
+            broker=broker, account_id=selected.account_id, source="ibkr_recent").one_or_none()
+        if evidence and ["EXECUTION", external_id] in json.loads(evidence.evidence_json).get("event_identities", []):
+            status = "CONFIRMED_BY_THIS_RUN"
+    return dict(status=status, import_run_id=run.id if run else None, executed_at=event.executed_at)
 
 
 def status(db, executor, query):

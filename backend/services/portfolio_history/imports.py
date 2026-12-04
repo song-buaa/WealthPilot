@@ -201,6 +201,7 @@ def import_batch(db, portfolio_id, broker, account, source, source_sha256, event
 
     Existing known fields cannot be corrected silently. Missing actual fee/FX
     facts may be enriched by a subsequent report; both import evidences remain.
+    With commit=False the caller owns rollback, including any savepoint.
     """
     coverage,events,evidence=build_evidence(broker,account,source,source_sha256,events,coverage,source_metadata,
         evidence_documents=evidence_documents)
@@ -215,8 +216,10 @@ def import_batch(db, portfolio_id, broker, account, source, source_sha256, event
         existing=db.query(HistoryImport).filter_by(broker=broker,account_id=account,source=source,digest=digest).one_or_none()
         if existing:
             if existing.portfolio_id!=portfolio_id:fail('HISTORY_OWNER_UNPROVEN')
+            import_id = existing.id
             if commit:db.rollback()
-            return dict(status='unchanged',import_id=existing.id,events=0)
+            return dict(status='unchanged',import_id=import_id,events=0,
+                        inserted_count=0, existing_count=len(events), fee_enriched_count=0)
         record=HistoryImport(id=uuid.uuid4().hex,portfolio_id=portfolio_id,broker=broker,account_id=account,
             source=source,digest=digest,imported_at=datetime.now(timezone.utc).isoformat(),
             coverage_start=coverage.coverage_start,coverage_end=coverage.coverage_end,evidence_json=dumps(evidence))
@@ -225,16 +228,31 @@ def import_batch(db, portfolio_id, broker, account, source, source_sha256, event
         if len(stored)>MAX_EVENTS:fail('HISTORY_QUERY_LIMIT')
         by_id={(r.kind,r.external_id):r for r in stored}
         families={r.external_id.rsplit('.',1)[0] for r in stored if r.kind=='EXECUTION' and '.' in r.external_id}
+        inserted_count = existing_count = fee_enriched_count = 0
         for e in events:
             old=by_id.get((e['kind'],e['external_id']))
             if old:
                 if old.portfolio_id!=portfolio_id:fail('HISTORY_OWNER_UNPROVEN')
+                existing_count += 1
                 saved=json.loads(old.payload_json);new=deepcopy(saved)
                 enrich={'commission','commission_currency','taxes','broker_realized_pnl','broker_cost_basis','fx','perm_id','broker_order_id','order_ref','source_time_raw','source_timezone','source_local_date',
-                    'source_date_semantics','fx_date','fx_date_basis'}
-                provenance={'source_time_raw','source_timezone','source_local_date','source_date_semantics','fx_date_basis'}
+                    'source_date_semantics','source_time_precision','fx_date','fx_date_basis','native_symbol','execution_venue','quote_quantity'}
+                provenance={'source_time_raw','source_timezone','source_time_precision','source_local_date','source_date_semantics','fx_date_basis'}
                 for key,value in e.items():
                     if key in provenance and saved.get(key) is not None:continue
+                    if key == 'symbol' and broker == 'ibkr' and saved.get('instrument_key') == e['instrument_key'] and e['instrument_key'].startswith('conid:'):
+                        prior = saved.get('symbol', '')
+                        if prior == value.split(':')[0] and ':' in value:
+                            new['symbol'] = old.symbol = value
+                            new.setdefault('field_evidence', {})['symbol'] = record.id
+                            continue
+                        if value == prior.split(':')[0] and ':' in prior:
+                            continue
+                    if key == 'broker_order_id' and broker == 'ibkr' and saved.get(key) == '0':
+                        if value is not None:
+                            new[key] = value
+                            new.setdefault('field_evidence', {})[key] = record.id
+                        continue
                     if saved.get(key)==value or value is None:continue
                     if key not in enrich or saved.get(key) is not None:fail('HISTORY_EVENT_CONFLICT')
                     new[key]=value
@@ -243,6 +261,9 @@ def import_batch(db, portfolio_id, broker, account, source, source_sha256, event
                 if new!=saved:
                     new['evidence_import_ids']=sorted(set(saved.get('evidence_import_ids',[])+[record.id]))
                     old.payload_json=dumps(new)
+                    if ((saved.get('commission') is None or not saved.get('commission_currency'))
+                            and new.get('commission') is not None and new.get('commission_currency')):
+                        fee_enriched_count += 1
                 continue
             # IBKR correction suffixes are not a second economically distinct fill.
             if broker=='ibkr' and e['kind']=='EXECUTION' and '.' in e['external_id']:
@@ -250,13 +271,18 @@ def import_batch(db, portfolio_id, broker, account, source, source_sha256, event
                 if family in families:fail('HISTORY_CORRECTION_REQUIRES_REVIEW')
                 families.add(family)
             payload={**e,'evidence_import_ids':[record.id], 'source_time_evidence':{record.id:{
-                k:e.get(k) for k in ('source_time_raw','source_timezone','source_local_date','source_date_semantics','fx_date','fx_date_basis')}}}
+                k:e.get(k) for k in ('source_time_raw','source_timezone','source_time_precision','source_local_date','source_date_semantics','fx_date','fx_date_basis')}}}
             row=HistoryEvent(portfolio_id=portfolio_id,broker=broker,account_id=account,kind=e['kind'],
                 external_id=e['external_id'],instrument_key=e['instrument_key'],symbol=e['symbol'],
                 currency=e['currency'],executed_at=e['executed_at'],import_id=record.id,payload_json=dumps(payload))
+            inserted_count += 1
             db.add(row);by_id[(e['kind'],e['external_id'])]=row
             if len(by_id)>MAX_EVENTS:fail('HISTORY_QUERY_LIMIT')
+        import_id = record.id
         db.commit() if commit else db.flush()
-        return dict(status='imported',import_id=record.id,events=len(events))
+        return dict(status='imported',import_id=import_id,events=len(events), inserted_count=inserted_count,
+                    existing_count=existing_count, fee_enriched_count=fee_enriched_count)
     except Exception:
-        db.rollback();raise
+        if commit:
+            db.rollback()
+        raise

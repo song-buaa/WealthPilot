@@ -39,6 +39,9 @@ AREAS = (
     ("backend/services/action/", ("backend/services/action/tests",)),
     ("backend/services/restricted_sync.py", ("tests/test_account_on_demand_sync.py", "tests/test_u1_asset_views.py",
                                                 "tests/test_sync_status_projection.py")),
+    ("backend/services/portfolio_history/", ("tests/test_b2_*.py", "tests/test_ibkr_history_sync.py")),
+    ("scripts/import_trade_history.py", ("tests/test_b2_*.py",)),
+    ("app/sync_status.py", ("tests/test_sync_status_projection.py",)),
     ("backend/services/broker_sync/", ("backend/services/broker_sync/tests", "tests/test_portfolio_sync_corrections.py")),
     ("docs/PATTERN_EVIDENCE_V1_REVIEW_GOVERNANCE_ACCEPTANCE.md", ("tests/technical_patterns",)),
     ("docs/pattern_review/", ("tests/technical_patterns",)),
@@ -51,6 +54,7 @@ DOC_NAMES = {"AGENTS.md", "README.md", "CHANGELOG.md", "pull_request_template.md
 RELEASE_FILES = {".github/workflows/ci.yml", "scripts/release_checks.py", "scripts/check_engineering_docs.py"}
 MCP_PREFIXES = ("pocs/chatgpt_skills/", "pocs/poc02_wealth_mcp/", "pocs/poc01_private_mcp/")
 MCP_BINDINGS = (
+    "backend/services/portfolio_history/", "backend/services/broker_sync/account_sync.py",
     "app/asset_views.py", "app/fx_service.py", "backend/services/wealth_service.py",
     "backend/services/portfolio_service.py", "backend/services/snapshot_chat.py",
     "backend/services/exit_candidates.py",
