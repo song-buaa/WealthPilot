@@ -226,7 +226,7 @@ def test_analysis_discovery_and_calls_keep_nonblank_validation_without_regex(mon
         server = create_server(SimpleNamespace(real_config='not-opened',web_base_url='https://mini.example.ts.net'))
         async with Client(server,mode='legacy') as client:
             tools = {t.name:t for t in (await client.list_tools()).tools}
-            assert len(tools) == 19 and all(t.annotations.read_only_hint for name,t in tools.items() if name not in {'save_research_evaluation','save_research_feedback','start_position_analysis'})
+            assert len(tools) == 20 and all(t.annotations.read_only_hint for name,t in tools.items() if name not in {'save_research_evaluation','save_research_feedback','start_position_analysis'})
             start = tools['start_position_analysis']
             assert start.annotations.read_only_hint is False
             assert start.annotations.destructive_hint is False and start.annotations.idempotent_hint is True
