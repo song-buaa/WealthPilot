@@ -6,14 +6,16 @@ non-investment manual assets/liabilities and their confirmation snapshots.
 """
 from __future__ import annotations
 
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timezone
+from decimal import Decimal
+from math import isfinite
 import re
 from typing import Any
 
 from sqlalchemy import inspect
 
 from app.fx_service import fx_service, projected_valuation, use_stored_valuation
-from app.models import WealthItem, WealthItemSnapshot, WealthSnapshot, get_session
+from app.models import Position, WealthItem, WealthItemSnapshot, WealthSnapshot, get_session
 from backend.services import portfolio_service
 
 
@@ -274,6 +276,115 @@ def list_items(portfolio_id: int, kind: str | None = None) -> list[dict[str, Any
         return [_item_to_dict(item) for item in query.order_by(WealthItem.kind, WealthItem.category, WealthItem.name)]
     finally:
         session.close()
+
+
+# The registration type supplies the pillar. It does not establish additional
+# valuation or vesting facts from an account label or free-text note.
+_RETIREMENT_TYPES = {
+    "basic_pension": (1, "personal_account_balance", ()),
+    "enterprise_annuity": (2, "registered_account_value", ("VESTED_AMOUNT_UNKNOWN",)),
+    "personal_pension": (3, "registered_product_or_account_value", ()),
+    "pension_insurance": (3, "unknown", ("INSURANCE_AMOUNT_BASIS_UNKNOWN",)),
+}
+
+
+def _retirement_name(name: str) -> str:
+    # Keep account/product labels while masking account-length number strings.
+    return re.sub(r"(?<![0-9])(?:[0-9][ -]?){7,}[0-9](?![0-9])", "[已遮盖]", name)
+
+
+def _cny_minor(value: float | None) -> int | None:
+    return int(Decimal(str(round(value, 2))) * 100) if value is not None and isfinite(value) else None
+
+
+def _registered_subtotal(items: list[dict]) -> int | None:
+    amounts = [item["registered_amount_cny_minor"] for item in items
+               if item["registered_amount_cny_minor"] is not None]
+    return sum(amounts) if amounts else None
+
+
+def get_retirement_overview(session, portfolio_id: int, *, position_quality) -> dict[str, Any]:
+    """Project recorded retirement facts on the caller's read-only transaction."""
+    queried_at = datetime.now(timezone.utc)
+    registered = session.query(WealthItem).filter(
+        WealthItem.portfolio_id == portfolio_id, WealthItem.kind == "ASSET",
+        WealthItem.item_type.in_(PENSION_SECURITY_ITEM_TYPES),
+    ).order_by(WealthItem.id)
+    items = []
+    with use_stored_valuation():
+        for row in registered:
+            item = _item_to_dict(row)
+            pillar, semantics, limitations = _RETIREMENT_TYPES[row.item_type]
+            issues = list(item["quality_issues"]) + list(limitations)
+            if item["freshness"] == "suggested_update":
+                issues.append("BALANCE_UPDATE_SUGGESTED")
+            elif item["freshness"] == "long_unupdated":
+                issues.append("BALANCE_LONG_UNUPDATED")
+            original = row.original_value if row.currency != "CNY" else item["current_value"]
+            if original is None or not isfinite(original):
+                original = None
+                issues.append("ORIGINAL_AMOUNT_UNKNOWN")
+            amount_minor = _cny_minor(item["current_value"])
+            if amount_minor is None:
+                issues.append("REGISTERED_AMOUNT_UNKNOWN")
+            items.append(dict(
+                asset_ref=f"wealth:{row.id}", name=_retirement_name(row.name), pillar=pillar,
+                asset_type=row.item_type, registered_amount_cny_minor=amount_minor,
+                original_currency=row.currency, original_amount=original, fx_rate_date=item["fx_rate_date"],
+                value_as_of=item["value_as_of"], source=item["source_type"],
+                source_updated_at=item["updated_at"], last_verified_at=item["last_verified_at"],
+                freshness=item["freshness"], amount_semantics=semantics,
+                quality="partial" if issues else "ok", issues=sorted(issues),
+                deduplication=("amount_link_only" if item["already_investment_accounted"]
+                               else "no_link_recorded"),
+            ))
+
+    # Position.segment establishes retirement identity only. The existing
+    # amount link is not an identity match and cannot assign a position a pillar.
+    unassigned = []
+    positions = session.query(Position).filter_by(portfolio_id=portfolio_id, segment="养老").order_by(Position.id)
+    for row in positions:
+        updated_date, source_issues = position_quality(row)
+        issues = set(source_issues) | {"PILLAR_UNKNOWN", "POSITION_OVERLAP_UNVERIFIED", "VALUATION_DATE_UNKNOWN"}
+        currency = row.original_currency or row.currency
+        original = row.market_value_cny if currency == "CNY" else row.original_value
+        if original is None or not isfinite(original) or not currency:
+            original = None
+            issues.add("ORIGINAL_AMOUNT_UNKNOWN")
+        unassigned.append(dict(
+            asset_ref=f"position:{row.id}", name=_retirement_name(row.name),
+            asset_type="retirement_position", source=row.sync_source or "UNKNOWN",
+            observed_amount_cny_minor=_cny_minor(row.market_value_cny),
+            original_currency=currency, original_amount=original, fx_rate_date=row.fx_rate_date,
+            source_observed_date=updated_date, value_as_of=None, quality="partial",
+            issues=sorted(issues), deduplication="excluded_pending_identity",
+        ))
+
+    total = _registered_subtotal(items)
+    pillars = []
+    for pillar in (1, 2, 3):
+        entries = [item for item in items if item["pillar"] == pillar]
+        subtotal = _registered_subtotal(entries)
+        percentage = round(Decimal(subtotal) * 100 / total, 2) if subtotal is not None and total and total > 0 else None
+        pillars.append(dict(pillar=pillar, registered_amount_cny_minor=subtotal,
+                            registered_amount_share_pct=float(percentage) if percentage is not None else None,
+                            record_count=len(entries), items=entries))
+    third_pillar_breakdown = []
+    for kind in ("personal_pension", "pension_insurance"):
+        entries = [item for item in items if item["asset_type"] == kind]
+        third_pillar_breakdown.append(dict(asset_type=kind, registered_amount_cny_minor=_registered_subtotal(entries),
+                                          record_count=len(entries)))
+    issues = {issue for item in items + unassigned for issue in item["issues"]} | {"ACCOUNT_COVERAGE_UNKNOWN"}
+    if len({item["value_as_of"] for item in items}) > 1:
+        issues.add("MIXED_BALANCE_DATES")
+    if not items:
+        issues.add("NO_REGISTERED_RETIREMENT_ITEMS")
+    return dict(
+        queried_at=queried_at.isoformat(), status="partial" if items or unassigned else "no_records",
+        coverage="unknown", registered_amount_cny_minor=total, record_count=len(items), pillars=pillars,
+        third_pillar_breakdown=third_pillar_breakdown,
+        unassigned_retirement_positions=unassigned, issues=sorted(issues),
+    )
 
 
 def _type_metadata(kind: str, item_type: str) -> tuple[str, bool]:

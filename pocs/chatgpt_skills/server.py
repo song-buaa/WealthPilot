@@ -25,7 +25,7 @@ from backend.services.market_data.standalone import DataType, MarketDataQuery, P
 from backend.services.action.open_orders import OpenOrdersQuery, OpenOrdersResult
 from pocs.chatgpt_skills.contracts import AccountSyncReceipt, AccountSyncStart, TradabilityResult
 from typing import Annotated
-from pocs.chatgpt_skills.contracts import Details, ExplicitOrder, TradeResult, PrepareResult, TradeSyncMCPQuery, TradeSyncResult, TradeHistoryQuery, TradeHistoryResult
+from pocs.chatgpt_skills.contracts import Details, ExplicitOrder, TradeResult, PrepareResult, TradeSyncMCPQuery, TradeSyncResult, TradeHistoryQuery, TradeHistoryResult, RetirementOverview
 from pocs.chatgpt_skills.trade_link import IBKRLinkOrder, LinkOrder, TradeLinkResult, prepare_link
 from pocs.chatgpt_skills.worker import SAFE_ERRORS, MODEL_ENV_KEYS, OWNER_EVIDENCE_ENV_KEY
 from pocs.chatgpt_skills.analysis import AnalysisRequest, AnalysisResult
@@ -467,6 +467,19 @@ def create_server(settings):
         if settings.real_config:
             return overview.get_wealth_overview(currency)
         return overview.Overview.model_validate(client.call("get_wealth_overview", {}))
+
+    @server.tool(meta=security_meta, annotations=ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, open_world_hint=False),
+        description="Use for current registered retirement assets, the three pension pillars, basic pension "
+                    "personal accounts, employer/occupational annuities, personal pension funds and commercial "
+                    "retirement insurance (养老资产、三大支柱、基本养老保险、企业年金、职业年金、个人养老金、商业养老险). "
+                    "Returns recorded CNY cents, registration shares, coverage, dates and limitations. "
+                    "Registration amounts may mix valuations and insurance premiums; report them as recorded "
+                    "amounts and keep unknown coverage, vesting and insurance basis. Use get_wealth_overview "
+                    "for net worth or housing provident fund. Reads stored data only, without sync, external "
+                    "quotes, writes, forecasting or trades.")
+    def get_retirement_overview() -> RetirementOverview:
+        return RetirementOverview.model_validate(client.call("get_retirement_overview", {}))
 
     @server.tool(meta=security_meta, annotations=read, description="Read existing manual asset/liability detail, including excluded or linked items. CNY current_value and original currency value in major units. No writes or notes/credentials.")
     def get_manual_wealth_items(kind: Literal["ASSET", "LIABILITY"] | None = None, item_id: int | None = None, snapshot_id: str | None = None) -> Details:

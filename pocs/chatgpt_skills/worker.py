@@ -436,6 +436,14 @@ def main():
                             config["portfolio_id"] if config else args.portfolio_id,
                             database_contract=config.get("database_contract_path") if config else None)
                         result["synthetic"] = args.synthetic_input or config is None
+                    elif operation == "get_retirement_overview" and (workflow or config):
+                        from pocs.chatgpt_skills.reader import read_retirement_overview
+                        result = read_retirement_overview(
+                            config["database_path"] if config else path,
+                            config["portfolio_id"] if config else args.portfolio_id,
+                            database_contract=config.get("database_contract_path") if config else None,
+                            synthetic=args.synthetic_input or config is None,
+                        )
                     elif operation.startswith("get_") and operation in ("get_manual_wealth_items", "get_investment_details"):
                         from pocs.chatgpt_skills.reader import read_details
                         result = read_details(config["database_path"] if config else path,

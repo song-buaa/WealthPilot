@@ -15,7 +15,7 @@
 | 4.6 IPO 申购 | 复用 Data Center 的发行证据、合约身份及账户资格 | 暂缓。以实际有证入口判断可用范围。 |
 | 4.7 收益分析 | [原当前表现](../decision_engine/llm_engine.py)、[Portfolio 历史域](../backend/services/portfolio_history)、[U1](../app/asset_views.py)、[WealthService](../backend/services/wealth_service.py) | 新模块规划；复用当前盈亏、历史成交/成本及资产快照，完整期间收益、全组合 TWR/MWR、资金流及归因资格尚待核查和建设。2027 年度基线准备为近期重点，不代表已实现。 |
 | 4.8 消费分析 | [消费 API](../backend/api/consumption_mcp.py)、[Analytics](../backend/services/consumption/analytics.py)、[建行验收](CONSUMPTION_CCB_DUAL_FORMAT_ACCEPTANCE.md) | [#178](https://github.com/song-buaa/WealthPilot/pull/178) 已合入；最新生产注册含消费工具，正式入库、调度与自然运行按各自收据判定。 |
-| 4.9 养老规划 | [WealthService](../backend/services/wealth_service.py) 及[既有资产负债口径](ARCHITECTURE_CURRENT.md#8-分层依赖与数据权威) | 复用现有养老金关联和去重；完整养老规划按需开展。 |
+| 4.9 养老规划 | [WealthService](../backend/services/wealth_service.py)、[三大支柱统一资产视图](ARCHITECTURE_CURRENT.md#49-三大支柱统一资产视图-v10) | 复用已登记养老资产、时效及金额级关联，返回三支柱已登记金额与质量限制。完整养老规划按需开展。 |
 | 4.10 住房规划 | [WealthService](../backend/services/wealth_service.py)、[原资产负债口径](ARCHITECTURE_CURRENT.md#8-分层依赖与数据权威)、`get_manual_wealth_items` | 复用既有住房公积金及资产负债读取能力，实际账户覆盖待核查；住房专项资金、房产、贷款及规划按真实需求建设，不代表独立住房服务已实现。 |
 | 4.11 综合财务管理 | [WealthService](../backend/services/wealth_service.py)、[现有 Web 页面](../frontend/src/pages/WealthOverview.tsx)、`get_wealth_overview` | 资产负债汇总可复用。当前 Web 入口仍显示「财富总览」；更广的现金流、偿债及财务健康分析按现有数据覆盖判断。 |
 
@@ -38,6 +38,7 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 | 工具 | 用途 | Owner | 实现入口 | 权限及主要效果 | 状态与首次建议 |
 | --- | --- | --- | --- | --- | --- |
 | `get_wealth_overview` | 综合财务资产负债摘要，支持既有固定视图 | Wealth（4.11） | [PoC02 只读计算](../pocs/poc02_wealth_mcp/reader.py)、[固定视图](../app/asset_views.py) | 只读，CNY 最小单位 | 生产 · KEEP |
+| `get_retirement_overview` | 三支柱登记总额、各支柱及第三支柱分类明细、日期与覆盖 | 养老规划（4.9）；财富事实（4.11）及持仓事实（4.1） | [WealthService](../backend/services/wealth_service.py)、[Reader](../pocs/chatgpt_skills/reader.py)、[MCP 协议回归](../pocs/chatgpt_skills/test_protocol.py) | 私有存量只读、CNY 整数分、原币元；保留 UNKNOWN 及 Last-good | 候选 · 待生产发布及 ChatGPT 验收 |
 | `get_manual_wealth_items` | 手工资产、负债及纳入范围 | Wealth（4.11） | [Reader](../pocs/chatgpt_skills/reader.py)、[WealthService](../backend/services/wealth_service.py) | 私有只读 | 生产 · KEEP |
 | `get_investment_details` | 已存持仓、仓位、盈亏和来源日期 | Portfolio（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[PortfolioService](../backend/services/portfolio_service.py) | 私有只读，按不透明账户引用；沿用只读估值来源 | 生产 · KEEP |
 | `get_trade_and_sync_status` | 已存订单、成交及持仓同步覆盖，另可读取指定账户或 Run | Trade / Sync（4.1） | [Trade Status](../app/trade_status.py)、[Account Run](../backend/services/broker_sync/account_sync.py) | 默认订单语义兼容，账户分支显式启用，均只读存量 | 生产 · KEEP，账户分支待验收 |

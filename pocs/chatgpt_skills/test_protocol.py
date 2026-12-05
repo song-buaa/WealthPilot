@@ -164,7 +164,7 @@ def test_real_endpoint_preserves_seven_tools_and_adds_readonly_trade_sync_query(
         server=create_server(SimpleNamespace(real_config='not-opened',web_base_url='https://mini.example.ts.net'))
         async with Client(server,mode='legacy') as client:
             tools=(await client.list_tools()).tools
-            assert {t.name for t in tools}=={'get_wealth_overview','get_manual_wealth_items','get_investment_details','prepare_trade_confirmation_link','analyze_position','review_portfolio','analyze_performance','get_trade_and_sync_status','get_trade_history','get_instrument_tradability','get_market_quote','get_market_kline','get_market_data','start_position_analysis','get_position_analysis_result','save_research_evaluation','query_research_evaluations','save_research_feedback','export_research_evaluations'}
+            assert {t.name for t in tools}=={'get_wealth_overview','get_retirement_overview','get_manual_wealth_items','get_investment_details','prepare_trade_confirmation_link','analyze_position','review_portfolio','analyze_performance','get_trade_and_sync_status','get_trade_history','get_instrument_tradability','get_market_quote','get_market_kline','get_market_data','start_position_analysis','get_position_analysis_result','save_research_evaluation','query_research_evaluations','save_research_feedback','export_research_evaluations'}
             assert all(t.annotations.read_only_hint for t in tools if t.name not in {'save_research_evaluation','save_research_feedback','start_position_analysis'})
     asyncio.run(run())
 
@@ -226,7 +226,7 @@ def test_analysis_discovery_and_calls_keep_nonblank_validation_without_regex(mon
         server = create_server(SimpleNamespace(real_config='not-opened',web_base_url='https://mini.example.ts.net'))
         async with Client(server,mode='legacy') as client:
             tools = {t.name:t for t in (await client.list_tools()).tools}
-            assert len(tools) == 19 and all(t.annotations.read_only_hint for name,t in tools.items() if name not in {'save_research_evaluation','save_research_feedback','start_position_analysis'})
+            assert len(tools) == 20 and all(t.annotations.read_only_hint for name,t in tools.items() if name not in {'save_research_evaluation','save_research_feedback','start_position_analysis'})
             start = tools['start_position_analysis']
             assert start.annotations.read_only_hint is False
             assert start.annotations.destructive_hint is False and start.annotations.idempotent_hint is True
@@ -289,7 +289,7 @@ def test_discovery_annotations_and_existing_overview_contract(endpoint):
         async with Client(endpoint,mode='legacy',read_timeout_seconds=50) as client:
             tools=(await client.list_tools()).tools
             by_name={t.name:t for t in tools}
-            assert set(by_name)=={'get_wealth_overview','get_manual_wealth_items','get_investment_details','prepare_trade_confirmation_link','create_trade_draft','get_trade_preview','confirm_trade','get_trade_order_status','analyze_position','review_portfolio','analyze_performance','get_trade_and_sync_status','get_trade_history','get_instrument_tradability','get_market_quote','get_market_kline','get_market_data','start_position_analysis','get_position_analysis_result','save_research_evaluation','query_research_evaluations','save_research_feedback','export_research_evaluations'}
+            assert set(by_name)=={'get_wealth_overview','get_retirement_overview','get_manual_wealth_items','get_investment_details','prepare_trade_confirmation_link','create_trade_draft','get_trade_preview','confirm_trade','get_trade_order_status','analyze_position','review_portfolio','analyze_performance','get_trade_and_sync_status','get_trade_history','get_instrument_tradability','get_market_quote','get_market_kline','get_market_data','start_position_analysis','get_position_analysis_result','save_research_evaluation','query_research_evaluations','save_research_feedback','export_research_evaluations'}
             assert by_name['get_trade_and_sync_status'].annotations.read_only_hint
             assert by_name['prepare_trade_confirmation_link'].annotations.read_only_hint
             assert all(tool.meta['securitySchemes'] == [{'type':'noauth'}] for tool in tools)
@@ -297,13 +297,63 @@ def test_discovery_annotations_and_existing_overview_contract(endpoint):
             assert not by_name['create_trade_draft'].annotations.read_only_hint
             assert by_name['confirm_trade'].annotations.destructive_hint
             assert not by_name['get_trade_order_status'].annotations.read_only_hint
-            for name in ('get_wealth_overview','get_manual_wealth_items','get_investment_details'):
+            for name in ('get_wealth_overview','get_retirement_overview','get_manual_wealth_items','get_investment_details'):
                 result=await client.call_tool(name,{})
                 assert not result.is_error, result.content
                 jsonschema.validate(result.structured_content,by_name[name].output_schema)
                 assert result.structured_content['synthetic'] is True
+            retirement = (await client.call_tool('get_retirement_overview', {})).structured_content
+            assert retirement['status'] == 'no_records' and retirement['registered_amount_cny_minor'] is None
             overview=(await client.call_tool('get_wealth_overview',{})).structured_content
             assert overview['total_assets_minor']==1000000 and overview['schema_version']=='poc02.wealth-overview.v1'
+    asyncio.run(run())
+
+
+def test_retirement_overview_mcp_uses_readonly_worker(endpoint, tmp_path):
+    db = tmp_path / "synthetic.db"
+    seed = """
+from backend.services.wealth_service import create_item
+create_item(7, dict(kind="asset", item_type="basic_pension", name="Synthetic region",
+                    current_value=101.23, value_as_of="2024-01-01", notes="PRIVATE_NOTE"))
+create_item(7, dict(kind="asset", item_type="housing_fund", name="Excluded",
+                    current_value=666.66, value_as_of="2024-01-01"))
+"""
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG", "TMPDIR") if key in os.environ}
+    env.update(PYTHON_DOTENV_DISABLED="1", WEALTHPILOT_DB_PATH=str(db), PUBLIC_DEMO_MODE="true",
+               DEMO_ACCESS_PASSWORD="synthetic-fixture", BROKER_MODE="mock", DEMO_ALLOW_MARKET_DATA="false")
+    subprocess.run([BUSINESS, "-c", seed], cwd=ROOT, env=env, check=True, capture_output=True)
+    before = hashlib.sha256(db.read_bytes()).hexdigest()
+
+    async def run():
+        async with Client(endpoint, mode="legacy") as client:
+            tool = next(t for t in (await client.list_tools()).tools if t.name == "get_retirement_overview")
+            assert tool.annotations.read_only_hint
+            assert not tool.annotations.destructive_hint and not tool.annotations.open_world_hint
+            result = await client.call_tool(tool.name, {})
+            assert not result.is_error, result.content
+            assert "PRIVATE_NOTE" not in json.dumps(result.structured_content)
+            jsonschema.validate(result.structured_content, tool.output_schema)
+            view = result.structured_content
+            assert view["status"] == "partial" and view["coverage"] == "unknown"
+            assert view["registered_amount_cny_minor"] == 10123 and view["record_count"] == 1
+            assert view["pillars"][0]["items"][0]["value_as_of"] == "2024-01-01"
+            assert view["pillars"][1]["registered_amount_cny_minor"] is None
+
+    asyncio.run(run())
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == before
+
+
+def test_retirement_overview_reports_source_failure_as_mcp_error(endpoint, tmp_path):
+    # This fixture has never started a worker, so its first request opens the bad source.
+    (tmp_path / "synthetic.db").write_bytes(b"invalid SQLite fixture")
+
+    async def run():
+        async with Client(endpoint, mode="legacy") as client:
+            result = await client.call_tool("get_retirement_overview", {})
+            assert result.is_error
+            assert "BUSINESS_OPERATION_UNAVAILABLE" in result.content[0].text
+            assert "Traceback" not in result.content[0].text
+
     asyncio.run(run())
 
 

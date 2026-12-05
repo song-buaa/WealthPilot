@@ -77,6 +77,24 @@ def source_quality(connection, row):
     return updated, issues
 
 
+def read_retirement_overview(path, portfolio_id, *, database_contract=None, synthetic=False):
+    from app.models import Portfolio
+    from backend.services.wealth_service import get_retirement_overview
+
+    with readonly_snapshot(path, database_contract) as connection:
+        if database_contract:
+            from app.shared_sqlite import load_contract
+            if load_contract(database_contract)["portfolio_id"] != portfolio_id:
+                raise ReadError("PORTFOLIO_NOT_FOUND")
+        with Session(bind=connection, autoflush=False, join_transaction_mode="rollback_only") as session:
+            if session.get(Portfolio, portfolio_id) is None:
+                raise ReadError("PORTFOLIO_NOT_FOUND")
+            result = get_retirement_overview(
+                session, portfolio_id, position_quality=lambda row: source_quality(connection, row),
+            )
+    return dict(result, synthetic=synthetic)
+
+
 def _read_details(path, portfolio_id, operation, arguments, *, database_contract=None, synthetic=False):
     from app.models import Portfolio, Position
     from app.utils import position_aggregator

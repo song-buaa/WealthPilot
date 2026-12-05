@@ -131,6 +131,14 @@ IB01 预算变体已在后续 main 迭代统一到 ActionDraftCard 参数编辑�
 
 Web / 原同步服务受控写同一生产 SQLite WAL；MCP 每请求只读事务读取已提交数据。Web 原财富 summary 的聚合快照写入继续保留；MCP 复用只读计算，不能照搬该写入入口。共享契约校验路径/属主/文件身份/schema/Portfolio/WAL，合法业务更新不再与历史迁移 SHA 比较。历史 migration-reference 与备份摘要只作迁移/恢复证据，不覆盖运行期财富状态。使用 SQLite Backup API 一致性备份和经验证恢复路径，不直接复制活动库；回滚代码前核对共享模式，不盲目换回 0400 固定副本。见 [共享库历史实施与回滚](WealthPilot_4x_Web_Data_Sync_Batch1.md)。
 
+### 4.9 三大支柱统一资产视图 V1.0
+
+[WealthService](../backend/services/wealth_service.py) 直接读取现有 WealthItem 登记与 Portfolio 下明确标记为「养老」的持仓。基本养老个人账户、企业及职业年金、个人养老金与商业养老保障按登记类型归入三支柱。第三支柱分列个人养老金与商业养老保障。计量使用已登记的 CNY 金额和原币事实，各支柱占比以已知登记金额合计为分母。来源日期、登记核实时间和时效分别保留。总额可能混合账户余额、产品登记价值及保费，商业养老险缺少结构化金额语义时保留 UNKNOWN，年金已归属额也需独立证据。登记名称承载已有地区或产品信息。
+
+持仓金额关联沿用 `already_investment_accounted` 的金额级证据。登记在三支柱下只累加一次。普通投资、公积金、房产及住房贷款均在范围外。只有「养老」标记、缺少支柱或重叠证据的持仓单列待核，排除在登记合计之外。现行财富汇总和投资分母继续使用原入口与原规则。
+
+[原 MCP Reader](../pocs/chatgpt_skills/reader.py) 在同一只读事务中调用投影，沿用共享 SQLite 和 Last-good 来源检查。覆盖始终待核实，空登记返回 `no_records`，查询失败返回 MCP 错误。候选通过 `get_retirement_overview` 提供给 ChatGPT，生产发布及客户端发现单独验收。
+
 ## 6. 生产运行与版本
 
 4.1历史验收生产代码为`e0df7211f462f07ec0147f40e84f65321d0f6b50`（用户确认的2026-10-22验收）；国金Run198/199与asset-view:v1:64一致性、双次LaunchAgent加载证据见[结项记录](releases/v4.1.md)。后续文档提交不代表部署。以下端口/组件说明来自2026-10-16历史观察，未经本轮重测，不据此宣称全部健康状态实时有效。
