@@ -146,13 +146,16 @@ def test_etf_ranks_full_weights_and_marks_unrankable_rows():
     rows = [dict(symbol=symbol, weight=weight) for symbol, weight in (
         ("ZERO", "0"), ("TIEA", "0.200"), ("BAD", "n/a"), ("TOP", "0.3"), ("TIEB", "0.2"),
         ("NAN", "NaN"), ("SHORT", "-0.03"))]
+    rows.append({"symbol": "n/a", "description": "Unlisted asset", "weight": "0.25"})
     with patch.object(av, "_av_get", return_value={"holdings": rows, "leveraged": "NO"}):
-        item = query("etf_profile", parameters={"holdings_limit": 4})["results"][0]
-        assert [x["symbol"] for x in item["data"]["holdings"]] == ["TOP", "TIEA", "TIEB", "ZERO"]
+        item = query("etf_profile", parameters={"holdings_limit": 5})["results"][0]
+        assert [x["symbol"] for x in item["data"]["holdings"]] == ["TOP", None, "TIEA", "TIEB", "ZERO"]
+        assert item["data"]["holdings"][1]["description"] == "Unlisted asset"
         assert item["data"]["leveraged"] == "NO"
         assert item["coverage"][0]["unrankable_count"] == 2
-        assert item["coverage"][0]["rankable_count"] == 5 and item["coverage"][0]["truncated"]
-        assert "HOLDINGS_RANKING_INCOMPLETE" in item["limitations"]
+        assert item["coverage"][0]["rankable_count"] == 6 and item["coverage"][0]["truncated"]
+        assert item["coverage"][0]["missing_symbol_count"] == 1
+        assert {"HOLDINGS_RANKING_INCOMPLETE", "HOLDING_SYMBOLS_MISSING"} <= set(item["limitations"])
 
 
 def test_report_count_and_amount_coverage_are_independent():

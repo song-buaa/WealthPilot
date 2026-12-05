@@ -279,12 +279,17 @@ def _project(function, payload, options, query_date):
             rows = []
             if isinstance(native, list):
                 for item in native:
-                    if not isinstance(item, dict) or not _text(item.get(label)):
+                    if not isinstance(item, dict):
                         issues.append("INVALID_ETF_RECORD")
                         continue
-                    row = {label: _text(item[label]), "weight": _number(item.get("weight"))}
+                    name = _text(item.get(label))
+                    description = _text(item.get("description")) if field == "holdings" else None
+                    if not (name or description):
+                        issues.append("INVALID_ETF_RECORD")
+                        continue
+                    row = {label: name, "weight": _number(item.get("weight"))}
                     if field == "holdings":
-                        row["description"] = _text(item.get("description"))
+                        row["description"] = description
                     rows.append(row)
             original_count = len(native) if isinstance(native, list) else 0
             meta = {"invalid_count": original_count - len(rows)}
@@ -293,8 +298,11 @@ def _project(function, payload, options, query_date):
                 # Keep the provider's order for equal Decimal weights, including zero.
                 eligible = sorted((row for row in rows if row["weight"] is not None),
                                   key=lambda row: Decimal(str(row["weight"])), reverse=True)
+                missing_symbols = sum(row["symbol"] is None for row in rows)
                 meta.update(ranking="native_weight_desc", rankable_count=len(eligible),
-                            unrankable_count=original_count - len(eligible))
+                            unrankable_count=original_count - len(eligible), missing_symbol_count=missing_symbols)
+                if missing_symbols:
+                    issues.append("HOLDING_SYMBOLS_MISSING")
                 if meta["unrankable_count"]:
                     issues.append("HOLDINGS_RANKING_INCOMPLETE")
             selected = eligible[:options.holdings_limit] if field == "holdings" else eligible

@@ -323,7 +323,7 @@ def create_server(settings):
         "on or after the UTC query date, nearest first; ended and all read available older estimates. "
         "For income_statement, balance_sheet, cash_flow and earnings_history use period and limit "
         "(4 latest per selected fiscal period type by default, max 20). For etf_profile use holdings_limit "
-        "(default 20, max 100) for highest available native weights; disclose any unrankable rows. "
+        "(default 20, max 100) for highest available native weights; disclose missing ticker identities and any unrankable rows. "
         "Aggregate allocations remain provider-supplied. Report coverage lists returned fiscal ends and missing "
         "key fields; OK alone does not establish complete periods or all source fields. Reports and estimates "
         "default to both annual and quarterly. Preserve source dates, nulls, units, coverage and "

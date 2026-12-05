@@ -221,7 +221,8 @@ def _response_status(function, payload):
     if function == "ETF_PROFILE":
         fields = {"holdings": "symbol", "sectors": "sector", "asset_allocation": "asset_class"}
         if any(isinstance(payload.get(field), list) and any(
-            isinstance(row, dict) and isinstance(row.get(label), str) and row[label].strip()
+            isinstance(row, dict) and any(isinstance(row.get(key), str) and row[key].strip()
+                                          for key in ((label, "description") if field == "holdings" else (label,)))
             for row in payload[field]
         ) for field, label in fields.items()):
             return "available"
