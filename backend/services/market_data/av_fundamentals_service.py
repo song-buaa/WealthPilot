@@ -58,7 +58,9 @@ def av_identity(api_key):
 
 def response_diagnostic(function, payload, api_key, *, mode=None):
     rows = (payload.get("quarterlyReports") or payload.get("feed") or payload.get("quarterlyEarnings") or []) if isinstance(payload, dict) else []
-    dates = sorted(row.get("fiscalDateEnding") or row.get("time_published") or "" for row in rows if isinstance(row, dict))
+    rows = rows if isinstance(rows, list) else []
+    dates = sorted(value for row in rows if isinstance(row, dict)
+                   if isinstance(value := row.get("fiscalDateEnding") or row.get("time_published"), str))
     if function == 'TIME_SERIES_DAILY' and isinstance(payload, dict):
         series = payload.get('Time Series (Daily)')
         dates = sorted(series) if isinstance(series, dict) else []
@@ -66,7 +68,24 @@ def response_diagnostic(function, payload, api_key, *, mode=None):
     elif function == 'SPLITS' and isinstance(payload, dict):
         rows = payload.get('data') if isinstance(payload.get('data'), list) else []
         dates = sorted(row.get('effective_date', '') for row in rows if isinstance(row, dict))
-    return dict(function=function, request_mode=mode, **av_identity(api_key),
+    periods = {}
+    if function == "EARNINGS_ESTIMATES" and isinstance(payload, dict):
+        rows = payload.get("estimates")
+        rows = rows if isinstance(rows, list) else []
+        dates = sorted(row["date"] for row in rows if isinstance(row, dict) and isinstance(row.get("date"), str))
+        for row in rows:
+            if isinstance(row, dict) and row.get("horizon") in ("fiscal year", "fiscal quarter"):
+                horizon = row["horizon"]
+                periods[horizon] = periods.get(horizon, 0) + 1
+    elif function == "ETF_PROFILE" and isinstance(payload, dict):
+        for field in ("holdings", "sectors", "asset_allocation"):
+            items = payload.get(field)
+            periods[field] = len(items) if isinstance(items, list) else 0
+        rows = payload.get("holdings") if isinstance(payload.get("holdings"), list) else []
+        updated = payload.get("last_updated")
+        dates = [updated] if isinstance(updated, str) and updated else []
+    details = {"period_counts": periods} if periods else {}
+    return dict(function=function, request_mode=mode, **av_identity(api_key), **details,
         status=_response_status(function, payload), rate_limit_scope=_rate_limit_scope(payload), row_count=len(rows),
         first_data_date=dates[0] if dates else None, last_data_date=dates[-1] if dates else None,
         fetched_at=datetime.now(timezone.utc).isoformat(), cache_hit=False, fallback_reason=None)
@@ -160,9 +179,11 @@ def _rate_limit_scope(payload):
 
 
 def _response_status(function, payload):
-    if not isinstance(payload, dict) or not payload:
+    if not isinstance(payload, dict):
+        return "invalid_response" if payload is not None else "missing"
+    if not payload:
         return "missing"
-    if payload.get("_av_error") in {"network_error", "invalid_response", "rate_limited", "access_denied", "provider_error", "budget_exhausted", "canceled",
+    if isinstance(payload.get("_av_error"), str) and payload["_av_error"] in {"network_error", "invalid_response", "rate_limited", "access_denied", "provider_error", "budget_exhausted", "canceled",
                                  "network_timeout", "pacing_queue_budget_exhausted"}:
         return payload["_av_error"]
     notice = _notice(payload)
@@ -187,12 +208,38 @@ def _response_status(function, payload):
         return "available" if payload.get("Symbol") else "missing"
     if function=="NEWS_SENTIMENT":
         return "available" if isinstance(payload.get("feed"),list) and payload["feed"] else "missing"
-    if function=="EARNINGS":
-        return "available" if payload.get("quarterlyEarnings") else "missing"
+    if function == "EARNINGS_ESTIMATES":
+        rows = payload.get("estimates")
+        if rows == []:
+            return "missing"
+        if isinstance(payload.get("symbol"), str) and isinstance(rows, list) and any(
+            isinstance(row, dict) and isinstance(row.get("date"), str)
+            and row.get("horizon") in ("fiscal year", "fiscal quarter") for row in rows
+        ):
+            return "available"
+        return "invalid_response"
+    if function == "ETF_PROFILE":
+        fields = {"holdings": "symbol", "sectors": "sector", "asset_allocation": "asset_class"}
+        if any(isinstance(payload.get(field), list) and any(
+            isinstance(row, dict) and any(isinstance(row.get(key), str) and row[key].strip()
+                                          for key in ((label, "description") if field == "holdings" else (label,)))
+            for row in payload[field]
+        ) for field, label in fields.items()):
+            return "available"
+        anchors = ("net_assets", "net_expense_ratio", "portfolio_turnover", "dividend_yield")
+        if any(_safe_float(payload.get(field)) is not None for field in anchors):
+            return "available"
+        return "missing" if any(payload.get(field) == [] for field in fields) else "invalid_response"
+    if function in {"EARNINGS", "INCOME_STATEMENT", "BALANCE_SHEET", "CASH_FLOW"}:
+        suffix = "Earnings" if function == "EARNINGS" else "Reports"
+        groups = [payload[field] for field in ("annual" + suffix, "quarterly" + suffix) if field in payload]
+        if any(isinstance(group, list) and group for group in groups):
+            return "available"
+        return "missing" if not groups or all(isinstance(group, list) for group in groups) else "invalid_response"
     return "available" if isinstance(payload.get("quarterlyReports"), list) and payload["quarterlyReports"] else "missing"
 
 
-def _endpoint(function, ticker, api_key, *, pace=False):
+def _endpoint(function, ticker, api_key, *, pace=False, deadline=None):
     # Separate successful endpoint caches. Old aggregate/Seed entries never mask
     # recovery, and failures are retried on the next analysis, not cached for a day.
     key = f"av_fundamentals:v2:{function}:{ticker}"
@@ -202,7 +249,8 @@ def _endpoint(function, ticker, api_key, *, pace=False):
     if pace:
         import time
         time.sleep(1.5)  # pace real requests only, never cached observations
-    payload = _av_get(function, ticker, api_key)
+    payload = (_av_get(function, ticker, api_key, deadline=deadline) if deadline is not None
+               else _av_get(function, ticker, api_key))
     status = _response_status(function, payload)
     returned_symbol = (payload.get("Symbol") or payload.get("symbol")) if isinstance(payload, dict) else None
     if status == "available" and returned_symbol and returned_symbol != ticker:
