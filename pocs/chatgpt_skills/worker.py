@@ -262,7 +262,7 @@ def main():
                     events = request.get("diagnostic_events") is True
                     progress(phase)
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                    if operation in {"get_market_quote", "get_market_kline"}:
+                    if operation in {"get_market_quote", "get_market_kline", "get_market_data"}:
                         allow_network = bool(args.real_config and not args.mock_database and not args.synthetic_input)
                         if allow_network and args.analysis_env_file and not quote_av_loaded:
                             load_analysis_environment(args.analysis_env_file, market_data_only=True)
@@ -270,9 +270,12 @@ def main():
                         if operation == "get_market_quote":
                             from backend.services.market_data.quote_service import market_quotes
                             result = market_quotes(a["symbols"], allow_network=allow_network)
-                        else:
+                        elif operation == "get_market_kline":
                             from backend.services.market_data.public_kline import get_market_kline
                             result = get_market_kline(**a, allow_network=allow_network)
+                        else:
+                            from backend.services.market_data.standalone import get_market_data
+                            result = get_market_data(a, allow_network=allow_network)
                     elif operation == 'get_investment_policy_context':
                         from backend.services.investment_policy.runtime import bind, context, current
                         portfolio_id = config['portfolio_id'] if config else args.portfolio_id

@@ -21,6 +21,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import StrictBool, Field, ValidationError
 from backend.services.instruments.tradability import TradabilityQuery
+from backend.services.market_data.standalone import DataType, MarketDataQuery, Parameters, Symbols
 from backend.services.action.open_orders import OpenOrdersQuery, OpenOrdersResult
 from pocs.chatgpt_skills.contracts import AccountSyncReceipt, AccountSyncStart, TradabilityResult
 from typing import Annotated
@@ -227,7 +228,9 @@ def create_server(settings):
     if settings.real_config:
         instructions = [
             "Choose the smallest tool for the user's intent. Use get_market_quote for simple prices or changes "
-            "and get_market_kline for historical candles. Read stored holdings, wealth, spending and history with "
+            "and get_market_kline for historical candles. Use get_market_data for fundamentals, analyst targets, "
+            "ratings, estimates, financial statements and ETF composition. Simple data queries do not need "
+            "professional research. Read stored holdings, wealth, spending and history with "
             "their existing read tools. For historical market windows, size the candle request to the requested "
             "window. Preserve source dates, scope, units, qualifications and partial or unavailable results.",
             "Reuse existing data, fixed views, jobs and artifacts before requesting new work. Read an existing "
@@ -311,6 +314,30 @@ def create_server(settings):
                          basis: Literal["raw", "adjusted_close"] = "raw") -> dict:
         return client.call("get_market_kline", dict(symbol=symbol, period=period, count=count,
                                                     start=start, end=end, basis=basis))
+
+    @server.tool(meta=security_meta, annotations=read, description=(
+        "Read one independent Alpha Vantage data type for 1–5 explicit US-market securities. "
+        "Use company_overview (empty parameters) for analyst targets, five rating categories and valuation. "
+        "For earnings_estimates use horizon and limit for separate native EPS and revenue forecasts and revisions. "
+        "For the next two fiscal years use annual, upcoming (default) and limit 2. Upcoming uses fiscal ends "
+        "on or after the UTC query date, nearest first; ended and all read available older estimates. "
+        "For income_statement, balance_sheet, cash_flow and earnings_history use period and limit "
+        "(4 latest per selected fiscal period type by default, max 20). For etf_profile use holdings_limit "
+        "(default 20, max 100) for highest available native weights; disclose missing ticker identities and any unrankable rows. "
+        "Aggregate allocations remain provider-supplied. Report coverage lists returned fiscal ends and missing "
+        "key fields; OK alone does not establish complete periods or all source fields. Reports and estimates "
+        "default to both annual and quarterly. Preserve source dates, nulls, units, coverage and "
+        "per-symbol failures. Cache hits preserve the original fetch time. Coverage and entitlement vary. "
+        "Uses the existing external market-data allowance on cache misses; no model, professional research, "
+        "account sync, portfolio write or trading. Provider observations carry no formal evidence qualification."
+    ))
+    def get_market_data(data_type: DataType, symbols: Symbols, parameters: Parameters | None = None) -> dict:
+        try:
+            query = MarketDataQuery(data_type=data_type, symbols=symbols,
+                                    parameters=parameters if parameters is not None else {})
+        except ValidationError:
+            raise ToolError("MARKET_DATA_PARAMETERS_NOT_APPLICABLE") from None
+        return client.call("get_market_data", query.model_dump())
 
     if consumption_config := os.environ.get("WEALTHPILOT_CONSUMPTION_MCP_BRIDGE_FILE"):
         from pocs.chatgpt_skills.consumption import register as register_consumption
