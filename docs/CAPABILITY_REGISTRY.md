@@ -2,7 +2,7 @@
 
 ## 正式业务模块映射
 
-业务归属使用[正式 4.0—4.10 模块编号](ARCHITECTURE_CURRENT.md#4x-正式产品模块)。编号标识消费场景或牵头职责。技术 Owner 和入口仍以各条记录为准。代码实现、生产启用与真实业务验收分别记录；带日期的早期候选、环境和数量保留为历史证据。
+业务归属使用[正式 4.0—4.11 模块编号](ARCHITECTURE_CURRENT.md#4x-正式产品模块)。编号标识消费场景或牵头职责。技术 Owner 和入口仍以各条记录为准。代码实现、生产启用与真实业务验收分别记录；带日期的早期候选、环境和数量保留为历史证据。
 
 | 业务模块 | 代表能力与原复用入口 | 已核状态与边界 |
 | --- | --- | --- |
@@ -16,7 +16,8 @@
 | 4.7 收益分析 | [原当前表现](../decision_engine/llm_engine.py)、[Portfolio 历史域](../backend/services/portfolio_history)、[U1](../app/asset_views.py)、[WealthService](../backend/services/wealth_service.py) | 新模块规划；复用当前盈亏、历史成交/成本及资产快照，完整期间收益、全组合 TWR/MWR、资金流及归因资格尚待核查和建设。2027 年度基线准备为近期重点，不代表已实现。 |
 | 4.8 消费分析 | [消费 API](../backend/api/consumption_mcp.py)、[Analytics](../backend/services/consumption/analytics.py)、[建行验收](CONSUMPTION_CCB_DUAL_FORMAT_ACCEPTANCE.md) | [#178](https://github.com/song-buaa/WealthPilot/pull/178) 已合入；最新生产注册含消费工具，正式入库、调度与自然运行按各自收据判定。 |
 | 4.9 养老规划 | [WealthService](../backend/services/wealth_service.py) 及[既有资产负债口径](ARCHITECTURE_CURRENT.md#8-分层依赖与数据权威) | 复用现有养老金关联和去重；完整养老规划按需开展。 |
-| 4.10 综合财务管理 | [WealthService](../backend/services/wealth_service.py)、[现有 Web 页面](../frontend/src/pages/WealthOverview.tsx)、`get_wealth_overview` | 资产负债汇总可复用。当前 Web 入口仍显示「财富总览」；更广的现金流、偿债及财务健康分析按现有数据覆盖判断。 |
+| 4.10 住房规划 | [WealthService](../backend/services/wealth_service.py)、[原资产负债口径](ARCHITECTURE_CURRENT.md#8-分层依赖与数据权威)、`get_manual_wealth_items` | 复用既有住房公积金及资产负债读取能力，实际账户覆盖待核查；住房专项资金、房产、贷款及规划按真实需求建设，不代表独立住房服务已实现。 |
+| 4.11 综合财务管理 | [WealthService](../backend/services/wealth_service.py)、[现有 Web 页面](../frontend/src/pages/WealthOverview.tsx)、`get_wealth_overview` | 资产负债汇总可复用。当前 Web 入口仍显示「财富总览」；更广的现金流、偿债及财务健康分析按现有数据覆盖判断。 |
 
 ## 专项入口与公开合同
 
@@ -36,8 +37,8 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 
 | 工具 | 用途 | Owner | 实现入口 | 权限及主要效果 | 状态与首次建议 |
 | --- | --- | --- | --- | --- | --- |
-| `get_wealth_overview` | 综合财务资产负债摘要，支持既有固定视图 | Wealth（4.10） | [PoC02 只读计算](../pocs/poc02_wealth_mcp/reader.py)、[固定视图](../app/asset_views.py) | 只读，CNY 最小单位 | 生产 · KEEP |
-| `get_manual_wealth_items` | 手工资产、负债及纳入范围 | Wealth（4.10） | [Reader](../pocs/chatgpt_skills/reader.py)、[WealthService](../backend/services/wealth_service.py) | 私有只读 | 生产 · KEEP |
+| `get_wealth_overview` | 综合财务资产负债摘要，支持既有固定视图 | Wealth（4.11） | [PoC02 只读计算](../pocs/poc02_wealth_mcp/reader.py)、[固定视图](../app/asset_views.py) | 只读，CNY 最小单位 | 生产 · KEEP |
+| `get_manual_wealth_items` | 手工资产、负债及纳入范围 | Wealth（4.11） | [Reader](../pocs/chatgpt_skills/reader.py)、[WealthService](../backend/services/wealth_service.py) | 私有只读 | 生产 · KEEP |
 | `get_investment_details` | 已存持仓、仓位、盈亏和来源日期 | Portfolio（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[PortfolioService](../backend/services/portfolio_service.py) | 私有只读，按不透明账户引用；沿用只读估值来源 | 生产 · KEEP |
 | `get_trade_and_sync_status` | 已存订单、成交及持仓同步覆盖，另可读取指定账户或 Run | Trade / Sync（4.1） | [Trade Status](../app/trade_status.py)、[Account Run](../backend/services/broker_sync/account_sync.py) | 默认订单语义兼容，账户分支显式启用，均只读存量 | 生产 · KEEP，账户分支待验收 |
 | `start_account_sync` | 按用户请求刷新一个配置账户 | Broker Sync（4.1） | [原 Executor](../backend/services/restricted_sync.py) | 私有桥、已启用账户范围、请求 ID、外部只读请求与本地持久化 | 候选 · 待生产授权与验收 |
@@ -92,7 +93,7 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 | `get_trade_order_status` | 更新并读回 Mock 订单状态 | Action / Mock（4.5） | [Mock Workflow](../pocs/chatgpt_skills/trades.py) | 隔离状态/成交/审计写入 | 测试专用 · KEEP |
 | `commit_portfolio_review_decision` | 验证组合决策的预览后确认写入 | E1 / 组合 E（4.5） | [E/F 适配](../pocs/chatgpt_skills/investment_thesis.py)、[PortfolioGovernance](../backend/services/investment_thesis/portfolio.py) | 只在隔离配置开放写入；生产确认在私有 Web | 测试专用 · KEEP |
 | `get_synthetic_wealth_summary` | 合成 CNY 财富摘要，验证连接和拒绝边界 | PoC01 / MCP 测试（4.0） | [PoC01 Server](../pocs/poc01_private_mcp/server.py) | 合成只读，无业务库或账户 | 测试专用 · KEEP |
-| `get_wealth_overview`（PoC02） | 早期独立 Server 提供资产负债摘要，支持合成及显式真实只读 | Wealth / PoC02（4.10） | [PoC02 Server](../pocs/poc02_wealth_mcp/server.py)、[PoC02 Reader](../pocs/poc02_wealth_mcp/reader.py) | 合成或独立配置的只读入口 | 历史兼容 · CONSOLIDATE，评估独立入口实际使用；共享 Reader 继续保留 |
+| `get_wealth_overview`（PoC02） | 早期独立 Server 提供资产负债摘要，支持合成及显式真实只读 | Wealth / PoC02（4.11） | [PoC02 Server](../pocs/poc02_wealth_mcp/server.py)、[PoC02 Reader](../pocs/poc02_wealth_mcp/reader.py) | 合成或独立配置的只读入口 | 历史兼容 · CONSOLIDATE，评估独立入口实际使用；共享 Reader 继续保留 |
 
 
 ### 首次盘点的改进重点
