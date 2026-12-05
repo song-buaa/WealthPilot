@@ -73,6 +73,8 @@ def _match_fingerprint(
         "currency": transaction.currency.upper(),
         "raw_description": normalized_text(transaction.raw_description).casefold(),
     }
+    if institution == "WECHAT":
+        payload["provider_order"] = transaction.source_row_identity
     return sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 

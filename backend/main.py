@@ -111,8 +111,14 @@ async def lifespan(app: FastAPI):
     if _os.environ.get("WEALTHPILOT_CONSUMPTION_SYNC_CONFIG"):
         from backend.services.consumption.gmail_sync import SyncRuntime, register_scheduler
         try:
-            register_scheduler(scheduler, SyncRuntime.configured())
-        except (ValueError, OSError, KeyError):
+            consumption_runtime = SyncRuntime.configured()
+            register_scheduler(scheduler, consumption_runtime)
+            from backend.services.consumption.recurring_rent import register_rent_scheduler
+            try:
+                register_rent_scheduler(scheduler, consumption_runtime)
+            except (ValueError, OSError, KeyError, TypeError):
+                print("[scheduler] fixed rent configuration unavailable", flush=True)
+        except (ValueError, OSError, KeyError, TypeError):
             print("[scheduler] consumption Gmail sync configuration unavailable", flush=True)
     if _os.environ.get("WEALTHPILOT_ANALYSIS_PREPARE_TOKEN_FILE"):
         # Reuse the existing lifecycle/scheduler for private task-input expiry.

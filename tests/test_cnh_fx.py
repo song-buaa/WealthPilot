@@ -137,6 +137,8 @@ def test_ibkr_cnh_repeated_sync_preserves_native_identity_and_last_good(db_sessi
     monkeypatch.setattr(settings, 'ibkr_account', 'synthetic-ibkr')
     monkeypatch.setattr(settings, 'snowball_secret_key', None)
     client = MagicMock(broker_name='ibkr')
+    client._account_id = 'synthetic-ibkr'
+    client.list_execution_details.return_value = []
     client.get_account_info.return_value = dict(account_id='synthetic-ibkr', account_snapshot_complete=True,
         cash_balances=[{'currency':'CNH','amount':30.25}, {'currency':'BASE','amount':999}])
     client.get_positions.return_value = []

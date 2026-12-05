@@ -189,11 +189,16 @@ def make_plan(database, contract_path, corrections=()):
         expected = sum(len(cols) for cols in SCHEMA_COLUMNS.values())
         valid_existing = {0, expected}
         if MIGRATION_STAGE == "consumption":
-            from app.consumption_schema import TABLE
+            from app.consumption_schema import QUALITY_TABLE, REVIEW_TABLE, TABLE, WECHAT_TABLE
             # The original #166 import-receipt table may already be installed.
             # ddl_plan has validated existing shapes. A lone new audit table is still partial.
             if source.execute(f"PRAGMA table_info({TABLE})").fetchall():
                 valid_existing.add(len(SCHEMA_COLUMNS[TABLE]))
+            bank_tables = (TABLE, REVIEW_TABLE, QUALITY_TABLE)
+            if all(source.execute(f"PRAGMA table_info({table})").fetchall() for table in bank_tables):
+                valid_existing.add(sum(len(SCHEMA_COLUMNS[table]) for table in bank_tables))
+                if source.execute(f"PRAGMA table_info({WECHAT_TABLE})").fetchall():
+                    valid_existing.add(sum(len(SCHEMA_COLUMNS[table]) for table in (*bank_tables, WECHAT_TABLE)))
         if MIGRATION_STAGE != "binance" and (existing not in valid_existing or (existing == expected and statements)):
             raise ValueError("PARTIAL_B0_SCHEMA_REQUIRES_RECEIPT_RECOVERY")
         if MIGRATION_STAGE in {"u1","u2","b2","binance","consumption"} and corrections:

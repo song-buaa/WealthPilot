@@ -198,6 +198,10 @@ class ClassificationResolver:
             return self._not_applicable("REFUND_INHERITS_ORIGINAL_CLASSIFICATION" if event.original_event_id else "UNMATCHED_REFUND", event.original_event_id)
         raw, account_id, descriptor = self._evidence(session, event)
         if event_type == EventType.OTHER:
+            if event.resolution_reason == "RECURRING_RENT_LINK_REVIEW":
+                return Resolution(EligibilityStatus.NEEDS_REVIEW, ClassificationSource.UNKNOWN,
+                    event.resolution_reason, ClassificationStatus.NOT_APPLICABLE,
+                    None, None, ClassificationSource.UNKNOWN, event.resolution_reason)
             rule = self._matching_rule(session, account_id, descriptor, Decimal(event.amount), event.event_date)
             if rule is None:
                 return Resolution(EligibilityStatus.NEEDS_REVIEW, ClassificationSource.UNKNOWN,

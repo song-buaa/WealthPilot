@@ -151,7 +151,11 @@ def test_production_import_is_opt_in_and_cannot_write_outside_consumption(tmp_pa
     ]
     subprocess.run([sys.executable, str(migration), "plan", *args], check=True)
     upgrade = json.loads(plan_path.read_text())
-    assert len(upgrade["ddl"]) == 2
+    assert {statement.split()[2] for statement in upgrade["ddl"]} == {
+        "consumption_gmail_ccb_reviews", "consumption_gmail_ccb_quality_decisions",
+        "consumption_gmail_wechat_receipts",
+        "consumption_recurring_rent_audit",
+    }
     subprocess.run([
         sys.executable, str(migration), "apply", *args,
         "--backup", str(tmp_path / "backup.db"), "--receipt", str(receipt_path), "--writers-stopped",

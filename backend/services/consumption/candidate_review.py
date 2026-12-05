@@ -151,6 +151,8 @@ class ConsumptionCandidateReviewService:
         self, event_id: str, *, primary_category: PrimaryCategory, secondary_category: str,
     ) -> ConsumptionInterpretation:
         event, _current = self._current_candidate(event_id)
+        if event.resolution_reason == "RECURRING_RENT_LINK_REVIEW" and secondary_category == "RENT":
+            raise CandidateReviewError("confirm whether the bank entry belongs to the already recorded rent first")
         interpretation = ClassificationResolver().confirm_event(
             self.session,
             event_id,
@@ -237,7 +239,11 @@ class ConsumptionCandidateReviewService:
                 .order_by(EconomicEvent.analytics_effective_date, EconomicEvent.id)
             )
         )
-        return tuple(event_id for event_id in event_ids if self._source_facts_support_candidate_id(event_id))
+        return tuple(
+            event_id for event_id in event_ids
+            if self.session.get(EconomicEvent, event_id).resolution_reason != "RECURRING_RENT_LINK_REVIEW"
+            and self._source_facts_support_candidate_id(event_id)
+        )
 
     def _current_candidate(self, event_id: str) -> tuple[EconomicEvent, ConsumptionInterpretation]:
         event = self.session.get(EconomicEvent, event_id)
@@ -291,7 +297,10 @@ class ConsumptionCandidateReviewService:
                 source_section=source_section,
             )
             if (
-                evidence.event_type != EventType.OTHER
+                (evidence.event_type != EventType.OTHER and not (
+                    event.resolution_reason == "RECURRING_RENT_LINK_REVIEW"
+                    and evidence.event_type == EventType.CONSUMPTION
+                ))
                 or has_explicit_internal_transfer_marker(raw.raw_description)
             ):
                 return False

@@ -69,15 +69,21 @@ def _effective_date(raw: RawTransaction) -> date | None:
 
 def _evidence_for(raw: RawTransaction) -> Evidence:
     try:
-        source_section = json.loads(raw.parser_provenance).get("statement_section")
+        provenance = json.loads(raw.parser_provenance)
     except (TypeError, ValueError):
-        source_section = None
+        provenance = {}
+    if raw.account.institution == "WECHAT":
+        return Evidence(EventType(provenance["wechat_event"]), RuleSource.DESCRIPTION_RULE, "WECHAT_PAYMENT_SOURCE")
     return classify_source(
         raw_description=raw.raw_description,
         account_type=raw.account.account_type,
         source_amount=Decimal(raw.amount),
-        source_section=source_section,
+        source_section=provenance.get("statement_section"),
     )
+
+
+def _projects_event(raw: RawTransaction) -> bool:
+    return raw.account.institution != "WECHAT" or json.loads(raw.parser_provenance).get("wechat_event") not in {None, "EXCLUDED"}
 
 
 def _semantic_key(event_type: EventType, raws: Iterable[RawTransaction]) -> str:
@@ -117,7 +123,7 @@ class EconomicEventNormalizer:
             item[0] for item in session.query(EventRawLink.raw_transaction_id)
             .filter(EventRawLink.is_active.is_(True)).all()
         }
-        pending = [row for row in rows if row.id not in active_raw_ids]
+        pending = [row for row in rows if row.id not in active_raw_ids and _projects_event(row)]
         created_events = reused_events = created_links = created_revisions = 0
 
         def persist(event_type: EventType, event_rows: list[RawTransaction], evidence: Evidence,
@@ -182,7 +188,10 @@ class EconomicEventNormalizer:
 
         # Internal transfer is guarded by explicit source marker, confirmed ownership,
         # opposing equal amounts/currency, and no more than one matching counterpart.
-        transfer_rows = [row for row in pending if row.id not in consumed and has_explicit_internal_transfer_marker(row.raw_description)]
+        transfer_rows = [
+            row for row in pending if row.id not in consumed and row.account.institution != "WECHAT"
+            and has_explicit_internal_transfer_marker(row.raw_description)
+        ]
         transfer_matches: dict[str, list[RawTransaction]] = {}
         for raw in transfer_rows:
             transfer_matches[raw.id] = [other for other in transfer_rows if other.id != raw.id
@@ -217,10 +226,26 @@ class EconomicEventNormalizer:
 
         created_by_raw: dict[str, EconomicEvent] = {}
         refund_rows: list[RawTransaction] = []
+        from backend.services.consumption.recurring_rent import RENT_LINK, RENT_REVIEW, correlate_rent_raw
         for raw in pending:
             if raw.id in consumed:
                 continue
             evidence = _evidence_for(raw)
+            if evidence.event_type in {EventType.OTHER, EventType.CONSUMPTION}:
+                rent_event, needs_review = correlate_rent_raw(session, raw)
+                if rent_event:
+                    session.add(EventRawLink(
+                        event_id=rent_event, raw_transaction_id=raw.id, link_role=RENT_LINK,
+                        rule_source=RuleSource.DESCRIPTION_RULE.value,
+                        evidence=canonical_json({"reason": RENT_LINK, "bank_date": raw.transaction_date.isoformat()}),
+                    ))
+                    session.flush()
+                    created_links += 1
+                    reused_events += 1
+                    consumed.add(raw.id)
+                    continue
+                if needs_review:
+                    evidence = Evidence(EventType.OTHER, RuleSource.DESCRIPTION_RULE, RENT_REVIEW)
             if evidence.event_type == EventType.REFUND:
                 refund_rows.append(raw)
                 continue
@@ -231,7 +256,7 @@ class EconomicEventNormalizer:
                 created_by_raw[raw.id] = event
 
         for raw in refund_rows:
-            referenced_raw = refund_reference(raw.raw_description)
+            referenced_raw = refund_reference(raw.raw_description) if raw.account.institution != "WECHAT" else None
             original = created_by_raw.get(referenced_raw or "")
             if original is None and referenced_raw:
                 original = session.query(EconomicEvent).join(EventRawLink).filter(
@@ -258,7 +283,7 @@ class EconomicEventNormalizer:
         rows = tuple(
             session.query(RawTransaction).filter_by(is_active=True).order_by(RawTransaction.id).all()
         )
-        groups = self._replay_groups(rows)
+        groups = self._replay_groups(tuple(row for row in rows if _projects_event(row)))
         active_links = (
             session.query(EventRawLink)
             .join(EconomicEvent, EconomicEvent.id == EventRawLink.event_id)
@@ -278,6 +303,11 @@ class EconomicEventNormalizer:
             evidence = _evidence_for(group[0])
             current_event_ids = {links_by_raw[raw_id].event_id for raw_id in raw_ids if raw_id in links_by_raw}
             current_events = [event_by_id[event_id] for event_id in current_event_ids]
+            if any(links_by_raw[raw_id].link_role == "RECURRING_RENT_BANK_EVIDENCE"
+                   for raw_id in raw_ids if raw_id in links_by_raw):
+                continue
+            if any(event.resolution_reason == "RECURRING_RENT_LINK_REVIEW" for event in current_events):
+                continue
             already_current = (
                 len(current_events) == 1
                 and current_events[0].event_type == evidence.event_type.value

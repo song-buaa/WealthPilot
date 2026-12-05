@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from hashlib import sha256
+import json
 
 from sqlalchemy.orm import Session
 
@@ -21,6 +22,7 @@ from backend.services.consumption.models import (
 
 MANUAL_EVENT_VERSION = "manual-consumption-v1"
 USER_PROVIDED_SOURCE = "USER_PROVIDED"
+RECURRING_RENT_SOURCE = "USER_AUTHORIZED_RECURRING_RENT"
 
 
 @dataclass(frozen=True)
@@ -31,6 +33,9 @@ class ManualConsumptionSpec:
     description: str
     primary_category: PrimaryCategory
     secondary_category: str
+    source: str = USER_PROVIDED_SOURCE
+    account_id: str | None = None
+    evidence: dict[str, str] | None = None
 
 
 def _semantic_key(entry_id: str) -> str:
@@ -44,7 +49,8 @@ def _matches(entry: ManualConsumptionEntry, spec: ManualConsumptionSpec) -> bool
         Decimal(entry.amount) == Decimal(spec.amount),
         entry.description == spec.description,
         entry.currency == "CNY",
-        entry.source == USER_PROVIDED_SOURCE,
+        entry.source == spec.source,
+        json.loads(entry.provenance).get("account_id") == spec.account_id,
         entry.is_active,
     ))
 
@@ -62,7 +68,11 @@ def upsert_manual_consumption(session: Session, spec: ManualConsumptionSpec) -> 
     amount = Decimal(spec.amount).quantize(Decimal("0.00000001"))
     if amount <= 0:
         raise ValueError("manual consumption amount must be positive")
-    provenance = canonical_json({"entry_id": spec.id, "source": USER_PROVIDED_SOURCE, "kind": "MANUAL_CONSUMPTION"})
+    provenance = canonical_json({
+        **(spec.evidence or {}),
+        "entry_id": spec.id, "source": spec.source, "kind": "MANUAL_CONSUMPTION",
+        **({"account_id": spec.account_id} if spec.account_id else {}),
+    })
     event = EconomicEvent(
         id=spec.id,
         semantic_key=_semantic_key(spec.id),
@@ -79,7 +89,7 @@ def upsert_manual_consumption(session: Session, spec: ManualConsumptionSpec) -> 
         resolution_status=ResolutionStatus.RESOLVED.value,
         resolution_reason="USER_PROVIDED_MANUAL_FACT",
         normalizer_version=MANUAL_EVENT_VERSION,
-        rule_sources=canonical_json([USER_PROVIDED_SOURCE]),
+        rule_sources=canonical_json([spec.source]),
         provenance=provenance,
     )
     session.add(event)
@@ -90,7 +100,7 @@ def upsert_manual_consumption(session: Session, spec: ManualConsumptionSpec) -> 
         description=spec.description,
         amount=amount,
         currency="CNY",
-        source=USER_PROVIDED_SOURCE,
+        source=spec.source,
         provenance=provenance,
     ))
     session.add(EconomicEventProjectionRevision(
@@ -102,7 +112,7 @@ def upsert_manual_consumption(session: Session, spec: ManualConsumptionSpec) -> 
         base_currency="CNY",
         base_net_amount=amount,
         reason="USER_PROVIDED_MANUAL_FACT",
-        rule_source=USER_PROVIDED_SOURCE,
+        rule_source=spec.source,
     ))
     session.add(ConsumptionInterpretation(
         event_id=spec.id,
@@ -118,7 +128,7 @@ def upsert_manual_consumption(session: Session, spec: ManualConsumptionSpec) -> 
         revision_number=1,
         resolver_version=MANUAL_EVENT_VERSION,
         actor_type="LOCAL_USER",
-        actor_id=USER_PROVIDED_SOURCE,
+        actor_id=spec.source,
     ))
     session.flush()
     return True

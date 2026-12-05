@@ -3,6 +3,7 @@
 from dataclasses import asdict, replace
 from datetime import date, timedelta, timezone
 from decimal import Decimal
+import json
 import logging
 import os
 import re
@@ -65,7 +66,9 @@ def _month_end(value):
 
 
 def _anchor(service, account_ids):
-    return service.adapter.latest_consumption_date(service.adapter.expected_account_ids(account_ids))
+    return service.adapter.latest_consumption_date(
+        service.adapter.expected_account_ids(account_ids), include_unassigned=account_ids is None,
+    )
 
 
 @router.post("/statistics")
@@ -86,7 +89,7 @@ def statistics(query: SpendingQuery, runtime: Runtime):
         if query.start_date:
             adapter = service.adapter
             ids = adapter.expected_account_ids(accounts)
-            rows = adapter.active_events(ids, query.start_date, end)
+            rows = adapter.active_events(ids, query.start_date, end, include_unassigned=accounts is None)
             summary = evaluate_spending(
                 (event for event, _ in rows), (i for _, i in rows), adapter.coverage(ids, query.start_date, end),
                 as_of_date=end, expected_account_ids=ids, month_count=months,
@@ -169,9 +172,17 @@ def details(query: DetailQuery, runtime: Runtime):
                 start, end + timedelta(days=1), service.adapter.expected_account_ids(accounts),
                 classification_status=ClassificationStatus(query.classification_status) if query.classification_status else None,
                 primary_category=PrimaryCategory(query.primary_category) if query.primary_category else None,
-                secondary_category=query.secondary_category, **paging,
+                secondary_category=query.secondary_category, include_unassigned=accounts is None, **paging,
             )
         result = asdict(page)
+        if query.view == "candidates" and result["items"]:
+            review_ids = set(db.scalars(select(EconomicEvent.id).where(
+                EconomicEvent.id.in_([item["event_id"] for item in result["items"]]),
+                EconomicEvent.resolution_reason == "RECURRING_RENT_LINK_REVIEW",
+            )))
+            for item in result["items"]:
+                if item["event_id"] in review_ids:
+                    item["review_reason"] = "RECURRING_RENT_LINK_REVIEW"
         for item in result["items"]:
             for name in {"raw_description", "account_display_name", "user_note"} & item.keys():
                 item[name] = _safe_text(item[name])
@@ -181,16 +192,26 @@ def details(query: DetailQuery, runtime: Runtime):
 @router.get("/quality")
 def quality(runtime: Runtime):
     last = runtime.public_status()
-    from backend.services.consumption.gmail_collector import CCB, CMB, archive_artifacts, statement_facts
+    from backend.services.consumption.gmail_collector import CCB, CMB, WECHAT, archive_artifacts, statement_facts
     from backend.services.consumption.gmail_ingest import CCB_QUALITY_DECISIONS, CCB_REVIEWS
+    from backend.services.consumption.wechat_ingest import WECHAT_RECEIPTS
+    from backend.services.consumption.recurring_rent import RENT_AUDIT
 
     pending = {
         CMB: list((runtime.archive / CMB.value / "review").glob("*.pdf")),
         CCB: [path for folder in (("review",) if runtime.ccb_enabled else ("review", "originals"))
               for path in archive_artifacts(runtime.archive / CCB.value / folder, CCB)],
+        WECHAT: archive_artifacts(runtime.archive / WECHAT.value / "review", WECHAT),
     }
     with runtime.session() as db:
         inspector = inspect(db.connection())
+        rent_receipts = [json.loads(payload) for payload in db.scalars(select(RENT_AUDIT.c.payload).where(
+            RENT_AUDIT.c.kind == "MONTH",
+        ).order_by(RENT_AUDIT.c.audit_key.desc()).limit(12))] if inspector.has_table(RENT_AUDIT.name) else []
+        wallet_receipts = list(db.execute(select(
+            WECHAT_RECEIPTS.c.period_start, WECHAT_RECEIPTS.c.period_end,
+            WECHAT_RECEIPTS.c.accepted_at, WECHAT_RECEIPTS.c.reason,
+        ).order_by(WECHAT_RECEIPTS.c.period_end.desc(), WECHAT_RECEIPTS.c.accepted_at.desc()))) if inspector.has_table(WECHAT_RECEIPTS.name) else []
         decisions = list(db.execute(select(
             CCB_QUALITY_DECISIONS.c.source_hash, CCB_QUALITY_DECISIONS.c.statement_date,
             CCB_QUALITY_DECISIONS.c.status, CCB_QUALITY_DECISIONS.c.reason,
@@ -219,6 +240,10 @@ def quality(runtime: Runtime):
             held.append({"bank": bank.value, "statement_date": cycle,
                          "reason": "CCB_VALIDATION_PENDING" if bank == CCB and not runtime.ccb_enabled else "SOURCE_OR_CYCLE_REVIEW"})
     held.extend(list(stored.values())[:20])
+    wallet_reviews = [{"bank": WECHAT.value, "statement_date": end, "reason": reason}
+                      for _, end, accepted_at, reason in wallet_receipts if not accepted_at]
+    held.extend(wallet_reviews[:20])
+    wallet_coverage = [r for r in wallet_receipts if r.accepted_at]
     with runtime.session() as db:
         coverage = db.query(
             ImportBatch.institution, ImportBatch.statement_type, func.min(ImportBatch.observed_transaction_start),
@@ -243,9 +268,22 @@ def quality(runtime: Runtime):
             "unmatched_refunds": [{"currency": c, "count": n, "original_amount": a, "known_cny": base}
                                   for c, n, a, base in refunds],
             "held_files": {CMB.value: len(pending[CMB]),
-                           CCB.value: len(set(stored) | {path.stem for path in pending[CCB]})},
+                           CCB.value: len(set(stored) | {path.stem for path in pending[CCB]}),
+                           WECHAT.value: len(pending[WECHAT]) + len(wallet_reviews)},
             "held_statements_preview": held,
             "ccb_quality_warnings": [{"statement_date": day, "status": status, "reason": reason}
                                      for _, day, status, reason in decisions if status == "PASS_WITH_WARNING"][:20],
             "ccb_auto_import": "QUALITY_GATED" if runtime.ccb_enabled else "REVIEW_ONLY",
+            "fixed_rent": {"recent_months": [
+                {key: row[key] for key in ("month", "outcome", "scheduled_at", "executed_at")}
+                for row in rent_receipts
+            ]},
+            "wechat_coverage": {
+                "coverage_start": min((row.period_start for row in wallet_coverage), default=None),
+                "coverage_end": max((row.period_end for row in wallet_coverage), default=None),
+                "latest_export_range": [wallet_coverage[0].period_start, wallet_coverage[0].period_end] if wallet_coverage else None,
+                "last_successful_import_at": max((row.accepted_at for row in wallet_coverage), default=None),
+                "latest_gmail_check": ((last or {}).get("wechat_last_checked_at")
+                                       or (last or {}).get("banks", {}).get(WECHAT.value, {}).get("checked_at")),
+            },
         })

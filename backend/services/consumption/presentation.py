@@ -8,6 +8,7 @@ _ACCOUNT_LABELS = {
     ("CCB", "CREDIT_CARD"): "建行信用卡",
     ("CMB", "CREDIT_CARD"): "招行信用卡",
     ("CMB", "DEBIT_CARD"): "招行借记卡",
+    ("WECHAT", "WALLET"): "微信零钱",
 }
 
 

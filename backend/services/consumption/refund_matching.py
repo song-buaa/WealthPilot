@@ -60,12 +60,43 @@ class _EventRow:
 class RefundMatcher:
     """Match only source-supported refunds; ambiguous candidates remain unmatched."""
 
-    def replay(self, session: Session) -> RefundReplayResult:
+    def replay(self, session: Session, *, wallet_only: bool = False) -> RefundReplayResult:
         consumptions = self._rows(session, EventType.CONSUMPTION)
         refunds = [item for item in self._rows(session, EventType.REFUND) if item.event.original_event_id is None]
+        if wallet_only:
+            refunds = [item for item in refunds if item.raw.account.institution == "WECHAT"]
         matched: list[_EventRow] = []
         matched_ids: set[str] = set()
         affected: set[str] = set()
+        wallet_refunds = [item for item in refunds if item.raw.account.institution == "WECHAT"]
+        bank_refunds = [item for item in refunds if item.raw.account.institution != "WECHAT"]
+        for refund in sorted(wallet_refunds, key=self._sort_key):
+            evidence = json.loads(refund.raw.parser_provenance)
+            reference = evidence.get("merchant_order")
+            if evidence.get("funding") != "WALLET" or not reference or reference == "/":
+                continue
+            linked = [
+                purchase for purchase in consumptions
+                if purchase.raw.account_id == refund.raw.account_id
+                and purchase.raw.raw_counterparty == refund.raw.raw_counterparty
+                and purchase.raw.raw_counterparty not in {None, "", "/"}
+                and reference in {
+                    purchase.raw.source_row_identity,
+                    json.loads(purchase.raw.parser_provenance).get("merchant_order"),
+                }
+            ]
+            if len(linked) != 1:
+                continue
+            purchase = linked[0]
+            if (not purchase.occurred_on or not refund.occurred_on
+                    or purchase.occurred_on > refund.occurred_on
+                    or purchase.event.currency != refund.event.currency
+                    or purchase.remaining < refund.amount):
+                continue
+            self._match(session, purchase, refund, "WECHAT_EXPLICIT_ORDER_REFERENCE")
+            matched.append(refund)
+            matched_ids.add(refund.event.id)
+            affected.add(purchase.event.id)
 
         # A same-card, same-description, same-currency, exact-amount group is
         # sufficient only when its candidate cardinalities agree.  That permits
@@ -74,8 +105,8 @@ class RefundMatcher:
         # ``payment_instrument_id`` can be either NULL or a UUID.  Sort a
         # stable representation rather than the raw tuple so mixed optional
         # values cannot make a replay fail before any matching happens.
-        for key in sorted({self._exact_key(item) for item in refunds}, key=repr):
-            refund_group = [item for item in refunds if self._exact_key(item) == key]
+        for key in sorted({self._exact_key(item) for item in bank_refunds}, key=repr):
+            refund_group = [item for item in bank_refunds if self._exact_key(item) == key]
             candidate_group = [
                 item for item in consumptions
                 if self._exact_key(item) == key and self._within_window(item, refund_group)
@@ -114,7 +145,7 @@ class RefundMatcher:
         # revision, which is not operationally idempotent.
         while True:
             pass_matched = False
-            for refund in sorted((item for item in refunds if item.event.id not in matched_ids), key=self._sort_key):
+            for refund in sorted((item for item in bank_refunds if item.event.id not in matched_ids), key=self._sort_key):
                 candidates = [
                     item for item in consumptions
                     if item.remaining > refund.amount and self._eligible_pair(item, refund)
