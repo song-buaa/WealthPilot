@@ -266,3 +266,82 @@ def test_portfolio_allocation_and_platform_include_unknown_and_live_cash(wealth_
     assert summary["allocation"]["unknown"]["value"] == 100
     assert sum(row["value"] for row in summary["allocation"].values()) == summary["total_assets"]
     assert sum(summary["platform_distribution"].values()) == summary["total_assets"]
+
+
+def test_retirement_overview_projects_registered_amounts_without_touching_wealth(wealth_db):
+    from app.models import Position
+
+    old = date(2023, 1, 1)
+    basic = _create("asset", "basic_pension", 120.53, value_as_of=old.isoformat(),
+                    name="地区甲养老账户 1234-5678-9012", notes="PRIVATE_NOTE")
+    _create("asset", "basic_pension", 40)
+    _create("asset", "enterprise_annuity", 250.01)
+    pension = _create("asset", "personal_pension", 100, already_investment_accounted=True)
+    _create("asset", "pension_insurance", 50)
+    _create("asset", "housing_fund", 1000)
+    _create("asset", "bank_cash", 2000)
+    _create("asset", "other_asset", 3000)
+    _create("liability", "mortgage", 1200)
+    with wealth_db.begin() as session:
+        session.add_all([
+            Position(portfolio_id=1, name="Ordinary", ticker="AAA", platform="fixture",
+                     asset_class="股票", segment="投资", market_value_cny=100),
+            Position(portfolio_id=1, name="Retirement holding", ticker="BBB", platform="fixture",
+                     asset_class="基金", segment="养老", market_value_cny=100),
+            Position(portfolio_id=1, name="Housing", ticker="CCC", platform="fixture",
+                     asset_class="基金", segment="公积金", market_value_cny=100),
+        ])
+    before = wealth_service.get_summary(1, record_snapshot=False, include_cashflow=False)
+    with wealth_db() as session:
+        snapshot_count = session.query(WealthSnapshot).count()
+        item_snapshot_count = session.query(WealthItemSnapshot).count()
+        view = wealth_service.get_retirement_overview(
+            session, 1, position_quality=lambda _: ("2024-01-01", ["LATEST_POSITION_SYNC_FAILED"]),
+        )
+        assert session.query(WealthSnapshot).count() == snapshot_count
+        assert session.query(WealthItemSnapshot).count() == item_snapshot_count
+    after = wealth_service.get_summary(1, record_snapshot=False, include_cashflow=False)
+    assert (before["net_worth"], before["pension_benefit"]) == (after["net_worth"], after["pension_benefit"])
+    assert view["coverage"] == "unknown" and view["status"] == "partial"
+    assert view["registered_amount_cny_minor"] == 56054 and view["record_count"] == 5
+    first, second, third = view["pillars"]
+    assert [p["registered_amount_cny_minor"] for p in view["pillars"]] == [16053, 25001, 15000]
+    assert [p["record_count"] for p in view["pillars"]] == [2, 1, 2]
+    assert [p["registered_amount_share_pct"] for p in view["pillars"]] == [28.64, 44.6, 26.76]
+    assert [p["registered_amount_cny_minor"] for p in view["third_pillar_breakdown"]] == [10000, 5000]
+    item = first["items"][0]
+    assert item["asset_ref"] == f'wealth:{basic["id"]}'
+    assert item["value_as_of"] == old.isoformat()
+    assert item["source"] == basic["source_type"] and item["last_verified_at"] == basic["last_verified_at"]
+    assert item["freshness"] == "long_unupdated" and "MIXED_BALANCE_DATES" in view["issues"]
+    assert item["name"] == "地区甲养老账户 [已遮盖]" and "PRIVATE_NOTE" not in str(view)
+    assert "VESTED_AMOUNT_UNKNOWN" in second["items"][0]["issues"]
+    assert third["items"][0]["asset_ref"] == f'wealth:{pension["id"]}'
+    assert third["items"][0]["deduplication"] == "amount_link_only"
+    assert "PENSION_HOLDING_LINK_UNVERIFIED" in third["items"][0]["issues"]
+    assert third["items"][1]["amount_semantics"] == "unknown"
+    position, = view["unassigned_retirement_positions"]
+    assert position["observed_amount_cny_minor"] == 10000
+    assert position["value_as_of"] is None and position["source_observed_date"] == "2024-01-01"
+    assert "LATEST_POSITION_SYNC_FAILED" in position["issues"]
+    assert position["deduplication"] == "excluded_pending_identity"
+
+
+def test_retirement_overview_preserves_stored_fx_and_distinguishes_zero_from_absence(wealth_db):
+    from app.models import WealthItem
+
+    fx = _create("asset", "personal_pension", 10)
+    _create("asset", "basic_pension", 0)
+    with wealth_db.begin() as session:
+        row = session.get(WealthItem, fx["id"])
+        row.currency = "USD"
+        row.original_value = None
+        row.fx_rate_date = None
+    with wealth_db() as session:
+        view = wealth_service.get_retirement_overview(session, 1, position_quality=lambda _: None)
+    first, second, third = view["pillars"]
+    assert first["registered_amount_cny_minor"] == 0 and first["registered_amount_share_pct"] == 0
+    assert second["registered_amount_cny_minor"] is None and second["registered_amount_share_pct"] is None
+    item = third["items"][0]
+    assert item["original_amount"] is None and item["registered_amount_cny_minor"] == 1000
+    assert {"MANUAL_FX_UNVERIFIED", "ORIGINAL_AMOUNT_UNKNOWN"} <= set(item["issues"])

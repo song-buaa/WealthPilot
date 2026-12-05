@@ -40,6 +40,67 @@ class Details(BaseModel):
     issuer_exposure: dict | None = None
 
 
+class RetirementRecord(BaseModel):
+    asset_ref: str
+    name: str
+    source: str
+    value_as_of: str | None
+    original_currency: str | None
+    original_amount: float | None = Field(description="Major units in original_currency.")
+    fx_rate_date: str | None
+    quality: Literal["ok", "partial"]
+    issues: list[str]
+
+
+class RegisteredRetirementItem(RetirementRecord):
+    pillar: Literal[1, 2, 3]
+    asset_type: Literal["basic_pension", "enterprise_annuity", "personal_pension", "pension_insurance"]
+    registered_amount_cny_minor: int | None
+    source_updated_at: str
+    last_verified_at: str
+    freshness: Literal["latest", "suggested_update", "long_unupdated"]
+    amount_semantics: Literal["personal_account_balance", "registered_account_value",
+                              "registered_product_or_account_value", "unknown"]
+    deduplication: Literal["amount_link_only", "no_link_recorded"]
+
+
+class UnassignedRetirementPosition(RetirementRecord):
+    asset_type: Literal["retirement_position"]
+    observed_amount_cny_minor: int | None
+    source_observed_date: str | None
+    deduplication: Literal["excluded_pending_identity"]
+
+
+class RetirementSubtotal(BaseModel):
+    registered_amount_cny_minor: int | None = Field(
+        description="Sum of known registered amounts in CNY cents. Null if none are known.")
+    record_count: int = Field(description="Number of registration records, regardless of amount availability.")
+
+
+class RetirementPillar(RetirementSubtotal):
+    pillar: Literal[1, 2, 3]
+    registered_amount_share_pct: float | None
+    items: list[RegisteredRetirementItem]
+
+
+class RetirementProductSubtotal(RetirementSubtotal):
+    asset_type: Literal["personal_pension", "pension_insurance"]
+
+
+class RetirementOverview(RetirementSubtotal):
+    schema_version: Literal["wealthpilot.retirement-overview.v1"] = "wealthpilot.retirement-overview.v1"
+    currency: Literal["CNY"] = "CNY"
+    amount_basis: Literal["registered_amount"] = "registered_amount"
+    queried_at: AwareDatetime
+    synthetic: bool
+    status: Literal["partial", "no_records"]
+    coverage: Literal["unknown"]
+    pillars: list[RetirementPillar]
+    third_pillar_breakdown: list[RetirementProductSubtotal]
+    unassigned_retirement_positions: list[UnassignedRetirementPosition]
+    issues: list[str]
+
+
 class PrepareResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
     analysis_request_id: str
