@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
@@ -21,9 +22,10 @@ from backend.services.consumption.analytics import ConsumptionAnalyticsService
 from backend.services.consumption.contracts import source_file_hash
 from backend.services.consumption.gmail_auth import private_directory
 from backend.services.consumption.gmail_auth import refresh
-from backend.services.consumption.gmail_collector import CCB, CMB, Gmail, GmailRequestError, collect
+from backend.services.consumption.gmail_collector import CCB, CMB, WECHAT, Gmail, GmailRequestError, collect
 from backend.services.consumption.gmail_ingest import CCB_QUALITY_DECISIONS, CCB_REVIEWS, RECEIPTS, ingest_archive
 from backend.services.consumption.models import ImportBatch
+from backend.services.consumption.wechat_ingest import WECHAT_RECEIPTS, ingest_wechat
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 CONFIG_ENV = "WEALTHPILOT_CONSUMPTION_SYNC_CONFIG"
@@ -32,12 +34,18 @@ _IMPORT_TABLES = frozenset({
     "consumption_raw_transactions", "consumption_economic_events", "consumption_event_raw_links",
     "consumption_event_projection_revisions", "consumption_interpretations",
     "consumption_interpretation_audits", RECEIPTS.name, CCB_REVIEWS.name, CCB_QUALITY_DECISIONS.name,
+    WECHAT_RECEIPTS.name,
 })
 
 
-def _production_authorizer(action, table, _field, database, source):
+def _production_authorizer(action, table, _field, database, source, *, recurring_rent=False):
     if action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
-        if database != "main" or table not in _IMPORT_TABLES or source is not None:
+        rent_tables = {"consumption_economic_events", "consumption_manual_entries",
+                       "consumption_event_projection_revisions", "consumption_interpretations",
+                       "consumption_recurring_rent_audit"}
+        permitted = (recurring_rent and action == sqlite3.SQLITE_INSERT and table in rent_tables
+                     or not recurring_rent and table in _IMPORT_TABLES)
+        if database != "main" or not permitted or source is not None:
             return sqlite3.SQLITE_DENY
     elif action not in (
         sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION,
@@ -95,7 +103,17 @@ class SyncRuntime:
             raise ValueError("MANUAL_BASELINE_REQUIRED")
         self.manual += tuple((CCB, Path(path).resolve(strict=True)) for path in config.get("manual_ccb", ()))
         self.ccb_enabled = config.get("ccb_auto_import", False) is True
+        self.wechat = config.get("wechat_source")
+        if self.wechat is not None and (
+            not isinstance(self.wechat, dict) or set(self.wechat) != {"sender", "profile"}
+            or not isinstance(self.wechat["sender"], str)
+            or not re.fullmatch(r"[a-z0-9._+-]+@[a-z0-9.-]+\.[a-z]{2,}", self.wechat["sender"])
+            or not isinstance(self.wechat["profile"], str)
+            or not re.fullmatch(r"[a-f0-9]{64}", self.wechat["profile"])
+        ):
+            raise ValueError("WECHAT_SOURCE_CONFIG_INVALID")
         self.cron = config.get("cron_enabled", False) is True and self.write_enabled
+        self.fixed_rent = config.get("fixed_rent")
 
     @classmethod
     def configured(cls):
@@ -103,7 +121,7 @@ class SyncRuntime:
         return cls(json.loads(_private(os.environ[CONFIG_ENV])))
 
     @contextmanager
-    def session(self, *, write=False):
+    def session(self, *, write=False, recurring_rent=False):
         if write and not self.write_enabled:
             raise ValueError("CONSUMPTION_SYNC_DISABLED")
 
@@ -134,7 +152,9 @@ class SyncRuntime:
                 conn = session.connection()
                 if write:
                     if self.contract:
-                        conn.connection.driver_connection.set_authorizer(_production_authorizer)
+                        conn.connection.driver_connection.set_authorizer(
+                            lambda *args: _production_authorizer(*args, recurring_rent=recurring_rent),
+                        )
                     conn.exec_driver_sql("BEGIN IMMEDIATE")
                     if self.contract:
                         # Provisioned in the maintenance window; online runs never perform DDL.
@@ -214,6 +234,7 @@ class SyncRuntime:
                 return prior
             result = {"run_id": run_id, "trigger": trigger, "state": "RUNNING", "started_at": _now(),
                       "data_updated_at": (previous or {}).get("data_updated_at"),
+                      "wechat_last_checked_at": (previous or {}).get("wechat_last_checked_at"),
                       "bank_latest_statement_date": (previous or {}).get("bank_latest_statement_date", {})}
             self._write(result, insert=True)
             threading.Thread(target=self._run, args=(dict(result), fd), daemon=True, name="gmail-consumption-sync").start()
@@ -260,20 +281,28 @@ class SyncRuntime:
     def _run(self, result, fd):
         result.update(state="FAILED", banks={}, notify=False, authorization="UNKNOWN")
         try:
+            bank_baseline_missing = False
             if self.manual:
                 with self.session() as db:
                     existing = set(db.query(ImportBatch.institution, ImportBatch.source_file_hash).filter_by(
                         statement_type="CREDIT_CARD", status="COMPLETED",
                     ))
-                if any((("CMB" if kind == CMB else "CCB"), source_file_hash(path.read_bytes())) not in existing
-                       for kind, path in self.manual):
+                bank_baseline_missing = any(
+                    (("CMB" if kind == CMB else "CCB"), source_file_hash(path.read_bytes())) not in existing
+                    for kind, path in self.manual
+                )
+                if bank_baseline_missing and not self.wechat:
                     result["error"] = "MANUAL_BASELINE_NOT_IMPORTED"
                     return
             credentials = _retry(lambda: refresh(self.oauth))
             result["authorization"] = "REFRESHED"
+            kinds = (CMB, CCB, WECHAT) if self.wechat else (CMB, CCB)
             with AuthorizedSession(credentials) as session:
-                gmail = Gmail(session)
-                for kind in (CMB, CCB):
+                gmail = Gmail(session, wechat_sender=self.wechat["sender"]) if self.wechat else Gmail(session)
+                for kind in kinds:
+                    if bank_baseline_missing and kind != WECHAT:
+                        result["banks"][kind.value] = {"state": "FAILED", "error": "MANUAL_BASELINE_NOT_IMPORTED"}
+                        continue
                     try:
                         report = _retry(lambda: collect(gmail, self.archive, (kind,), self.manual, incremental=True))[kind.value]
                         result["banks"][kind.value] = report | {
@@ -281,6 +310,9 @@ class SyncRuntime:
                                 "PARTIAL" if report["parse_failed"] or report["missing_payload"] else "OK"
                             ),
                         }
+                        if kind == WECHAT:
+                            result["wechat_last_checked_at"] = _now()
+                            result["banks"][kind.value]["checked_at"] = result["wechat_last_checked_at"]
                         if report["latest_statement_date"]:
                             dates = result["bank_latest_statement_date"]
                             dates[kind.value] = max(dates.get(kind.value, ""), report["latest_statement_date"])
@@ -289,16 +321,38 @@ class SyncRuntime:
             with self.session(write=True) as db:
                 before = self._eligible(db)
                 inserted = {}
-                imported = ingest_archive(
-                    db, self.archive, ccb_enabled=self.ccb_enabled,
-                    bank_insertions=inserted, schema_provisioned=self.contract is not None,
-                )
+                imported = dict(new=0, duplicate=0, review=0, inserted_raw=0)
+                try:
+                    if not bank_baseline_missing:
+                        with db.begin_nested():
+                            imported = ingest_archive(
+                                db, self.archive, ccb_enabled=self.ccb_enabled, bank_insertions=inserted,
+                                schema_provisioned=self.contract is not None,
+                            )
+                except Exception as exc:
+                    if not self.wechat:
+                        raise
+                    inserted.clear()
+                    for kind in (CMB, CCB):
+                        result["banks"][kind.value].update(state="FAILED", error=_error(exc))
+                if self.wechat and result["banks"][WECHAT.value]["state"] != "FAILED":
+                    try:
+                        with db.begin_nested():
+                            wallet = ingest_wechat(db, self.archive, **self.wechat, schema_provisioned=self.contract is not None)
+                        result["banks"][WECHAT.value]["import"] = wallet
+                        inserted[WECHAT.value] = {"statements": wallet["new"], "transactions": wallet["inserted_raw"]}
+                        for key in imported:
+                            imported[key] += wallet[key]
+                        if wallet["review"]:
+                            result["banks"][WECHAT.value]["state"] = "PARTIAL"
+                    except Exception as exc:
+                        result["banks"][WECHAT.value].update(state="FAILED", error=_error(exc))
                 after = self._eligible(db)
                 result["net_consumption_change_cny"] = str(sum(after.values(), Decimal(0)) - sum(before.values(), Decimal(0)))
                 result["new_consumption_cny"] = str(sum((after[key] for key in after.keys() - before.keys()), Decimal(0)))
             result["import"] = imported
             result["duplicate_and_review_scope"] = "archive"
-            for kind in (CMB, CCB):
+            for kind in kinds:
                 result["banks"].setdefault(kind.value, {})["inserted"] = inserted.get(
                     kind.value, {"statements": 0, "transactions": 0},
                 )
@@ -306,7 +360,7 @@ class SyncRuntime:
                 result["data_updated_at"] = _now()
                 result["notify"] = True
             errors = [b for b in result["banks"].values() if b["state"] in {"FAILED", "PARTIAL"}]
-            result["state"] = ("PARTIAL" if len(errors) < 2 else "FAILED") if errors else "COMPLETED"
+            result["state"] = ("PARTIAL" if len(errors) < len(kinds) else "FAILED") if errors else "COMPLETED"
         except RefreshError as exc:
             invalid = any(isinstance(arg, dict) and arg.get("error") in {"invalid_grant", "invalid_client"}
                           for arg in exc.args)

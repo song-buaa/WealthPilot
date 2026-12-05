@@ -25,6 +25,7 @@ from backend.services.consumption.adapters.cmb_credit_card_pdf import (
 from backend.services.consumption.adapters.cmb_debit_card_pdf import (
     parse_cmb_debit_card_pdf,
 )
+from backend.services.consumption.adapters.wechat_wallet_xlsx import parse_wechat_wallet_xlsx
 from backend.services.consumption.analytics import ConsumptionAnalyticsService
 from backend.services.consumption.classification import ClassificationResolver
 from backend.services.consumption.contracts import ParsedStatement
@@ -48,6 +49,7 @@ class SourceKind(StrEnum):
     CMB_CREDIT = "CMB_CREDIT"
     CCB_CREDIT = "CCB_CREDIT"
     CMB_DEBIT = "CMB_DEBIT"
+    WECHAT_WALLET = "WECHAT_WALLET"
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,7 @@ SOURCE_DEFINITIONS = {
     SourceKind.CMB_DEBIT: SourceDefinition(
         "CMB Debit", "CMB", "DEBIT_CARD", parse_cmb_debit_card_pdf
     ),
+    SourceKind.WECHAT_WALLET: SourceDefinition("微信零钱", "WECHAT", "WALLET", parse_wechat_wallet_xlsx),
 }
 
 
@@ -138,7 +141,7 @@ def prepare_sources(sources: Iterable[BootstrapSource]) -> tuple[PreparedSource,
             raise BootstrapError(f"{definition.label} source metadata does not match its selected type")
         if not metadata.source_file_hash or len(metadata.source_file_hash) != 64:
             raise BootstrapError(f"{definition.label} parser did not produce a source hash")
-        if not parsed.transactions:
+        if not parsed.transactions and source.kind != SourceKind.WECHAT_WALLET:
             raise BootstrapError(f"{definition.label} source contains no parsable transaction rows")
         prepared.append(PreparedSource(source.kind, source.source_name, parsed))
     if not prepared:
@@ -222,6 +225,7 @@ def bootstrap_prepared_sources(
     as_of: date | None = None,
     dry_run: bool = False,
     match_refunds: bool = False,
+    reproject_raws: tuple[RawTransaction, ...] = (),
 ) -> BootstrapResult:
     """Persist prepared sources atomically through the production pipeline."""
     if dry_run:
@@ -261,9 +265,9 @@ def bootstrap_prepared_sources(
             duplicate_result = retire_cross_batch_source_duplicates(
                 session, raw_rows=inserted_rows,
             )
-            active_inserted_rows = [row for row in inserted_rows if row.is_active]
-            EconomicEventNormalizer().normalize(session, active_inserted_rows)
-            raw_ids = tuple(row.id for row in active_inserted_rows)
+            active_rows = [row for row in (*inserted_rows, *reproject_raws) if row.is_active]
+            EconomicEventNormalizer().normalize(session, active_rows)
+            raw_ids = tuple(row.id for row in active_rows)
             if raw_ids:
                 event_ids = tuple(
                     row[0]
@@ -274,7 +278,9 @@ def bootstrap_prepared_sources(
                 )
                 ClassificationResolver().replay(session, event_ids)
                 if match_refunds:
-                    matched = RefundMatcher().replay(session)
+                    matched = RefundMatcher().replay(
+                        session, wallet_only=all(item.kind == SourceKind.WECHAT_WALLET for item in prepared),
+                    )
                     if matched.matched_refund_event_ids:
                         ClassificationResolver().replay(session, matched.matched_refund_event_ids)
 

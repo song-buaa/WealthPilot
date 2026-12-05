@@ -19,13 +19,15 @@ from backend.services.consumption.import_runner import BootstrapSource, SourceKi
 
 CMB = SourceKind.CMB_CREDIT
 CCB = SourceKind.CCB_CREDIT
+WECHAT = SourceKind.WECHAT_WALLET
 CMB_SENDER = "ccsvc@message.cmbchina.com"
 CCB_SENDER = "service@vip.ccb.com"
 QUERIES = {
     CMB: f'from:{CMB_SENDER} subject:"招商银行信用卡电子账单" filename:pdf',
     CCB: f'from:{CCB_SENDER} subject:账单',
 }
-EXTENSIONS = {CMB: ".pdf", CCB: ".eml"}
+EXTENSIONS = {CMB: ".pdf", CCB: ".eml", WECHAT: ".xlsx"}
+WECHAT_SUBJECT = "微信支付账单流水文件"
 
 
 class GmailRequestError(RuntimeError):
@@ -33,11 +35,13 @@ class GmailRequestError(RuntimeError):
         self.status_code = status_code
 
 
-def is_statement(kind, sender: str, subject: str) -> bool:
+def is_statement(kind, sender: str, subject: str, *, wechat_sender=None) -> bool:
     address = parseaddr(sender)[1].casefold()
     subject = "".join(subject.split())
     if kind == CMB:
         return address == CMB_SENDER and "招商银行信用卡电子账单" in subject
+    if kind == WECHAT:
+        return bool(wechat_sender and address == wechat_sender and WECHAT_SUBJECT in subject)
     return (
         address == CCB_SENDER
         and not subject.casefold().startswith(("fwd:", "fw:", "转发:", "转发："))
@@ -46,8 +50,9 @@ def is_statement(kind, sender: str, subject: str) -> bool:
 
 
 class Gmail:
-    def __init__(self, session):
+    def __init__(self, session, *, wechat_sender=None):
         self.session = session
+        self.wechat_sender = wechat_sender
 
     def get(self, path, **params):
         response = self.session.get(
@@ -63,7 +68,13 @@ class Gmail:
         page_tokens = set()
         # Keep the list envelope intact. An empty live search returned a
         # bodyless 204 with a partial-response mask and 200 without it.
-        params = {"q": QUERIES[kind], "maxResults": 100}
+        if kind == WECHAT and not self.wechat_sender:
+            raise ValueError("WECHAT_SENDER_REQUIRED")
+        query = (
+            f'from:{self.wechat_sender} subject:"{WECHAT_SUBJECT}" filename:xlsx'
+            if kind == WECHAT else QUERIES[kind]
+        )
+        params = {"q": query, "maxResults": 100}
         while True:
             page = self.get("", **params)
             for item in page.get("messages", []):
@@ -86,14 +97,14 @@ class Gmail:
         result = self.get(path, format="metadata", metadataHeaders=["From", "Subject"],
                           fields="payload(headers)")
         headers = {item["name"].lower(): item["value"] for item in result["payload"]["headers"]}
-        if not is_statement(kind, headers.get("from", ""), headers.get("subject", "")):
+        if not is_statement(kind, headers.get("from", ""), headers.get("subject", ""), wechat_sender=self.wechat_sender):
             return None
         encoded = self.get(path, format="raw", fields="raw")["raw"]
         raw = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
         message = BytesParser(policy=policy.default).parsebytes(raw)
-        if not is_statement(kind, str(message.get("From", "")), str(message.get("Subject", ""))):
+        if not is_statement(kind, str(message.get("From", "")), str(message.get("Subject", "")), wechat_sender=self.wechat_sender):
             return None
-        if kind == CCB:
+        if kind in {CCB, WECHAT}:
             return [raw]
         return [
             part.get_payload(decode=True) for part in message.walk()
@@ -146,6 +157,21 @@ def ccb_mime_payloads(raw):
     return tuple(pdfs) or ((raw, ".eml"),)
 
 
+def wechat_mime_payloads(raw, sender):
+    message = BytesParser(policy=policy.default).parsebytes(raw)
+    if not is_statement(WECHAT, str(message.get("From", "")), str(message.get("Subject", "")), wechat_sender=sender):
+        return ()
+    # Use Gmail's first authentication result and require an aligned sending domain.
+    auth = str(message.get("Authentication-Results", "")).lower()
+    domain = re.escape(sender.rsplit("@", 1)[1])
+    if not (auth.startswith("mx.google.com;") and re.search(r"\bdmarc=pass\b", auth)
+            and re.search(rf"\bheader\.from={domain}(?:\s|;|$)", auth)):
+        return ()
+    return tuple((payload, ".xlsx") for part in message.iter_attachments()
+                 if (part.get_filename() or "").casefold().endswith(".xlsx")
+                 and (payload := part.get_payload(decode=True)))
+
+
 def archive_artifacts(directory, kind):
     suffixes = (".eml", ".pdf") if kind == CCB else (EXTENSIONS[kind],)
     return [path for suffix in suffixes for path in directory.glob("*" + suffix)]
@@ -170,7 +196,7 @@ def _collect_locked(gmail, state, kinds, manual_files, incremental):
         originals = private_directory(root / "originals")
         duplicates = private_directory(root / "duplicates")
         review = private_directory(root / "review")
-        messages = private_directory(root / "source-messages") if kind == CCB else None
+        messages = private_directory(root / "source-messages") if kind in {CCB, WECHAT} else None
         index = {}
         manual_hashes = set()
         hashes = {p.stem for directory in (originals, duplicates, review) for p in archive_artifacts(directory, kind)}
@@ -180,6 +206,8 @@ def _collect_locked(gmail, state, kinds, manual_files, incremental):
                 index.setdefault(identity, set()).add(rows)
 
         for path in (*archive_artifacts(originals, kind), *archive_artifacts(review, kind)):
+            if kind == WECHAT:
+                continue
             try:
                 identity, rows, _ = statement_facts(kind, path.read_bytes())
                 index_source(identity, rows)
@@ -210,12 +238,15 @@ def _collect_locked(gmail, state, kinds, manual_files, incremental):
             stats["accepted_messages"] += 1
             artifacts = []
             receipt = None
-            if kind == CCB:
+            if kind in {CCB, WECHAT}:
                 for raw in payloads:
                     if re.fullmatch(r"[A-Za-z0-9_-]+", message_id):
                         write_private(messages / (message_id + ".eml"), raw)
                         receipt = {"message_id": message_id, "mime_sha256": source_file_hash(raw), "statements": []}
-                    artifacts.extend(ccb_mime_payloads(raw))
+                    if kind == CCB:
+                        artifacts.extend(ccb_mime_payloads(raw))
+                    else:
+                        artifacts.extend(wechat_mime_payloads(raw, gmail.wechat_sender))
             else:
                 artifacts.extend((body, extension) for body in payloads)
             if not artifacts:
@@ -228,16 +259,18 @@ def _collect_locked(gmail, state, kinds, manual_files, incremental):
                 stats["acquired"] += 1
                 digest = source_file_hash(content)
                 try:
-                    if kind == CCB:
+                    if kind in {CCB, WECHAT}:
                         prepared, = prepare_sources((BootstrapSource(kind, content, "gmail-source"),))
                         parsed = prepared.parsed_statement
                         identity, rows, cycle = parsed_statement_facts(kind, parsed)
-                        errors = reconciliation_errors(parsed)
+                        errors = reconciliation_errors(parsed) if kind == CCB else ()
                     else:
                         identity, rows, cycle = statement_facts(kind, content)
                         errors = ()
                 except Exception:
                     stats["parse_failed"] += 1
+                    if receipt is not None and kind == WECHAT:
+                        receipt["statements"].append({"source_sha256": digest, "quality_reasons": ["ADAPTER_VALIDATION_FAILED"]})
                     if digest not in hashes:
                         write_private(review / (digest + suffix), content)
                         hashes.add(digest)
@@ -250,6 +283,11 @@ def _collect_locked(gmail, state, kinds, manual_files, incremental):
                         "statement_identity": list(identity[:2]) + [cycle.isoformat()] if identity else None,
                         "quality_reasons": list(errors),
                     })
+                    if kind == WECHAT:
+                        receipt["statements"][-1].update({
+                            "start": parsed.metadata.statement_period_start.isoformat(),
+                            "end": parsed.metadata.statement_period_end.isoformat(),
+                        })
                 if cycle:
                     months[cycle.strftime("%Y-%m")] += 1
                     latest = max(latest or cycle, cycle)
@@ -260,9 +298,9 @@ def _collect_locked(gmail, state, kinds, manual_files, incremental):
                     destination, status = duplicates, "manual_exact_duplicate"
                 elif not identity:
                     destination, status = review, "identity_unavailable"
-                elif rows in index.get(identity, ()):
+                elif kind != WECHAT and rows in index.get(identity, ()):
                     destination, status = duplicates, "same_statement"
-                elif identity in index:
+                elif kind != WECHAT and identity in index:
                     destination, status = review, "cycle_conflict"
                 elif errors:
                     destination, status = review, "quality_review"

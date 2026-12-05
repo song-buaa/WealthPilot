@@ -151,6 +151,10 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 
 消费账单 Gmail 入库 P2 复用原 ImportBatch、Raw、EconomicEvent、退款匹配、分类与 Analytics owner。新增 [沙箱同步 CLI](../backend/scripts/ingest_gmail_statements.py) 与 [P2 验收报告](CONSUMPTION_GMAIL_INGEST_P2.md)，建行仍等待直发验收及摘要差异确认。
 
+4.8 微信零钱候选复用原 Gmail 同步、09:00 调度及四个消费 MCP 工具。个人导出的 XLSX 在认证发件人、账户资料、交易号和汇总校验后按资金来源入库。[隔离验收及集成方案](CONSUMPTION_WECHAT_WALLET_ACCEPTANCE.md)记录真实证据、账户启用和回滚边界。
+
+4.8 固定房租复用现有手工消费、分类、银行来源关联、后端调度和消费 MCP 工具。[固定房租隔离验收](CONSUMPTION_FIXED_RENT_ACCEPTANCE.md)与微信零钱作为同一集成候选，正式配置和迁移按后续授权启用。
+
 消费账单 P3/P4 复用原后端 APScheduler 与现有私有 ChatGPT Skills MCP，通过同一 [同步服务](../backend/services/consumption/gmail_sync.py) 调度和显式触发。读工具沿用消费 Analytics 和候选队列。[P3/P4 验收与运行边界](CONSUMPTION_GMAIL_P3_P4.md)。
 
 建行信用卡 [PDF Adapter](../backend/services/consumption/adapters/ccb_credit_card_pdf.py) 和原 EML Adapter 输出同一 ParsedStatement。Gmail 保留直发 MIME、消息 ID 和原件哈希。跨格式按周期及带真实重数的完整事实比较。建行自动入库须显式启用并通过原件和对账质量门。生产复用共享库身份、离线迁移与消费写表白名单。[建行双格式专项验收](CONSUMPTION_CCB_DUAL_FORMAT_ACCEPTANCE.md)。

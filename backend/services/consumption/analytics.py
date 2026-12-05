@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 import csv
 from io import StringIO
+import json
 from decimal import Decimal
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -26,6 +27,8 @@ class MonthlySpendingDetailItem:
     classification_status: str
     amount_cny: Decimal
     user_note: str | None
+    source: str = "BANK_STATEMENT"
+    bank_evidence_date: date | None = None
 
 
 @dataclass(frozen=True)
@@ -44,6 +47,7 @@ from backend.services.consumption.models import (
     ConsumptionEventNote, EventRawLink, ImportBatch, ManualConsumptionEntry, RawTransaction,
 )
 from backend.services.consumption.presentation import account_display_label
+from backend.services.consumption.manual_events import RECURRING_RENT_SOURCE
 
 
 class ConsumptionAnalyticsQueryAdapter:
@@ -55,9 +59,9 @@ class ConsumptionAnalyticsQueryAdapter:
             return tuple(sorted(set(selected)))
         return tuple(row.id for row in self.session.query(Account).filter_by(status="ACTIVE").order_by(Account.id))
 
-    def latest_consumption_date(self, account_ids: tuple[str, ...]) -> date | None:
+    def latest_consumption_date(self, account_ids: tuple[str, ...], *, include_unassigned=True) -> date | None:
         """Return the latest actual eligible consumption fact, never a calendar placeholder."""
-        events = self.active_events(account_ids, date.min, date.max)
+        events = self.active_events(account_ids, date.min, date.max, include_unassigned=include_unassigned)
         dates = [
             projection.analytics_effective_date
             for projection, interpretation in events
@@ -67,7 +71,7 @@ class ConsumptionAnalyticsQueryAdapter:
         ]
         return max(dates, default=None)
 
-    def active_events(self, account_ids: tuple[str, ...], start: date, end: date):
+    def active_events(self, account_ids: tuple[str, ...], start: date, end: date, *, include_unassigned=True):
         output=[]; seen=set()
         if account_ids:
             rows = (self.session.query(EconomicEvent, EconomicEventProjectionRevision, ConsumptionInterpretation, RawTransaction.account_id)
@@ -92,9 +96,12 @@ class ConsumptionAnalyticsQueryAdapter:
             .order_by(EconomicEvent.id).all())
         for event, projection, interpretation, entry in manual_rows:
             if event.id in seen: continue
+            account_id = json.loads(entry.provenance).get("account_id") if entry.source == RECURRING_RENT_SOURCE else None
+            if (account_id and account_id not in account_ids) or (not account_id and not include_unassigned):
+                continue
             seen.add(event.id)
             output.append((
-                ActiveEventProjection(event.id, EventType(event.event_type), event.analytics_effective_date, f"manual:{entry.id}", event.amount, projection.base_net_amount, event.fx_source, event.currency),
+                ActiveEventProjection(event.id, EventType(event.event_type), event.analytics_effective_date, account_id or f"manual:{entry.id}", event.amount, projection.base_net_amount, event.fx_source, event.currency),
                 ActiveInterpretation(event.id, EligibilityStatus(interpretation.eligibility_status), ClassificationStatus(interpretation.classification_status), PrimaryCategory(interpretation.primary_category) if interpretation.primary_category else None, interpretation.secondary_category),
             ))
         return tuple(output)
@@ -105,6 +112,20 @@ class ConsumptionAnalyticsQueryAdapter:
         while cursor <= month_start(end):
             for account_id in account_ids:
                 month_end=(date(cursor.year + (cursor.month == 12), 1 if cursor.month == 12 else cursor.month + 1, 1) - timedelta(days=1))
+                wallet = sorted((row.statement_period_start, row.statement_period_end)
+                                for row in batches if row.institution == "WECHAT" and row.account_id == account_id
+                                and row.statement_period_start and row.statement_period_end
+                                and row.statement_period_start <= month_end and row.statement_period_end >= cursor)
+                if wallet:
+                    # Combine overlapping or adjacent exports without turning gaps into coverage.
+                    through = cursor - timedelta(days=1)
+                    for first, last in wallet:
+                        if first > through + timedelta(days=1):
+                            break
+                        through = max(through, last)
+                    status = SourceCoverageStatus.EXPLICIT if through >= month_end else SourceCoverageStatus.OBSERVED_ONLY
+                    values.append(SourceCoverageInput(account_id, cursor, status, max(last for _, last in wallet)))
+                    continue
                 relevant=[row for row in batches if row.account_id == account_id and ((row.statement_period_start and row.statement_period_start <= cursor and row.statement_period_end and row.statement_period_end >= cursor) or (not row.statement_period_start and row.observed_transaction_start and row.observed_transaction_end and row.observed_transaction_start <= month_end and row.observed_transaction_end >= cursor))]
                 if not relevant: values.append(SourceCoverageInput(account_id,cursor,SourceCoverageStatus.UNKNOWN)); continue
                 status = "OBSERVED_ONLY" if any(row.coverage_status == "OBSERVED_ONLY" for row in relevant) else "EXPLICIT"
@@ -145,6 +166,7 @@ class ConsumptionAnalyticsQueryAdapter:
         secondary_category: str | None = None,
         min_amount_cny: Decimal | None = None,
         max_amount_cny: Decimal | None = None,
+        include_unassigned: bool = True,
     ) -> MonthlySpendingDetailPage:
         """Read a closed-start, open-end month range from active projections."""
         if start >= end:
@@ -219,6 +241,7 @@ class ConsumptionAnalyticsQueryAdapter:
                 EconomicEventProjectionRevision.base_net_amount.is_not(None),
                 EconomicEvent.analytics_effective_date >= start,
                 EconomicEvent.analytics_effective_date < end,
+                primary_link_id.is_(None),
             )
         )
         def apply_detail_filters(query):
@@ -240,7 +263,7 @@ class ConsumptionAnalyticsQueryAdapter:
             MonthlySpendingDetailItem(
                 event_id=event.id,
                 analytics_effective_date=event.analytics_effective_date,
-                raw_description=raw.raw_description,
+                raw_description=("房租" if RECURRING_RENT_SOURCE in event.rule_sources else raw.raw_description),
                 account_display_name=account_display_label(
                     account.display_name, account.institution, account.account_type,
                 ),
@@ -249,23 +272,29 @@ class ConsumptionAnalyticsQueryAdapter:
                 classification_status=interpretation.classification_status,
                 amount_cny=Decimal(projection.base_net_amount),
                 user_note=note.note if note else None,
+                source=("RECURRING_RENT_BANK_VERIFIED" if RECURRING_RENT_SOURCE in event.rule_sources else "BANK_STATEMENT"),
+                bank_evidence_date=raw.transaction_date if RECURRING_RENT_SOURCE in event.rule_sources else None,
             )
             for event, projection, interpretation, raw, account, note in raw_query.all()
         ]
-        items.extend(
-            MonthlySpendingDetailItem(
+        for event, projection, interpretation, entry, note in manual_query.all():
+            account_id = json.loads(entry.provenance).get("account_id") if entry.source == RECURRING_RENT_SOURCE else None
+            if (account_id and account_id not in account_ids) or (not account_id and not include_unassigned):
+                continue
+            account = self.session.get(Account, account_id) if account_id else None
+            items.append(MonthlySpendingDetailItem(
                 event_id=event.id,
                 analytics_effective_date=event.analytics_effective_date,
                 raw_description=entry.description,
-                account_display_name="人工补录",
+                account_display_name=(account_display_label(None, account.institution, account.account_type)
+                                      if account else "人工补录"),
                 primary_category=interpretation.primary_category,
                 secondary_category=interpretation.secondary_category,
                 classification_status=interpretation.classification_status,
                 amount_cny=Decimal(projection.base_net_amount),
                 user_note=note.note if note else None,
-            )
-            for event, projection, interpretation, entry, note in manual_query.all()
-        )
+                source=entry.source,
+            ))
         items.sort(key=lambda item: (-item.amount_cny, -item.analytics_effective_date.toordinal(), item.event_id))
         total = len(items)
         return MonthlySpendingDetailPage(
@@ -284,10 +313,10 @@ class ConsumptionAnalyticsService:
     def summary(self, *, as_of: date | None = None, months: int = 12, account_ids: tuple[str, ...] | None = None) -> SpendingSummary:
         if not 1 <= months <= 24: raise ValueError("months must be between 1 and 24")
         accounts=self.adapter.expected_account_ids(account_ids)
-        effective_as_of = as_of or self.adapter.latest_consumption_date(accounts) or date.today()
+        effective_as_of = as_of or self.adapter.latest_consumption_date(accounts, include_unassigned=account_ids is None) or date.today()
         start=date(effective_as_of.year, effective_as_of.month, 1)
         for _ in range(months-1): start=date(start.year - (start.month == 1), 12 if start.month == 1 else start.month-1, 1)
-        pairs=self.adapter.active_events(accounts,start,effective_as_of)
+        pairs=self.adapter.active_events(accounts,start,effective_as_of,include_unassigned=account_ids is None)
         return evaluate_spending((item[0] for item in pairs),(item[1] for item in pairs),self.adapter.coverage(accounts,start,effective_as_of),as_of_date=effective_as_of,expected_account_ids=accounts,month_count=months)
 
     def monthly_detail(
