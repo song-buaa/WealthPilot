@@ -69,7 +69,7 @@ def main():
         if source_path.stat().st_size>MAX_REPORT:fail()
         data=source_path.read_bytes();source_sha=hashlib.sha256(data).hexdigest()
         events,metadata=parse_flex(data,args.account_id,zone=coverage.source_timezone)
-        source_name='ibkr_flex'
+        source_name='ibkr_trade_confirmation' if metadata.get('report_type') == 'TCF' else 'ibkr_flex'
     else:
         if os.environ.get('IBKR_READ_ONLY_MODE','true').lower()!='true' or os.environ.get('ENABLE_IBKR_LIVE_TRADING','false').lower()!='false':
             fail('HISTORY_OWNER_UNPROVEN')

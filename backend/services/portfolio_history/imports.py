@@ -185,7 +185,7 @@ def build_evidence(broker, account, source, source_sha256, events, coverage, sou
     bounds=metadata.get('report_bounds_utc',[])
     if bounds and not any(a<=coverage.coverage_start and b>=coverage.coverage_end for a,b in bounds):
         fail('HISTORY_COVERAGE_INVALID')
-    if source=='ibkr_recent':
+    if source in {'ibkr_recent','ibkr_trade_confirmation'}:
         coverage.complete_executions=False;coverage.complete_cashflows=False;coverage.opening_zero_keys=[]
     documents = {hashlib.sha256(raw).hexdigest() for raw in evidence_documents}
     evidence=dict(evidence_version=2,broker=broker,account_id=account,verified_document_sha256=sorted(documents),

@@ -203,6 +203,22 @@ def ibkr_fx_execution(row, *, asset_type, external_id, observed_at, side, quanti
                 commission_currency=commission_currency)
 
 
+# The official XML reports exhibit two distinct sections and field names.
+TCF_FIELDS = {"execID": "ibExecID", "price": "tradePrice", "commission": "ibCommission",
+              "commissionCurrency": "ibCommissionCurrency", "orderID": "ibOrderID",
+              "settleDate": "settleDateTarget"}
+
+
+def flex_trade_rows(statement, *, confirmation):
+    section_tag, row_tag = ("TradeConfirms", "TradeConfirm") if confirmation else ("Trades", "Trade")
+    sections = statement.findall(section_tag)
+    if len(sections) > 1 or (confirmation and len(sections) != 1):
+        fail()
+    if sections and any(child.tag != row_tag for child in sections[0]):
+        fail()
+    return sections[0].findall(row_tag) if sections else []
+
+
 def parse_flex(data, account, *, zone):
     """XML or plain single-section CSV at EXECUTION detail, exact account filter.
 
@@ -215,11 +231,20 @@ def parse_flex(data, account, *, zone):
     if '<!DOCTYPE' in text.upper() or '<!ENTITY' in text.upper():fail()
     rows, cash, periods, issues, found = [], [], [], set(), False
     sections = None
+    confirmation = False
     report_format = 'xml' if text.lstrip().startswith('<') else 'csv'
     try:
         if text.lstrip().startswith('<'):
             root = ET.fromstring(text)
-            for statement in root.iter('FlexStatement'):
+            report_type = root.get("type")
+            if root.tag != "FlexQueryResponse" or report_type not in {None, "", "AF", "TCF"}:
+                fail()
+            confirmation = report_type == "TCF"
+            statements = (root.findall("FlexStatements/FlexStatement") if confirmation
+                          else root.iter("FlexStatement"))
+            if confirmation and len(statements) != 1:
+                fail("HISTORY_OWNER_UNPROVEN")
+            for statement in statements:
                 owner = statement.get('accountId')
                 if owner != account:continue
                 found=True
@@ -229,10 +254,26 @@ def parse_flex(data, account, *, zone):
                 if not start or not end:fail('HISTORY_COVERAGE_INVALID')
                 if start and end:
                     periods.append((date.fromisoformat(start),date.fromisoformat(end)))
-                for trade in statement.iter('Trade'):
+                if confirmation and "Trades" in present:
+                    fail()
+                if not confirmation and ("TradeConfirms" in present
+                        or not present & {"Trades", "CashTransactions", "CorporateActions"}):
+                    fail()
+                for trade in flex_trade_rows(statement, confirmation=confirmation):
                     row = dict(trade.attrib)
-                    if row.get('accountId',owner) != account:fail('HISTORY_OWNER_UNPROVEN')
+                    if row.get('accountId', None if confirmation else owner) != account:
+                        fail('HISTORY_OWNER_UNPROVEN')
+                    if confirmation:
+                        trade_day = date.fromisoformat(row.get("tradeDate") or "")
+                        if not periods[-1][0] <= trade_day <= periods[-1][1]:
+                            fail('HISTORY_COVERAGE_INVALID')
+                        if (any(row.get(k) not in (None, "", "0") for k in ("origTradeDate", "origTradePrice"))
+                                or not row.get("transactionType")):
+                            fail("HISTORY_CORRECTION_REQUIRES_REVIEW")
+                        row.update({dest: row.get(src) for src, dest in TCF_FIELDS.items()})
                     rows.append(row)
+                if confirmation and "CashTransactions" in present:
+                    fail()
                 for transaction in statement.iter('CashTransaction'):
                     row = dict(transaction.attrib)
                     if row.get('accountId',owner) != account:fail('HISTORY_OWNER_UNPROVEN')
@@ -254,10 +295,12 @@ def parse_flex(data, account, *, zone):
                 row = {aliases.get(k,k):v for k,v in original.items()}
                 if row.get('accountId')==account:rows.append(row);found=True
             issues.add('CSV_CASHFLOWS_NOT_INCLUDED')
-    except (ET.ParseError, csv.Error, ValueError, TypeError):fail()
+    except (ET.ParseError, csv.Error, ValueError, TypeError) as exc:
+        fail(str(exc) if str(exc) in ERRORS else 'HISTORY_INVALID_REPORT')
     if not found:fail('HISTORY_OWNER_UNPROVEN')
     if len(rows)+len(cash)>MAX_EVENTS:fail('HISTORY_QUERY_LIMIT')
     events, fx_conversions = [], []
+    trade_dates = {}
     for row in rows:
         if row.get('levelOfDetail','').upper()!='EXECUTION':fail()
         if any(row.get(k) not in (None,'','0') for k in ('origTradeID','origOrderID')) or row.get('transactionType','ExchTrade') not in {'ExchTrade','Trade'}:
@@ -272,7 +315,14 @@ def parse_flex(data, account, *, zone):
         fx = ibkr_fx_execution(row, asset_type=row.get("assetCategory"), external_id=row.get("ibExecID"),
             observed_at=observed_at, side=side, quantity=abs(qty), price=row.get("tradePrice"),
             commission=commission, commission_currency=commission_currency)
+        if confirmation:
+            execution_id = row.get("ibExecID")
+            previous_date = trade_dates.setdefault(execution_id, row["tradeDate"])
+            if previous_date != row["tradeDate"]:
+                fail("HISTORY_EVENT_CONFLICT")
         if fx:
+            if confirmation:
+                fx.update(source_time_raw=row["dateTime"], source_timezone=zone, broker_trade_date=row["tradeDate"])
             fx_conversions.append(fx)
             continue
         e = event(row, 'EXECUTION', row.get('ibExecID'), observed_at)
@@ -304,7 +354,8 @@ def parse_flex(data, account, *, zone):
         timestamp((b+timedelta(days=1)).isoformat()+'T00:00:00',zone)) for a,b in periods]
     return events,dict(source_sha256=hashlib.sha256(data).hexdigest(),account_id=account,source_timezone=zone,
         format=report_format,sections_present=sorted(sections or []),report_periods=[(a.isoformat(),b.isoformat()) for a,b in periods],
-        report_bounds_utc=bounds,issues=sorted(issues), fx_conversions=fx_conversions, trade_row_count=len(rows))
+        report_bounds_utc=bounds,issues=sorted(issues), fx_conversions=fx_conversions, trade_row_count=len(rows),
+        **({"report_type": "TCF", "broker_trade_dates": trade_dates} if confirmation else {}))
 
 
 def recent_ibkr(adapter, account, *, receipt=None, held_listings=None, fx_conversions=None):

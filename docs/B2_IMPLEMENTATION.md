@@ -138,3 +138,12 @@ Run 的 `history_query` 投影查询完成信号、Gateway 可见范围、查询
 - 在原 Backend 私有环境提供 `IBKR_FLEX_TOKEN`、`IBKR_FLEX_QUERY_ID` 和 `IBKR_FLEX_ARCHIVE_DIR`。归档目录由运行用户预先创建，权限为 0700，路径须为非符号链接的规范绝对路径。原始 UTF-8 XML 按 SHA256 以 0600 保存。报表时区默认为 `America/New_York`，如模板另有经过证据验证的时区，使用 `IBKR_FLEX_SOURCE_TIMEZONE`。Token 仅由执行同步的 Backend 进程消费，不传给 MCP Worker。部署预检确认原启动器传递对应键、正式账户匹配及归档权限；本次 PR 不更改现役配置。
 - 首次初始化在获得独立授权后，用私有运行环境执行 `python scripts/import_trade_history.py --download-flex-recent`，下载并归档最近 30 个自然日的正式报告，不打开数据库。默认截止至报表时区前一日。已知当日正式报表已生成时，可用 `--flex-through YYYY-MM-DD` 指定截止日期。复用原 `--flex-file` 与 reviewed coverage 流程，先默认预检，再按单独批准决定是否 `--apply`。以真实 Run/导入回执核对 Execution ID、实际零佣金与缺佣金、有证日期和仍缺的期初。生产 Flex 通过不能代替 Gateway 原生非零成交验收。
 - IBKR 来源的真实 `CASH` 币对逐笔归为 `FX_CONVERSION`，保留执行、费用及排除依据。Flex 以私有 XML 和 B2 证据元数据保留，Gateway 以原私有 Run 证据保留。历史遗留的 IBKR `CASH` 执行在证券读取与收益中排除并披露原因，持久记录保持原样。异常或未知类型报告拒绝原因。逐笔金额与佣金仍用原 Decimal，缺完整期初、转仓、公司行动及窗口证据时成本/收益资格保留 UNKNOWN。
+
+
+### Trade Confirmation Flex 条件式补证
+
+- 可选私有配置 `IBKR_TRADE_CONFIRMATION_QUERY_ID` 指向不同于 Activity 的同账户 XML / Execution 模板。复用原 `IBKR_FLEX_TOKEN`、归档目录和报表时区。配置缺省保留原路径。没有新增调度、接口或权限。部署时只需由原 Backend 私有启动环境注入此键。
+- 原 22:00 或指定账户 Run 完成两路读取后，从同账户最近成功完整的 IBKR 库存及当前库存比较持续存在、ConID、币种和上市身份稳定的股票或 ETF。只用两次观察之间同账户已有执行解释变化，按完整 Execution ID 去重。时间不明、超过 36 小时、观察边界重叠、身份变化、已知公司行动或订正等保留 UNKNOWN。数量差额可触发补证，不能生成成交或归因给某个交易。前次无可信库存或库存不变时保持原回读，旧差额不会反复触发。
+- 仅当差额对应的报表时区日期足够明确、超出 Activity 已观测覆盖时才补查单日。同一 Run 最多一次 Trade Confirmation 下载，两个 Flex 请求共用 55 秒预算，沿用原有界轮询、节流及失败隔离。原计划任务和指定账户入口不变。正式 Activity 日期水位继续从实际成功的 Activity 回执合并，TCF 不推进该水位。若用于判断的临时成交批次后来未提交，当前回执显示未能核实差额。
+- 原包络承载 `type=TCF` 和 `TradeConfirms/TradeConfirm`。明确校验来源类型、行与账户、报告/交易日期、独立完整 Execution ID、精度与订正。原件哈希绑定原始 XML。报表交易日期与原生执行日期分别保留。已证 CASH 币对按原路径保留实际费用、日期与排除依据。跨出报表日期边界的非现金执行仍 fail closed，等待实际证据支持适配。
+- `trade_confirmation_query` 独立记录触发、查询、实际范围、持久化及安全失败原因。第三源复用原 B2 savepoint、补佣金及冲突保护。时间/权限/限流/报表滞后等补证失败不阻断正常 Gateway 和库存提交。不扩大完整历史成本和收益资格。生产前已有的静态差额需要另行授权后以原私有报表通过 B2 的 `--flex-file` 补证。
