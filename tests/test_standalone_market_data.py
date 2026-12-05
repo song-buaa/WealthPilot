@@ -1,3 +1,4 @@
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -13,6 +14,13 @@ def isolation(monkeypatch):
     monkeypatch.setenv("ALPHA_VANTAGE_API_KEY", "test-fixture")
     monkeypatch.setenv("PUBLIC_DEMO_MODE", "false")
     monkeypatch.delenv("AV_DEV_MOCK", raising=False)
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 5, tzinfo=tz)
+
+    monkeypatch.setattr(market, "datetime", FixedClock)
     monkeypatch.setattr(av.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("Live network in regression"))
     yield
     cache._cache.clear()
@@ -70,8 +78,8 @@ def test_forecasts_keep_native_horizon_and_separate_counts(monkeypatch):
     rows = item["data"]["annual"]
     assert len(rows) == 2 and "quarterly" not in item["data"]
     assert rows[0]["horizon"] == "fiscal year" and item["currency"] is None
-    assert rows[0]["eps_estimate_analyst_count"] == "4" and rows[0]["revenue_estimate_analyst_count"] == "5"
-    assert rows[0]["eps_estimate_revision_up_trailing_7_days"] == "0" and rows[1]["eps_estimate_average"] is None
+    assert rows[1]["eps_estimate_analyst_count"] == "4" and rows[1]["revenue_estimate_analyst_count"] == "5"
+    assert rows[1]["eps_estimate_revision_up_trailing_7_days"] == "0" and rows[0]["eps_estimate_average"] is None
     assert item["coverage"][0]["last_fiscal_end"] == "2028-01-31"
     assert av.response_diagnostic("EARNINGS_ESTIMATES", {"estimates": estimates}, "test-fixture")["row_count"] == 3
 
@@ -103,12 +111,60 @@ def test_reports_pick_fiscal_periods_without_inventing_currency_or_zero():
             for i in range(6)]
     with patch.object(av, "_av_get", return_value={"symbol": "ABC", "annualReports": rows}) as fetch:
         output = query("income_statement", parameters={"period": "annual"})["results"][0]
-        assert output["status"] == "OK" and output["currency"] == "GBP"
+        assert output["status"] == "PARTIAL" and output["currency"] == "GBP"
+        assert "KEY_FINANCIAL_FIELDS_MISSING" in output["limitations"]
+        assert "netIncome" in output["coverage"][0]["missing_key_fields_by_period"]["2025-09-30"]
+        assert output["coverage"][0]["returned_fiscal_ends"] == [f"202{i}-09-30" for i in (5, 4, 3, 2)]
+        assert "totalRevenue" not in output["coverage"][0]["missing_key_fields_by_period"]["2025-09-30"]
         assert [row["fiscalDateEnding"] for row in output["data"]["annual"]] == [f"202{i}-09-30" for i in (5, 4, 3, 2)]
         assert output["data"]["annual"][0]["totalRevenue"] == "0" and output["data"]["annual"][0]["netIncome"] is None
         assert output["coverage"][0]["original_count"] == 6
         assert query("income_statement")["results"][0]["status"] == "PARTIAL"
         assert fetch.call_count == 1
+
+
+def test_selection_filters_before_truncation_and_reuses_forecast_cache():
+    dates = ("2029-01-31", "2025-01-31", "2028-01-31", "2027-01-31", "2026-12-05")
+    rows = [dict(date=value, horizon="fiscal year", eps_estimate_average="5") for value in dates]
+    rows.append(dict(date="2027-01-01", horizon="fiscal quarter", eps_estimate_average="1"))
+    with patch.object(av, "_av_get", return_value={"symbol": "ABC", "estimates": rows}) as fetch:
+        upcoming = query("earnings_estimates", parameters={"horizon": "annual", "limit": 2})["results"][0]
+        assert upcoming["coverage"][0]["returned_fiscal_ends"] == ["2026-12-05", "2027-01-31"]
+        assert upcoming["coverage"][0]["eligible_count"] == 4
+        assert upcoming["coverage"][0]["selection_reference_date"] == "2026-12-05"
+        ended = query("earnings_estimates", parameters={
+            "horizon": "annual", "selection": "ended", "limit": 2})["results"][0]
+        assert ended["coverage"][0]["returned_fiscal_ends"] == ["2025-01-31"]
+        assert "REQUESTED_PERIOD_COUNT_UNAVAILABLE" in ended["limitations"]
+        all_periods = query("earnings_estimates", parameters={
+            "horizon": "annual", "selection": "all", "limit": 2})["results"][0]
+        assert all_periods["coverage"][0]["returned_fiscal_ends"] == ["2029-01-31", "2028-01-31"]
+        assert ended["cache_hit"] and all_periods["cache_hit"] and fetch.call_count == 1
+
+
+def test_etf_ranks_full_weights_and_marks_unrankable_rows():
+    rows = [dict(symbol=symbol, weight=weight) for symbol, weight in (
+        ("ZERO", "0"), ("TIEA", "0.200"), ("BAD", "n/a"), ("TOP", "0.3"), ("TIEB", "0.2"),
+        ("NAN", "NaN"), ("SHORT", "-0.03"))]
+    with patch.object(av, "_av_get", return_value={"holdings": rows, "leveraged": "NO"}):
+        item = query("etf_profile", parameters={"holdings_limit": 4})["results"][0]
+        assert [x["symbol"] for x in item["data"]["holdings"]] == ["TOP", "TIEA", "TIEB", "ZERO"]
+        assert item["data"]["leveraged"] == "NO"
+        assert item["coverage"][0]["unrankable_count"] == 2
+        assert item["coverage"][0]["rankable_count"] == 5 and item["coverage"][0]["truncated"]
+        assert "HOLDINGS_RANKING_INCOMPLETE" in item["limitations"]
+
+
+def test_report_count_and_amount_coverage_are_independent():
+    row = dict(fiscalDateEnding="2025-09-30", reportedCurrency="GBP", totalRevenue="0",
+               grossProfit="0", operatingIncome="0", netIncome="0")
+    with patch.object(av, "_av_get", return_value={"symbol": "ABC", "annualReports": [row]}):
+        thin = query("income_statement", parameters={"period": "annual", "limit": 3})["results"][0]
+        assert thin["status"] == "PARTIAL"
+        assert thin["coverage"][0]["missing_key_fields_by_period"] == {}
+        assert "REQUESTED_PERIOD_COUNT_UNAVAILABLE" in thin["limitations"]
+        enough = query("income_statement", parameters={"period": "annual", "limit": 1})["results"][0]
+        assert enough["status"] == "OK" and enough["data"]["annual"][0]["netIncome"] == "0"
 
 
 def test_partial_batch_status_and_precluding_wrong_security():

@@ -43,12 +43,16 @@ class FinancialParameters(OverviewParameters):
 
 class EstimateParameters(OverviewParameters):
     horizon: Period = Field("both", description="Provider annual or quarterly forecast horizon, or both.")
-    limit: int = Field(20, ge=1, le=20, strict=True, description="Maximum records per selected horizon, latest fiscal end first.")
+    selection: Literal["upcoming", "ended", "all"] = Field(
+        "upcoming", description="Upcoming selects fiscal ends on or after the UTC query date, nearest first. "
+        "Ended selects earlier fiscal ends, latest first. All selects across both, latest fiscal end first."
+    )
+    limit: int = Field(20, ge=1, le=20, strict=True, description="Maximum records per selected horizon and period selection.")
 
 
 class ETFParameters(OverviewParameters):
     holdings_limit: int = Field(20, ge=1, le=100, strict=True,
-                                description="Maximum holdings in provider order. Fund-level sector and asset allocation are uncut.")
+                                description="Top holdings by descending native numeric weight. Source order breaks ties. Unrankable rows are reported but excluded. Fund-level allocations remain uncut.")
 
 
 Parameters = FinancialParameters | EstimateParameters | ETFParameters | OverviewParameters
@@ -81,9 +85,17 @@ OVERVIEW_NUMBERS = RATINGS + tuple("""
     EPS DilutedEPSTTM RevenueTTM RevenuePerShareTTM GrossProfitTTM ProfitMargin OperatingMarginTTM
     ReturnOnAssetsTTM ReturnOnEquityTTM QuarterlyEarningsGrowthYOY QuarterlyRevenueGrowthYOY
     PriceToSalesRatioTTM PriceToBookRatio EVToRevenue EVToEBITDA Beta SharesOutstanding SharesFloat
+    52WeekHigh 52WeekLow 50DayMovingAverage 200DayMovingAverage
 """.split())
 IDENTITY_FIELDS = ("Symbol", "symbol", "Name", "AssetType", "Exchange", "Country", "CIK")
-ETF_NUMBERS = ("net_assets", "net_expense_ratio", "portfolio_turnover", "dividend_yield", "leveraged")
+ETF_NUMBERS = ("net_assets", "net_expense_ratio", "portfolio_turnover", "dividend_yield")
+REPORT_CORE_FIELDS = {
+    "INCOME_STATEMENT": ("reportedCurrency", "totalRevenue", "grossProfit", "operatingIncome", "netIncome"),
+    "BALANCE_SHEET": ("reportedCurrency", "totalAssets", "totalLiabilities", "totalShareholderEquity",
+                      "cashAndCashEquivalentsAtCarryingValue"),
+    "CASH_FLOW": ("reportedCurrency", "operatingCashflow", "cashflowFromInvestment", "cashflowFromFinancing",
+                  "capitalExpenditures"),
+}
 REASONS = {
     "missing": "DATA_MISSING", "symbol_mismatch": "IDENTITY_MISMATCH",
     "access_denied": "ACCESS_DENIED", "premium": "ACCESS_DENIED", "invalid_key": "INVALID_CREDENTIAL",
@@ -142,7 +154,7 @@ def _coverage(key, rows, selected, *, date_field=None):
                 last_fiscal_end=dates[-1] if dates else None)
 
 
-def _fiscal_projection(function, payload, options):
+def _fiscal_projection(function, payload, options, query_date):
     estimates = function == "EARNINGS_ESTIMATES"
     if estimates:
         total = payload.get("estimates", [])
@@ -183,13 +195,36 @@ def _fiscal_projection(function, payload, options):
                     if field in row:
                         projected[field] = parse(row[field])
             clean.append(projected)
-        selected = sorted(clean, key=lambda row: row[date_field], reverse=True)[:options.limit]
+        eligible = clean
+        upcoming = estimates and options.selection == "upcoming"
+        if upcoming:
+            eligible = [row for row in clean if row[date_field] >= query_date]
+        elif estimates and options.selection == "ended":
+            eligible = [row for row in clean if row[date_field] < query_date]
+        selected = sorted(eligible, key=lambda row: row[date_field], reverse=not upcoming)[:options.limit]
         if not selected:
             issues.append("FISCAL_PERIOD_MISSING")
         name = "estimates" if estimates else ("earnings" if function == "EARNINGS" else "reports")
         data[group] = selected
         meta = _coverage(f"{name}.{group}", clean, selected, date_field=date_field)
-        coverage.append(dict(meta, original_count=len(rows), invalid_count=len(rows) - len(clean)))
+        meta.update(original_count=len(rows), invalid_count=len(rows) - len(clean), eligible_count=len(eligible),
+                    truncated=len(eligible) > len(selected), requested_limit=options.limit,
+                    returned_fiscal_ends=[row[date_field] for row in selected])
+        if estimates:
+            meta.update(selection=options.selection, selection_reference_date=query_date)
+        else:
+            core = REPORT_CORE_FIELDS.get(function, ("reportedEPS",))
+            if function == "EARNINGS" and group == "quarterly":
+                core += ("reportedDate", "estimatedEPS", "surprise", "surprisePercentage")
+            gaps = {row[date_field]: missing for row in selected
+                    if (missing := [field for field in core if row.get(field) is None])}
+            meta["missing_key_fields_by_period"] = gaps
+            if gaps:
+                issues.append("KEY_FINANCIAL_FIELDS_MISSING")
+        # A bounded maximum is not a promise that the source covers this many periods.
+        if len(selected) < options.limit:
+            issues.append("REQUESTED_PERIOD_COUNT_UNAVAILABLE")
+        coverage.append(meta)
     units = {"EPS": "per share"}
     if estimates:
         units.update(revenue="amount in provider reporting currency", analyst_count="people",
@@ -210,23 +245,28 @@ def _fiscal_projection(function, payload, options):
     return data, coverage, currency, None, units, issues
 
 
-def _project(function, payload, options):
+def _project(function, payload, options, query_date):
     if function == "OVERVIEW":
         data = {key: _number(payload.get(key)) for key in OVERVIEW_NUMBERS}
         data.update({key: _text(payload.get(key)) for key in ("Sector", "Industry", "FiscalYearEnd")})
-        data["LatestQuarter"] = _date(payload.get("LatestQuarter"))
+        for field in ("LatestQuarter", "DividendDate", "ExDividendDate"):
+            data[field] = _date(payload.get(field))
         currency = _currency(payload.get("Currency"))
         issues = ["ANALYST_OBSERVATION_TIME_UNKNOWN", "TARGET_PRICE_SAMPLE_SIZE_UNKNOWN",
-                  "SECURITY_CLASS_NOT_INDEPENDENTLY_VERIFIED"]
+                  "SECURITY_CLASS_NOT_INDEPENDENTLY_VERIFIED", "VALUATION_OBSERVATION_TIME_UNKNOWN"]
         if any(data[key] is None for key in RATINGS):
             issues.append("ANALYST_FIELDS_MISSING")
         if currency is None:
             issues.append("CURRENCY_UNKNOWN")
         units = {"AnalystTargetPrice": "currency per share", "EPS": "currency per share",
-                 "MarketCapitalization": "currency amount", "AnalystRating*": "rating counts"}
+                 "MarketCapitalization": "currency amount", "AnalystRating*": "rating counts",
+                 "ProfitMargin": "fraction", "OperatingMarginTTM": "fraction",
+                 "52WeekHigh/52WeekLow": "historical prices in currency",
+                 "50DayMovingAverage/200DayMovingAverage": "historical averages in currency"}
         return data, [_coverage("overview", [data], [data])], currency, None, units, issues
     if function == "ETF_PROFILE":
         data = {key: _number(payload.get(key)) for key in ETF_NUMBERS}
+        data["leveraged"] = _text(payload.get("leveraged")) or _number(payload.get("leveraged"))
         data["inception_date"] = _date(payload.get("inception_date"))
         observed_at = _timestamp(payload.get("last_updated"))
         data["last_updated"] = payload["last_updated"] if observed_at else None
@@ -246,11 +286,20 @@ def _project(function, payload, options):
                     if field == "holdings":
                         row["description"] = _text(item.get("description"))
                     rows.append(row)
-            selected = rows[:options.holdings_limit] if field == "holdings" else rows
-            data[field] = selected if isinstance(native, list) else None
             original_count = len(native) if isinstance(native, list) else 0
-            coverage.append(dict(_coverage(field, rows, selected), original_count=original_count,
-                                 invalid_count=original_count - len(rows)))
+            meta = {"invalid_count": original_count - len(rows)}
+            eligible = rows
+            if field == "holdings":
+                # Keep the provider's order for equal Decimal weights, including zero.
+                eligible = sorted((row for row in rows if row["weight"] is not None),
+                                  key=lambda row: Decimal(str(row["weight"])), reverse=True)
+                meta.update(ranking="native_weight_desc", rankable_count=len(eligible),
+                            unrankable_count=original_count - len(eligible))
+                if meta["unrankable_count"]:
+                    issues.append("HOLDINGS_RANKING_INCOMPLETE")
+            selected = eligible[:options.holdings_limit] if field == "holdings" else eligible
+            data[field] = selected if isinstance(native, list) else None
+            coverage.append(dict(_coverage(field, eligible, selected), original_count=original_count, **meta))
             if not rows:
                 issues.append(field.upper() + "_MISSING")
         if not currency:
@@ -262,10 +311,10 @@ def _project(function, payload, options):
         units = {"weight": "fraction", "net_expense_ratio": "fraction", "net_assets": "currency amount",
                  "portfolio_turnover": "fraction", "dividend_yield": "fraction"}
         return data, coverage, currency, observed_at, units, issues
-    return _fiscal_projection(function, payload, options)
+    return _fiscal_projection(function, payload, options, query_date)
 
 
-def _item(symbol, function, options, api_key, deadline):
+def _item(symbol, function, options, api_key, deadline, query_date):
     from backend.services.market_data import av_fundamentals_service as av
 
     result = dict(symbol=None, market=None, provider_symbol=None, provider_identity={}, data=None,
@@ -304,7 +353,7 @@ def _item(symbol, function, options, api_key, deadline):
         return dict(result, reasons=["IDENTITY_MISMATCH"])
     if function != "ETF_PROFILE" and not returned_symbols:
         return dict(result, reasons=["INVALID_RESPONSE"])
-    data, coverage, currency, as_of, units, limitations = _project(function, payload, options)
+    data, coverage, currency, as_of, units, limitations = _project(function, payload, options, query_date)
     if not returned_symbols:
         limitations.append("REQUEST_BOUND_IDENTITY")
     if function == "OVERVIEW":
@@ -329,7 +378,8 @@ def get_market_data(query, *, allow_network):
     function = ENDPOINTS[request.data_type]
     enabled = allow_network and os.getenv("AV_DEV_MOCK") != "1" and os.getenv("PUBLIC_DEMO_MODE", "").lower() != "true"
     api_key = get_next_av_key() if enabled else None
-    results = [_item(symbol, function, request.parameters, api_key, deadline) for symbol in request.symbols]
+    results = [_item(symbol, function, request.parameters, api_key, deadline, queried_at[:10])
+               for symbol in request.symbols]
     if all(item["status"] == "OK" for item in results):
         status = "OK"
     elif all(item["status"] == "UNAVAILABLE" for item in results):
