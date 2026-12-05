@@ -77,6 +77,7 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 | `list_consumption_details` | 按日期、账户、金额等筛选消费明细或候选 | 消费分析（4.7） | [私有 API](../backend/api/consumption_mcp.py)、[候选复核](../backend/services/consumption/candidate_review.py) | 私有只读，无分类或候选状态写入 | 生产注册 · KEEP，写入和调度另行判定 |
 | `get_market_quote` | 有限标的批量行情及报价质量 | 市场数据（4.1） | [Server](../pocs/chatgpt_skills/server.py)、[Worker](../pocs/chatgpt_skills/worker.py)、[QuoteService](../backend/services/market_data/quote_service.py) | 可访问只读行情源，保留延迟、来源和失败状态；不接账务同步 | 生产 · KEEP，ChatGPT 发现及调用已验收（#174） |
 | `get_market_kline` | 受限历史 K 线与报价口径 | 市场数据（4.1） | [Server](../pocs/chatgpt_skills/server.py)、[Worker](../pocs/chatgpt_skills/worker.py)、[Public Kline](../backend/services/market_data/public_kline.py) | 可访问只读行情源，按口径返回；count 默认 100、范围 1–500，显式起止仍受 count 限制。先核完整 bar 与覆盖，资格见返回证据及已签发方法 | 生产 · KEEP，ChatGPT 发现及调用已验收（#174） |
+| `get_market_data` | 独立查询分析师目标价与五档评级、收入/EPS 预测、估值、三类报表、历史 EPS 与 ETF 成分 | 市场数据（4.1），MCP 合同（4.0） | [Server](../pocs/chatgpt_skills/server.py)、[Worker](../pocs/chatgpt_skills/worker.py)、[独立查询](../backend/services/market_data/standalone.py)、[AV 原端点](../backend/services/market_data/av_fundamentals_service.py) | 同类 1–5 个明确 US 市场标的，逐标返回状态。按需使用 AV 原端点、缓存与进程内节流。无 LLM、专业研究、同步、持久业务写入或交易 | V1.0 候选 · 生产发布与 ChatGPT 消费待验收 |
 
 ### 隔离测试与历史入口
 
@@ -364,6 +365,7 @@ C 风险、D 模拟、E 预览和 F 复核默认消费原 Allocation 的当前�
 
 - P0.1 使用经实际响应证明的 AV 15 分钟延迟报价与分钟线。日期级 Snapshot 保留日期精度，分钟线参考价标注为已完成 K 线收盘；港股在原快照失败时尝试 Tiger 原始 5 分钟参考价。按交易日历过滤半日市及非正常时段，行情授权与实时资格独立。
 - `get_market_kline` 复用 [原 KlineProvider Registry](../backend/services/execution_plan/kline_provider.py) 的[行情读取配置](../backend/services/market_data/public_kline.py)。支持单证券最多 500 根，明确实际周期、价格口径、时区、日期范围及完成状态。可选 US 日线列出单独的 adjusted close，OHLC 仍是原始价格。显式区间的覆盖按可核验的交易日日历判定，无法确认完整性时仅报告已观察范围。不启动专业研究，不进入交易或严格 PIT 合同。
+- `get_market_data` 一次选择一种金融数据类型。估值对比使用 `company_overview`；预测的财年和财季分别投影，收入与 EPS 分别保留样本数，按原生财政期末日期读取。财报和历史盈利默认每类最近 4 期，可指定年度或季度，上限 20。ETF 默认返回 AV 顺序的前 20 项持仓，上限 100；持仓截断和全基金分布分别报告。缓存命中保留供应商原始抓取时间。目标价观测时点、ETF 成分生效日及净资产币种缺证时维持未知，来源观察不授予专业、PIT 或交易资格。简单金融数据问题可直接查询该工具。
 
 ### S3 v1.1 签发历史研究
 

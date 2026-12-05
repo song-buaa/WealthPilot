@@ -103,6 +103,18 @@ def test_market_quote_is_readonly_and_never_uses_seed_in_fixture_mode(endpoint, 
             assert not candles.is_error
             view = candles.structured_content or json.loads(candles.content[0].text)
             assert view["reasons"] == ["MARKET_DATA_DISABLED"]
+            fundamentals = tools["get_market_data"]
+            assert fundamentals.annotations.read_only_hint and fundamentals.annotations.open_world_hint
+            assert len(fundamentals.input_schema["properties"]["data_type"]["enum"]) == 7
+            disabled = await client.call_tool("get_market_data", {"data_type": "company_overview", "symbols": ["AAPL:US"]})
+            assert not disabled.is_error
+            data = disabled.structured_content or json.loads(disabled.content[0].text)
+            assert data["results"][0]["reasons"] == ["MARKET_DATA_DISABLED"]
+            for params in ({"period": "annual"}, {"url": "https://example.test"}, {"apikey": "placeholder"}):
+                invalid_data = await client.call_tool("get_market_data", {
+                    "data_type": "company_overview", "symbols": ["AAPL:US"], "parameters": params,
+                })
+                assert invalid_data.is_error
             wrong_period = await client.call_tool("get_market_kline", {"symbol": "AAPL:US", "period": "2m"})
             assert wrong_period.is_error
             invalid = await client.call_tool("get_market_quote", {"symbols": ["AAPL:US"] * 21})
@@ -152,7 +164,7 @@ def test_real_endpoint_preserves_seven_tools_and_adds_readonly_trade_sync_query(
         server=create_server(SimpleNamespace(real_config='not-opened',web_base_url='https://mini.example.ts.net'))
         async with Client(server,mode='legacy') as client:
             tools=(await client.list_tools()).tools
-            assert {t.name for t in tools}=={'get_wealth_overview','get_manual_wealth_items','get_investment_details','prepare_trade_confirmation_link','analyze_position','review_portfolio','analyze_performance','get_trade_and_sync_status','get_trade_history','get_instrument_tradability','get_market_quote','get_market_kline','start_position_analysis','get_position_analysis_result','save_research_evaluation','query_research_evaluations','save_research_feedback','export_research_evaluations'}
+            assert {t.name for t in tools}=={'get_wealth_overview','get_manual_wealth_items','get_investment_details','prepare_trade_confirmation_link','analyze_position','review_portfolio','analyze_performance','get_trade_and_sync_status','get_trade_history','get_instrument_tradability','get_market_quote','get_market_kline','get_market_data','start_position_analysis','get_position_analysis_result','save_research_evaluation','query_research_evaluations','save_research_feedback','export_research_evaluations'}
             assert all(t.annotations.read_only_hint for t in tools if t.name not in {'save_research_evaluation','save_research_feedback','start_position_analysis'})
     asyncio.run(run())
 
@@ -214,7 +226,7 @@ def test_analysis_discovery_and_calls_keep_nonblank_validation_without_regex(mon
         server = create_server(SimpleNamespace(real_config='not-opened',web_base_url='https://mini.example.ts.net'))
         async with Client(server,mode='legacy') as client:
             tools = {t.name:t for t in (await client.list_tools()).tools}
-            assert len(tools) == 18 and all(t.annotations.read_only_hint for name,t in tools.items() if name not in {'save_research_evaluation','save_research_feedback','start_position_analysis'})
+            assert len(tools) == 19 and all(t.annotations.read_only_hint for name,t in tools.items() if name not in {'save_research_evaluation','save_research_feedback','start_position_analysis'})
             start = tools['start_position_analysis']
             assert start.annotations.read_only_hint is False
             assert start.annotations.destructive_hint is False and start.annotations.idempotent_hint is True
@@ -277,7 +289,7 @@ def test_discovery_annotations_and_existing_overview_contract(endpoint):
         async with Client(endpoint,mode='legacy',read_timeout_seconds=50) as client:
             tools=(await client.list_tools()).tools
             by_name={t.name:t for t in tools}
-            assert set(by_name)=={'get_wealth_overview','get_manual_wealth_items','get_investment_details','prepare_trade_confirmation_link','create_trade_draft','get_trade_preview','confirm_trade','get_trade_order_status','analyze_position','review_portfolio','analyze_performance','get_trade_and_sync_status','get_trade_history','get_instrument_tradability','get_market_quote','get_market_kline','start_position_analysis','get_position_analysis_result','save_research_evaluation','query_research_evaluations','save_research_feedback','export_research_evaluations'}
+            assert set(by_name)=={'get_wealth_overview','get_manual_wealth_items','get_investment_details','prepare_trade_confirmation_link','create_trade_draft','get_trade_preview','confirm_trade','get_trade_order_status','analyze_position','review_portfolio','analyze_performance','get_trade_and_sync_status','get_trade_history','get_instrument_tradability','get_market_quote','get_market_kline','get_market_data','start_position_analysis','get_position_analysis_result','save_research_evaluation','query_research_evaluations','save_research_feedback','export_research_evaluations'}
             assert by_name['get_trade_and_sync_status'].annotations.read_only_hint
             assert by_name['prepare_trade_confirmation_link'].annotations.read_only_hint
             assert all(tool.meta['securitySchemes'] == [{'type':'noauth'}] for tool in tools)
