@@ -251,9 +251,9 @@ class PositionSnapshotRepository:
             meta.update({k:source_metadata[k] for k in ("unsupported_assets", "retry_after_seconds", "unvalued_assets", "balance_inventory",
                          "account_permission_groups", "permission_semantics", "balance_validation_error",
                          "account_response_at", "account_update_time", "history_query", "history_coverage",
-                         "history_reason_code", "flex_history_query", "price_as_of", "price_time_basis", "asset_price_times", "source")
+                         "history_reason_code", "flex_history_query", "trade_confirmation_query", "price_as_of", "price_time_basis", "asset_price_times", "source")
                          if k in source_metadata})
-        for key in ("history_query", "flex_history_query"):
+        for key in ("history_query", "flex_history_query", "trade_confirmation_query"):
             if isinstance(meta.get(key), dict) and "committed" in meta[key]:
                 meta[key] = {**meta[key], "committed": False,
                     "inserted_count": 0, "existing_count": 0, "fee_enriched_count": 0,

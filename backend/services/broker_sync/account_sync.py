@@ -78,6 +78,8 @@ def _data(run, *, published=False):
     data["history_query"] = value.get("history_query")
     if "flex_history_query" in value:
         data["flex_history_query"] = value["flex_history_query"]
+    if "trade_confirmation_query" in value:
+        data["trade_confirmation_query"] = value["trade_confirmation_query"]
     data["unvalued_assets"] = [{key: item.get(key) for key in ("asset", "valuation", "reason_code")}
         for item in value.get("unvalued_assets", []) if item.get("asset") == "BTC"]
     data["balances"] = [{key: item[key] for key in ("asset", "free", "locked", "quantity")}
@@ -90,7 +92,7 @@ def _execution(db, runs, selected, external_id):
     if selected.broker == "binance" and external_id.startswith("BTCUSDT:"):
         broker, sources = "binance", {"binance_spot"}
     elif selected.broker == "snowball" and context(selected).get("source") == "ibkr_account_download":
-        broker, sources = "ibkr", {"ibkr_recent", "ibkr_flex"}
+        broker, sources = "ibkr", {"ibkr_recent", "ibkr_flex", "ibkr_trade_confirmation"}
     else:
         return {"status": "UNKNOWN"}
     event = db.query(HistoryEvent).filter_by(portfolio_id=selected.portfolio_id,
@@ -104,12 +106,14 @@ def _execution(db, runs, selected, external_id):
     # A zero-increment Run can coexist with an earlier, proven B2 import.
     run = runs.filter_by(status="success").filter(
         text("(json_extract(context_json, '$.history_import_id') = :account_history_import OR "
-             "json_extract(context_json, '$.flex_history_query.import_id') = :account_history_import)")
+             "json_extract(context_json, '$.flex_history_query.import_id') = :account_history_import OR "
+             "json_extract(context_json, '$.trade_confirmation_query.import_id') = :account_history_import)")
     ).params(account_history_import=original.id).order_by(PositionSnapshotRun.id).first()
     status = "IMPORTED_BY_THIS_RUN" if run and run.id == selected.id else "IMPORTED_IN_ACCOUNT"
     if broker == "ibkr" and selected.status == "success" and status != "IMPORTED_BY_THIS_RUN":
         meta = context(selected)
-        ids = [meta.get("history_import_id"), (meta.get("flex_history_query") or {}).get("import_id")]
+        ids = [meta.get("history_import_id"), (meta.get("flex_history_query") or {}).get("import_id"),
+               (meta.get("trade_confirmation_query") or {}).get("import_id")]
         evidence = db.query(HistoryImport).filter_by(portfolio_id=selected.portfolio_id,
             broker=broker, account_id=selected.account_id).filter(
                 HistoryImport.id.in_(ids), HistoryImport.source.in_(sources))

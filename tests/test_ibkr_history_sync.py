@@ -353,3 +353,201 @@ def test_flex_pacer_rejects_work_that_cannot_start_before_deadline(monkeypatch):
         flex_client.pace(105)
     flex_client.pace(108)
     assert delays == [6.25]
+
+
+def confirmation_xml(*rows):
+    import xml.etree.ElementTree as ET
+
+    root = ET.Element("FlexQueryResponse", type="TCF")
+    statement = ET.SubElement(ET.SubElement(root, "FlexStatements"), "FlexStatement",
+                              accountId="fixture", fromDate="20250102", toDate="20250102")
+    trades = ET.SubElement(statement, "TradeConfirms")
+    for overrides in rows:
+        ET.SubElement(trades, "TradeConfirm", dict(accountId="fixture", conid="4815747",
+            symbol="NVDA", assetCategory="STK", currency="USD", listingExchange="NASDAQ", exchange="NASDAQ",
+            tradeDate="20250102", dateTime="20250102;110000", execID="confirmation.01", buySell="BUY",
+            levelOfDetail="EXECUTION", transactionType="ExchTrade", quantity="3", price="12",
+            commission="-1.25", commissionCurrency="USD") | overrides)
+    return ET.tostring(root)
+
+
+def test_confirmation_parser_keeps_broker_trade_date_and_execution_date_separate():
+    data = confirmation_xml({}, dict(assetCategory="CASH", symbol="EUR.USD", conid="123",
+        execID="currency.01", dateTime="20250101;220000", commission="0"))
+    events, info = parse_flex(data, "fixture", zone="America/New_York")
+    event, = events
+    fx, = info["fx_conversions"]
+    assert event["external_id"] == "confirmation.01"
+    assert event["commission"] == "1.25"
+    assert fx["source_time_raw"] == "20250101;220000"
+    assert fx["broker_trade_date"] == "20250102" and fx["commission"] == "0"
+    assert info["broker_trade_dates"] == {"confirmation.01": "20250102", "currency.01": "20250102"}
+
+
+@pytest.mark.parametrize("transform", [
+    lambda x: x.replace(b'type="TCF"', b'type="UNKNOWN"'),
+    lambda x: x.replace(b"TradeConfirms", b"OtherSection"),
+    lambda x: x.replace(b"TradeConfirm ", b"WrongRow "),
+    lambda x: x.replace(b'dateTime="20250102;110000"', b'tradeDate="20250103"'),
+    lambda x: x.replace(b'accountId="fixture" conid=', b'accountId="wrong" conid='),
+    lambda x: x.replace(b'transactionType="ExchTrade"', b'transactionType="Cancel"'),
+    lambda x: x.replace(b'tradeDate=', b'origTradeDate="20250102" tradeDate='),
+    lambda x: x.replace(b' type="TCF"', b'').replace(b"TradeConfirms", b"OtherSection"),
+])
+def test_confirmation_missing_kind_scope_or_valid_execution_never_becomes_empty(transform):
+    with pytest.raises(ValueError, match="HISTORY_"):
+        parse_flex(transform(confirmation_xml({})), "fixture", zone="America/New_York")
+
+
+@pytest.mark.parametrize("scenario", [
+    "no_gap", "gateway_explains", "durable_explains", "ambiguous_edge", "different_dates", "activity_covers",
+    "corporate_action", "confirmed", "rate_limit", "pending", "network", "conflict", "retry",
+    "old_baseline", "malformed_baseline", "preview_conflict",
+])
+def test_confirmation_is_bounded_and_optional_in_normal_account_sync(sync, monkeypatch, tmp_path, scenario):
+    from datetime import date, datetime, timezone
+    import xml.etree.ElementTree as ET
+    from app.fx_service import fx_service, FXQuote
+    from app.models import Position
+    from backend.services.broker_sync.account_sync import status
+    from pocs.chatgpt_skills.contracts import AccountSyncQuery
+    from services.broker_sync.snowball import execution_history, flex_history, sync_service
+    from services.broker_sync.snowball.flex_client import FlexClient, FlexError, FlexReport
+    from services.broker_sync.models import PositionSnapshotRun
+
+    class FixedClock(datetime):
+        moment = datetime(2025, 1, 2, 14, 0, tzinfo=timezone.utc)
+
+        @classmethod
+        def now(cls, zone=None):
+            return cls.moment.astimezone(zone) if zone else cls.moment.replace(tzinfo=None)
+
+    for module in (execution_history, flex_history, sync_service):
+        monkeypatch.setattr(module, "datetime", FixedClock)
+    monkeypatch.setenv("IBKR_FLEX_TOKEN", "123456789")
+    monkeypatch.setenv("IBKR_FLEX_QUERY_ID", "101")
+    monkeypatch.setenv("IBKR_TRADE_CONFIRMATION_QUERY_ID", "102")
+    monkeypatch.setenv("IBKR_FLEX_SOURCE_TIMEZONE", "America/New_York")
+    archive = tmp_path / "private"
+    archive.mkdir(mode=0o700)
+    monkeypatch.setenv("IBKR_FLEX_ARCHIVE_DIR", str(archive))
+    calls = []
+
+    def download(client, fd, td, *, budget=35):
+        calls.append((client._query_id, fd, td, budget))
+        if client._query_id == "101":
+            # Earlier Activity contains a bona fide earlier covered business day.
+            doc = ET.fromstring(flex([]))
+            doc.find(".//FlexStatement").attrib.update(fromDate=fd.strftime("%Y%m%d"), toDate=td.strftime("%Y%m%d"))
+            if scenario != "corporate_action" or len(calls) == 1:
+                section = doc.find(".//CorporateActions")
+                doc.find(".//FlexStatement").remove(section)
+            else:
+                ET.SubElement(doc.find(".//CorporateActions"), "CorporateAction")
+            return FlexReport(ET.tostring(doc), FixedClock.now(timezone.utc).isoformat())
+        assert fd == td == date(2025, 1, 2) and 8 <= budget <= 35
+        failures = {"rate_limit": "IBKR_FLEX_RATE_LIMITED", "pending": "IBKR_FLEX_REPORT_PENDING",
+                    "network": "IBKR_FLEX_NETWORK_FAILED"}
+        if scenario in failures:
+            raise FlexError(failures[scenario])
+        rows = [{}]
+        if scenario == "conflict":
+            rows.append(dict(execID="same-day.01", dateTime="20250102;103000", quantity="1", price="999"))
+        return FlexReport(confirmation_xml(*rows), FixedClock.now(timezone.utc).isoformat())
+
+    monkeypatch.setattr(FlexClient, "download", download)
+    sync.state.fills = []
+    before = sync.run()
+    assert [c[0] for c in calls] == ["101"]  # no baseline, hence no second source
+    next_hour = 17 if scenario != "ambiguous_edge" else 16
+    FixedClock.moment = datetime(2025, 1, 2, next_hour, tzinfo=timezone.utc)
+    if scenario == "activity_covers":
+        monkeypatch.setattr(flex_history.FlexHistory, "activity_watermark", staticmethod(
+            lambda *_: {"through": "2025-01-02"}))
+    if scenario == "old_baseline":
+        FixedClock.moment = datetime(2025, 1, 4, 17, tzinfo=timezone.utc)
+    if scenario == "malformed_baseline":
+        with sync.db() as db:
+            old = next(row for row in db.get(PositionSnapshotRun, before).snapshots if row.symbol == "NVDA:US")
+            old.raw_data_json = "{"
+            db.commit()
+    if scenario != "no_gap":
+        sync.state.quantity = 5
+    if scenario in {"gateway_explains", "durable_explains", "ambiguous_edge", "conflict", "retry", "preview_conflict"}:
+        shares = 3 if scenario in {"gateway_explains", "durable_explains", "ambiguous_edge", "preview_conflict"} else 1
+        hour_minute = "09:00:00" if scenario == "ambiguous_edge" else "10:30:00"
+        h, m, _ = hour_minute.split(":")
+        sync.state.fills = [fill("same-day.01", shares=shares, price=11,
+            native_time=f"20250102 {hour_minute} US/Eastern", timestamp=f"2025-01-02T{int(h)+5:02d}:{m}:00+00:00")]
+    if scenario in {"durable_explains", "preview_conflict"}:
+        from backend.services.portfolio_history.sources import recent_ibkr
+        event, = recent_ibkr(SimpleNamespace(_account_id="fixture", list_execution_details=lambda: sync.state.fills), "fixture",
+                             held_listings={"conid:4815747": ("NVDA:US", "USD", "STK")})
+        if scenario == "preview_conflict":
+            event["executed_at"] = "2025-01-01T15:00:00+00:00"
+        with sync.db() as db:
+            import_batch(db, 7, "ibkr", "fixture", "ibkr_recent", "1"*64, [event],
+                         coverage(scope="account", opening_zero_keys=[]))
+        if scenario == "durable_explains":
+            sync.state.fills = []
+    if scenario == "different_dates":
+        # Source omits the older of two candidate NY dates. A single date is ambiguous.
+        monkeypatch.setattr(flex_history.FlexHistory, "activity_watermark", staticmethod(
+            lambda *_: {"through": "2024-12-31", "intervals": [["2024-12-30", "2024-12-31"]]}))
+        FixedClock.moment = datetime(2025, 1, 3, 1, tzinfo=timezone.utc)  # still NY Jan 2
+        with sync.db() as db:
+            previous = db.get(PositionSnapshotRun, before)
+            meta = json.loads(previous.context_json)
+            meta["history_query"]["started_at"] = "2025-01-01T23:00:00+00:00"
+            previous.context_json = json.dumps(meta)
+            for snap in previous.snapshots:
+                snap.snapshot_time = datetime(2025, 1, 1, 22, 59, 59)
+            db.commit()
+        original = FlexClient.download
+
+        def activity_late(self, fd, td, *, budget=35):
+            return original(self, fd, date(2024, 12, 31), budget=budget)
+        monkeypatch.setattr(FlexClient, "download", activity_late)
+    if scenario == "retry":
+        attempts = 0
+
+        def quotation(*_):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ConnectionError("synthetic transient")
+            return FXQuote(7, "2025-01-02", "fixture", "fixture", "current")
+
+        monkeypatch.setattr(fx_service, "get_quote", quotation)
+        monkeypatch.setattr("services.broker_sync.repository.time.sleep", lambda *_: None)
+    result_id = sync.run("confirmation-fixture")
+    with sync.db() as db:
+        run = db.get(PositionSnapshotRun, result_id)
+        proof = json.loads(run.context_json)["trade_confirmation_query"]
+        assert run.status == "success"
+        assert db.query(Position).filter_by(symbol="NVDA:US").one().quantity == sync.state.quantity
+        needs_request = scenario in {"confirmed", "rate_limit", "pending", "network", "conflict", "retry"}
+        assert [c[0] for c in calls].count("102") == int(needs_request)
+        assert proof["attempted"] == needs_request
+        if scenario in {"confirmed", "retry"}:
+            assert proof["committed"] and proof["inserted_count"] == 1
+            view = status(db, sync.executor(), AccountSyncQuery(run_id=result_id, execution_id="confirmation.01"))
+            assert view["items"][0]["execution_coverage"]["status"] == "IMPORTED_BY_THIS_RUN"
+        if scenario in {"conflict", "rate_limit", "pending", "network"}:
+            assert not proof["committed"] and proof["inserted_count"] == 0
+        if scenario == "conflict":
+            assert proof["reason_code"] == "HISTORY_EVENT_CONFLICT"
+            assert db.query(HistoryEvent).count() == 1  # Gateway committed, TCF savepoint rolled back.
+        if scenario == "different_dates":
+            assert proof["reason_code"] == "IBKR_CONFIRMATION_TRADE_DATE_UNKNOWN"
+        if scenario == "preview_conflict":
+            assert proof["reason_code"] == "IBKR_CONFIRMATION_PRELIMINARY_HISTORY_NOT_COMMITTED"
+        if scenario == "activity_covers":
+            assert proof["reason_code"] == "IBKR_CONFIRMATION_ACTIVITY_ALREADY_COVERS_DATE"
+        if scenario == "old_baseline":
+            assert proof["reason_code"] == "IBKR_CONFIRMATION_WINDOW_UNKNOWN"
+        if scenario == "malformed_baseline":
+            assert proof["reason_code"] == "IBKR_CONFIRMATION_RECONCILIATION_UNKNOWN"
+    if scenario in {"rate_limit", "pending"}:
+        sync.run()
+        assert [c[0] for c in calls].count("102") == 1  # A historical residual is not a new observed delta.

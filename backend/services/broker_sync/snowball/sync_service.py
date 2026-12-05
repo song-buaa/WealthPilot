@@ -131,14 +131,27 @@ class SnowballSyncService:
                 metadata=lambda:getattr(self, "_source_metadata", {}),
                 retries=self.MAX_RETRIES, retry_delay=self.RETRY_DELAY_SECONDS)
 
+        from decimal import DecimalException
+        from time import monotonic
+        from zoneinfo import ZoneInfo
+
+        from sqlalchemy import text
+        from services.broker_sync.models import PositionSnapshotRun
+        from services.broker_sync.snowball.confirmation_gap import confirmation_gap
         from services.broker_sync.snowball.execution_history import ExecutionHistory
+        from services.broker_sync.repository import context
+        from services.broker_sync.snowball.flex_history import (
+            CONFIRMATION_QUERY_ENV, FLEX_BUDGET_SECONDS, SYNC_FLEX_BUDGET_SECONDS, FlexHistory,
+        )
 
-        from services.broker_sync.snowball.flex_history import FlexHistory
-
-        history = flex = None
+        repo = PositionSnapshotRepository(db_session)
+        history = flex = confirmation = None
+        attempted_confirmation = False
+        confirmation_enabled = bool(os.getenv(CONFIRMATION_QUERY_ENV))
+        flex_deadline = None
 
         def fetch():
-            nonlocal history, flex
+            nonlocal history, flex, confirmation, attempted_confirmation, flex_deadline
             self._source_metadata = {}
             positions = self.fetch_positions()
             history = ExecutionHistory(self._client, self.account_id)
@@ -146,16 +159,72 @@ class SnowballSyncService:
                                          history_coverage="IBKR_RECENT_OBSERVED_EXECUTIONS_ONLY")
             history.fetch(positions)
             self._source_metadata["history_reason_code"] = history.receipt.get("reason_code")
-            flex = FlexHistory(self.account_id)
+            if flex is None or not confirmation_enabled:
+                flex = FlexHistory(self.account_id)
+                flex_deadline = monotonic() + SYNC_FLEX_BUDGET_SECONDS
+                flex.fetch()
             self._source_metadata["flex_history_query"] = flex.receipt
-            flex.fetch()
+            if not confirmation_enabled:
+                return positions
+
+            if not attempted_confirmation:
+                confirmation = FlexHistory(self.account_id, confirmation=True)
+                confirmation.receipt.update(status="not_attempted", attempted=False)
+            self._source_metadata["trade_confirmation_query"] = confirmation.receipt
+            try:
+                zone = ZoneInfo(os.getenv("IBKR_FLEX_SOURCE_TIMEZONE", "America/New_York"))
+            except (KeyError, ValueError):
+                confirmation.receipt["reason_code"] = "IBKR_FLEX_CONFIG_INVALID"
+                return positions
+            # One SQLite read view for the prior snapshot, Activity watermark
+            # and recent B2 facts. Release it before any provider call.
+            if not db_session.connection().connection.driver_connection.in_transaction:
+                db_session.execute(text("BEGIN"))
+            try:
+                baseline = repo.get_latest_successful_run("snowball", self.account_id)
+                baseline_id = baseline.id if baseline else None
+                try:
+                    through, reason = confirmation_gap(db_session, baseline, positions, history, flex, zone)
+                except (ValueError, TypeError, KeyError, AttributeError, DecimalException):
+                    through, reason = None, "IBKR_CONFIRMATION_RECONCILIATION_UNKNOWN"
+            finally:
+                db_session.rollback()
+            if attempted_confirmation:
+                if not through or confirmation.receipt.get("requested_through") != through.isoformat():
+                    confirmation.events, confirmation.coverage = [], None
+                    confirmation.receipt.update(status="not_used_after_retry",
+                                                reason_code="IBKR_CONFIRMATION_TRIGGER_CHANGED")
+                return positions
+
+            confirmation.receipt.update(baseline_run_id=baseline_id, gap_reason_code=reason)
+            if through is None:
+                confirmation.receipt["reason_code"] = reason
+                return positions
+            remaining = min(FLEX_BUDGET_SECONDS, flex_deadline - monotonic())
+            if remaining < 8:
+                confirmation.receipt.update(reason_code="IBKR_FLEX_BUDGET_EXHAUSTED",
+                                            candidate_report_date=through.isoformat())
+                return positions
+            attempted_confirmation = True
+            confirmation.receipt["attempted"] = True
+            confirmation.fetch(days=1, through=through, budget=remaining)
             return positions
 
         def publish(session, run_id):
             history.publish(session, run_id)
             flex.publish(session, run_id)
+            if confirmation:
+                run = session.get(PositionSnapshotRun, run_id)
+                observed = context(run)
+                if not attempted_confirmation and confirmation.receipt.get("reason_code") in {
+                    "IBKR_CONFIRMATION_DELTA_EXPLAINED", "IBKR_CONFIRMATION_ACTIVITY_ALREADY_COVERS_DATE",
+                } and any(observed[key]["persistence_status"] == "evidence_rejected"
+                          for key in ("history_query", "flex_history_query")):
+                    confirmation.receipt.update(reason_code="IBKR_CONFIRMATION_PRELIMINARY_HISTORY_NOT_COMMITTED",
+                                                gap_reason_code="IBKR_CONFIRMATION_RECONCILIATION_UNKNOWN")
+                confirmation.publish(session, run_id)
 
-        return PositionSnapshotRepository(db_session).synchronize(
+        return repo.synchronize(
             "snowball", self.account_id, fetch, triggered_by=triggered_by,
             metadata=lambda:self._source_metadata, after_upsert=publish,
             retries=self.MAX_RETRIES, retry_delay=self.RETRY_DELAY_SECONDS)

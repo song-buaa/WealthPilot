@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import func
 
 from backend.services.portfolio_history.imports import Coverage, validate_events
-from backend.services.portfolio_history.sources import ERRORS, dumps, parse_flex
+from backend.services.portfolio_history.sources import ERRORS, dumps, flex_trade_rows, parse_flex
 from services.broker_sync.models import PositionSnapshotRun
 from services.broker_sync.repository import context
 from services.broker_sync.snowball.execution_history import COUNT_KEYS, publish_history
@@ -69,19 +69,26 @@ def coverage_watermark(previous, start, end):
                 older_intervals_omitted=previous.get("older_intervals_omitted", False) or len(merged) > len(recent))
 
 
+CONFIRMATION_QUERY_ENV = "IBKR_TRADE_CONFIRMATION_QUERY_ID"
+FLEX_BUDGET_SECONDS = 35
+SYNC_FLEX_BUDGET_SECONDS = 55
+
+
 class FlexHistory:
-    def __init__(self, account):
+    def __init__(self, account, *, confirmation=False):
         self.account = account
-        self.receipt = dict(scope="activity_flex_observed_report_only", queried_count=None,
+        self.confirmation = confirmation
+        scope = "trade_confirmation_observed_report_only" if confirmation else "activity_flex_observed_report_only"
+        self.receipt = dict(scope=scope, queried_count=None,
                             failed_or_conflict_count=0, deduplicated_count=0, unprocessed_count=0,
                             committed=False, **dict.fromkeys(COUNT_KEYS, 0))
         self.events = []
         self.coverage = None
         self.metadata = {}
 
-    def fetch(self, *, days=7, through=None):
-        token, query, root = (os.getenv(name) for name in
-                              ("IBKR_FLEX_TOKEN", "IBKR_FLEX_QUERY_ID", "IBKR_FLEX_ARCHIVE_DIR"))
+    def fetch(self, *, days=7, through=None, budget=FLEX_BUDGET_SECONDS):
+        query_key = CONFIRMATION_QUERY_ENV if self.confirmation else "IBKR_FLEX_QUERY_ID"
+        token, query, root = (os.getenv(name) for name in ("IBKR_FLEX_TOKEN", query_key, "IBKR_FLEX_ARCHIVE_DIR"))
         if not all((token, query, root)):
             configured = any((token, query, root))
             self.receipt.update(status="unavailable", reason_code=(
@@ -104,7 +111,11 @@ class FlexHistory:
         try:
             if end > today:
                 raise FlexError("IBKR_FLEX_RANGE_INVALID")
-            report = FlexClient(token, query).download(start, end)
+            if self.confirmation and (days != 1 or through is None or query == os.getenv("IBKR_FLEX_QUERY_ID")):
+                raise FlexError("IBKR_FLEX_CONFIG_INVALID")
+            client = FlexClient(token, query)
+            options = {} if budget == FLEX_BUDGET_SECONDS else {"budget": budget}
+            report = client.download(start, end, **options)
             self.prepare(report, start, end, zone, root)
         except FlexError as exc:
             self.receipt.update(status="failed", reason_code=str(exc), failed_or_conflict_count=1)
@@ -122,24 +133,30 @@ class FlexHistory:
         if doc.tag != "FlexQueryResponse" or len(statements) != 1 or statements[0].get("accountId") != self.account:
             raise FlexError("HISTORY_OWNER_UNPROVEN")
         statement = statements[0]
+        report_type = doc.get("type")
+        if report_type not in ({"TCF"} if self.confirmation else {None, "", "AF"}):
+            raise FlexError("IBKR_FLEX_REPORT_TYPE_MISMATCH")
         start, end = (date.fromisoformat(statement.get(key) or "") for key in ("fromDate", "toDate"))
         if start < requested_start or end > requested_end or start > end:
             raise FlexError("HISTORY_COVERAGE_INVALID")
-        if any(row.get("accountId", self.account) != self.account
-               for tag in ("Trade", "CashTransaction") for row in statement.iter(tag)):
+        tags = ("Trade", "CashTransaction", "TradeConfirm")
+        if any(row.get("accountId", None if self.confirmation else self.account) != self.account
+               for tag in tags for row in statement.iter(tag)):
             raise FlexError("HISTORY_OWNER_UNPROVEN")
         digest = hashlib.sha256(report.body).hexdigest()
         locator = archive_report(root, report.body, digest)
         self.receipt.update(report_from=start.isoformat(), report_through=end.isoformat(),
                             fetched_at=report.fetched_at, source_sha256=digest)
-        if statement.find("Trades") is None:
+        section = "TradeConfirms" if self.confirmation else "Trades"
+        if statement.find(section) is None:
             raise FlexError("IBKR_FLEX_TRADES_SECTION_MISSING")
-        trade_count = sum(1 for _ in statement.iter("Trade"))
+        trade_count = len(flex_trade_rows(statement, confirmation=self.confirmation))
         self.receipt.update(queried_count=trade_count, unprocessed_count=trade_count)
         events, metadata = parse_flex(report.body, self.account, zone=zone)
         lower, upper = metadata["report_bounds_utc"][0]
+        label = "Trade Confirmation" if self.confirmation else "Activity"
         coverage = Coverage(coverage_start=lower, coverage_end=upper, source_timezone=zone,
-                            scope="account", evidence_ref="IBKR Activity Flex SHA256 " + digest)
+                            scope="account", evidence_ref=f"IBKR {label} Flex SHA256 " + digest)
         events = validate_events(events, coverage)
         excluded = len(metadata["fx_conversions"])
         self.receipt.update(excluded_fx_count=excluded, deduplicated_count=len(events),
@@ -153,16 +170,24 @@ class FlexHistory:
     def publish(self, session, run_id):
         run = session.get(PositionSnapshotRun, run_id)
         meta = context(run)
-        result = publish_history(session, run, "ibkr_flex", self.receipt, self.events, self.coverage,
+        source = "ibkr_trade_confirmation" if self.confirmation else "ibkr_flex"
+        result = publish_history(session, run, source, self.receipt, self.events, self.coverage,
                                  self.receipt.get("source_sha256"), self.metadata)
+        if self.confirmation:
+            meta["trade_confirmation_query"] = result
+        else:
+            result["last_successful_coverage"] = self.activity_watermark(session, run, result)
+            meta["flex_history_query"] = result
+        run.context_json = dumps(meta)
+
+    @staticmethod
+    def activity_watermark(session, run, result=None):
         previous = session.query(PositionSnapshotRun).filter_by(portfolio_id=run.portfolio_id,
             broker=run.broker, account_id=run.account_id, sync_source=run.sync_source, status="success").filter(
             func.json_extract(PositionSnapshotRun.context_json, "$.flex_history_query.last_successful_coverage").is_not(None)
         ).order_by(PositionSnapshotRun.id.desc()).first()
         watermark = (context(previous)["flex_history_query"]["last_successful_coverage"] if previous else None)
-        if result["committed"]:
+        if result and result["committed"]:
             watermark = coverage_watermark(watermark, date.fromisoformat(result["report_from"]),
                                            date.fromisoformat(result["report_through"]))
-        result["last_successful_coverage"] = watermark
-        meta["flex_history_query"] = result
-        run.context_json = dumps(meta)
+        return watermark
