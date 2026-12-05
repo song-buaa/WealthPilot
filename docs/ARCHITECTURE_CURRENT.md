@@ -107,6 +107,8 @@ Web 继续 `decision_service.run_chat_stream` → `decision_service_v3.run_chat_
 
 源码路由补充：`wp-reasoning` Loader只支持general_chat，其他研究由Expressing直接调用原llm_engine；citation_rules_applied不证明SKILL全文动态注入。单标与组合复用原PEER及AllocationService；position_multi逐公司循环并组合，不是已实现的版本化目标池/质量估值排序。业务L1对应政策片段，L2对应Portfolio/U1及数据，L3对应Skills/计算，L4对应综合推理/复核，L5对应E1、原授权执行及历史反馈；PEER/MCP跨层。正式政策由 ACTIVE Policy Bundle 提供，经 PolicyReference 供各消费者引用；跨策略的资格按具体方法和证据判断。
 
+投资辅助决策证据 v2.0 由[原签发方法加载器](../backend/services/investment_policy/execution_timing.py)独立校验。原 MCP 政策上下文以可选意图提供同一原文指引，单标及组合复用原上下文绑定，PEER/L1 只加载适用的短指引。模型及客户端分别保留正式政策、专业分析与辅助观察的资格；查阅方法不触发市场、付费研究或交易请求。历史报告保存当次方法，发布与签发追溯见[正式签发记录](INVESTMENT_DECISION_EVIDENCE_V2_0_RELEASE.md)。
+
 正常异步L1沿原Worker使用一次性进程，统一600秒研究/660秒IPC（可由同一运行策略调整），最终帧在executor join前flush；父进程有界回收该子进程。Expressing前的合格证据由原Owner内存保留，局部推断失败返回明确facts-only partial，不保留未Review模型文字；同步/其他读取及E1不扩展。详见[可靠性合同](V42_IMPLEMENTATION.md#正常异步-l1-可靠性2026-10-29-开发候选)。
 
 分析 worker 使用 SQLite mode=ro、query_only 和 authorizer，保持进程退出前只读；显式临时分析模式不写 Web 会话或图 checkpoints、不执行交易意图解析。复用既有分析 Python / Provider 配置与工作目录。退休的向量索引不再是启动或恢复的依赖。相关实现细节见 [P3/P4/P5 适配记录](WealthPilot_4x_P345_Analysis_Skills.md)。

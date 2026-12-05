@@ -53,7 +53,7 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 | `analyze_position` | 同步单标研究兼容入口 | L1 / PEER（4.2） | [分析适配](../pocs/chatgpt_skills/analysis.py)、[原专业服务](../backend/services/position_analysis.py) | 可能调用 Provider 和付费模型，无交易 | 生产兼容 · RETIRE，先核实调用者可迁往异步 start/get，无自动回退 |
 | `review_portfolio` | 分析已有组合，用既有 U1 可读取配置偏差和集中度 | Portfolio / Allocation / PEER（4.5） | [分析适配](../pocs/chatgpt_skills/analysis.py)、[Allocation](../backend/services/allocation_service.py) | 新分析可能使用付费模型及 Provider，无隐式 prepare 或交易 | 生产 · KEEP |
 | `analyze_performance` | 当前持仓账面盈亏与贡献 | Portfolio / PEER（4.7） | [分析适配](../pocs/chatgpt_skills/analysis.py)、[原分析引擎](../decision_engine/llm_engine.py) | 新分析可能使用付费模型及 Provider，无历史 TWR/MWR 或交易 | 生产 · KEEP |
-| `get_investment_policy_context` | 已验证 ACTIVE Policy、既有 U1 风险投影及可选执行时机参考 | Investment Policy / Allocation（4.3） | [Policy Runtime](../backend/services/investment_policy/runtime.py)、[Allocation](../backend/services/allocation_service.py) | 私有只读，无签发、启用或新快照 | 生产 · KEEP，需政策库绑定 |
+| `get_investment_policy_context` | 已验证 ACTIVE Policy、当前或历史风险投影及可选投资辅助决策证据 | Investment Policy / Allocation（4.3） | [Policy Runtime](../backend/services/investment_policy/runtime.py)、[Allocation](../backend/services/allocation_service.py) | 私有只读，无签发、启用或新快照 | 生产 · KEEP，需政策库绑定 |
 | `simulate_portfolio_transition` | 基于既有 U1 与 ACTIVE Policy 比较多阶段 A/B 情景 | Allocation D（4.5） | [Allocation](../backend/services/allocation_service.py)、[场景内核](../backend/services/allocation_scenarios.py) | 纯计算及既有数据读取，无模型、同步或执行 | 生产 · KEEP，需政策库绑定 |
 | `get_investment_thesis` | 历史单标 Thesis 与不可变版本 | E1（4.2） | [E1 适配](../pocs/chatgpt_skills/investment_thesis.py)、[ThesisStore](../backend/services/investment_thesis/store.py) | 私有只读 | 生产 · KEEP，需 E1 库 |
 | `get_investment_reviews` | 既有单标 Review、原专业结果及限制 | E1（4.2） | [E1 适配](../pocs/chatgpt_skills/investment_thesis.py)、[ThesisStore](../backend/services/investment_thesis/store.py) | 私有只读，无自动研究 | 生产 · KEEP，需 E1 库 |
@@ -380,12 +380,11 @@ C 风险、D 模拟、E 预览和 F 复核默认消费原 Allocation 的当前�
 - [固定终点价格重估和 D10](v4.3/S3_V11_SIGNED_RESEARCH.md) 仅验收签发冻结价格。GOOG/META Level 1 关闭。真实持有人分派仍为 UNKNOWN；[#176 已通过限定范围生产 MCP 验收](https://github.com/song-buaa/WealthPilot/pull/176#issuecomment-7310766412)，真实动态变价仍待验收。
 
 
-### 投资执行与市场情绪辅助分析方法 v1.1
+### 投资辅助决策证据方法 v2.0
 
-[PO 签发原文](../backend/services/investment_policy/methods/investment_execution_timing.v1.1.md)由[签发方法校验](../backend/services/investment_policy/execution_timing.py)按原始字节 SHA256 读取。方法属于人工分析参考，独立于 ACTIVE Bundle。已存在的增减仓或再平衡需求、投资资格、正式风险限制和预算优先。
+[正式签发原文](../backend/services/investment_policy/methods/investment_execution_timing.v2.0.md)由[原签发校验](../backend/services/investment_policy/execution_timing.py)按字节 SHA256 读取。此代码版本只选择 v2.0；生产现役以发布回执为准。[签发记录](INVESTMENT_DECISION_EVIDENCE_V2_0_RELEASE.md)保留 PO 批准原件、签发差量和历史指纹。4.4 为专业 Owner，4.5 复用原实现，PM7 协调公共合同和发布。
 
-- Chat 在评估新增资金、建仓、加减仓或退出节奏时，可通过 `get_investment_policy_context(execution_timing=true)` 只读取得 `execution_timing_method`。适用的 `review_portfolio` 或 `start_position_analysis` 可在原 request 传 `execution_timing=true`，复用同一版本。组合确定性估算仍保留原资格。新单标报告在原 `scope` 中保留当次方法，历史报告读回不补写。纯行情、纯估值、历史读取和战略目标设计沿原入口。
-- CNN 由 Chat 按需查询官网，受限时使用搜索、合格转载和交叉核验，同轮共用一次可核验观察。原 `get_market_kline` 复用行情输入，其调整收盘价没有完整公司行动及历史可知时间资格，按参考口径披露。缺合格收盘或同口径对齐窗口时，252 日总回报回撤及相对 SPY 的 20 日总收益差保留未验证。无新 Provider、自动触发、政策写入或交易权限。
-- 服务端现役路径通过 [MCP 协议](../pocs/chatgpt_skills/test_policy_protocol.py)及[离线定向测试](../tests/test_execution_timing_method.py)验证。按 [#175 发布规范](https://github.com/song-buaa/WealthPilot/pull/175) 刷新后，[#181 新 Chat 实际消费通过](https://github.com/song-buaa/WealthPilot/pull/181#issuecomment-7334916835)。CNN 精确值及严格 DD252/RS20 总回报证据资格仍有限。
-
-现有 MCP 执行分析会主动补适用的 DD252/RS20 证据，按窗口复用观测，范围或总回报资格不足时保留 UNKNOWN。CNN 来源规则仍由当前签发版本定义。[v1.1 签发指纹及审阅对照](INVESTMENT_EXECUTION_TIMING_V1_1_REVIEW.md)记录分级取证、转载及冲突处理。
+- 执行分析保持 `get_investment_policy_context(execution_timing=true)`。重大企业/行业事件使用 `scope=position, evidence_focus=event_risk`；FOMC、组合宏观或有实质关系的长期结构性风险用 `scope=portfolio, evidence_focus=macro_risk`。原 `execution_timing_method` 键承载同一方法及适用取证说明。与原 ACTIVE Policy 并列，方法查阅只读且不采集市场观察。
+- `review_portfolio`、`start_position_analysis` 及兼容 `analyze_position` 可将相同可选字段传入原 request；仅附着在已授权的分析中。未提供时沿旧请求及幂等指纹。PEER/L1 使用按场景投影的短指引，优先保留必要证据。新报告保留当次方法，v1.0/v1.1 历史报告按原内容读取。
+- 执行问题主动补适用 DD252/RS20、同窗复用收盘序列，按需查 CNN，保留总回报、PIT 与价格参考的区别。事件和宏观问题先核对官方事实，按需由 Chat 联网获取 Polymarket 或 CME FedWatch。缺定义、可比性或时效时正确降级。普通行情、持仓、余额和历史报告读取不附加方法取证。
+- 复用 [MCP 协议](../pocs/chatgpt_skills/test_policy_protocol.py)和[定向回归](../tests/test_execution_timing_method.py)，生产真实跨 Chat 消费按 [#175](https://github.com/song-buaa/WealthPilot/pull/175) 验证。无新工具、Provider、调度或交易授权。
