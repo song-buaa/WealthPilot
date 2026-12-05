@@ -58,10 +58,23 @@ def test_existing_tools_plus_policy_read_and_transition_without_writes(active,tm
                 timing = await c.call_tool('get_investment_policy_context', {'scope': scope, 'execution_timing': True})
                 value = timing.structured_content or json.loads(timing.content[0].text)
                 method = value['execution_timing_method']
-                assert method == reference() and method['status'] == 'PO_APPROVED' and method['version'] == '1.1'
+                assert method == reference() and method['status'] == 'PO_APPROVED' and method['version'] == '2.0'
                 assert 'THIRD_PARTY_REFERENCE' in method['guidance']
                 assert method['execution_authorized'] is False
                 assert value['policy_reference'] == context(7)['policy_reference']
+            for scope, focus, evidence in (('position', 'event_risk', 'Polymarket'),
+                                            ('portfolio', 'macro_risk', 'CME FedWatch')):
+                focused = await c.call_tool('get_investment_policy_context', {'scope': scope, 'evidence_focus': focus})
+                assert not focused.is_error
+                value = focused.structured_content or json.loads(focused.content[0].text)
+                method = value['execution_timing_method']
+                assert method == reference(focus) and evidence in method['evidence_workflow']
+                assert not method['execution_authorized']
+                assert value['policy_reference'] == context(7)['policy_reference']
+            invalid_focus = await c.call_tool('get_investment_policy_context', {'evidence_focus': 'new_provider'})
+            assert invalid_focus.is_error
+            for tool_name in ('get_investment_policy_context', 'start_position_analysis', 'review_portfolio'):
+                assert 'evidence_focus' in tools[tool_name].description
             with monkeypatch.context() as broken:
                 broken.setenv('WEALTHPILOT_POLICY_DB_PATH',str(tmp_path/'PRIVATE_PATH_SENTINEL.sqlite'))
                 missing=await c.call_tool('get_investment_policy_context',{'scope':'full'})

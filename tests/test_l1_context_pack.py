@@ -83,7 +83,7 @@ def test_timing_guidance_reaches_existing_l1_and_cannot_displace_required_eviden
     with bind_reference(True):
         guided, diag = ctx.messages(a, 'isolated trim timing', policy={}, holding={}, analysis_guidance=prompt_text())
         assert diag['analysis_guidance'] == 'included'
-        assert 'investment_execution_timing.v1' in guided[0]['content']
+        assert 'investment_execution_timing.v2.0' in guided[0]['content']
         assert guided[1] == baseline[1]
         monkeypatch.setattr(ctx, 'HARD_TOKENS', baseline_diag['estimated_with_frame_reserve'])
         retained, diag = ctx.messages(a, 'isolated trim timing', policy={}, holding={}, analysis_guidance=prompt_text())

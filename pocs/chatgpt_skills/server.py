@@ -30,6 +30,7 @@ from pocs.chatgpt_skills.trade_link import IBKRLinkOrder, LinkOrder, TradeLinkRe
 from pocs.chatgpt_skills.worker import SAFE_ERRORS, MODEL_ENV_KEYS, OWNER_EVIDENCE_ENV_KEY
 from pocs.chatgpt_skills.analysis import AnalysisRequest, AnalysisResult
 from backend.services.allocation_scenarios import TransitionRequest
+from backend.services.investment_policy.execution_timing import EvidenceFocus
 from pocs.chatgpt_skills.position_jobs import PositionJobs, PositionAnalysisJob
 from pocs.poc02_wealth_mcp import server as overview
 from pocs.chatgpt_skills.diagnostics import (ANALYSIS_OPERATIONS, request_run, diagnostic,
@@ -260,9 +261,13 @@ def create_server(settings):
         )
         if os.environ.get("WEALTHPILOT_POLICY_DB_PATH"):
             instructions.append(
-                "Use get_investment_policy_context for ACTIVE Policy or the approved execution-timing method "
-                "when applicable. A method lookup does not fetch market evidence. Follow the returned "
-                "evidence_workflow for timing and preserve evidence qualifications."
+                "For execution timing, request the approved investment decision evidence method through "
+                "get_investment_policy_context with execution_timing=true. For material company or industry events "
+                "use evidence_focus=event_risk with scope=position. For FOMC, portfolio macro risk or material "
+                "structural macro risk use evidence_focus=macro_risk with scope=portfolio. A method lookup alone "
+                "does not fetch market evidence or start paid research. Follow the returned evidence_workflow for "
+                "the applicable question. Verify official facts first and use your web search for relevant CME "
+                "FedWatch or Polymarket evidence if useful. Skip auxiliary evidence for pure data or report reads."
             )
         if prepare_config:
             instructions.append(
@@ -344,10 +349,11 @@ def create_server(settings):
         register_consumption(server, consumption_config, security_meta)
     if os.environ.get('WEALTHPILOT_POLICY_DB_PATH'):
         @server.tool(meta=security_meta,annotations=ToolAnnotations(read_only_hint=True,destructive_hint=False,open_world_hint=False),
-            description='Read the same verified active Policy Bundle as original Web/PEER/Allocation. No policy writes, broker sync or orders. NOT_ACTIVE is not activation. Scope is a projection only; portfolio and private path are server-controlled. For scope=risk, read current registered assets by default. An explicit snapshot_id selects a historical U1. No prepare or snapshot is generated. ETF observation amounts are research estimates with unknown tails. Use only formal policy_hits for risk decisions. Explain structured thresholds, never redefine them. For execution timing of new funds, builds, additions, trims, exits or rebalancing, set execution_timing=true to get the same PO-approved analysis method across chats. Method lookup by itself makes no market request. Current risk may use existing public valuation. Follow evidence_workflow before replying, actively filling applicable gaps via the existing tools. Disclose method version and evidence qualifications. Do not request it for pure quotes, holdings, historic reports, valuation, or strategic target design.')
+            description='Read the same verified active Policy Bundle as original Web/PEER/Allocation. No policy writes, broker sync or orders. NOT_ACTIVE is not activation. Scope is a projection only; portfolio and private path are server-controlled. For scope=risk, read current registered assets by default. An explicit snapshot_id selects a historical U1. No prepare or snapshot is generated. ETF observation amounts are research estimates with unknown tails. Use only formal policy_hits for risk decisions. Explain structured thresholds, never redefine them. For actual execution timing retain execution_timing=true. For material company or industry events or FOMC/portfolio/structural macro risk use evidence_focus=event_risk or macro_risk without setting execution_timing unless there is also a timing question. Use scope=position or portfolio to read only policy and the same approved evidence method. Current scope=risk may use existing public valuation. Method lookup itself fetches no observations and starts no research. Follow evidence_workflow with applicable existing tools and client web search. Disclose version and evidence limits. Skip for pure quotes, holdings, balances, historic reports, or valuation without a material evidence question.')
         def get_investment_policy_context(scope: Literal['portfolio','position','risk','full']='portfolio', symbol: str | None = None,
                 snapshot_id: Annotated[str, Field(pattern=r'^asset-view:v1:[1-9][0-9]{0,17}$')] | None = None,
-                execution_timing: StrictBool = False) -> dict:
+                execution_timing: StrictBool = False, evidence_focus: EvidenceFocus | None = None) -> dict:
+            include_method = execution_timing or evidence_focus is not None
             if snapshot_id is not None:
                 if scope != 'risk' or symbol is not None:
                     raise ToolError('POLICY_RISK_SNAPSHOT_SCOPE_REQUIRED')
@@ -361,13 +367,13 @@ def create_server(settings):
                     else:
                         result = context(settings.portfolio_id,consumer='mcp',view=scope,symbol=symbol)
                 except PolicyError:
-                    if not execution_timing:
+                    if not include_method:
                         raise ToolError('POLICY_CONTEXT_UNAVAILABLE') from None
                     result = {"mode": "UNAVAILABLE", "status": "UNAVAILABLE", "policy_reference": None,
                               "reason": "POLICY_CONTEXT_UNAVAILABLE", "execution_authorized": False}
-            if execution_timing:
+            if include_method:
                 from backend.services.investment_policy.execution_timing import reference
-                return {**result, 'execution_timing_method': reference()}
+                return {**result, 'execution_timing_method': reference(evidence_focus)}
             return result
         @server.tool(meta=security_meta,
             annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False),
@@ -632,7 +638,7 @@ def create_server(settings):
             "business Worker, may request external Providers and paid models, and persists private job receipts, "
             "results and evaluation samples. No sync, prepare or trades. "
             "Generate a unique request_id (for example a UUID; 1-128 letters/digits/:/_/-). No scope prefix is required; legacy scoped IDs are also accepted. "
-            "For actual entry/add/trim/exit timing, set request.execution_timing=true. For pure valuation or company research omit it. "
+            "For actual timing set request.execution_timing=true. For material company or industry events or macro risks set request.evidence_focus=event_risk or macro_risk. The read-only method can be obtained separately without starting a job. Omit both for pure valuation or routine company research. "
             "Keep the EXACT ID and identical request parameters when retrying a lost start response; it returns the existing job. "
             "Same ID with changed parameters is rejected across processes. request_scope is informational only. Receipts are durable in the configured private store: across restart the same ID never restarts accepted work. Never automatically re-submit after restart or unknown/expired job; only an explicit new user research request authorizes new work. "
             "Supply the same original AnalysisRequest (question, optional symbol/history/snapshot). No snapshot is required for normal LI research. "
@@ -646,16 +652,16 @@ def create_server(settings):
     # Result retrieval never starts work; private receipt/sample reconciliation is disclosed below.
     @server.tool(meta=security_meta, annotations=ToolAnnotations(read_only_hint=True,
         destructive_hint=False, idempotent_hint=True, open_world_hint=False),
-        description="Quickly read the SAME opaque job_id returned by start_position_analysis. Get may reconcile the same private job receipt and recover its evaluation sample. No model, Provider, Worker launch or PEER execution on get. Running: wait about 15 seconds between queries; no busy polling or new start ID. Completed: display result.conclusion as the main server-written report, including its limits. If result.scope.execution_timing_method is present, follow its evidence_workflow, including proactively filling applicable gaps. Apply qualified results in a separately attributed timing paragraph with their limitations and the method version. For a current timing question on an older report without evidence_workflow, read the approved method via get_investment_policy_context with execution_timing=true. Do not restart research to retrieve the method. Preserve the fiscal period, disclosure and evidence timestamps separately. Keep external supplements separately attributed and preserve stored holding, snapshot qualification, research intent and policy distinctions. Do not dump or paraphrase diagnostic JSON in the main reply. Use view=audit only when asked for citation mapping or technical receipts; it returns the original qualified conclusion and machine evidence in the same report schema; artifact metadata identifies the complete private wealthpilot.analysis.v1 result without exposing paths. Preserve report/full_artifact distinctions and original queried_at; this is NOT refreshed market data or new trading qualification. Respect partial/unavailable and original qualification/trading restrictions. Unknown/expired/restarted: disclose unavailable, never automatically re-run. Reports expire at configured retention; private artifacts and idempotency tombstones remain. Queries never start work. For an authorized evaluation, query_research_evaluations(job_id) reads the private sample and rubric; saving an AI initial evaluation requires separate user authorization. Evaluate actual content; report absence is N/R. Client draft submission never proves final user-visible delivery.")
+        description="Quickly read the SAME opaque job_id returned by start_position_analysis. Get may reconcile the same private job receipt and recover its evaluation sample. No model, Provider, Worker launch or PEER execution on get. Running: wait about 15 seconds between queries; no busy polling or new start ID. Completed: display result.conclusion as the main server-written report, including its limits. For pure report reads, present the saved result and its method version without extra evidence calls. When completing an active timing, material event or macro analysis, reuse its current result.scope.execution_timing_method when available. Otherwise read the current approved method via get_investment_policy_context with execution_timing=true or evidence_focus. Follow the applicable evidence_workflow and attribute new evidence separately with its limitations. Do not restart research to retrieve the method or rewrite the historical report. Preserve the fiscal period, disclosure and evidence timestamps separately. Keep external supplements separately attributed and preserve stored holding, snapshot qualification, research intent and policy distinctions. Do not dump or paraphrase diagnostic JSON in the main reply. Use view=audit only when asked for citation mapping or technical receipts; it returns the original qualified conclusion and machine evidence in the same report schema; artifact metadata identifies the complete private wealthpilot.analysis.v1 result without exposing paths. Preserve report/full_artifact distinctions and original queried_at; this is NOT refreshed market data or new trading qualification. Respect partial/unavailable and original qualification/trading restrictions. Unknown/expired/restarted: disclose unavailable, never automatically re-run. Reports expire at configured retention; private artifacts and idempotency tombstones remain. Queries never start work. For an authorized evaluation, query_research_evaluations(job_id) reads the private sample and rubric; saving an AI initial evaluation requires separate user authorization. Evaluate actual content; report absence is N/R. Client draft submission never proves final user-visible delivery.")
     def get_position_analysis_result(job_id: Annotated[str, Field(min_length=32, max_length=64,
             pattern=r"^[A-Za-z0-9_-]+$")], view: Literal['reader', 'audit'] = 'reader') -> PositionAnalysisJob:
         return position_jobs.get(job_id, view=view)
 
-    @server.tool(meta=security_meta, annotations=read, description="Synchronous compatibility only. A new request may use external Providers and paid models without a durable async job. For ChatGPT long single-symbol research use start_position_analysis + get_position_analysis_result to avoid the 120-second tunnel deadline. Do not use this as a fallback while a job is running. Single-symbol professional decision via existing PositionDecision/position_single PEER, rules, signals, research and new-entry logic. Supply user's question, optional symbol and relevant history. Pass target_versions and scenario_legs in request; bind each scenario to the same snapshot_id. Client claimed target confirmation is an assumption unless server evidence verifies it. Returns original conclusion/evidence/quality. No trades. Ask for clarification when needed; fallback/unavailable is not a valid recommendation.")
+    @server.tool(meta=security_meta, annotations=read, description="Synchronous compatibility only. A new request may use external Providers and paid models without a durable async job. For ChatGPT long single-symbol research use start_position_analysis + get_position_analysis_result to avoid the 120-second tunnel deadline. Do not use this as a fallback while a job is running. Single-symbol professional decision via existing PositionDecision/position_single PEER, rules, signals, research and new-entry logic. Supply user's question, optional symbol and relevant history. Pass target_versions and scenario_legs in request; bind each scenario to the same snapshot_id. Client claimed target confirmation is an assumption unless server evidence verifies it. Returns original conclusion/evidence/quality. Set request.execution_timing=true for execution timing or request.evidence_focus for material event or macro risk. No trades. Ask for clarification when needed; fallback/unavailable is not a valid recommendation.")
     def analyze_position(request: AnalysisRequest) -> AnalysisResult:
         return analysis_call("analyze_position", request)
 
-    @server.tool(meta=security_meta, annotations=read, description="Run a new portfolio review via original PortfolioReview/AssetAllocation PEER and AllocationService. May use external Providers and paid models. Reuse an eligible existing snapshot_id; this tool does not refresh accounts or prepare a view. Pass target_versions and scenario_legs in request with one snapshot_id; client claimed target confirmation alone is unverified. Weights refer to investment holdings, NOT full personal wealth. No sector inference without evidence. Preserve partial/failed sources. For existing new-funds or rebalance execution timing, set request.execution_timing=true and follow its evidence_workflow after establishing policy need and budget. Omit it for strategic targets or an ordinary review. No trades.")
+    @server.tool(meta=security_meta, annotations=read, description="Run a new portfolio review via original PortfolioReview/AssetAllocation PEER and AllocationService. May use external Providers and paid models. Reuse an eligible existing snapshot_id; this tool does not refresh accounts or prepare a view. Pass target_versions and scenario_legs in request with one snapshot_id; client claimed target confirmation alone is unverified. Weights refer to investment holdings, NOT full personal wealth. No sector inference without evidence. Preserve partial/failed sources. For execution timing set request.execution_timing=true after establishing policy need and budget. For material events or portfolio macro risk set request.evidence_focus=event_risk or macro_risk. Follow the returned evidence_workflow for the applicable question. Use the read-only policy context directly if you only need the method. Omit both for ordinary reviews without those questions. No trades.")
     def review_portfolio(request: AnalysisRequest) -> AnalysisResult:
         return analysis_call("review_portfolio", request)
 

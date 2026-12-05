@@ -22,6 +22,7 @@ class Turn(BaseModel):
 
 from backend.services.allocation_scenarios import StageTargets, ScenarioLeg
 from backend.services.position_analysis import ResearchIntent
+from backend.services.investment_policy.execution_timing import EvidenceFocus
 
 
 class AnalysisRequest(BaseModel):
@@ -35,11 +36,14 @@ class AnalysisRequest(BaseModel):
     scenario_legs: list[ScenarioLeg] = Field(default_factory=list,max_length=20)
     research_context: ResearchIntent | None = None
     execution_timing: StrictBool = False  # Explicit analysis intent, never evidence or authorization.
+    evidence_focus: EvidenceFocus | None = None
 
     def wire_payload(self):
         value = self.model_dump(mode="json")
         if not self.execution_timing:
             value.pop("execution_timing")  # Preserve old Worker requests and idempotency receipts.
+        if self.evidence_focus is None:
+            value.pop("evidence_focus")  # Keep legacy job fingerprints byte-compatible.
         return value
 
     @model_validator(mode="after")
@@ -298,9 +302,11 @@ async def analyze(path, portfolio_id, scenario, arguments, *, contract=None, syn
     from backend.services.investment_policy.consumers import finalize_output
     from backend.services.investment_policy.execution_timing import bind_reference
     from types import SimpleNamespace
-    timing = scenario in {"review_portfolio", "analyze_position"} and arguments.get("execution_timing") is True
+    supports_method = scenario in {"review_portfolio", "analyze_position"}
+    timing = supports_method and arguments.get("execution_timing") is True
+    focus = arguments.get("evidence_focus") if supports_method else None
     session=policy_current(portfolio_id)
-    with policy_bind(session), bind_reference(timing) as method:
+    with policy_bind(session), bind_reference(timing, evidence_focus=focus) as method:
         try:
             session.ensure_current()
             if session.mode=='POLICY_ACTIVE':
@@ -333,7 +339,9 @@ async def analyze(path, portfolio_id, scenario, arguments, *, contract=None, syn
                                'snapshot_id': request.snapshot_id, 'analysis_scope': 'investments',
                                **({'execution_timing_method': method} if method else {})},
                         conclusion=(conclusion + (f'执行时机参考 v{method["version"]}：先核实既定调整需求与预算。此估算未取得情绪或合格总回报证据。'
-                                       if method and method['status'] == 'PO_APPROVED' else '')),
+                                       if timing and method and method['status'] == 'PO_APPROVED' else '')
+                                    + (f'投资辅助决策证据 v{method["version"]}：先核实官方事件或宏观事实。此估算未取得市场预期证据。'
+                                       if focus and method and method['status'] == 'PO_APPROVED' else '')),
                         evidence={'allocation': estimate}, issues=estimate['issues'],
                         limitations=['风险指标仍需各自证据核验。' if denominator and session.registered_assets else
                                      '各类别占比以可核对小计为分母，资产范围或身份缺证会影响结果。']
