@@ -253,6 +253,59 @@ class IBKRHistoricalDataSource:
 
         return self._run_on_loop(load, timeout=self._timeout + 5)
 
+    def fetch_recent_us_trade_bars(self, tickers: tuple[str, ...]):
+        """One bounded batch of raw UTC 5-minute observations for US listings."""
+        from backend.services.action.open_orders import EXCHANGE_MARKET
+
+        self._ensure_connected()
+
+        async def load():
+            from ib_async import Stock
+
+            results = {}
+            slots = asyncio.Semaphore(4)
+
+            async def fetch(symbol):
+                async with slots:
+                    try:
+                        details = await asyncio.wait_for(
+                            self._ib.reqContractDetailsAsync(Stock(symbol, "SMART", "USD")),
+                            timeout=3,
+                        )
+                        if len(details) != 1:
+                            results[symbol] = ((), "IBKR_LISTING_UNVERIFIED", None)
+                            return
+                        contract = details[0].contract
+                        if (contract.conId <= 0 or contract.symbol != symbol or contract.secType != "STK"
+                                or contract.currency != "USD" or contract.exchange != "SMART"
+                                or EXCHANGE_MARKET.get(str(contract.primaryExchange or "").upper()) != "US"):
+                            results[symbol] = ((), "IBKR_LISTING_MISMATCH", None)
+                            return
+                        bars = await self._ib.reqHistoricalDataAsync(
+                            contract, endDateTime="", durationStr="3600 S", barSizeSetting="5 mins",
+                            whatToShow="TRADES", useRTH=False, formatDate=2, keepUpToDate=False,
+                            timeout=self._timeout,
+                        )
+                        observations = tuple((bar.date, bar.close, bar.volume) for bar in bars)
+                        results[symbol] = (observations, "" if observations else "IBKR_TRADE_BARS_UNAVAILABLE",
+                                           datetime.now(timezone.utc))
+                    except TimeoutError:
+                        results[symbol] = ((), "IBKR_LISTING_TIMEOUT", None)
+                    except Exception:
+                        results[symbol] = ((), "IBKR_TRADE_BARS_REQUEST_FAILED", None)
+
+            tasks = [asyncio.create_task(fetch(ticker)) for ticker in tickers]
+            try:
+                await asyncio.wait(tasks, timeout=12)
+            finally:
+                pending = [task for task in tasks if not task.done()]
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            return results
+
+        return self._run_on_loop(load, timeout=14)
+
     @staticmethod
     def _to_ib_contract(contract: ContractIdentity):
         from ib_async import Contract

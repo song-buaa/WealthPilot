@@ -92,6 +92,17 @@ def test_market_quote_is_readonly_and_never_uses_seed_in_fixture_mode(endpoint, 
             assert value["status"] == "UNAVAILABLE"
             assert all(row["reasons"] == ["MARKET_DATA_DISABLED"] for row in value["quotes"])
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+            quote = tools["get_market_quote"]
+            session = quote.input_schema["properties"]["session"]
+            assert session["default"] == "regular" and set(session["enum"]) == {"regular", "current"}
+            assert quote.annotations.read_only_hint and quote.annotations.open_world_hint
+            current = await client.call_tool("get_market_quote", {"symbols": ["AAPL:US"], "session": "current"})
+            assert not current.is_error
+            view = current.structured_content or json.loads(current.content[0].text)
+            assert view["quotes"][0]["current_session_available"] is False
+            assert view["quotes"][0]["reasons"] == ["MARKET_DATA_DISABLED"]
+            invalid_session = await client.call_tool("get_market_quote", {"symbols": ["AAPL:US"], "session": "overnight"})
+            assert invalid_session.is_error
             kline = tools["get_market_kline"]
             props = kline.input_schema["properties"]
             assert (props["count"]["default"], props["count"]["minimum"], props["count"]["maximum"]) == (100, 1, 500)

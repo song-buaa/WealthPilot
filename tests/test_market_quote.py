@@ -308,3 +308,126 @@ def test_lse_still_runs_after_tiger_makes_us_hedge_redundant(monkeypatch):
         assert us_av_done.wait(1)
     finally:
         _cache.clear()
+
+
+def test_us_informational_sessions_use_calendar_and_new_york_time():
+    from exchange_calendars import get_calendar
+
+    calendar = get_calendar("XNYS")
+    expectations = {
+        "2026-12-07T08:59:00+00:00": "CLOSED",
+        "2026-12-07T09:00:00+00:00": "PRE_MARKET",
+        "2026-12-07T14:30:00+00:00": "REGULAR",
+        "2026-12-07T21:00:00+00:00": "AFTER_HOURS",
+        "2026-12-08T01:00:00+00:00": "CLOSED",
+        "2026-07-06T08:00:00+00:00": "PRE_MARKET",
+        "2026-11-27T18:00:00+00:00": "AFTER_HOURS",
+        "2026-11-27T22:00:00+00:00": "CLOSED",
+        "2026-11-26T14:00:00+00:00": "CLOSED",
+        "2026-12-06T14:00:00+00:00": "CLOSED",
+    }
+    for stamp, expected in expectations.items():
+        assert svc._us_session_window(calendar, datetime.fromisoformat(stamp))[0] == expected
+
+
+def test_current_extended_quote_has_separate_official_close_and_partial_rows(monkeypatch):
+    from backend.services.pattern_data import ibkr_source
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return cls(2026, 12, 7, 14, 8, tzinfo=tz)
+
+    def tiger(symbols, market):
+        return {
+            symbol: svc._pack(
+                QuoteData(symbol, current_price=100, currency="USD", source="tiger",
+                          previous_close=90, provenance={"fetched_at": Clock.now(timezone.utc).isoformat()}),
+                market, Clock.now(timezone.utc), day=date(2026, 12, 4), kind="EOD")
+            for symbol in symbols
+        }, ""
+
+    requests = []
+
+    class Source:
+        def __init__(self, *, client_id, timeout):
+            assert client_id != 0
+
+        def fetch_recent_us_trade_bars(self, tickers):
+            requests.append(set(tickers))
+            def stamp(value):
+                return Clock.fromisoformat(value + "+00:00")
+            return {
+                "BRK B": ((
+                    (stamp("2026-12-05T00:55:00"), 200, 100),
+                    (stamp("2026-12-07T13:45:00"), 105, 100),
+                    (stamp("2026-12-07T13:50:00"), 999, 100),
+                ), "", Clock.now(timezone.utc)),
+                "ANT": ((), "IBKR_LISTING_UNVERIFIED", None),
+            }
+
+        def shutdown(self):
+            requests.append("shutdown")
+
+    _cache.clear()
+    monkeypatch.setattr(svc, "datetime", Clock)
+    monkeypatch.setattr(svc, "_tiger", tiger)
+    monkeypatch.setattr(ibkr_source, "IBKRHistoricalDataSource", Source)
+    out = svc.market_quotes(["BRK.B:US", "ANT:US"], allow_network=True, session="current")
+    assert out["status"] == "PARTIAL"
+    first, second = out["quotes"]
+    assert first["price"] == 105 and first["change_pct"] == 5
+    assert first["market_state"] == "CLOSED" and first["market_session"] == first["session"] == "PRE_MARKET"
+    assert first["price_basis"] == "COMPLETED_BAR_CLOSE"
+    assert first["quote_time"] == "2026-12-07T13:50:00+00:00"
+    assert first["last_regular_close"]["trading_date"] == "2026-12-04"
+    assert first["last_regular_close"]["price"] == 100
+    assert second["price"] is None and second["last_regular_close"]["price"] == 100
+    assert second["reasons"] == ["IBKR_LISTING_UNVERIFIED"]
+    again = svc.market_quotes(["BRK.B:US"], allow_network=True, session="current")["quotes"][0]
+    assert again["cache_hit"] and again["quote_time"] == first["quote_time"] and again["fetched_at"] == first["fetched_at"]
+    assert requests == [{"BRK B", "ANT"}, "shutdown"]
+    old = svc.market_quotes(["BRK.B:US"], allow_network=True)["quotes"][0]
+    assert old["price"] == 100 and old["change"] == 10 and "market_session" not in old
+    _cache.clear()
+
+
+def test_after_hours_uses_same_day_formal_close_and_leaves_boundary_gaps(monkeypatch):
+    clock = ["2026-12-07T21:28:00+00:00"]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return cls.fromisoformat(clock[0]).astimezone(tz)
+
+    def legacy(symbols, *, allow_network):
+        return {"quotes": [
+            {"symbol": "NVDA:US", "market": "US", "provider": "tiger", "status": "AVAILABLE",
+             "price": 100, "previous_close": 97, "session": "REGULAR", "price_type": "CLOSE",
+             "freshness": "RECENT_CLOSE", "quote_time": "2026-12-07T21:00:00+00:00",
+             "trading_date": "2026-12-07", "fetched_at": "2026-12-07T21:27:00+00:00"},
+            {"symbol": "BTCUSDT:SPOT", "market": "SPOT", "status": "AVAILABLE", "price": 50},
+        ]}
+
+    def extended(symbols, phase):
+        assert list(symbols) == ["NVDA:US"]
+        return {"NVDA:US": {"symbol": "NVDA:US", "price": 102, "session": "AFTER_HOURS",
+                            "quote_time": "2026-12-07T21:10:00+00:00", "freshness": "DELAYED"}}, {}
+
+    monkeypatch.setattr(svc, "datetime", Clock)
+    monkeypatch.setattr(svc, "market_quotes", legacy)
+    monkeypatch.setattr(svc, "_extended_quotes", extended)
+    first, second = svc._current_market_quotes(["NVDA:US", "BTCUSDT"], True)["quotes"]
+    assert first["change"] == 2 and first["change_pct"] == 2
+    assert first["change_reference_date"] == "2026-12-07"
+    assert second == legacy([], allow_network=True)["quotes"][1]
+
+    for stamp, phase in (("2026-12-07T21:10:00+00:00", "AFTER_HOURS"),
+                         ("2026-12-08T01:00:01+00:00", "CLOSED")):
+        clock[0] = stamp
+        # Without a complete bar from the current session, only the separate
+        # formal-close object can carry a price.
+        monkeypatch.setattr(svc, "_extended_quotes", lambda *_: ({}, {}))
+        first = svc._current_market_quotes(["NVDA:US", "BTCUSDT"], True)["quotes"][0]
+        assert first["market_session"] == phase and first["price"] is None
+        assert first["last_regular_close"]["price"] == 100
+        assert first["current_session_available"] is False and first["overnight_supported"] is False

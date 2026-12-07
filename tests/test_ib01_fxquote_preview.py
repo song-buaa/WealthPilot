@@ -142,7 +142,7 @@ def test_type_fix_does_not_relax_original_execution_safety(api, cached_fx, monke
 
 
 def test_daily_rate_remains_usable_for_funds_and_risk_after_hours_and_failed_refresh(api, monkeypatch, tmp_path):
-    from datetime import datetime
+    from datetime import date, datetime
     from zoneinfo import ZoneInfo
 
     import app.fx_service as fx
@@ -153,6 +153,11 @@ def test_daily_rate_remains_usable_for_funds_and_risk_after_hours_and_failed_ref
         @classmethod
         def now(cls, tz=None):
             return cls.current.astimezone(tz)
+
+    class CalendarDate(date):
+        @classmethod
+        def today(cls):
+            return Clock.current.date()
 
     class Provider:
         calls = 0
@@ -169,6 +174,7 @@ def test_daily_rate_remains_usable_for_funds_and_risk_after_hours_and_failed_ref
     monkeypatch.setenv("WEALTHPILOT_FX_DAILY_CACHE", str(path))
     monkeypatch.setattr(fx, "fx_service", service)
     monkeypatch.setattr(fx, "datetime", Clock)
+    monkeypatch.setattr(fx, "calendar_date", CalendarDate)
     service.refresh_daily({"USD"})
     _, engine, _ = api
 

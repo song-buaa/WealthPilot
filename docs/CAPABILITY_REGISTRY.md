@@ -25,6 +25,10 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 
 历史 S3 P2 本地研究候选沿[原Financial Research](../backend/services/market_data/financial_research.py)增加显式同EPS窗口的经营流量桥，复用[原估值/排序](../backend/services/market_data/quality_valuation.py)和[归档](../backend/services/quality_valuation_research.py)；[薄研究适配](../backend/services/s3_operating_research.py)消费公司特定经营dossier，提供五年收入/利润率/below-line/股份路径、联合敏感性、反推和新旧对照，不改变原事实信任Owner、四底线或旧方法。仅显式内部CLI，非生产MCP；实装边界、独立复算和未知见[S3 P2说明](v4.3/S3_P2_OPERATING_RESEARCH.md)。P2.1增量在原SEC Owner增加opt-in `asfiled_annual_eps()`及原S3适配中的披露时钟/稀疏年度PE校准，已知未桥接跨类别权益事件拒绝可比回报，默认财务事实链不变；沿同一说明与CLI，不新增入口平台。本地工程和专业评分单独留证，不表示完整盈利预测、8分达标或交易资格。
 
+### 4.1 Data Center 能力建设原则
+
+以真实应用场景决定建设范围。优先选择满足需求且接入、研发、维护成本最低的方案，充分复用现有 Alpha Vantage Premium、券商 API 和已验证的数据源。应用优先使用现有 MCP 入口和数据路径，只有明确需要时才扩展工具或架构。来源、时效、质量及覆盖限制以实际证据披露。供应商 API 清单用于发现可复用能力，建设顺序由实际业务价值决定。
+
 ## MCP 工具清单
 
 历史首次盘点以主线 `5237a890768be24f0d52d3ce5464e1f7e15e4356` 的注册代码为准。生产启用状态来自 2026-12-01 #170 生产读回与私有 ChatGPT 工具发现，共确认 29 项。2026-12-02 的 #181 发布读回为 35 项；行情与消费已进入生产注册清单，实际业务与定时运行资格按交付收据判定。数量用于追溯读回。公开 Schema、描述、参数、注解及错误码以代码为唯一权威。下表保留原技术 Owner；括号内为正式业务归属。
@@ -78,7 +82,7 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 | `get_consumption_status` | 按运行 ID 查同步，或读覆盖和质量 | 消费分析（4.8） | [私有 API](../backend/api/consumption_mcp.py) | 私有只读，无隐式同步 | 生产注册 · KEEP，写入和调度另行判定 |
 | `get_consumption_statistics` | 读日期范围内净消费、分类和趋势 | 消费分析（4.8） | [私有 API](../backend/api/consumption_mcp.py)、[Analytics](../backend/services/consumption/analytics.py) | 私有只读 | 生产注册 · KEEP，写入和调度另行判定 |
 | `list_consumption_details` | 按日期、账户、金额等筛选消费明细或候选 | 消费分析（4.8） | [私有 API](../backend/api/consumption_mcp.py)、[候选复核](../backend/services/consumption/candidate_review.py) | 私有只读，无分类或候选状态写入 | 生产注册 · KEEP，写入和调度另行判定 |
-| `get_market_quote` | 有限标的批量行情及报价质量 | 市场数据（4.1） | [Server](../pocs/chatgpt_skills/server.py)、[Worker](../pocs/chatgpt_skills/worker.py)、[QuoteService](../backend/services/market_data/quote_service.py) | 可访问只读行情源，保留延迟、来源和失败状态；不接账务同步 | 生产 · KEEP，ChatGPT 发现及调用已验收（#174） |
+| `get_market_quote` | 有限标的批量行情及报价质量。可选 `session=current` 查询美股当前盘前或盘后，默认 `regular` | 市场数据（4.1） | [Server](../pocs/chatgpt_skills/server.py)、[Worker](../pocs/chatgpt_skills/worker.py)、[QuoteService](../backend/services/market_data/quote_service.py) | 可访问只读行情源，保留延迟、来源和失败状态；不接账务同步 | 生产 · KEEP，ChatGPT 发现及调用已验收（#174） |
 | `get_market_kline` | 受限历史 K 线与报价口径 | 市场数据（4.1） | [Server](../pocs/chatgpt_skills/server.py)、[Worker](../pocs/chatgpt_skills/worker.py)、[Public Kline](../backend/services/market_data/public_kline.py) | 可访问只读行情源，按口径返回；count 默认 100、范围 1–500，显式起止仍受 count 限制。先核完整 bar 与覆盖，资格见返回证据及已签发方法 | 生产 · KEEP，ChatGPT 发现及调用已验收（#174） |
 | `get_market_data` | 独立查询分析师目标价与五档评级、收入/EPS 预测、估值、三类报表、历史 EPS 与 ETF 成分 | 市场数据（4.1），MCP 合同（4.0） | [Server](../pocs/chatgpt_skills/server.py)、[Worker](../pocs/chatgpt_skills/worker.py)、[独立查询](../backend/services/market_data/standalone.py)、[AV 原端点](../backend/services/market_data/av_fundamentals_service.py) | 同类 1–5 个明确 US 市场标的，逐标返回状态。按需使用 AV 原端点、缓存与进程内节流。无 LLM、专业研究、同步、持久业务写入或交易 | V1.0 候选 · 生产发布与 ChatGPT 消费待验收 |
 
@@ -371,6 +375,7 @@ C 风险、D 模拟、E 预览和 F 复核默认消费原 Allocation 的当前�
 - 不启动 PEER、资产同步、prepare 或交易，不创建持久资产视图。伦敦仅支持已核实的 IB01、CBU3 美元上市份额的 AV 原始已完成日收盘，与日 K 线共用来源，沿用原请求截止时间及 AV 节奏。最近收盘按 XLON 交易日复用；更早缓存标记陈旧。
 
 - P0.1 使用经实际响应证明的 AV 15 分钟延迟报价与分钟线。日期级 Snapshot 保留日期精度，分钟线参考价标注为已完成 K 线收盘；港股在原快照失败时尝试 Tiger 原始 5 分钟参考价。按交易日历过滤半日市及非正常时段，行情授权与实时资格独立。
+- 美股 `get_market_quote(session="current")` 通过原行情执行池，以单次短时只读 IBKR 历史会话读取最近可证实完成的原始 5 分钟成交 K 线。返回价格所属时段、查询时段及实际观测时点，报表没有精确延迟授权标签时保留未知。盘前以上一正式收盘为变动基准，盘后以当日正式收盘为基准。当前时段缺价时，正式收盘仅随 `last_regular_close` 单列。夜盘未接入。原正常时段报价与历史 K 线合同保持。
 - `get_market_kline` 复用 [原 KlineProvider Registry](../backend/services/execution_plan/kline_provider.py) 的[行情读取配置](../backend/services/market_data/public_kline.py)。支持单证券最多 500 根，明确实际周期、价格口径、时区、日期范围及完成状态。可选 US 日线列出单独的 adjusted close，OHLC 仍是原始价格。显式区间的覆盖按可核验的交易日日历判定，无法确认完整性时仅报告已观察范围。不启动专业研究，不进入交易或严格 PIT 合同。
 - `get_market_data` 一次选择一种金融数据类型。估值对比使用 `company_overview`；预测的财年和财季分别投影，收入与 EPS 分别保留样本数，预测默认取 UTC 查询日及之后最近财政期末，可按需读取已结束期或所有已提供期。财报和历史盈利默认每类最近 4 期，可指定年度或季度，上限 20。覆盖字段记录返回的实际期末、期数不足和逐期关键缺项。ETF 默认取 AV 原生有效权重降序前 20 项，上限 100；同权保持供应商顺序，无法排名的记录和全基金分布分别报告。缓存命中保留供应商原始抓取时间。目标价观测时点、ETF 成分生效日及净资产币种缺证时维持未知，来源观察不授予专业、PIT 或交易资格。简单金融数据问题可直接查询该工具。
 

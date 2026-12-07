@@ -1,7 +1,7 @@
 """Read-only point quotes over existing provider transports and process cache."""
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextvars import ContextVar
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as wall_time, timedelta, timezone
 from math import isfinite
 from pathlib import Path
 import os
@@ -703,10 +703,14 @@ def _unavailable(symbol, market, reasons):
     return row
 
 
-def market_quotes(raw_symbols, *, allow_network):
+def market_quotes(raw_symbols, *, allow_network, session="regular"):
     if (not isinstance(raw_symbols, list) or not 1 <= len(raw_symbols) <= 20
             or any(not isinstance(raw, str) or not 1 <= len(raw) <= 24 for raw in raw_symbols)):
         raise ValueError("MARKET_QUOTE_BATCH_INVALID")
+    if session == "current":
+        return _current_market_quotes(raw_symbols, allow_network)
+    if session != "regular":
+        raise ValueError("MARKET_QUOTE_SESSION_INVALID")
     started = time.monotonic()
     deadline = started + BATCH_SECONDS
     rows, pending, invalid, last_good = {}, {}, {}, {}
@@ -762,3 +766,175 @@ def market_quotes(raw_symbols, *, allow_network):
     available = sum(row["status"] == "AVAILABLE" for row in ordered)
     return dict(status="OK" if available == len(ordered) else "PARTIAL" if available else "UNAVAILABLE",
                 quotes=ordered, elapsed_ms=round((time.monotonic() - started) * 1000))
+
+
+def _us_session_window(calendar, stamp):
+    """Informational US quote window, not an order's venue or session eligibility."""
+    local = stamp.astimezone(calendar.tz)
+    day = local.date()
+    schedule = calendar.schedule.loc[day:day]
+    if schedule.empty:
+        return "CLOSED", None, None
+    row = schedule.iloc[0]
+    pre_open = datetime.combine(day, wall_time(4), calendar.tz)
+    regular_end = row["close"].astimezone(calendar.tz)
+    post_close = datetime.combine(day, wall_time(17 if regular_end.hour < 16 else 20), calendar.tz)
+    if pre_open <= stamp < row["open"]:
+        return "PRE_MARKET", pre_open, row["open"]
+    if row["open"] <= stamp < regular_end:
+        return "REGULAR", row["open"], regular_end
+    if regular_end <= stamp < post_close:
+        return "AFTER_HOURS", regular_end, post_close
+    return "CLOSED", None, None
+
+
+def _completed_ibkr_bar(symbol, observations, fetched_at, now, calendar):
+    phase, start, end = _us_session_window(calendar, now)
+    if phase not in {"PRE_MARKET", "AFTER_HOURS"}:
+        return None
+    bars = {}
+    for stamp, close, volume in observations:
+        if (not isinstance(stamp, datetime) or stamp.utcoffset() is None
+                or stamp.second or stamp.microsecond or stamp.minute % 5 or stamp > fetched_at):
+            continue
+        if stamp in bars:
+            return None
+        bars[stamp] = _number(close, positive=True) if _number(volume, positive=True) else None
+    ordered = sorted(bars)
+    # An IBKR historical reply can include the ongoing bar. A later bar
+    # timestamp proves the preceding interval has ended in the source data.
+    for stamp in reversed(ordered[:-1]):
+        finish = stamp + timedelta(minutes=5)
+        if start <= stamp < finish <= end and bars[stamp] and now - finish <= timedelta(minutes=30):
+            return dict(symbol=symbol, market="US", currency="USD", price=bars[stamp], provider="ibkr",
+                        price_type="BAR_REFERENCE", freshness="RECENT_BAR",
+                        price_basis="COMPLETED_BAR_CLOSE", delayed_minutes=None,
+                        entitlement="UNVERIFIED", access="HISTORICAL_TRADES",
+                        bar_period="5m", bar_start_at=stamp.isoformat(), quote_time=finish.isoformat(),
+                        trading_date=stamp.astimezone(calendar.tz).date().isoformat(),
+                        time_precision="MINUTE", fetched_at=fetched_at.isoformat(), session=phase,
+                        cache_hit=False)
+    return None
+
+
+def _ibkr_extended_batch(symbols):
+    from backend.services.pattern_data.ibkr_source import IBKRHistoricalDataSource, PatternDataSourceError
+
+    tickers = {"BRK B" if symbol == "BRK.B:US" else parse_symbol(symbol)[0]: symbol
+               for symbol in symbols}
+    # Dedicated, nonzero read-only session. No account data or order binding
+    # on startup. _submit permits just one such batch in the Worker.
+    source = IBKRHistoricalDataSource(client_id=9487, timeout=3)
+    try:
+        facts = source.fetch_recent_us_trade_bars(tuple(tickers))
+    except (PatternDataSourceError, ImportError):
+        return {}, dict.fromkeys(symbols, "IBKR_EXTENDED_CONNECTION_UNAVAILABLE")
+    finally:
+        source.shutdown()
+    now = datetime.now(timezone.utc)
+    calendar, _, _ = _session("US", now)
+    rows, failures = {}, {}
+    for ticker, symbol in tickers.items():
+        observations, reason, fetched_at = facts.get(ticker, ((), "IBKR_EXTENDED_QUERY_BUDGET_EXHAUSTED", None))
+        if fetched_at and (result := _completed_ibkr_bar(symbol, observations, fetched_at, now, calendar)):
+            rows[symbol] = result
+            set_cached("mcp:market_quote:ibkr_extended:" + symbol, result, 60)
+        else:
+            failures[symbol] = reason or "IBKR_NO_COMPLETE_BAR_IN_CURRENT_SESSION"
+    return rows, failures
+
+
+def _extended_quotes(symbols, phase):
+    now = datetime.now(timezone.utc)
+    rows, missing = {}, []
+    for symbol in symbols:
+        cached = get_cached("mcp:market_quote:ibkr_extended:" + symbol)
+        if (cached and cached["session"] == phase and
+                timedelta(0) <= now - datetime.fromisoformat(cached["quote_time"]) <= timedelta(minutes=30)):
+            rows[symbol] = dict(cached, cache_hit=True)
+        else:
+            missing.append(symbol)
+    if not missing:
+        return rows, {}
+    task, reason = _submit("IBKR_EXTENDED", "US", missing, _ibkr_extended_batch, (missing,))
+    if task is None:
+        return rows, dict.fromkeys(missing, reason)
+    future, job = task
+    try:
+        found, failures = future.result(timeout=22)
+    except TimeoutError:
+        job.stop.set()
+        future.cancel()
+        return rows, dict.fromkeys(missing, "IBKR_EXTENDED_QUERY_BUDGET_EXHAUSTED")
+    rows.update(found)
+    return rows, failures if isinstance(failures, dict) else dict.fromkeys(missing, failures)
+
+
+def _current_market_quotes(raw_symbols, allow_network):
+    started = time.monotonic()
+    regular = market_quotes(raw_symbols, allow_network=allow_network)
+    calendar, _, _ = _session("US", datetime.now(timezone.utc))
+    phase, _, _ = _us_session_window(calendar, datetime.now(timezone.utc))
+    symbols = dict.fromkeys(row["symbol"] for row in regular["quotes"] if row.get("market") == "US")
+    extended, failures = {}, {}
+    if allow_network and symbols and phase in {"PRE_MARKET", "AFTER_HOURS"}:
+        extended, failures = _extended_quotes(symbols, phase)
+
+    now = datetime.now(timezone.utc)
+    _, last_close, state = _session("US", now)
+    phase, phase_start, phase_end = _us_session_window(calendar, now)
+    reference_date = last_close.isoformat() if last_close else None
+    rows = []
+    for original in regular["quotes"]:
+        if original.get("market") != "US":
+            rows.append(original)
+            continue
+        symbol = original["symbol"]
+        close = None
+        if (original.get("price_type") == "CLOSE" and original.get("freshness") == "RECENT_CLOSE"
+                and original.get("trading_date") == reference_date):
+            close = dict(price=original["price"], trading_date=reference_date,
+                         provider=original["provider"], quote_time=original.get("quote_time"),
+                         fetched_at=original["fetched_at"], time_precision=original.get("time_precision"))
+
+        if phase == "REGULAR":
+            candidate = original
+        else:
+            candidate = extended.get(symbol, {})
+        stamp = candidate.get("quote_time")
+        traded = datetime.fromisoformat(stamp) if stamp else None
+        current = bool(phase_start is not None and candidate.get("price") and candidate.get("session") == phase
+                       and (traded is not None and phase_start <= traded <= phase_end and
+                            timedelta(0) <= now - traded <= timedelta(minutes=30))
+                       and candidate.get("freshness") in {"REALTIME", "DELAYED", "RECENT_BAR"})
+        if current:
+            row = dict(candidate, status="AVAILABLE", reasons=candidate.get("reasons", []))
+            if phase == "REGULAR" and candidate.get("previous_close") and reference_date:
+                close = dict(price=candidate["previous_close"], trading_date=reference_date,
+                             provider=candidate["provider"], quote_time=None,
+                             fetched_at=candidate["fetched_at"], time_precision="DATE")
+            elif phase != "REGULAR":
+                reference = close["price"] if close else None
+                change = candidate["price"] - reference if reference else None
+                row.update(previous_close=reference, change_reference=reference, change=change,
+                           change_pct=change / reference * 100 if reference else None,
+                           change_basis="LAST_OFFICIAL_REGULAR_CLOSE" if reference else None)
+        else:
+            reason = failures.get(symbol)
+            if reason is None:
+                reason = ("MARKET_DATA_DISABLED" if not allow_network else
+                          "US_EXTENDED_WINDOW_CLOSED_OVERNIGHT_UNAVAILABLE" if phase == "CLOSED" else
+                          "NO_QUALIFIED_CURRENT_SESSION_PRICE")
+            row = _unavailable(symbol, "US", list(dict.fromkeys(
+                [reason, *(original.get("reasons", []) if phase == "REGULAR" else [])])))
+        row.update(market_state=original.get("market_state") if original.get("market_state") == "HALTED" else state,
+                   market_session=phase, current_session_available=current,
+                   last_regular_close=close, queried_at=now.isoformat(),
+                   change_reference_date=close["trading_date"] if close and current else None,
+                   overnight_supported=False)
+        if original.get("market_state") == "HALTED":
+            row["reasons"] = [*row["reasons"], "HALTED_REPORTED_BY_REGULAR_SOURCE"]
+        rows.append(row)
+    available = sum(row["status"] == "AVAILABLE" for row in rows)
+    return dict(status="OK" if available == len(rows) else "PARTIAL" if available else "UNAVAILABLE",
+                quotes=rows, elapsed_ms=round((time.monotonic() - started) * 1000))
