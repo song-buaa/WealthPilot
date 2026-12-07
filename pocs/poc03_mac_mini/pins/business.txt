@@ -52,3 +52,6 @@ tzdata==2025.3
 tzlocal==5.4.4
 urllib3==2.8.0
 websocket-client==1.9.2
+ib_async==2.1.0
+aeventkit==2.1.0
+nest-asyncio==1.6.0

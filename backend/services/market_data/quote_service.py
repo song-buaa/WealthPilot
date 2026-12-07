@@ -1,5 +1,4 @@
 """Read-only point quotes over existing provider transports and process cache."""
-from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextvars import ContextVar
 from datetime import date, datetime, time as wall_time, timedelta, timezone
@@ -770,7 +769,7 @@ def market_quotes(raw_symbols, *, allow_network, session="regular"):
 
 
 def _us_session_window(calendar, stamp):
-    """Informational AV US window, not an order's venue or session eligibility."""
+    """Informational US quote window, not an order's venue or session eligibility."""
     local = stamp.astimezone(calendar.tz)
     day = local.date()
     schedule = calendar.schedule.loc[day:day]
@@ -789,76 +788,86 @@ def _us_session_window(calendar, stamp):
     return "CLOSED", None, None
 
 
-def _av_extended_quote(symbol, deadline):
-    from backend.services.market_data.public_kline import av_rows, observed_bars
+def _completed_ibkr_bar(symbol, observations, fetched_at, now, calendar):
+    phase, start, end = _us_session_window(calendar, now)
+    if phase not in {"PRE_MARKET", "AFTER_HOURS"}:
+        return None
+    bars = {}
+    for stamp, close, volume in observations:
+        if (not isinstance(stamp, datetime) or stamp.utcoffset() is None
+                or stamp.second or stamp.microsecond or stamp.minute % 5 or stamp > fetched_at):
+            continue
+        if stamp in bars:
+            return None
+        bars[stamp] = _number(close, positive=True) if _number(volume, positive=True) else None
+    ordered = sorted(bars)
+    # An IBKR historical reply can include the ongoing bar. A later bar
+    # timestamp proves the preceding interval has ended in the source data.
+    for stamp in reversed(ordered[:-1]):
+        finish = stamp + timedelta(minutes=5)
+        if start <= stamp < finish <= end and bars[stamp] and now - finish <= timedelta(minutes=30):
+            return dict(symbol=symbol, market="US", currency="USD", price=bars[stamp], provider="ibkr",
+                        price_type="BAR_REFERENCE", freshness="RECENT_BAR",
+                        price_basis="COMPLETED_BAR_CLOSE", delayed_minutes=None,
+                        entitlement="UNVERIFIED", access="HISTORICAL_TRADES",
+                        bar_period="5m", bar_start_at=stamp.isoformat(), quote_time=finish.isoformat(),
+                        trading_date=stamp.astimezone(calendar.tz).date().isoformat(),
+                        time_precision="MINUTE", fetched_at=fetched_at.isoformat(), session=phase,
+                        cache_hit=False)
+    return None
 
-    rate_key = "mcp:market_quote:av_rate_limit"
-    if blocked := get_cached(rate_key):
-        return {}, blocked
-    job = _CURRENT_JOB.get()
+
+def _ibkr_extended_batch(symbols):
+    from backend.services.pattern_data.ibkr_source import IBKRHistoricalDataSource, PatternDataSourceError
+
+    tickers = {"BRK B" if symbol == "BRK.B:US" else parse_symbol(symbol)[0]: symbol
+               for symbol in symbols}
+    # Dedicated, nonzero read-only session. No account data or order binding
+    # on startup. _submit permits just one such batch in the Worker.
+    source = IBKRHistoricalDataSource(client_id=9487, timeout=3)
     try:
-        chart = av_rows(symbol, "5m", extended_hours=True, deadline=deadline,
-                        cancel=job.stop, on_stage=_trace, min_budget=AV_EXPECTED_RESPONSE_SECONDS)
-        now = datetime.now(timezone.utc)
-        calendar, _, _ = _session("US", now)
-        session, start, end = _us_session_window(calendar, now)
-        if session not in {"PRE_MARKET", "AFTER_HOURS"}:
-            return {}, "US_SESSION_CHANGED"
-        bars, _, _ = observed_bars(chart, "US", at=now)
-    except (ValueError, TypeError, KeyError) as error:
-        reason = str(error)
-        if reason == "AV_RATE_LIMITED":
-            set_cached(rate_key, reason, 60)
-        return {}, reason if re.fullmatch(r"AV_[A-Z0-9_]+", reason) else "AV_EXTENDED_BARS_INVALID"
-
-    for bar in reversed(bars):
-        begin = datetime.fromisoformat(bar["start_at"])
-        finish = datetime.fromisoformat(bar["end_at"])
-        if bar["complete"] and bar["volume"] > 0 and start <= begin < finish <= end:
-            if now - finish > timedelta(minutes=30):
-                return {}, "AV_EXTENDED_BAR_STALE"
-            return {symbol: dict(symbol=symbol, market="US", currency="USD", price=bar["close"],
-                                 provider=chart.source, price_type="DELAYED", freshness="DELAYED",
-                                 price_basis="COMPLETED_BAR_CLOSE", delayed_minutes=chart.delayed_minutes,
-                                 access="BAR_REFERENCE", bar_period=chart.period,
-                                 bar_start_at=bar["start_at"], quote_time=finish.isoformat(),
-                                 trading_date=bar["trading_date"], time_precision="MINUTE",
-                                 fetched_at=chart.diagnostics["fetched_at"], session=session,
-                                 cache_hit=chart.diagnostics.get("cache_hit", False))}, ""
-    return {}, "AV_NO_COMPLETE_BAR_IN_CURRENT_SESSION"
+        facts = source.fetch_recent_us_trade_bars(tuple(tickers))
+    except (PatternDataSourceError, ImportError):
+        return {}, dict.fromkeys(symbols, "IBKR_EXTENDED_CONNECTION_UNAVAILABLE")
+    finally:
+        source.shutdown()
+    now = datetime.now(timezone.utc)
+    calendar, _, _ = _session("US", now)
+    rows, failures = {}, {}
+    for ticker, symbol in tickers.items():
+        observations, reason, fetched_at = facts.get(ticker, ((), "IBKR_EXTENDED_QUERY_BUDGET_EXHAUSTED", None))
+        if fetched_at and (result := _completed_ibkr_bar(symbol, observations, fetched_at, now, calendar)):
+            rows[symbol] = result
+            set_cached("mcp:market_quote:ibkr_extended:" + symbol, result, 60)
+        else:
+            failures[symbol] = reason or "IBKR_NO_COMPLETE_BAR_IN_CURRENT_SESSION"
+    return rows, failures
 
 
-def _extended_quotes(symbols):
-    # Shorter than the Worker IPC deadline even after the original quote batch.
-    deadline = time.monotonic() + 22
-    remaining = deque(symbols)
-    active, rows, failures = {}, {}, {}
-    while remaining or active:
-        while remaining and len(active) < 5 and deadline - time.monotonic() >= AV_EXPECTED_RESPONSE_SECONDS:
-            symbol = remaining.popleft()
-            task, reason = _submit("AV_EXTENDED", symbol, [symbol], _av_extended_quote, (symbol, deadline))
-            if task:
-                future, job = task
-                active[future] = (symbol, job)
-            else:
-                failures[symbol] = reason
-        if not active:
-            break
-        done, _ = wait(active, timeout=max(0, deadline - time.monotonic()), return_when=FIRST_COMPLETED)
-        if not done:
-            break
-        for future in done:
-            symbol, _ = active.pop(future)
-            found, reason = future.result()
-            rows.update(found)
-            if reason:
-                failures[symbol] = reason
-    for future, (symbol, job) in active.items():
+def _extended_quotes(symbols, phase):
+    now = datetime.now(timezone.utc)
+    rows, missing = {}, []
+    for symbol in symbols:
+        cached = get_cached("mcp:market_quote:ibkr_extended:" + symbol)
+        if (cached and cached["session"] == phase and
+                timedelta(0) <= now - datetime.fromisoformat(cached["quote_time"]) <= timedelta(minutes=30)):
+            rows[symbol] = dict(cached, cache_hit=True)
+        else:
+            missing.append(symbol)
+    if not missing:
+        return rows, {}
+    task, reason = _submit("IBKR_EXTENDED", "US", missing, _ibkr_extended_batch, (missing,))
+    if task is None:
+        return rows, dict.fromkeys(missing, reason)
+    future, job = task
+    try:
+        found, failures = future.result(timeout=22)
+    except TimeoutError:
         job.stop.set()
         future.cancel()
-        failures[symbol] = job.budget_reason()
-    failures.update(dict.fromkeys(remaining, "AV_EXTENDED_DISPATCH_BUDGET_EXHAUSTED"))
-    return rows, failures
+        return rows, dict.fromkeys(missing, "IBKR_EXTENDED_QUERY_BUDGET_EXHAUSTED")
+    rows.update(found)
+    return rows, failures if isinstance(failures, dict) else dict.fromkeys(missing, failures)
 
 
 def _current_market_quotes(raw_symbols, allow_network):
@@ -869,7 +878,7 @@ def _current_market_quotes(raw_symbols, allow_network):
     symbols = dict.fromkeys(row["symbol"] for row in regular["quotes"] if row.get("market") == "US")
     extended, failures = {}, {}
     if allow_network and symbols and phase in {"PRE_MARKET", "AFTER_HOURS"}:
-        extended, failures = _extended_quotes(symbols)
+        extended, failures = _extended_quotes(symbols, phase)
 
     now = datetime.now(timezone.utc)
     _, last_close, state = _session("US", now)
@@ -897,7 +906,7 @@ def _current_market_quotes(raw_symbols, allow_network):
         current = bool(phase_start is not None and candidate.get("price") and candidate.get("session") == phase
                        and (traded is not None and phase_start <= traded <= phase_end and
                             timedelta(0) <= now - traded <= timedelta(minutes=30))
-                       and candidate.get("freshness") in {"REALTIME", "DELAYED"})
+                       and candidate.get("freshness") in {"REALTIME", "DELAYED", "RECENT_BAR"})
         if current:
             row = dict(candidate, status="AVAILABLE", reasons=candidate.get("reasons", []))
             if phase == "REGULAR" and candidate.get("previous_close") and reference_date:

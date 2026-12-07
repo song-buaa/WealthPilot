@@ -331,8 +331,7 @@ def test_us_informational_sessions_use_calendar_and_new_york_time():
 
 
 def test_current_extended_quote_has_separate_official_close_and_partial_rows(monkeypatch):
-    from backend.services.market_data import av_fundamentals_service as av
-
+    from backend.services.pattern_data import ibkr_source
     class Clock(datetime):
         @classmethod
         def now(cls, tz):
@@ -349,43 +348,44 @@ def test_current_extended_quote_has_separate_official_close_and_partial_rows(mon
 
     requests = []
 
-    def av_get(function, ticker, key, **kwargs):
-        requests.append((function, ticker, kwargs["options"]["extended_hours"]))
-        meta = {"1. Information": "DATA DELAYED BY 15 MINUTES", "2. Symbol": ticker,
-                "4. Interval": "5min", "6. Time Zone": "US/Eastern"}
-        if ticker == "ANT":
-            meta["2. Symbol"] = "WRONG"
-        def bar(close):
-            return {"1. open": close, "2. high": close, "3. low": close,
-                    "4. close": close, "5. volume": "100"}
-        return {"Meta Data": meta, "Time Series (5min)": {
-            "2026-12-04 19:55:00": bar("200"),
-            "2026-12-07 08:45:00": bar("105"),
-            "2026-12-07 08:50:00": bar("999"),
-        }}
+    class Source:
+        def __init__(self, *, client_id, timeout):
+            assert client_id != 0
+
+        def fetch_recent_us_trade_bars(self, tickers):
+            requests.append(set(tickers))
+            def stamp(value):
+                return Clock.fromisoformat(value + "+00:00")
+            return {
+                "BRK B": ((
+                    (stamp("2026-12-05T00:55:00"), 200, 100),
+                    (stamp("2026-12-07T13:45:00"), 105, 100),
+                    (stamp("2026-12-07T13:50:00"), 999, 100),
+                ), "", Clock.now(timezone.utc)),
+                "ANT": ((), "IBKR_LISTING_UNVERIFIED", None),
+            }
+
+        def shutdown(self):
+            requests.append("shutdown")
 
     _cache.clear()
-    # Freeze both the quote decision clock and the bar fetch clock.
-    from backend.services.market_data import public_kline
     monkeypatch.setattr(svc, "datetime", Clock)
-    monkeypatch.setattr(public_kline, "datetime", Clock)
     monkeypatch.setattr(svc, "_tiger", tiger)
-    monkeypatch.setattr(av, "get_next_av_key", lambda: "fixture")
-    monkeypatch.setattr(av, "_av_get", av_get)
+    monkeypatch.setattr(ibkr_source, "IBKRHistoricalDataSource", Source)
     out = svc.market_quotes(["BRK.B:US", "ANT:US"], allow_network=True, session="current")
     assert out["status"] == "PARTIAL"
     first, second = out["quotes"]
     assert first["price"] == 105 and first["change_pct"] == 5
     assert first["market_state"] == "CLOSED" and first["market_session"] == first["session"] == "PRE_MARKET"
     assert first["price_basis"] == "COMPLETED_BAR_CLOSE"
-    assert first["quote_time"] == "2026-12-07T08:50:00-05:00"
+    assert first["quote_time"] == "2026-12-07T13:50:00+00:00"
     assert first["last_regular_close"]["trading_date"] == "2026-12-04"
     assert first["last_regular_close"]["price"] == 100
     assert second["price"] is None and second["last_regular_close"]["price"] == 100
-    assert second["reasons"] == ["AV_BAR_IDENTITY_OR_TIMEZONE_MISMATCH"]
+    assert second["reasons"] == ["IBKR_LISTING_UNVERIFIED"]
     again = svc.market_quotes(["BRK.B:US"], allow_network=True, session="current")["quotes"][0]
     assert again["cache_hit"] and again["quote_time"] == first["quote_time"] and again["fetched_at"] == first["fetched_at"]
-    assert set(requests) == {("TIME_SERIES_INTRADAY", "BRK-B", "true"), ("TIME_SERIES_INTRADAY", "ANT", "true")}
+    assert requests == [{"BRK B", "ANT"}, "shutdown"]
     old = svc.market_quotes(["BRK.B:US"], allow_network=True)["quotes"][0]
     assert old["price"] == 100 and old["change"] == 10 and "market_session" not in old
     _cache.clear()
@@ -408,7 +408,7 @@ def test_after_hours_uses_same_day_formal_close_and_leaves_boundary_gaps(monkeyp
             {"symbol": "BTCUSDT:SPOT", "market": "SPOT", "status": "AVAILABLE", "price": 50},
         ]}
 
-    def extended(symbols):
+    def extended(symbols, phase):
         assert list(symbols) == ["NVDA:US"]
         return {"NVDA:US": {"symbol": "NVDA:US", "price": 102, "session": "AFTER_HOURS",
                             "quote_time": "2026-12-07T21:10:00+00:00", "freshness": "DELAYED"}}, {}
@@ -426,7 +426,7 @@ def test_after_hours_uses_same_day_formal_close_and_leaves_boundary_gaps(monkeyp
         clock[0] = stamp
         # Without a complete bar from the current session, only the separate
         # formal-close object can carry a price.
-        monkeypatch.setattr(svc, "_extended_quotes", lambda _: ({}, {}))
+        monkeypatch.setattr(svc, "_extended_quotes", lambda *_: ({}, {}))
         first = svc._current_market_quotes(["NVDA:US", "BTCUSDT"], True)["quotes"][0]
         assert first["market_session"] == phase and first["price"] is None
         assert first["last_regular_close"]["price"] == 100
