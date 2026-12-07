@@ -294,10 +294,14 @@ def create_server(settings):
     security_meta = {"securitySchemes": [{"type": "noauth"}]}  # Private Tunnel supplies access control.
     read = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
     @server.tool(meta=security_meta, annotations=read,
-        description="Read public market quotes for 1–20 symbols. Prefer this for simple prices and changes; do not start PEER research. Use explicit market, e.g. AAPL:US, 3690.HK, IB01:LSE, or BTCUSDT. Regular session for equities, rolling 24 hours for BTCUSDT Spot. Preserve missing data, source times and freshness. No portfolio, orders or model calls.")
+        description="Read public market quotes for 1–20 symbols. Prefer this for simple prices and changes; do not start PEER research. Use explicit market, e.g. AAPL:US, 3690.HK, IB01:LSE, or BTCUSDT. Defaults to regular equities. Use session=current for US pre-market or after-hours; check current_session_available and the timestamp before comparing prices. BTCUSDT Spot uses rolling 24 hours. Preserve missing data, source times and freshness. No portfolio, orders or model calls.")
     def get_market_quote(symbols: Annotated[list[Annotated[str, Field(min_length=1, max_length=24)]],
-                                            Field(min_length=1, max_length=20)]) -> dict:
-        return client.call("get_market_quote", {"symbols": symbols})
+                                            Field(min_length=1, max_length=20)],
+                         session: Literal["regular", "current"] = "regular") -> dict:
+        arguments = {"symbols": symbols}
+        if session != "regular":
+            arguments["session"] = session
+        return client.call("get_market_quote", arguments)
 
     @server.tool(meta=security_meta, annotations=read,
         description=(

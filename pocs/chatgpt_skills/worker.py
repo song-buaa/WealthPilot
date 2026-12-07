@@ -269,7 +269,8 @@ def main():
                             quote_av_loaded = True
                         if operation == "get_market_quote":
                             from backend.services.market_data.quote_service import market_quotes
-                            result = market_quotes(a["symbols"], allow_network=allow_network)
+                            result = market_quotes(a["symbols"], allow_network=allow_network,
+                                                   session=a.get("session", "regular"))
                         elif operation == "get_market_kline":
                             from backend.services.market_data.public_kline import get_market_kline
                             result = get_market_kline(**a, allow_network=allow_network)

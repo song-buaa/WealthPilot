@@ -1,7 +1,8 @@
 """Read-only point quotes over existing provider transports and process cache."""
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextvars import ContextVar
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as wall_time, timedelta, timezone
 from math import isfinite
 from pathlib import Path
 import os
@@ -703,10 +704,14 @@ def _unavailable(symbol, market, reasons):
     return row
 
 
-def market_quotes(raw_symbols, *, allow_network):
+def market_quotes(raw_symbols, *, allow_network, session="regular"):
     if (not isinstance(raw_symbols, list) or not 1 <= len(raw_symbols) <= 20
             or any(not isinstance(raw, str) or not 1 <= len(raw) <= 24 for raw in raw_symbols)):
         raise ValueError("MARKET_QUOTE_BATCH_INVALID")
+    if session == "current":
+        return _current_market_quotes(raw_symbols, allow_network)
+    if session != "regular":
+        raise ValueError("MARKET_QUOTE_SESSION_INVALID")
     started = time.monotonic()
     deadline = started + BATCH_SECONDS
     rows, pending, invalid, last_good = {}, {}, {}, {}
@@ -762,3 +767,165 @@ def market_quotes(raw_symbols, *, allow_network):
     available = sum(row["status"] == "AVAILABLE" for row in ordered)
     return dict(status="OK" if available == len(ordered) else "PARTIAL" if available else "UNAVAILABLE",
                 quotes=ordered, elapsed_ms=round((time.monotonic() - started) * 1000))
+
+
+def _us_session_window(calendar, stamp):
+    """Informational AV US window, not an order's venue or session eligibility."""
+    local = stamp.astimezone(calendar.tz)
+    day = local.date()
+    schedule = calendar.schedule.loc[day:day]
+    if schedule.empty:
+        return "CLOSED", None, None
+    row = schedule.iloc[0]
+    pre_open = datetime.combine(day, wall_time(4), calendar.tz)
+    regular_end = row["close"].astimezone(calendar.tz)
+    post_close = datetime.combine(day, wall_time(17 if regular_end.hour < 16 else 20), calendar.tz)
+    if pre_open <= stamp < row["open"]:
+        return "PRE_MARKET", pre_open, row["open"]
+    if row["open"] <= stamp < regular_end:
+        return "REGULAR", row["open"], regular_end
+    if regular_end <= stamp < post_close:
+        return "AFTER_HOURS", regular_end, post_close
+    return "CLOSED", None, None
+
+
+def _av_extended_quote(symbol, deadline):
+    from backend.services.market_data.public_kline import av_rows, observed_bars
+
+    rate_key = "mcp:market_quote:av_rate_limit"
+    if blocked := get_cached(rate_key):
+        return {}, blocked
+    job = _CURRENT_JOB.get()
+    try:
+        chart = av_rows(symbol, "5m", extended_hours=True, deadline=deadline,
+                        cancel=job.stop, on_stage=_trace, min_budget=AV_EXPECTED_RESPONSE_SECONDS)
+        now = datetime.now(timezone.utc)
+        calendar, _, _ = _session("US", now)
+        session, start, end = _us_session_window(calendar, now)
+        if session not in {"PRE_MARKET", "AFTER_HOURS"}:
+            return {}, "US_SESSION_CHANGED"
+        bars, _, _ = observed_bars(chart, "US", at=now)
+    except (ValueError, TypeError, KeyError) as error:
+        reason = str(error)
+        if reason == "AV_RATE_LIMITED":
+            set_cached(rate_key, reason, 60)
+        return {}, reason if re.fullmatch(r"AV_[A-Z0-9_]+", reason) else "AV_EXTENDED_BARS_INVALID"
+
+    for bar in reversed(bars):
+        begin = datetime.fromisoformat(bar["start_at"])
+        finish = datetime.fromisoformat(bar["end_at"])
+        if bar["complete"] and bar["volume"] > 0 and start <= begin < finish <= end:
+            if now - finish > timedelta(minutes=30):
+                return {}, "AV_EXTENDED_BAR_STALE"
+            return {symbol: dict(symbol=symbol, market="US", currency="USD", price=bar["close"],
+                                 provider=chart.source, price_type="DELAYED", freshness="DELAYED",
+                                 price_basis="COMPLETED_BAR_CLOSE", delayed_minutes=chart.delayed_minutes,
+                                 access="BAR_REFERENCE", bar_period=chart.period,
+                                 bar_start_at=bar["start_at"], quote_time=finish.isoformat(),
+                                 trading_date=bar["trading_date"], time_precision="MINUTE",
+                                 fetched_at=chart.diagnostics["fetched_at"], session=session,
+                                 cache_hit=chart.diagnostics.get("cache_hit", False))}, ""
+    return {}, "AV_NO_COMPLETE_BAR_IN_CURRENT_SESSION"
+
+
+def _extended_quotes(symbols):
+    # Shorter than the Worker IPC deadline even after the original quote batch.
+    deadline = time.monotonic() + 22
+    remaining = deque(symbols)
+    active, rows, failures = {}, {}, {}
+    while remaining or active:
+        while remaining and len(active) < 5 and deadline - time.monotonic() >= AV_EXPECTED_RESPONSE_SECONDS:
+            symbol = remaining.popleft()
+            task, reason = _submit("AV_EXTENDED", symbol, [symbol], _av_extended_quote, (symbol, deadline))
+            if task:
+                future, job = task
+                active[future] = (symbol, job)
+            else:
+                failures[symbol] = reason
+        if not active:
+            break
+        done, _ = wait(active, timeout=max(0, deadline - time.monotonic()), return_when=FIRST_COMPLETED)
+        if not done:
+            break
+        for future in done:
+            symbol, _ = active.pop(future)
+            found, reason = future.result()
+            rows.update(found)
+            if reason:
+                failures[symbol] = reason
+    for future, (symbol, job) in active.items():
+        job.stop.set()
+        future.cancel()
+        failures[symbol] = job.budget_reason()
+    failures.update(dict.fromkeys(remaining, "AV_EXTENDED_DISPATCH_BUDGET_EXHAUSTED"))
+    return rows, failures
+
+
+def _current_market_quotes(raw_symbols, allow_network):
+    started = time.monotonic()
+    regular = market_quotes(raw_symbols, allow_network=allow_network)
+    calendar, _, _ = _session("US", datetime.now(timezone.utc))
+    phase, _, _ = _us_session_window(calendar, datetime.now(timezone.utc))
+    symbols = dict.fromkeys(row["symbol"] for row in regular["quotes"] if row.get("market") == "US")
+    extended, failures = {}, {}
+    if allow_network and symbols and phase in {"PRE_MARKET", "AFTER_HOURS"}:
+        extended, failures = _extended_quotes(symbols)
+
+    now = datetime.now(timezone.utc)
+    _, last_close, state = _session("US", now)
+    phase, phase_start, phase_end = _us_session_window(calendar, now)
+    reference_date = last_close.isoformat() if last_close else None
+    rows = []
+    for original in regular["quotes"]:
+        if original.get("market") != "US":
+            rows.append(original)
+            continue
+        symbol = original["symbol"]
+        close = None
+        if (original.get("price_type") == "CLOSE" and original.get("freshness") == "RECENT_CLOSE"
+                and original.get("trading_date") == reference_date):
+            close = dict(price=original["price"], trading_date=reference_date,
+                         provider=original["provider"], quote_time=original.get("quote_time"),
+                         fetched_at=original["fetched_at"], time_precision=original.get("time_precision"))
+
+        if phase == "REGULAR":
+            candidate = original
+        else:
+            candidate = extended.get(symbol, {})
+        stamp = candidate.get("quote_time")
+        traded = datetime.fromisoformat(stamp) if stamp else None
+        current = bool(phase_start is not None and candidate.get("price") and candidate.get("session") == phase
+                       and (traded is not None and phase_start <= traded <= phase_end and
+                            timedelta(0) <= now - traded <= timedelta(minutes=30))
+                       and candidate.get("freshness") in {"REALTIME", "DELAYED"})
+        if current:
+            row = dict(candidate, status="AVAILABLE", reasons=candidate.get("reasons", []))
+            if phase == "REGULAR" and candidate.get("previous_close") and reference_date:
+                close = dict(price=candidate["previous_close"], trading_date=reference_date,
+                             provider=candidate["provider"], quote_time=None,
+                             fetched_at=candidate["fetched_at"], time_precision="DATE")
+            elif phase != "REGULAR":
+                reference = close["price"] if close else None
+                change = candidate["price"] - reference if reference else None
+                row.update(previous_close=reference, change_reference=reference, change=change,
+                           change_pct=change / reference * 100 if reference else None,
+                           change_basis="LAST_OFFICIAL_REGULAR_CLOSE" if reference else None)
+        else:
+            reason = failures.get(symbol)
+            if reason is None:
+                reason = ("MARKET_DATA_DISABLED" if not allow_network else
+                          "US_EXTENDED_WINDOW_CLOSED_OVERNIGHT_UNAVAILABLE" if phase == "CLOSED" else
+                          "NO_QUALIFIED_CURRENT_SESSION_PRICE")
+            row = _unavailable(symbol, "US", list(dict.fromkeys(
+                [reason, *(original.get("reasons", []) if phase == "REGULAR" else [])])))
+        row.update(market_state=original.get("market_state") if original.get("market_state") == "HALTED" else state,
+                   market_session=phase, current_session_available=current,
+                   last_regular_close=close, queried_at=now.isoformat(),
+                   change_reference_date=close["trading_date"] if close and current else None,
+                   overnight_supported=False)
+        if original.get("market_state") == "HALTED":
+            row["reasons"] = [*row["reasons"], "HALTED_REPORTED_BY_REGULAR_SOURCE"]
+        rows.append(row)
+    available = sum(row["status"] == "AVAILABLE" for row in rows)
+    return dict(status="OK" if available == len(rows) else "PARTIAL" if available else "UNAVAILABLE",
+                quotes=rows, elapsed_ms=round((time.monotonic() - started) * 1000))

@@ -87,6 +87,8 @@ ChatGPT 消费原专业结论后再次组织、解释和回答。它没有替代
 
 现行工具名、各入口的业务 Owner、权限、条件注册和最近启用证据统一见 [MCP 工具清单](CAPABILITY_REGISTRY.md#mcp-工具清单)。详细协议合同由 [Server](../pocs/chatgpt_skills/server.py) 及相应适配模块定义。真实配置在 Mock 交易工具注册前返回。显式 prepare、付费研究和独立私有写入各沿原权限机制，最终交易确认仍在 Web。
 
+美股扩展时段查询由原 `get_market_quote` 的可选 `session=current` 进入 4.1 QuoteService。QuoteService 复用 AV 原始分钟线和现有节流，按纽约交易日历核对完成时间，分开投影当前时段价格和最近正式收盘。省略参数或显式 `regular` 继续走原行情合同，投资执行、历史 K 线和严格 PIT 各自沿原数据链路。
+
 独立金融数据查询由 `get_market_data` 经普通 Worker 调用 4.1 既有 Alpha Vantage 请求和端点 TTL 缓存。每个标的只访问所选端点，报表期间和 ETF 截断在本地投影。保留逐标状态、来源时点及原专业证据资格，详见[能力登记](CAPABILITY_REGISTRY.md#mcp-工具清单)。该入口无模型调用及账户业务写入，生产启用与 ChatGPT 验收以发布证据为准。
 
 正常异步单标结果的 `stage_diagnostics` 只记录 Planning、Executing、Expressing、Reviewing 的安全阶段状态及专业结果资格。`missing_stages` 可标识已完成阶段后的结果资格失败。阶段无回执时保留未观测状态，空数组不代表专业分析成功。

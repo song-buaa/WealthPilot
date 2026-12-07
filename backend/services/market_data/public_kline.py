@@ -26,7 +26,7 @@ def london_daily_identity(symbol):
     return None
 
 
-def av_rows(symbol, period, *, adjusted=False, month=None, full=False, deadline=None, cancel=None, on_stage=None, min_budget=0):
+def av_rows(symbol, period, *, adjusted=False, month=None, full=False, deadline=None, cancel=None, on_stage=None, min_budget=0, extended_hours=False):
     from backend.services.market_data import av_fundamentals_service as av
     from backend.utils.symbol import symbol_to_av_ticker
 
@@ -37,6 +37,11 @@ def av_rows(symbol, period, *, adjusted=False, month=None, full=False, deadline=
         ticker = identity.local_symbol + ".LON"
     else:
         ticker = symbol_to_av_ticker(symbol)
+    if extended_hours:
+        if not symbol.endswith(":US") or period not in {"1m", "5m"} or adjusted:
+            raise ValueError("AV_EXTENDED_BARS_UNSUPPORTED")
+        if ticker == "BRK.B":
+            ticker = "BRK-B"  # AV verified listing alias.
     key = av.get_next_av_key()
     if not ticker or key == "demo":
         raise ValueError("AV_NOT_CONFIGURED")
@@ -44,7 +49,7 @@ def av_rows(symbol, period, *, adjusted=False, month=None, full=False, deadline=
     if intraday:
         interval = f"{MINUTES[period]}min"
         endpoint, series_key = "TIME_SERIES_INTRADAY", f"Time Series ({interval})"
-        options = dict(interval=interval, adjusted="false", extended_hours="false", entitlement="delayed")
+        options = dict(interval=interval, adjusted="false", extended_hours=str(extended_hours).lower(), entitlement="delayed")
         if month:
             options["month"] = month
         if month or full:
@@ -55,8 +60,10 @@ def av_rows(symbol, period, *, adjusted=False, month=None, full=False, deadline=
         endpoint = "TIME_SERIES_DAILY_ADJUSTED" if adjusted else "TIME_SERIES_DAILY"
         series_key, options = "Time Series (Daily)", {"outputsize": "full" if full else "compact"}
 
-    cache_key = f"public-kline:av:{hash(key)}:{symbol}:{period}:{adjusted}:{month}:{full}"
+    cache_key = f"public-kline:av:{hash(key)}:{symbol}:{period}:{adjusted}:{month}:{full}:{extended_hours}"
     if cached := get_cached(cache_key):
+        if extended_hours:
+            return replace(cached, diagnostics={**cached.diagnostics, "cache_hit": True})
         if not symbol.endswith(":LSE"):
             return cached
         from backend.services.market_data.quote_service import _session
@@ -88,7 +95,8 @@ def av_rows(symbol, period, *, adjusted=False, month=None, full=False, deadline=
             for label, row in series.items()]
     result = KlineResult(pd.DataFrame(rows), "alphavantage", period=period,
                          delayed_minutes=15 if intraday else None,
-                         diagnostics={"fetched_at": stamp.isoformat(), "endpoint": endpoint})
+                         diagnostics={"fetched_at": stamp.isoformat(), "endpoint": endpoint,
+                                      **({"extended_hours": True} if extended_hours else {})})
     set_cached(cache_key, result, 20 if intraday else 300)
     return result
 
@@ -171,6 +179,9 @@ def observed_bars(result, market, *, at):
         zone = calendar.tz
     cutoff = (datetime.fromtimestamp(result.diagnostics["exchange_clock_ms"]/1000, tz=timezone.utc)
               if market == "SPOT" else at - timedelta(minutes=result.delayed_minutes or 0))
+    if result.diagnostics.get("extended_hours"):
+        cutoff = min(at, datetime.fromisoformat(result.diagnostics["fetched_at"])) - timedelta(
+            minutes=result.delayed_minutes or 0)
     if market == "LSE":
         cutoff = min(cutoff, datetime.fromisoformat(result.diagnostics["fetched_at"]))
     rows = {}
@@ -194,21 +205,30 @@ def observed_bars(result, market, *, at):
                     if day_schedule.empty:
                         continue
                     session = day_schedule.iloc[0]
-                    if not (session["open"] <= start < session["close"]):
-                        continue
-                    if pd.notna(session["break_start"]) and start < session["break_end"] and finish > session["break_start"]:
-                        continue
-                    phase_start = session["open"]
-                    if pd.notna(session["break_end"]) and start >= session["break_end"]:
-                        phase_start = session["break_end"]
-                    # AV's native 60-minute bars use wall-clock hour labels,
-                    # unlike the 09:30 session-anchored shorter intervals.
-                    if result.source == "alphavantage" and result.period == "60m":
-                        if start.minute or start.second:
+                    if result.diagnostics.get("extended_hours"):
+                        from backend.services.market_data.quote_service import _us_session_window
+
+                        _, phase_start, phase_end = _us_session_window(calendar, start)
+                        if phase_start is None or finish > phase_end:
                             continue
-                    elif (start - phase_start).total_seconds() % (60 * MINUTES[result.period]):
+                        if (start - phase_start).total_seconds() % (60 * MINUTES[result.period]):
+                            continue
+                    elif not (session["open"] <= start < session["close"]):
                         continue
-                    finish = min(finish, session["close"])
+                    if not result.diagnostics.get("extended_hours"):
+                        if pd.notna(session["break_start"]) and start < session["break_end"] and finish > session["break_start"]:
+                            continue
+                        phase_start = session["open"]
+                        if pd.notna(session["break_end"]) and start >= session["break_end"]:
+                            phase_start = session["break_end"]
+                        # AV's native 60-minute bars use wall-clock hour labels,
+                        # unlike the 09:30 session-anchored shorter intervals.
+                        if result.source == "alphavantage" and result.period == "60m":
+                            if start.minute or start.second:
+                                continue
+                        elif (start - phase_start).total_seconds() % (60 * MINUTES[result.period]):
+                            continue
+                        finish = min(finish, session["close"])
             else:
                 week_start = day - timedelta(days=day.weekday()) if result.period == "1w" else day
                 window = calendar.schedule.loc[week_start:week_start+timedelta(days=6) if result.period=="1w" else day]
