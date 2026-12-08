@@ -1,0 +1,196 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import date, datetime, timedelta, timezone
+import hashlib
+import sqlite3
+
+import pytest
+from sqlalchemy import create_engine
+
+from app import asset_views, models  # noqa: F401
+from app.database import Base
+from app.shared_sqlite import schema_digest, verify
+from backend.services.action import models as action_models  # noqa: F401
+from backend.services.portfolio_history import daily_state as daily
+from scripts import migrate_b0_safety
+from services.broker_sync import models as sync_models  # noqa: F401
+
+
+@pytest.fixture
+def database(tmp_path, monkeypatch):
+    # Avoid changing the migration stage in other tests or production.
+    for name in ("MIGRATION_STAGE", "RECEIPT_KEY", "SCHEMA_COLUMNS", "ddl_plan", "verify_shape"):
+        monkeypatch.setattr(migrate_b0_safety, name, getattr(migrate_b0_safety, name))
+    migrate_b0_safety.select_stage("daily_state")
+    tmp_path.chmod(0o700)
+    path = tmp_path / "shared.db"
+    engine = create_engine(f"sqlite:///{path}")
+    Base.metadata.create_all(engine)
+    engine.dispose()
+    path.chmod(0o600)
+    contract = tmp_path / "contract.json"
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("INSERT INTO portfolios(id,name) VALUES (7,'synthetic')")
+        old_digest = schema_digest(conn)
+    info = path.stat()
+    migrate_b0_safety.write_private(contract, {
+        "schema": "wealthpilot.shared-sqlite.v1", "mode": "shared_wal", "portfolio_id": 7,
+        "database_path": str(path), "file_identity": [info.st_dev, info.st_ino], "schema_sha256": old_digest,
+    })
+    plan = migrate_b0_safety.make_plan(path, contract)
+    assert len(plan["ddl"]) == 1 and plan["old_schema_sha256"] != plan["target_schema_sha256"]
+    migrate_b0_safety.apply_plan(path, contract, plan, tmp_path / "before.db", tmp_path / "receipt.json",
+                                writers_stopped=True)
+    assert migrate_b0_safety.make_plan(path, contract)["ddl"] == []
+    assert verify(path, contract, integrity=True)["portfolio_id"] == 7
+    return path, contract, plan
+
+
+def _view(day, *, cash=-20, future=False):
+    cutoff = daily.boundary(day)
+    old = (cutoff - timedelta(hours=2)).isoformat()
+    change = (cutoff + timedelta(minutes=4)).isoformat()
+    return {"schema_version": asset_views.VERSION, "pipeline": asset_views.PIPELINE, "state": "ready",
+            "portfolio_id": 7, "snapshot_id": daily.OPENING_REF,
+            "captured_at": (cutoff + timedelta(minutes=10)).isoformat(),
+            "data_quality": {"status": "partial", "accounts": [
+                {"account_ref": "a", "broker": "snowball", "publication_status": "matched",
+                 "complete": True, "account_synced_at": change if future else old,
+                 "cash_as_of": old, "positions_as_of": old, "last_good_run_id": 4},
+                {"account_ref": "b", "broker": "snowball", "publication_status": "matched",
+                 "account_synced_at": old, "last_attempt_status": "failed"},
+            ], "security_inputs": [
+                {"id": 1, "account_ref": "a", "segment": "投资", "vehicle_type": "CASH", "currency": "CNY",
+                 "quantity": cash, "original_value": cash, "market_value_cny": cash},
+                {"id": 2, "account_ref": "a", "segment": "投资", "vehicle_type": "ETF", "currency": "USD",
+                 "symbol": "SPY:US", "quantity": 1, "current_price": 500, "original_value": 500,
+                 "market_value_cny": 3500, "price_as_of": change, "fx_rate_to_cny": 7,
+                 "fx_rate_date": (day - timedelta(days=1)).isoformat()},
+            ]}, "views": {"get_manual_wealth_items": {"items": [
+                {"id": 6, "kind": "asset", "item_type": "bank_cash", "currency": "CNY",
+                 "current_value": 100, "original_value": 100, "value_as_of": old[:10], "updated_at": old},
+                {"id": 7, "kind": "asset", "item_type": "bank_cash", "currency": "CNY",
+                 "current_value": 500, "original_value": 500, "value_as_of": old[:10], "updated_at": change},
+            ]}}}
+
+
+def _snapshot(database, day, view):
+    path = database[0]
+    with closing(sqlite3.connect(path)) as c, c:
+        c.execute("""INSERT INTO wealth_snapshots
+          (id,portfolio_id,recorded_at,total_assets,total_liabilities,net_worth,investment_assets,
+           non_investment_assets,pension_benefit_value,analysis_request_id,payload_json)
+           VALUES (100,7,?,0,0,0,0,0,0,'opening',?)""",
+                  (daily._sql_time(daily.boundary(day) - timedelta(minutes=7)), asset_views.dumps(view)))
+
+
+def test_boundary_holiday_weekend_and_six_sources():
+    day = date(2026, 12, 26)  # Saturday following Christmas.
+    out = daily.project(day, _view(day))
+    assert out["boundary_at_utc"] == "2026-12-25T16:00:00+00:00"
+    assert out["captured_at_utc"] == "2026-12-25T16:10:00+00:00"
+    assert [s["source"] for s in out["sources"]] == list(daily.SOURCES)
+    ibkr, tiger, _, _, cmb, hsbc = out["sources"]
+    assert len(ibkr["accounts"]) == 2 and "QUERY_FAILED" in ibkr["reasons"]
+    cash, equity = ibkr["accounts"][0]["components"]
+    assert cash["cny_value"] == "-20"
+    assert equity["quantity"] == "1" and equity["native_price"] is None and equity["cny_value"] is None
+    assert tiger["coverage"] == "UNKNOWN" and tiger["reasons"] == ["UNCONNECTED"]
+    assert cmb["accounts"][0]["components"][0]["cny_value"] == "100"
+    assert hsbc["accounts"][0]["components"][0]["cny_value"] is None
+    late = daily.project(day, _view(day, future=True))
+    assert late["sources"][0]["accounts"][0]["components"][0]["cny_value"] is None
+
+
+def test_atomic_idempotence_history_and_revision(database):
+    db, contract, _ = database
+    day = date(2026, 12, 8)
+    first = daily.project(day, _view(day))
+    def attempt(_):
+        return daily.publish(db, contract, 7, first, reason="DAILY_CAPTURE")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(attempt, range(8)))
+    assert results.count(("PUBLISHED", 1)) == 1
+    assert results.count(("UNCHANGED", 1)) == 7
+    same_facts = {**first, "captured_at_utc": "2026-12-07T17:00:00+00:00"}
+    assert daily.publish(db, contract, 7, same_facts, reason="DAILY_CAPTURE") == ("UNCHANGED", 1)
+    second = daily.project(day, _view(day, cash=-18))
+    assert daily.publish(db, contract, 7, second, reason="LATE_BOUNDARY_EVIDENCE") == ("REVISION_CONFLICT", 1)
+    assert daily.publish(db, contract, 7, second, expected_revision=1,
+                         reason="LATE_BOUNDARY_EVIDENCE") == ("PUBLISHED", 2)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("""INSERT INTO wealth_items (id,portfolio_id,kind,name,item_type,category,
+                     source_type,sync_mode,current_value,currency,fx_rate_to_cny,
+                     included_in_net_worth,already_investment_accounted,value_as_of,last_verified_at,updated_at,created_at)
+                     VALUES (6,7,'ASSET','synthetic','bank_cash','bank','MANUAL','MANUAL',100,'CNY',1,
+                     1,0,'2026-12-06','2026-12-06','2026-12-06','2026-12-06')""")
+        assert conn.execute("DELETE FROM wealth_items WHERE id=6").rowcount == 1
+        stored = conn.execute("SELECT revision FROM portfolio_daily_asset_states ORDER BY revision").fetchall()
+    assert stored == [(1,), (2,)]
+    assert daily.read_latest(db, contract, day)["payload"]["previous_revision"] == 1
+
+
+def test_opening_pin_missed_days_and_disabled_scheduler(database, monkeypatch):
+    day = daily.OPENING_DAY
+    view = {**_view(day), "captured_at": daily.OPENING_CAPTURE.isoformat()}
+    _snapshot(database, day, view)
+    db, contract, _ = database
+    with pytest.raises(ValueError, match="OPENING_U1_MISMATCH"):
+        daily.retain_opening(db, contract)
+    monkeypatch.setattr(daily, "OPENING_HASH", hashlib.sha256(asset_views.dumps(view).encode()).hexdigest())
+    assert daily.retain_opening(db, contract) == ("PUBLISHED", 1)
+    record = daily.read_latest(db, contract, day)
+    assert record["status"] == "PARTIAL" and record["payload"]["captured_at_utc"] == view["captured_at"]
+    assert record["payload"]["reference"]["u1_ref"] == daily.OPENING_REF
+    assert daily.run_retention(db, contract) == []
+    migrate_b0_safety.write_private(daily._gate_path(contract), {
+        "portfolio_id": 7, "opening_evidence_sha256": record["evidence_sha256"]})
+    boom = lambda *_: pytest.fail("No current read outside the capture window")
+    monkeypatch.setattr(daily, "_current_observation", boom)
+    today = date(2026, 12, 8)
+    result = daily.run_retention(db, contract, at=daily.boundary(today) + timedelta(hours=5))
+    assert result == [(f"2026-12-0{d}", "NO_BOUNDARY_EVIDENCE") for d in (6, 7, 8)]
+
+
+def test_backup_independent_restore_and_original_data(database, tmp_path):
+    from snapshot import restore, verify as verify_backup
+    import json
+    db, contract, plan = database
+    backup = db.with_name("before.db")
+    manifest = json.loads(backup.with_suffix(".db.manifest.json").read_text())
+    restored = db.with_name("restored.db")
+    restore(backup, restored, manifest, services_stopped=True)
+    verify_backup(restored, manifest)
+    with closing(sqlite3.connect(restored)) as conn:
+        assert schema_digest(conn) == plan["old_schema_sha256"]
+        assert conn.execute("SELECT id FROM portfolios").fetchall() == [(7,)]
+        assert not conn.execute("SELECT name FROM sqlite_master WHERE name=?", (daily.TABLE,)).fetchall()
+
+
+def test_scheduler_has_one_shanghai_cron_and_bounded_recovery(monkeypatch):
+    from apscheduler.schedulers.background import BackgroundScheduler
+    from subprocess import TimeoutExpired
+
+    scheduler = BackgroundScheduler()
+    daily.register_scheduler(scheduler, "fixture.db", "/tmp/unconfigured-contract.json")
+    daily.register_scheduler(scheduler, "fixture.db", "/tmp/unconfigured-contract.json")
+    scheduler.start(paused=True)
+    try:
+        only, = scheduler.get_jobs()
+        assert only.id == daily.JOB_ID and only.coalesce and only.max_instances == 1
+        assert only.misfire_grace_time == 2700
+        saturday = datetime(2026, 12, 26, tzinfo=daily.BJT)
+        assert only.trigger.get_next_fire_time(None, saturday).isoformat() == "2026-12-26T00:10:00+08:00"
+        calls = []
+        def fails_once(*_):
+            calls.append(True)
+            if len(calls) == 1:
+                raise TimeoutExpired("frozen worker", 30)
+            return [("2026-12-26", "PUBLISHED")]
+        monkeypatch.setattr(daily, "run_retention", fails_once)
+        monkeypatch.setattr(daily, "sleep", lambda seconds: None)
+        only.func()
+        assert calls == [True, True]
+    finally:
+        scheduler.shutdown()

@@ -177,6 +177,9 @@ async def lifespan(app: FastAPI):
     if configured_daily_path() is not None:
         scheduler.add_job(refresh_configured_rates, trigger=CronTrigger(hour=8, minute=0, timezone="Asia/Shanghai"),
                           id="daily_fx_refresh", replace_existing=True, max_instances=1, coalesce=True)
+    from backend.services.portfolio_history.daily_state import register_scheduler as register_daily_asset_state
+    from app.database import DB_PATH
+    register_daily_asset_state(scheduler, DB_PATH, _os.environ.get("WEALTHPILOT_SQLITE_CONTRACT"))
     scheduler.start()
     print("[scheduler] 定时同步(22:00) + 触发评估(每15分钟) 已启动")
 

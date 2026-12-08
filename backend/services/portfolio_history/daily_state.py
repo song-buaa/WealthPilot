@@ -1,0 +1,435 @@
+"""Retain investment-scope daily observations without refreshing their sources."""
+from contextlib import closing, contextmanager
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+import hashlib
+import json
+import logging
+from pathlib import Path
+import sqlite3
+from subprocess import TimeoutExpired
+from tempfile import TemporaryDirectory
+from time import sleep
+from zoneinfo import ZoneInfo
+
+from app import asset_views
+from app.daily_state_schema import TABLE, verify as verify_schema
+from app.shared_sqlite import load_contract, private_file, verify, writer_connection
+
+LOG = logging.getLogger(__name__)
+BJT = ZoneInfo("Asia/Shanghai")
+SCHEMA = "wealthpilot.portfolio-daily-asset-state.v1"
+SCOPE = "registered-investment-sources.v1"
+SOURCES = ("IBKR", "TIGER", "GUOJIN", "BINANCE_SPOT", "CMB_CHAOCHAOBAO", "HSBC_ONE")
+BROKERS = {"snowball": "IBKR", "ibkr": "IBKR", "tiger": "TIGER", "guojin": "GUOJIN",
+           "binance": "BINANCE_SPOT"}
+BANK_ITEMS = {"CMB_CHAOCHAOBAO": 6, "HSBC_ONE": 7}
+OPENING_DAY = date(2026, 12, 1)
+OPENING_REF = "asset-view:v1:100"
+OPENING_CAPTURE = datetime.fromisoformat("2026-11-30T15:53:37.079416+00:00")
+OPENING_HASH = "15dc42bc18d5efc4f0f06846f790c479c8efb16e30900051f7111f2c0a956808"
+JOB_ID = "daily_portfolio_asset_state"
+
+
+def boundary(day):
+    return datetime.combine(day, time(), BJT).astimezone(timezone.utc)
+
+
+def _instant(value):
+    try:
+        stamp = datetime.fromisoformat(value)
+        return stamp.astimezone(timezone.utc) if stamp.tzinfo is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _before(value, cutoff):
+    """For date-only evidence require a date strictly earlier than the boundary date."""
+    if stamp := _instant(value):
+        return stamp <= cutoff
+    try:
+        return len(value) == 10 and date.fromisoformat(value) < cutoff.astimezone(BJT).date()
+    except (ValueError, TypeError):
+        return False
+
+
+def _after(value, cutoff):
+    if stamp := _instant(value):
+        return stamp > cutoff
+    try:
+        return len(value) == 10 and date.fromisoformat(value) >= cutoff.astimezone(BJT).date()
+    except (ValueError, TypeError):
+        return False
+
+
+def _decimal(value):
+    try:
+        parsed = Decimal(str(value))
+        return format(parsed.normalize(), "f") if parsed.is_finite() else None
+    except InvalidOperation:
+        return None
+
+
+def _encoded(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def _unsigned_evidence(payload):
+    normalized = {k: v for k, v in payload.items() if k not in {"captured_at_utc", "previous_revision"}}
+    reference = normalized["reference"]
+    if reference["boundary_basis"] != "PO_APPROVED_PARTIAL_OPENING":
+        normalized["reference"] = {"boundary_basis": reference["boundary_basis"],
+                                   "activity_coverage": reference["activity_coverage"]}
+    return normalized
+
+
+def _digest(payload):
+    return hashlib.sha256(_encoded(_unsigned_evidence(payload)).encode()).hexdigest()
+
+
+def _clocks_and_values(item, cutoff, *, count_ok, effective_at, observed_at, manual=False):
+    currency = item.get("original_currency") or item.get("currency")
+    cash = manual or item.get("vehicle_type") == "CASH"
+    native = item.get("original_value")
+    if cash and not manual and native is None:
+        native = item.get("quantity")
+    price_at = None if cash else item.get("price_as_of")
+    fx = item.get("valuation_fx") or {}
+    fx_date = fx.get("rate_date") or item.get("fx_rate_date")
+    fx_at = fx.get("fetched_at")
+    fx_rate = _decimal(fx["rate"] if "rate" in fx else item.get("fx_rate_to_cny"))
+    fx_ok = currency == "CNY" or bool(fx_rate and Decimal(fx_rate) > 0 and _before(fx_date, cutoff)
+                                     and not _after(fx_at, cutoff))
+    price_ok = cash or _before(price_at, cutoff)
+    valued = count_ok and price_ok
+    amount = item.get("current_value" if manual else "market_value_cny")
+    kind = "CASH" if cash else "SECURITY"
+    fact = (valued and fx_ok and _instant(effective_at) == cutoff
+            and (cash or _instant(price_at) == cutoff))
+    return {
+        "component_ref": ("wealth:" if manual else "position:") + str(item["id"]),
+        "kind": kind, "instrument_ref": None if cash else item.get("security_symbol") or item.get("symbol"),
+        "currency": currency, "quantity": _decimal(item.get("quantity")) if count_ok and not manual else None,
+        "multiplier": None, "effective_at": effective_at, "observed_at": observed_at,
+        "native_price": _decimal(item.get("current_price")) if valued and not cash else None,
+        "native_market_value": _decimal(native) if valued else None,
+        "cny_value": _decimal(amount) if valued and fx_ok else None,
+        "price_at": price_at, "price_basis": item.get("price_basis"),
+        "fx_quote_to_cny": {"rate": "1" if currency == "CNY" else fx_rate if fx_ok else None,
+                            "rate_date": fx_date, "fetched_at": fx_at, "source": fx.get("source"),
+                            "quality": fx.get("quality") if fx_ok else "UNKNOWN"},
+        "canonical_category": item.get("economic_asset_class") or ("CASH" if cash else "UNKNOWN"),
+        "classification_version": item.get("classification_version"),
+        "quality": "FACT" if fact else "ESTIMATE" if count_ok else "UNKNOWN",
+        "reason": None if valued and fx_ok else "BOUNDARY_VALUE_UNVERIFIED",
+    }
+
+
+def _account(account, items, cutoff, captured):
+    ref = account["account_ref"]
+    observed = account.get("account_synced_at")
+    native_observed = account.get("queried_at") or account.get("fetched_at")
+    matched = account.get("publication_status") == "matched" and not account.get("fill_sync_pending")
+    published_before = _before(observed, cutoff) and not _after(native_observed, cutoff)
+    last_attempt = account.get("last_attempt_status")
+    reason = ("QUERY_FAILED" if last_attempt == "failed" else
+              "STALE" if (_instant(observed) and cutoff - _instant(observed) > timedelta(hours=36)) else
+              "BOUNDARY_COVERAGE_UNVERIFIED")
+    components = []
+    for item in sorted(items, key=lambda value: str(value["id"])):
+        cash = item.get("vehicle_type") == "CASH"
+        effective = account.get("cash_as_of" if cash else "positions_as_of")
+        eligible = matched and published_before and not _after(effective, cutoff)
+        if captured > cutoff:
+            eligible = eligible and _before(effective, cutoff)
+        component = _clocks_and_values(item, cutoff, count_ok=eligible,
+                                      effective_at=effective, observed_at=native_observed or observed)
+        component["source_ref"] = f"position-sync-run:{account['last_good_run_id']}" if account.get("last_good_run_id") else None
+        components.append(component)
+    complete_at_source = account.get("complete") is True and matched
+    return {
+        "account_ref": ref, "source_ref": f"position-sync-run:{account['last_good_run_id']}" if account.get("last_good_run_id") else None,
+        "account_synced_at": observed, "observed_at": native_observed, "positions_as_of": account.get("positions_as_of"),
+        "cash_as_of": account.get("cash_as_of"), "last_attempt_status": last_attempt,
+        "last_attempt_reason_code": account.get("last_attempt_reason_code"),
+        "source": account.get("source"), "source_coverage": "COMPLETE" if complete_at_source else "PARTIAL" if items else "UNKNOWN",
+        "coverage": "PARTIAL" if any(c["quality"] != "UNKNOWN" for c in components) else "UNKNOWN",
+        "quality": "ESTIMATE" if any(c["quality"] != "UNKNOWN" for c in components) else "UNKNOWN",
+        "reason": reason, "source_inventory_empty_confirmed": bool(complete_at_source and published_before and account.get("empty_confirmed")),
+        "financing_coverage": "UNKNOWN",
+        "components": components,
+    }
+
+
+def project(day, view, *, source_ref=None, source_hash=None, opening=False):
+    cutoff = boundary(day)
+    captured = _instant(view.get("captured_at"))
+    if captured is None or view.get("state") != "ready":
+        raise ValueError("DAILY_STATE_SOURCE_INVALID")
+    facts, views = view.get("data_quality", {}), view.get("views", {})
+    raw_positions = {r["id"]: r for r in views.get("positions", {}).get("items", [])}
+    positions = facts.get("investable_security_inputs") or facts.get("security_inputs") or []
+    manual = {r["id"]: r for r in views.get("get_manual_wealth_items", {}).get("items", [])}
+    by_account = {}
+    for position in positions:
+        if position.get("account_ref") and position.get("segment") == "投资":
+            by_account.setdefault(position["account_ref"], []).append({**raw_positions.get(position["id"], {}), **position})
+    by_source = {source: [] for source in SOURCES}
+    for account in facts.get("investable_accounts") or facts.get("accounts") or []:
+        if (source := BROKERS.get(account.get("broker"))) and account.get("account_ref"):
+            by_source[source].append(_account(account, by_account.get(account["account_ref"], []), cutoff, captured))
+    for source, item_id in BANK_ITEMS.items():
+        item = manual.get(item_id)
+        if not item or str(item.get("kind", "")).lower() != "asset" or item.get("item_type") != "bank_cash":
+            continue
+        effective, observed = item.get("value_as_of"), item.get("updated_at")
+        eligible = _before(effective, cutoff) and (captured <= cutoff or _before(observed, cutoff))
+        eligible = eligible and not item.get("already_investment_accounted")
+        row = _clocks_and_values(item, cutoff, count_ok=eligible,
+                                 effective_at=effective, observed_at=observed, manual=True)
+        row["source_ref"] = f"wealth:{item_id}"
+        by_source[source].append({"account_ref": f"wealth:{item_id}", "source_ref": row["source_ref"],
+                                  "source": item.get("source_type"), "coverage": "PARTIAL" if eligible else "UNKNOWN",
+                                  "quality": row["quality"], "reason": row["reason"] or "BOUNDARY_COVERAGE_UNVERIFIED",
+                                  "components": [row]})
+    sources = []
+    for name in SOURCES:
+        accounts = sorted(by_source[name], key=lambda row: (row["account_ref"], row.get("source_ref") or ""))
+        known = any(row["quality"] != "UNKNOWN" for row in accounts)
+        reasons = sorted({row["reason"] for row in accounts if row["reason"]})
+        sources.append({"source": name, "accounts": accounts, "coverage": "PARTIAL" if known else "UNKNOWN",
+                        "quality": "ESTIMATE" if known else "UNKNOWN",
+                        "reasons": reasons if accounts else ["UNCONNECTED"]})
+    # Manual liabilities are contextual and are never netted into the six source groups.
+    liabilities = []
+    for item in sorted(manual.values(), key=lambda row: row["id"]):
+        if str(item.get("kind", "")).lower() != "liability":
+            continue
+        observed, effective = item.get("updated_at"), item.get("value_as_of")
+        eligible = _before(effective, cutoff) and (captured <= cutoff or _before(observed, cutoff))
+        liabilities.append({"source_ref": f"wealth:{item['id']}", "category": item.get("category"),
+                            "currency": item.get("currency"), "effective_at": effective, "observed_at": observed,
+                            "cny_value": _decimal(item.get("current_value")) if eligible else None,
+                            "quality": "ESTIMATE" if eligible else "UNKNOWN",
+                            "included_in_component_ref": None})
+    return {"schema_version": SCHEMA, "scope_revision": SCOPE, "business_date": day.isoformat(),
+            "boundary_at_utc": cutoff.isoformat(), "captured_at_utc": captured.isoformat(),
+            "status": "PARTIAL" if opening or any(s["quality"] != "UNKNOWN" for s in sources) else "UNKNOWN",
+            "reference": {"u1_ref": source_ref, "u1_payload_sha256": source_hash,
+                          "boundary_basis": "PO_APPROVED_PARTIAL_OPENING" if opening else "STORED_OBSERVATIONS",
+                          "activity_coverage": "UNKNOWN"},
+            "sources": sources, "liabilities": liabilities,
+            "out_of_scope": {"reason": "OUT_OF_SCOPE",
+                             "investment_rows_without_scoped_account": sum(
+                                 p.get("segment") == "投资" and not p.get("account_ref") for p in positions)}}
+
+
+@contextmanager
+def _reader(database, contract_path):
+    from app.shared_sqlite import check_file
+    path = check_file(database, load_contract(contract_path))
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        contract = verify(path, contract_path, connection=conn)
+        yield conn, contract["portfolio_id"]
+
+
+def _snapshot(conn, portfolio_id, day):
+    if day == OPENING_DAY:
+        row = conn.execute("SELECT id, payload_json FROM wealth_snapshots WHERE id=? AND portfolio_id=? "
+                           "AND analysis_request_id IS NOT NULL", (100, portfolio_id)).fetchone()
+        if row is None:
+            raise ValueError("DAILY_STATE_OPENING_U1_MISSING")
+    else:
+        cutoff = boundary(day)
+        candidates = conn.execute("SELECT id, payload_json FROM wealth_snapshots WHERE portfolio_id=? "
+                                  "AND analysis_request_id IS NOT NULL AND recorded_at>=? AND recorded_at<=? "
+                                  "ORDER BY recorded_at DESC, id DESC",
+                                  (portfolio_id, _sql_time(cutoff - timedelta(days=2)), _sql_time(cutoff + timedelta(days=1))))
+        row = next((r for r in candidates if _matching_ready_snapshot(r, portfolio_id, cutoff)), None)
+        if row is None:
+            return None
+    snapshot_id, encoded = row
+    ref = f"asset-view:v1:{snapshot_id}"
+    payload = asset_views.decode(encoded)
+    fingerprint = hashlib.sha256(encoded.encode()).hexdigest()
+    if payload.get("portfolio_id") != portfolio_id or payload.get("snapshot_id") != ref or payload.get("state") != "ready":
+        raise ValueError("DAILY_STATE_SOURCE_INVALID")
+    if day == OPENING_DAY and (ref != OPENING_REF or fingerprint != OPENING_HASH
+            or _instant(payload.get("captured_at")) != OPENING_CAPTURE
+            or payload.get("data_quality", {}).get("status") != "partial"):
+        raise ValueError("DAILY_STATE_OPENING_U1_MISMATCH")
+    return project(day, payload, source_ref=ref, source_hash=fingerprint, opening=day == OPENING_DAY)
+
+
+def _sql_time(value):
+    # WealthSnapshot.recorded_at for U1 is a reservation clock, stored in UTC.
+    # The payload capture is independently checked for boundary eligibility.
+    return value.astimezone(timezone.utc).replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
+
+
+def _matching_ready_snapshot(row, portfolio_id, cutoff):
+    payload = asset_views.decode(row[1])
+    stamp = _instant(payload.get("captured_at"))
+    return (payload.get("state") == "ready" and payload.get("portfolio_id") == portfolio_id
+            and stamp is not None and cutoff - timedelta(days=1) <= stamp <= cutoff)
+
+
+def read_latest(database, contract_path, day):
+    """Read the existing scoped record. Useful for a later B-2 or C consumer."""
+    with _reader(database, contract_path) as (conn, portfolio_id):
+        row = conn.execute(f"""SELECT revision, status, evidence_sha256, payload_json, revision_reason
+            FROM {TABLE} WHERE portfolio_id=? AND business_date=? ORDER BY revision DESC LIMIT 1""",
+                           (portfolio_id, day.isoformat())).fetchone()
+        if row is None:
+            return None
+        payload = json.loads(row[3])
+        if _digest(payload) != row[2] or payload.get("status") != row[1]:
+            raise ValueError("DAILY_STATE_RECORD_INVALID")
+        return dict(revision=row[0], status=row[1], evidence_sha256=row[2],
+                    payload=payload, revision_reason=row[4])
+
+
+def publish(database, contract_path, portfolio_id, payload, *, expected_revision=0, reason):
+    evidence = _digest(payload)
+    with closing(writer_connection(database, contract_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if verify(database, contract_path, connection=conn)["portfolio_id"] != portfolio_id:
+            raise ValueError("DAILY_STATE_PORTFOLIO_MISMATCH")
+        verify_schema(conn)
+        row = conn.execute(f"""SELECT revision, evidence_sha256 FROM {TABLE} WHERE portfolio_id=?
+            AND business_date=? ORDER BY revision DESC LIMIT 1""",
+            (portfolio_id, payload["business_date"])).fetchone()
+        if row and row[1] == evidence:
+            return "UNCHANGED", row[0]
+        latest = row[0] if row else 0
+        if latest != expected_revision:
+            return "REVISION_CONFLICT", latest
+        if latest:
+            if reason != "LATE_BOUNDARY_EVIDENCE":
+                raise ValueError("DAILY_STATE_REVISION_REQUIRES_EVIDENCE")
+            payload = {**payload, "previous_revision": latest}
+        conn.execute(f"""INSERT INTO {TABLE} (portfolio_id, business_date, revision, boundary_at_utc,
+            captured_at_utc, schema_version, scope_revision, status, evidence_sha256, payload_json, revision_reason)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (portfolio_id, payload["business_date"], latest+1,
+            payload["boundary_at_utc"], payload["captured_at_utc"], SCHEMA, SCOPE, payload["status"],
+            evidence, _encoded(payload), reason))
+        return "PUBLISHED", latest+1
+
+
+def retain_opening(database, contract_path):
+    with _reader(database, contract_path) as (conn, portfolio_id):
+        payload = _snapshot(conn, portfolio_id, OPENING_DAY)
+    return publish(database, contract_path, portfolio_id, payload, reason="PO_APPROVED_U1_100")
+
+
+def _current_observation(database, contract_path, portfolio_id, day):
+    from backend.services.asset_analysis import worker_call
+
+    with TemporaryDirectory(prefix="wealthpilot-daily-state-") as scratch:
+        internal, path = asset_views.create_frozen_copy(database, contract_path, scratch_root=scratch)
+        # The existing frozen capture worker disables networking during this
+        # base projection. Its scratch copy is not part of the U1 cache.
+        view = worker_call(path, portfolio_id, "capture_asset_view", {"internal": internal}, frozen=True)
+    return project(day, view)
+
+
+def _gate_path(contract_path):
+    return Path(contract_path).with_name("daily-asset-state-enabled.json")
+
+
+def enabled(database, contract_path):
+    path = _gate_path(contract_path)
+    if not path.exists() and not path.is_symlink():
+        return False
+    config = json.loads(private_file(path, 0o600).read_text())
+    with _reader(database, contract_path) as (conn, portfolio_id):
+        verify_schema(conn)
+        opening = conn.execute(f"""SELECT evidence_sha256 FROM {TABLE}
+            WHERE portfolio_id=? AND business_date=? AND revision=1 AND revision_reason='PO_APPROVED_U1_100'""",
+            (portfolio_id, OPENING_DAY.isoformat())).fetchone()
+        return opening is not None and config == {"portfolio_id": portfolio_id, "opening_evidence_sha256": opening[0]}
+
+
+def _coverage_score(payload):
+    return sum((item["quantity"] is not None) + (item["cny_value"] is not None)
+               for source in payload["sources"] for account in source["accounts"] for item in account["components"])
+
+
+def run_retention(database, contract_path, *, at=None):
+    if not enabled(database, contract_path):
+        return []
+    at = at or datetime.now(timezone.utc)
+    today = at.astimezone(BJT).date()
+    outcomes = []
+    for offset in (2, 1, 0):
+        day = today - timedelta(days=offset)
+        if day <= OPENING_DAY or at < boundary(day) + timedelta(minutes=10):
+            continue
+        existing = read_latest(database, contract_path, day)
+        with _reader(database, contract_path) as (conn, portfolio_id):
+            payload = _snapshot(conn, portfolio_id, day)
+        if existing:
+            if not payload or existing["status"] == "COMPLETE" or payload["status"] == "UNKNOWN":
+                continue
+            previous = existing["payload"]
+            if (_coverage_score(payload) < _coverage_score(previous) or
+                    (previous["reference"].get("u1_ref") and
+                     payload["captured_at_utc"] <= previous["captured_at_utc"])):
+                continue
+        elif pending_window(day, at):
+            try:
+                current = _current_observation(database, contract_path, portfolio_id, day)
+            except (OSError, TimeoutExpired):
+                if payload is None:
+                    raise
+            else:
+                if payload is None or _coverage_score(current) > _coverage_score(payload):
+                    payload = current
+        if payload is None:
+            outcomes.append((day.isoformat(), "NO_BOUNDARY_EVIDENCE"))
+            continue
+        result, _ = publish(database, contract_path, portfolio_id, payload,
+                            expected_revision=existing["revision"] if existing else 0,
+                            reason="LATE_BOUNDARY_EVIDENCE" if existing else "DAILY_CAPTURE")
+        outcomes.append((day.isoformat(), result))
+    return outcomes
+
+
+def pending_window(day, at):
+    # A misfire well after midnight may use a pre-boundary U1 but never
+    # extrapolates using that later day's live current state.
+    return boundary(day) + timedelta(minutes=10) <= at < boundary(day) + timedelta(hours=1)
+
+
+def register_scheduler(scheduler, database, contract_path):
+    """Only the existing Backend scheduler invokes this job."""
+    if not contract_path:
+        return
+    from apscheduler.triggers.cron import CronTrigger
+
+    def run():
+        for attempt in range(2):
+            try:
+                for day, outcome in run_retention(database, contract_path):
+                    LOG.info("Daily asset state %s %s", day, outcome)
+                return
+            except (sqlite3.OperationalError, TimeoutExpired) as error:
+                transient = isinstance(error, TimeoutExpired) or getattr(error, "sqlite_errorcode", None) in {
+                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+                if attempt == 0 and transient:
+                    LOG.warning("Daily asset state temporary failure, retrying once")
+                    sleep(5)
+                    continue
+                LOG.error("Daily asset state attempt failed: %s", type(error).__name__)
+                return
+            except (ValueError, OSError, sqlite3.Error, RuntimeError) as error:
+                LOG.error("Daily asset state attempt failed: %s", type(error).__name__)
+                return
+
+    scheduler.add_job(run, CronTrigger(hour=0, minute=10, timezone=BJT), id=JOB_ID,
+                      replace_existing=True, coalesce=True, max_instances=1, misfire_grace_time=2700)
+    # Check recent missing days on an enabled Backend restart.
+    if _gate_path(contract_path).exists():
+        scheduler.modify_job(JOB_ID, next_run_time=datetime.now(timezone.utc))
