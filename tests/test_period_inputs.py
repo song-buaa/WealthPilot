@@ -135,3 +135,21 @@ def test_historical_alias_can_resolve_retired_position_from_exact_owner_run(data
         assert _account_aliases(session, 7, record)[("IBKR", "retired-fixture")] == {"a"}
         assert _account_aliases(session, 8, record) == {}
     engine.dispose()
+
+
+@pytest.mark.parametrize(("symbol", "key", "expected"), [
+    ("NVDA:US", "conid:4815747", "NVDA:US"),
+    ("NVDA", "conid:4815747", None),
+    ("BTC:CRYPTO", "listing:BTC:CRYPTO:USD:CRYPTO_SPOT", "BTC:CRYPTO"),
+    ("IB01:LSE", "conid:354802220", "IB01:LSE"),
+])
+def test_execution_matches_boundary_standard_symbol_only_when_proven(symbol, key, expected):
+    from backend.services.portfolio_history.period_inputs import _project
+    row = SimpleNamespace(kind="EXECUTION", currency="USD", instrument_key=key, import_id="receipt",
+                          symbol=symbol, external_id="fixture")
+    event = _project(row, {"symbol": symbol, "price": "3", "quantity": "1", "multiplier": "1",
+                           "executed_at": "2026-12-31T06:00:00+00:00", "side": "BUY"},
+                     "account", "IBKR", uncertain=False)
+    assert event["instrument_ref"] == expected
+    assert event["native_instrument_ref"] == key
+    assert ("EVENT_CANONICAL_INSTRUMENT_UNPROVEN" in event["issues"]) is (expected is None)

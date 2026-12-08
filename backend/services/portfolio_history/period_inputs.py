@@ -3,6 +3,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
+import re
 
 from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
@@ -95,6 +96,12 @@ def _opaque(*parts):
     return hashlib.sha256(dumps(parts).encode()).hexdigest()
 
 
+def _canonical_symbol(symbol):
+    # B2 assigns these suffixes using explicit listing evidence or a verified
+    # instrument mapping. Provider-only listings never become bare-ticker joins.
+    return symbol if re.fullmatch(r"[A-Z0-9._-]+:(US|HK|LSE|SH|SZ|CRYPTO)", symbol or "") else None
+
+
 def _project(row, raw, account, source, *, uncertain):
     business_date, event_at = _clock(raw)
     execution = row.kind == "EXECUTION"
@@ -110,6 +117,9 @@ def _project(row, raw, account, source, *, uncertain):
     cny = _money(amount, row.currency, fx) if not issues else None
     if cny is None:
         issues.append("EVENT_CNY_AMOUNT_UNAVAILABLE")
+    instrument_ref = _canonical_symbol(row.symbol) if raw.get("symbol") == row.symbol else None
+    if instrument_ref is None:
+        issues.append("EVENT_CANONICAL_INSTRUMENT_UNPROVEN")
     return {
         "event_ref": _opaque(source, account, row.kind, row.external_id),
         "source_type": source, "source_event_id": _opaque(source, account, row.external_id),
@@ -119,7 +129,7 @@ def _project(row, raw, account, source, *, uncertain):
         "business_date": business_date, "event_at": event_at,
         "date_precision": "INSTANT" if event_at else "DATE",
         "direction": raw.get("side") if execution else "IN" if Decimal(amount) >= 0 else "OUT",
-        "instrument_ref": row.instrument_key,
+        "instrument_ref": instrument_ref, "native_instrument_ref": row.instrument_key,
         "symbol": row.symbol, "quantity": raw.get("quantity"), "price": raw.get("price"),
         "multiplier": raw.get("multiplier"), "commission": raw.get("commission"),
         "commission_currency": raw.get("commission_currency"), "taxes": raw.get("taxes"),
@@ -235,7 +245,9 @@ def _coverage(ref, receipts, events, start_utc, end_utc):
     results = {}
     for field, kinds in (("principal_coverage", PRINCIPAL_KINDS), ("attribution_coverage", KINDS - PRINCIPAL_KINDS)):
         relevant = [event for event in known if event["kind"] in kinds]
-        if all(complete(kind) for kind in kinds) and all(event["quality"] == "FACT" for event in relevant):
+        if all(complete(kind) for kind in kinds) and all(
+                event["quality"] == "FACT" and not any(issue.startswith("EVENT_CANONICAL_INSTRUMENT_")
+                                                        for issue in event["issues"]) for event in relevant):
             results[field] = "COMPLETE"
         else:
             results[field] = "PARTIAL" if relevant or any(kinds & set(row["complete_kinds"]) for row in receipts) else "UNKNOWN"
@@ -358,7 +370,19 @@ def read_period_inputs(session, portfolio_id, start, end):
         facts.extend(fx_facts.values())
 
     _matched_transfers(transfer_candidates, start.isoformat(), end.isoformat())
+    identities = {}
     for event in facts:
+        if event.get("instrument_ref") and event.get("native_instrument_ref"):
+            key = (event["source_type"], event["account_ref"], event["instrument_ref"])
+            identities.setdefault(key, set()).add(event["native_instrument_ref"])
+    for event in facts:
+        key = (event["source_type"], event["account_ref"], event.get("instrument_ref"))
+        if len(identities.get(key, ())) > 1:
+            event["instrument_ref"] = None
+            event["issues"].append("EVENT_CANONICAL_INSTRUMENT_AMBIGUOUS")
+        for issue in event["issues"]:
+            if issue.startswith("EVENT_CANONICAL_INSTRUMENT_"):
+                reasons[event["source_type"]].add(issue)
         activity[event["source_type"]].add(event["account_ref"])
     sources = []
     for source in daily.SOURCES:
