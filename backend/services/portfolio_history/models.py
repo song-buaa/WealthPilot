@@ -3,6 +3,10 @@ from sqlalchemy import Column, Integer, Text, ForeignKey, Index
 from app.database import Base
 
 
+PERIOD_NAMESPACE = "period:v1:"
+PERIOD_PATTERN = PERIOD_NAMESPACE + "%"
+
+
 class HistoryImport(Base):
     __tablename__ = 'portfolio_history_imports'
     id = Column(Text, primary_key=True)

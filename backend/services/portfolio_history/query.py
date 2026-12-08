@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from sqlalchemy import inspect, text
-from .models import HistoryEvent, HistoryImport
+from .models import HistoryEvent, HistoryImport, PERIOD_PATTERN
 from .sources import MAX_EVENTS, number, fail, timestamp, window_membership
 from .imports import owner_scope, qualified_coverage
 from .calculation import attribution
@@ -85,7 +85,7 @@ def query(db, portfolio_id, *, account_ref=None, symbol=None, start=None, end=No
     tables=inspect(db.connection()).get_table_names()
     if not {'portfolio_history_events','portfolio_history_imports'}<=set(tables):
         result['issues']=['HISTORY_SCHEMA_NOT_AVAILABLE'];return result
-    imports=db.query(HistoryImport).filter_by(portfolio_id=portfolio_id).limit(MAX_EVENTS+1).all()
+    imports=db.query(HistoryImport).filter_by(portfolio_id=portfolio_id).filter(~HistoryImport.source.like(PERIOD_PATTERN)).limit(MAX_EVENTS+1).all()
     if len(imports)>MAX_EVENTS:fail('HISTORY_QUERY_LIMIT')
     owners=sorted({(r.broker,r.account_id) for r in imports})
     allowed=[]
@@ -98,7 +98,7 @@ def query(db, portfolio_id, *, account_ref=None, symbol=None, start=None, end=No
         allowed.append((broker,account))
         result['accounts'].append(dict(account_ref=ref,broker=broker))
     if account_ref and not allowed:fail('HISTORY_ACCOUNT_NOT_FOUND')
-    events=db.query(HistoryEvent).filter_by(portfolio_id=portfolio_id).order_by(
+    events=db.query(HistoryEvent).filter_by(portfolio_id=portfolio_id).filter(~HistoryEvent.kind.like(PERIOD_PATTERN)).order_by(
         HistoryEvent.executed_at,HistoryEvent.external_id).limit(MAX_EVENTS+1).all()
     if len(events)>MAX_EVENTS:fail('HISTORY_QUERY_LIMIT')
     groups={};shown=[];contradicted_execution=set();contradicted_cash=set()

@@ -1,0 +1,268 @@
+from contextlib import closing
+from datetime import date, timedelta
+import sqlite3
+from hashlib import sha256
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+from backend.services.action.ownership import stored_account_ref
+from backend.services.portfolio_history import daily_state as daily
+from backend.services.portfolio_history.period_events import append_period_evidence, economic_revision, KINDS
+from backend.services.portfolio_history.period_inputs import latest_business_date, read_period_inputs
+from backend.services.portfolio_history.query import query
+from tests.test_daily_asset_state import database, _view  # noqa: F401
+
+
+def test_namespaced_events_shared_read_and_revision(database):
+    path, contract, _ = database
+    start, end = date(2026, 12, 30), date(2027, 1, 2)
+    view = _view(start)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("""INSERT INTO wealth_items (id,portfolio_id,kind,name,item_type,category,source_type,
+                   sync_mode,current_value,currency,fx_rate_to_cny,included_in_net_worth,
+                   already_investment_accounted,value_as_of,last_verified_at,updated_at,created_at)
+                   VALUES (6,7,'ASSET','fixture','bank_cash','bank','MANUAL','MANUAL',100,'CNY',
+                   1,1,0,'2026-12-28','2026-12-28','2026-12-28','2026-12-28')""")
+    daily.publish(path, contract, 7, daily.project(start, view), reason="DAILY_CAPTURE")
+    event = {"kind": "EXTERNAL_CASH", "economic_id": "cash1", "source_event_id": "bank-1",
+             "business_date": "2026-12-31", "currency": "CNY", "native_amount": "8", "direction": "IN"}
+    engine = create_engine(f"sqlite:///{path}")
+
+    def ingest(events, sha, coverage=None):
+        raw = sha.encode()
+        with Session(engine) as session:
+            return append_period_evidence(session, 7, "CMB_CHAOCHAOBAO", "wealth:6", channel="fixture",
+                                          source_sha256=sha256(raw).hexdigest(), start=start, end=end, events=events,
+                                          source_document=raw, coverage_proof=coverage, definition_document=b"definition")
+
+    ref = ingest([event], "a")
+    assert ref == ingest([event], "a")
+    ingest([{**event, "source_event_id": "secondary"}], "b")
+    with pytest.raises(ValueError, match="REVISION_CONFLICT"):
+        ingest([{**event, "native_amount": "9"}], "c")
+    ingest([{**event, "native_amount": "9", "supersedes_sha256": economic_revision(event)}], "c",
+           {"complete_kinds": sorted(KINDS), "definition_sha256": sha256(b"definition").hexdigest(),
+            "identity_account_refs": ["wealth:6"]})
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA query_only=ON")
+        connection.exec_driver_sql("BEGIN")
+        with Session(bind=connection, autoflush=False, join_transaction_mode="rollback_only") as session:
+            result = read_period_inputs(session, 7, start, end)
+            assert latest_business_date(session, 7, start, end) == start
+            assert result["opening_boundary"]["revision"] == 1 and result["closing_boundary"] is None
+            assert len(result["events"]) == 1
+            assert result["events"][0]["cny_amount"] == "9"
+            assert [x["source"] for x in result["sources"]] == list(daily.SOURCES)
+            cmb = result["sources"][4]
+            assert cmb["accounts"][0]["principal_coverage"] == "COMPLETE"
+            assert cmb["coverage"] == "PARTIAL"
+            assert cmb["identity_coverage"] == "COMPLETE"
+            assert any("INTEREST" in receipt["no_activity_kinds"] for receipt in cmb["intervals"])
+            assert result["sources"][5]["accounts"][0]["principal_coverage"] == "UNKNOWN"
+            legacy = query(session, 7)
+            assert legacy["items"] == legacy["accounts"] == legacy["coverage"] == []
+    engine.dispose()
+
+
+def test_ibkr_fx_dedup_retains_both_currency_legs_and_zero_commission(database):
+    from app.models import Position
+    from backend.services.portfolio_history.imports import import_batch
+    path, contract, _ = database
+    start = date(2026, 12, 31)
+    end = start + timedelta(days=2)
+    view = _view(start)
+    ref = stored_account_ref(7, SimpleNamespace(broker="snowball", broker_account_id="fixture", platform="IBKR"))
+    view["data_quality"]["accounts"][0]["account_ref"] = ref
+    daily.publish(path, contract, 7, daily.project(start, view), reason="DAILY_CAPTURE")
+    engine = create_engine(f"sqlite:///{path}")
+    with Session(engine) as session:
+        session.add(Position(portfolio_id=7, name="fixture", platform="IBKR", asset_class="固收",
+                             broker="snowball", broker_account_id="fixture", currency="USD", quantity=1))
+        session.commit()
+    proof = {"coverage_start": daily.boundary(start).isoformat(),
+             "coverage_end": daily.boundary(end).isoformat(), "source_timezone": "UTC",
+             "scope": "account", "evidence_ref": "fixture"}
+    for channel, sha, fee in (("ibkr_flex", "a", None), ("ibkr_trade_confirmation", "b", "0")):
+        with Session(engine) as session:
+            import_batch(session, 7, "ibkr", "fixture", channel, sha * 64, [], proof, {
+                "fx_conversions": [{"kind": "FX_CONVERSION", "external_id": "same-fee", "side": "BUY",
+                                    "executed_at": "2026-12-31T18:00:00+00:00", "pair": "USD.CNH",
+                                    "quantity": "1", "price": "7", "commission": fee,
+                                    "commission_currency": "USD" if fee is not None else None}]})
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA query_only=ON")
+        connection.exec_driver_sql("BEGIN")
+        with Session(bind=connection) as session:
+            event, = read_period_inputs(session, 7, start, end)["events"]
+            assert event["business_date"] == "2027-01-01"
+            assert event["legs"] == [{"currency": "USD", "amount": "1"}, {"currency": "CNH", "amount": "-7"}]
+            assert event["commission"] == "0" and event["commission_currency"] == "USD"
+            assert query(session, 7)["items"] == []
+    engine.dispose()
+
+
+def test_transfer_counterleg_across_period_is_evidence_not_a_second_event():
+    from backend.services.portfolio_history.period_inputs import _matched_transfers
+    out = {"kind": "CASH_TRANSFER", "transfer_scope": "INTERNAL", "transfer_ref": "wire-1",
+           "event_ref": "out", "direction": "OUT", "native_amount": "-12", "cny_amount": "-12",
+           "currency": "CNY", "business_date": "2026-12-31", "account_ref": "a",
+           "quality": "FACT", "issues": []}
+    incoming = {**out, "event_ref": "in", "direction": "IN", "native_amount": "12",
+                "business_date": "2027-01-01", "account_ref": "b", "issues": []}
+    _matched_transfers([out, incoming], "2026-12-01", "2027-01-01")
+    assert out["matched_transfer_leg_ref"] == "in"
+    assert out["issues"] == ["TRANSFER_COUNTERLEG_OUTSIDE_PERIOD"]
+    sole = {**out, "transfer_ref": "wire-2", "issues": []}
+    _matched_transfers([sole], "2026-12-01", "2027-01-01")
+    assert sole["quality"] == sole["transfer_scope"] == "UNKNOWN"
+    assert sole["cny_amount"] is None
+
+
+def test_historical_alias_can_resolve_retired_position_from_exact_owner_run(database):
+    from services.broker_sync.models import PositionSnapshotRun
+    from backend.services.portfolio_history.period_inputs import _account_aliases
+    path, contract, _ = database
+    day = date(2026, 12, 31)
+    daily.publish(path, contract, 7, daily.project(day, _view(day)), reason="DAILY_CAPTURE")
+    record = daily.read_latest(path, contract, day)
+    engine = create_engine(f"sqlite:///{path}")
+    with Session(engine) as session:
+        session.add(PositionSnapshotRun(id=4, portfolio_id=7, broker="snowball",
+                                        account_id="retired-fixture", status="success"))
+        session.commit()
+    with Session(engine) as session:
+        assert _account_aliases(session, 7, record)[("IBKR", "retired-fixture")] == {"a"}
+        assert _account_aliases(session, 8, record) == {}
+    engine.dispose()
+
+
+@pytest.mark.parametrize(("symbol", "key", "expected"), [
+    ("NVDA:US", "conid:4815747", "NVDA:US"),
+    ("NVDA", "conid:4815747", None),
+    ("BTC:CRYPTO", "listing:BTC:CRYPTO:USD:CRYPTO_SPOT", "BTC:CRYPTO"),
+    ("IB01:LSE", "conid:354802220", "IB01:LSE"),
+])
+def test_execution_matches_boundary_standard_symbol_only_when_proven(symbol, key, expected):
+    from backend.services.portfolio_history.period_inputs import _project
+    row = SimpleNamespace(kind="EXECUTION", currency="USD", instrument_key=key, import_id="receipt",
+                          symbol=symbol, external_id="fixture")
+    event = _project(row, {"symbol": symbol, "price": "3", "quantity": "1", "multiplier": "1",
+                           "executed_at": "2026-12-31T06:00:00+00:00", "side": "BUY"},
+                     "account", "IBKR", uncertain=False)
+    assert event["instrument_ref"] == expected
+    assert event["native_instrument_ref"] == key
+    assert ("EVENT_CANONICAL_INSTRUMENT_UNPROVEN" in event["issues"]) is (expected is None)
+
+
+def test_spot_opening_estimate_reaches_period_reader_without_proving_principal(database, monkeypatch):
+    import json
+    from hashlib import sha256
+    from app import asset_views
+    from services.broker_sync.models import PositionSnapshotRun
+    from tests.test_daily_asset_state import _snapshot
+
+    path, contract, _ = database
+    day = daily.OPENING_DAY
+    view = _view(day)
+    view["captured_at"] = daily.OPENING_CAPTURE.isoformat()
+    view["data_quality"]["accounts"][0].update(broker="binance", source="binance_spot_account")
+    _snapshot(database, day, view)
+    # Signs and quantities are synthetic. This exercises the original #100
+    # byte-pin, B-1 projection, persisted scope, and the same A read path.
+    view["data_quality"]["security_inputs"][0].update(broker="binance", ticker="CASH-CNY",
+        symbol="CASH-CNY:SH", broker_security_type="CASH", quantity=4, original_value=4, market_value_cny=4)
+    view["data_quality"]["security_inputs"][1].update(broker="binance", ticker="BTC",
+        symbol="BTC:CRYPTO", broker_security_type="CRYPTO_SPOT", price_as_of="2026-11-30T14:00:00+00:00",
+        currency="CNY", original_value=5, market_value_cny=5)
+    encoded = asset_views.dumps(view)
+    monkeypatch.setattr(daily, "OPENING_HASH", sha256(encoded.encode()).hexdigest())
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("UPDATE wealth_snapshots SET payload_json=? WHERE id=100", (encoded,))
+    daily.retain_opening(path, contract)
+    engine = create_engine(f"sqlite:///{path}")
+    with Session(engine) as session:
+        receipt = {"source": "binance_spot_account", "complete": True, "source_completeness": "SPOT_RESPONSE_ONLY",
+                   "coverage": ["SPOT_ONLY"], "outside_scope": ["MARGIN", "FUTURES"], "unvalued_assets": [],
+                   "published_positions": {"count": 2}, "balance_inventory": [
+                       {"asset": "CNY", "quantity": "4", "free": "3", "locked": "1"},
+                       {"asset": "BTC", "quantity": "1", "free": "1", "locked": "0"}]}
+        session.add(PositionSnapshotRun(id=4, portfolio_id=7, broker="binance",
+                         account_id="spot-fixture", status="success", context_json=json.dumps(receipt)))
+        session.commit()
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA query_only=ON")
+        connection.exec_driver_sql("BEGIN")
+        with Session(bind=connection) as session:
+            out = read_period_inputs(session, 7, day, day + timedelta(days=1))
+    opening = out["opening_boundary"]
+    assert opening["status"] == "PARTIAL"
+    assert opening["payload"]["reference"]["u1_payload_sha256"] == daily.OPENING_HASH
+    qualification, = out["boundary_qualifications"]
+    assert qualification["evidence_sha256"] == opening["evidence_sha256"]
+    spot = next(r for r in qualification["sources"] if r["source"] == "BINANCE_SPOT")
+    assert spot["accounts"][0]["quality"] == "ESTIMATE"
+    assert spot["accounts"][0]["net_value_cny"] == "9"
+    source = next(r for r in out["sources"] if r["source"] == "BINANCE_SPOT")
+    assert source["identity_coverage"] == "PARTIAL"
+    assert source["accounts"][0]["principal_coverage"] == "UNKNOWN"
+    # Same multiset but quantities assigned to the wrong assets must lose the estimate.
+    receipt["balance_inventory"][0] = {"asset": "CNY", "quantity": "1", "free": "1", "locked": "0"}
+    receipt["balance_inventory"][1] = {"asset": "BTC", "quantity": "4", "free": "3", "locked": "1"}
+    with closing(sqlite3.connect(path)) as fixture_writer, fixture_writer:
+        fixture_writer.execute("UPDATE position_snapshot_runs SET context_json=? WHERE id=4", (json.dumps(receipt),))
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA query_only=ON")
+        connection.exec_driver_sql("BEGIN")
+        with Session(bind=connection) as session:
+            rejected = read_period_inputs(session, 7, day, day + timedelta(days=1))
+    spot = next(r for r in rejected["boundary_qualifications"][0]["sources"] if r["source"] == "BINANCE_SPOT")
+    assert spot["accounts"][0]["net_value_cny"] is None
+    assert spot["accounts"][0]["quality"] == "UNKNOWN"
+    engine.dispose()
+
+
+def test_scope_change_cannot_double_count_a_linked_transfer():
+    from backend.services.portfolio_history.period_inputs import _link_embedded_events
+    event = {"kind": "SCOPE_CHANGE", "included_in_economic_id": "wire-1", "account_ref": "a",
+             "direction": "IN", "cny_amount": "20", "quality": "FACT", "issues": []}
+    leg = {"kind": "CASH_TRANSFER", "economic_id": "wire-1", "account_ref": "a",
+           "event_ref": "transfer-ref", "transfer_scope": "EXTERNAL", "direction": "IN"}
+    _link_embedded_events([event, leg])
+    assert event["included_in_event_ref"] == leg["event_ref"]
+    broken = {**event, "account_ref": "b", "issues": []}
+    broken.pop("included_in_event_ref")
+    _link_embedded_events([broken, leg])
+    assert broken["quality"] == "UNKNOWN" and broken["cny_amount"] is None
+
+
+@pytest.mark.parametrize(("mode", "expected"), [
+    ("valid", "INTERNAL"), ("wrong_date", "UNKNOWN"), ("missing_fx", "UNKNOWN"),
+    ("different_cny_values", "UNKNOWN"), ("missing_counterleg", "UNKNOWN"),
+])
+def test_cross_currency_transfer_requires_exact_common_value_and_authoritative_legs(mode, expected):
+    from backend.services.portfolio_history.period_inputs import _matched_transfers
+
+    out = {"kind": "CASH_TRANSFER", "transfer_scope": "INTERNAL", "transfer_ref": "linked-receipt",
+           "event_ref": "out", "direction": "OUT", "native_amount": "-10", "cny_amount": "-70",
+           "currency": "USD", "business_date": "2027-01-01", "account_ref": "a",
+           "fx_ref": {"pair": "USD/CNY", "source": "fixture", "rate_date": "2027-01-01", "rate": "7"},
+           "quality": "FACT", "issues": []}
+    into = {**out, "currency": "CNY", "event_ref": "into", "direction": "IN", "native_amount": "70",
+            "cny_amount": "70", "business_date": "2027-01-02", "fx_ref": None,
+            "account_ref": "b", "issues": []}
+    if mode == "wrong_date":
+        out["fx_ref"]["rate_date"] = "2027-01-03"
+    if mode == "missing_fx":
+        out["fx_ref"] = None
+    if mode == "different_cny_values":
+        into.update(cny_amount="69", native_amount="69")
+    _matched_transfers([out] if mode == "missing_counterleg" else [out, into], "2027-01-01", "2027-02-01")
+    assert out["transfer_scope"] == expected
+    if expected == "INTERNAL":
+        assert out["matched_transfer_leg_ref"] == "into"
+        assert into["matched_transfer_leg_ref"] == "out"
+    else:
+        assert out["quality"] == "UNKNOWN" and out["cny_amount"] is None
