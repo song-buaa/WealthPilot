@@ -1,71 +1,8 @@
 """Transport contracts, independent of ChatGPT plan and business runtime."""
 from decimal import Decimal
 from typing import Literal
-from datetime import date, timezone
+from datetime import timezone
 from pydantic import BaseModel, ConfigDict, Field, model_validator, AwareDatetime
-
-
-class PerformancePeriodPreset(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    kind: Literal["week", "month", "quarter", "year", "ytd"]
-    selection: Literal["current", "previous"] = "current"
-
-    @model_validator(mode="after")
-    def check_ytd(self):
-        if self.kind == "ytd" and self.selection != "current":
-            raise ValueError("YTD_REQUIRES_CURRENT")
-        return self
-
-
-class PerformancePeriodDates(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    start_date: str = Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
-    end_date_inclusive: str = Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
-
-    @model_validator(mode="after")
-    def check_date_range(self):
-        start = date.fromisoformat(self.start_date)
-        end = date.fromisoformat(self.end_date_inclusive)
-        if start > end or end == date.max:
-            raise ValueError("INVALID_PERFORMANCE_PERIOD")
-        return self
-
-
-class PerformancePresetPeriod(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    preset: PerformancePeriodPreset
-
-
-class PerformanceCustomPeriod(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    dates: PerformancePeriodDates
-
-
-class InvestmentPerformanceQuery(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    period: PerformancePresetPeriod | PerformanceCustomPeriod = Field(
-        description="One natural period preset or inclusive YYYY-MM-DD dates, in Asia/Shanghai.")
-    dimension: Literal["all", "portfolio", "account", "category", "instrument"] = "all"
-    account_ref: str | None = Field(default=None, max_length=128,
-        pattern=r"^(?:account_[0-9a-f]{20}|wealth:[1-9][0-9]{0,17})$",
-        description="Use an account reference returned for the bound portfolio. Never pass a broker account ID.")
-    instrument_ref: str | None = Field(default=None, max_length=80,
-        pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$",
-        description="Canonical instrument reference returned for the bound portfolio.")
-    limit: int = Field(default=30, ge=1, le=100, strict=True,
-                       description="Maximum instrument detail rows per page. Does not limit the aggregate.")
-    cursor: str | None = Field(default=None, min_length=1, max_length=2048,
-        description="Reuse the opaque continuation cursor with the original request and filters.")
-
-    @model_validator(mode="after")
-    def check_filter_dimensions(self):
-        if self.account_ref is not None and self.dimension not in {"account", "instrument"}:
-            raise ValueError("ACCOUNT_FILTER_REQUIRES_ACCOUNT_OR_INSTRUMENT_DIMENSION")
-        if self.instrument_ref is not None and self.dimension != "instrument":
-            raise ValueError("INSTRUMENT_FILTER_REQUIRES_INSTRUMENT_DIMENSION")
-        if self.cursor is not None and self.dimension not in {"all", "instrument"}:
-            raise ValueError("CURSOR_REQUIRES_INSTRUMENT_DETAILS")
-        return self
 
 
 class ExplicitOrder(BaseModel):

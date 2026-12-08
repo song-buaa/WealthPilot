@@ -6,19 +6,25 @@ import sys
 from types import ModuleType
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import DatabaseError
 from sqlalchemy.orm import Session
 
 from app.models import Portfolio
 from pocs.chatgpt_skills import reader
-from pocs.chatgpt_skills.contracts import InvestmentPerformanceQuery
 
 
-REQUEST = {"period": {"preset": {"kind": "ytd"}}, "dimension": "portfolio"}
+REQUEST = {"period": {"preset": {"kind": "ytd", "selection": "current"}}, "dimension": "portfolio"}
 C_MODULE = "backend.services.portfolio_history.period_performance"
 C_CONTRACTS = "backend.services.portfolio_history.period_performance_contracts"
+
+
+class RequestFixture(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    period: dict
+    dimension: str
+    account_ref: str | None = None
 
 
 class ResultFixture(BaseModel):
@@ -42,7 +48,7 @@ def isolated_db(tmp_path):
 def install_c_fixture(monkeypatch, query):
     service, contracts = ModuleType(C_MODULE), ModuleType(C_CONTRACTS)
     service.query_performance = query
-    contracts.PerformanceRequest = InvestmentPerformanceQuery
+    contracts.PerformanceRequest = RequestFixture
     monkeypatch.setitem(sys.modules, C_MODULE, service)
     monkeypatch.setitem(sys.modules, C_CONTRACTS, contracts)
 
@@ -127,3 +133,63 @@ def test_worker_uses_only_private_config_for_dispatch(isolated_db, monkeypatch, 
         assert replies[0]["result"]["fixture_rate"] == "0.01999"
         assert replies[1]["error"] == "BUSINESS_OPERATION_UNAVAILABLE"
         assert replies[2]["error"] == "PERFORMANCE_ACCOUNT_NOT_FOUND"
+
+
+def seed_period_contract(tmp_path):
+    """Prepare temporary A/B evidence for the independent MCP SDK test."""
+    from datetime import date
+    import json
+    from sqlalchemy import text
+
+    from backend.services.portfolio_history import daily_state as daily
+    from backend.services.portfolio_history.period_events import append_period_evidence, KINDS
+    from scripts.migrate_b0_safety import write_private
+    from tests.test_daily_asset_state import database, _view
+
+    with pytest.MonkeyPatch.context() as patcher:
+        path, contract, _ = database.__wrapped__(tmp_path, patcher)
+    start, end = date(2026, 1, 1), date(2026, 1, 11)
+    engine = create_engine(f"sqlite:///{path}")
+    with engine.begin() as connection:
+        connection.execute(text("INSERT INTO portfolios(id, name) VALUES (8, 'other fixture')"))
+        connection.execute(text("""INSERT INTO wealth_items (id,portfolio_id,kind,name,item_type,category,source_type,
+                sync_mode,current_value,currency,fx_rate_to_cny,included_in_net_worth,
+                already_investment_accounted,value_as_of,last_verified_at,updated_at,created_at)
+                VALUES (6,7,'ASSET','fixture','bank_cash','bank','MANUAL','MANUAL',100,'CNY',
+                1,1,0,'2025-12-28','2025-12-28','2025-12-28','2025-12-28')"""))
+    for day, amount in ((start, "100"), (end, "211.123456")):
+        view = _view(day)
+        other = dict(view["data_quality"]["security_inputs"][1], id=3, symbol="QQQ:US")
+        view["data_quality"]["security_inputs"].append(other)
+        view["views"]["get_manual_wealth_items"]["items"][0]["current_value"] = amount
+        snapshot = daily.project(day, view)
+        # Explicit gold evidence for this isolated bank boundary. Ordinary B-1
+        # snapshots without evidence retain their original PARTIAL status.
+        bank = next(source for source in snapshot["sources"] if source["source"] == "CMB_CHAOCHAOBAO")
+        bank["accounts"][0].update(coverage="COMPLETE", reason=None)
+        assert daily.publish(path, contract, 7, snapshot, reason="DAILY_CAPTURE") == ("PUBLISHED", 1)
+    other_contract = tmp_path / "other-contract.json"
+    write_private(other_contract, {**json.loads(contract.read_text()), "portfolio_id": 8})
+    for day in (start, end):
+        other_view = _view(day)
+        other_ref = "account_" + "f" * 20
+        other_view.update(portfolio_id=8, internal={})
+        other_view["views"] = {}
+        other_view["data_quality"]["accounts"][0]["account_ref"] = other_ref
+        for asset in other_view["data_quality"]["security_inputs"]:
+            asset.update(account_ref=other_ref, symbol="OTHER:US")
+        assert daily.publish(path, other_contract, 8, daily.project(day, other_view),
+                             reason="DAILY_CAPTURE") == ("PUBLISHED", 1)
+    statement, definition = b"synthetic statement", b"synthetic definition"
+    with Session(engine) as session:
+        append_period_evidence(session, 7, "CMB_CHAOCHAOBAO", "wealth:6", channel="test",
+            source_sha256=hashlib.sha256(statement).hexdigest(), start=start, end=end,
+            events=[{"kind": "EXTERNAL_CASH", "economic_id": "fixture1", "source_event_id": "event1",
+                     "business_date": start.isoformat(), "currency": "CNY", "native_amount": "100",
+                     "direction": "IN"}],
+            source_document=statement, definition_document=definition,
+            coverage_proof={"complete_kinds": sorted(KINDS),
+                            "definition_sha256": hashlib.sha256(definition).hexdigest()})
+    engine.dispose()
+    (tmp_path / "config.json").write_text(json.dumps({"database_path": str(path),
+        "database_contract_path": str(contract), "portfolio_id": 7}))

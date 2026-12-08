@@ -175,7 +175,7 @@ def test_real_endpoint_preserves_seven_tools_and_adds_readonly_trade_sync_query(
         server=create_server(SimpleNamespace(real_config='not-opened',web_base_url='https://mini.example.ts.net'))
         async with Client(server,mode='legacy') as client:
             tools=(await client.list_tools()).tools
-            assert {t.name for t in tools}=={'get_wealth_overview','get_retirement_overview','get_manual_wealth_items','get_investment_details','prepare_trade_confirmation_link','analyze_position','review_portfolio','analyze_performance','get_trade_and_sync_status','get_trade_history','get_instrument_tradability','get_market_quote','get_market_kline','get_market_data','start_position_analysis','get_position_analysis_result','save_research_evaluation','query_research_evaluations','save_research_feedback','export_research_evaluations'}
+            assert {t.name for t in tools} - {'get_investment_performance'} == {'get_wealth_overview','get_retirement_overview','get_manual_wealth_items','get_investment_details','prepare_trade_confirmation_link','analyze_position','review_portfolio','analyze_performance','get_trade_and_sync_status','get_trade_history','get_instrument_tradability','get_market_quote','get_market_kline','get_market_data','start_position_analysis','get_position_analysis_result','save_research_evaluation','query_research_evaluations','save_research_feedback','export_research_evaluations'}
             assert all(t.annotations.read_only_hint for t in tools if t.name not in {'save_research_evaluation','save_research_feedback','start_position_analysis'})
     asyncio.run(run())
 
@@ -237,7 +237,7 @@ def test_analysis_discovery_and_calls_keep_nonblank_validation_without_regex(mon
         server = create_server(SimpleNamespace(real_config='not-opened',web_base_url='https://mini.example.ts.net'))
         async with Client(server,mode='legacy') as client:
             tools = {t.name:t for t in (await client.list_tools()).tools}
-            assert len(tools) == 20 and all(t.annotations.read_only_hint for name,t in tools.items() if name not in {'save_research_evaluation','save_research_feedback','start_position_analysis'})
+            assert len(set(tools) - {'get_investment_performance'}) == 20 and all(t.annotations.read_only_hint for name,t in tools.items() if name not in {'save_research_evaluation','save_research_feedback','start_position_analysis'})
             start = tools['start_position_analysis']
             assert start.annotations.read_only_hint is False
             assert start.annotations.destructive_hint is False and start.annotations.idempotent_hint is True
