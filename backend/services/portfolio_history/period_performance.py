@@ -116,6 +116,14 @@ def _balance(account):
     return value
 
 
+def _qualified_balance(account, proof):
+    if proof is None:
+        return _balance(account)
+    if proof.quality == "UNKNOWN":
+        return _metric(None, "UNKNOWN", *(proof.reasons or ("BOUNDARY_VALUE_UNVERIFIED",)))
+    return _metric(proof.net_value_cny, "KNOWN" if proof.quality == "FACT" else "ESTIMATED", *proof.reasons)
+
+
 def _event_value(event):
     if event.quality == "UNKNOWN" or event.cny_amount is None:
         return _metric(None, "UNKNOWN", *event.issues, "EVENT_VALUE_UNVERIFIED")
@@ -184,7 +192,7 @@ def _returns(start, end, flows, period, issues):
                           net_investment_gain=gain, modified_dietz=rate, net_value_change=change)
 
 
-def _scope_performance(inputs, coverage, opened, closed, refs, events, period, transit=(),
+def _scope_performance(inputs, coverage, opened, closed, value_proofs, refs, events, period, transit=(),
                        scope_ok=True, endpoint_scope=(True, True), account_boundary=False):
     transit_open, transit_close = transit or ((), ())
     transit_refs = {row.transfer_ref for row in (*transit_open, *transit_close)
@@ -195,14 +203,14 @@ def _scope_performance(inputs, coverage, opened, closed, refs, events, period, t
     if not scope_ok:
         issues += ("ACCOUNT_SCOPE_INCOMPLETE",)
     metrics = []
-    for accounts, carrying, boundary, end_scope_ok in (
+    for (accounts, carrying, boundary, end_scope_ok), proofs in zip((
         (opened, transit_open, inputs.opening_boundary, endpoint_scope[0]),
         (closed, transit_close, inputs.closing_boundary, endpoint_scope[1]),
-    ):
+    ), value_proofs, strict=True):
         if boundary is None or not end_scope_ok:
             metrics.append(_metric(None, "UNKNOWN", "BOUNDARY_OR_SCOPE_MISSING"))
             continue
-        values = [_balance(accounts.get(ref)) for ref in sorted(refs)]
+        values = [_qualified_balance(accounts.get(ref), proofs.get(ref)) for ref in sorted(refs)]
         values.extend(_component_value(row) for row in carrying if row.included_in_component_ref is None)
         total = _sum(values)
         if total.value is not None and boundary.payload.reference.get("boundary_basis") == "PO_APPROVED_PARTIAL_OPENING":
@@ -465,11 +473,19 @@ def _digest(inputs, requested, period, request):
     return sha256(encoded.encode()).hexdigest()
 
 
-def _endpoint_scope(inputs, source=None):
+def _boundary_proofs(inputs):
+    by_date = {proof.business_date: proof.sources for proof in inputs.boundary_qualifications}
+    return tuple(
+        {group.source: group for group in by_date.get(state.payload.business_date, ())} if state else {}
+        for state in (inputs.opening_boundary, inputs.closing_boundary)
+    )
+
+
+def _endpoint_scope(inputs, proofs=({}, {}), source=None):
     return tuple(boundary is not None and all(
-        group.coverage == "COMPLETE" for group in boundary.payload.sources
-        if source is None or source == group.source
-    ) for boundary in (inputs.opening_boundary, inputs.closing_boundary))
+        (groups[group.source].identity_coverage if group.source in groups else group.coverage) == "COMPLETE"
+        for group in boundary.payload.sources if source is None or source == group.source
+    ) for boundary, groups in zip((inputs.opening_boundary, inputs.closing_boundary), proofs, strict=True))
 
 
 def calculate_period_performance(inputs, request, requested, effective, *, in_progress=False):
@@ -493,6 +509,11 @@ def _calculate(inputs, request, requested, effective, in_progress):
             raise ValueError("PERFORMANCE_RESULT_CHANGED")
         offset = int(raw_offset)
     opened, closed = _boundary_accounts(inputs.opening_boundary), _boundary_accounts(inputs.closing_boundary)
+    boundary_proofs = _boundary_proofs(inputs)
+    value_proofs = tuple(
+        {row.account_ref: row for group in groups.values() for row in group.accounts}
+        for groups in boundary_proofs
+    )
     sources = {source.source: source for source in inputs.sources}
     cover = {account.account_ref: account for source in sources.values() for account in source.accounts}
     accounts = set(cover)
@@ -500,14 +521,21 @@ def _calculate(inputs, request, requested, effective, in_progress):
         raise ValueError("PERFORMANCE_ACCOUNT_NOT_FOUND")
     events = _events_in_period(inputs.events, effective)
     event_by_ref = {event.event_ref: event for event in events}
-    if any(event.included_in_event_ref and (
-        (parent := event_by_ref.get(event.included_in_event_ref)) is None
-        or parent.account_ref != event.account_ref or parent.included_in_event_ref is not None
-    ) for event in events):
-        raise ValueError("PERFORMANCE_EVENT_INCLUSION_UNVERIFIED")
+    invalid_inclusions = {
+        event.event_ref for event in events if event.included_in_event_ref and (
+            event.kind not in INCOME or (parent := event_by_ref.get(event.included_in_event_ref)) is None
+            or parent.account_ref != event.account_ref or parent.included_in_event_ref is not None
+            or (event.instrument_ref is not None and parent.instrument_ref != event.instrument_ref)
+        )
+    }
+    if invalid_inclusions:
+        events = tuple(event.model_copy(update={
+            "quality": "UNKNOWN", "included_in_event_ref": None,
+            "issues": (*event.issues, "PERFORMANCE_EVENT_INCLUSION_UNVERIFIED"),
+        }) if event.event_ref in invalid_inclusions else event for event in events)
 
     def for_refs(refs, *, transit=(), scope_ok=True, endpoint_scope=(True, True), account_boundary=False):
-        return _scope_performance(inputs, cover, opened, closed, refs, events, effective,
+        return _scope_performance(inputs, cover, opened, closed, value_proofs, refs, events, effective,
                                   transit, scope_ok, endpoint_scope, account_boundary)
 
     account_results = {
@@ -520,17 +548,18 @@ def _calculate(inputs, request, requested, effective, in_progress):
     for source in SOURCES:
         proof = sources[source]
         refs = {account.account_ref for account in proof.accounts}
-        complete = proof.coverage == "COMPLETE"
+        identity = proof.identity_coverage or proof.coverage
+        complete = identity == "COMPLETE"
         source_results.append(SourceResult(
             source=source, coverage=proof.coverage,
-            principal_coverage=_coverage(proof.coverage, (account.principal_coverage for account in proof.accounts)),
-            attribution_coverage=_coverage(proof.coverage, (account.attribution_coverage for account in proof.accounts)),
-            performance=for_refs(refs, scope_ok=complete, endpoint_scope=_endpoint_scope(inputs, source)),
+            principal_coverage=_coverage(identity, (account.principal_coverage for account in proof.accounts)),
+            attribution_coverage=_coverage(identity, (account.attribution_coverage for account in proof.accounts)),
+            performance=for_refs(refs, scope_ok=complete, endpoint_scope=_endpoint_scope(inputs, boundary_proofs, source)),
             accounts=tuple(account_results[ref] for ref in sorted(refs)), reasons=proof.reasons))
 
-    scope_ok = all(source.coverage == "COMPLETE" for source in sources.values())
+    scope_ok = all((source.identity_coverage or source.coverage) == "COMPLETE" for source in sources.values())
     transit = tuple(state.payload.transit if state else () for state in (inputs.opening_boundary, inputs.closing_boundary))
-    portfolio = for_refs(accounts, transit=transit, scope_ok=scope_ok, endpoint_scope=_endpoint_scope(inputs))
+    portfolio = for_refs(accounts, transit=transit, scope_ok=scope_ok, endpoint_scope=_endpoint_scope(inputs, boundary_proofs))
     subset = None
     if portfolio.net_investment_gain.value is None:
         qualified = {ref for ref, row in account_results.items() if row.performance.net_investment_gain.value is not None}
@@ -538,7 +567,9 @@ def _calculate(inputs, request, requested, effective, in_progress):
             partial = for_refs(qualified, account_boundary=len(qualified) == 1)
             if partial.net_investment_gain.value is not None:
                 subset = QualifiedSubset(account_refs=tuple(sorted(qualified)), performance=NetPerformance(**{
-                    name: _metric(metric.value, "PARTIAL", *metric.reasons, "QUALIFIED_SUBSET", rate=name == "modified_dietz")
+                    name: _metric(metric.value, "PARTIAL", *metric.reasons, "QUALIFIED_SUBSET",
+                                  *(("QUALIFIED_SUBSET_ESTIMATED",) if metric.status == "ESTIMATED" else ()),
+                                  rate=name == "modified_dietz")
                     if metric.value is not None else metric for name, metric in partial
                 }))
 
@@ -562,23 +593,27 @@ def _calculate(inputs, request, requested, effective, in_progress):
     target = selected.performance if selected else portfolio
     assigned = sum((row.contribution.value for row in categories if row.contribution.value is not None), ZERO)
     total = target.net_investment_gain
-    residual_quality = ("PARTIAL" if any(row.contribution.status == "PARTIAL" for row in categories)
-                        else total.status)
+    attribution_gap = invalid_inclusions or any(
+        row.contribution.status in {"PARTIAL", "UNKNOWN"} for row in categories
+    )
+    residual_quality = "PARTIAL" if attribution_gap else total.status
     unallocated = (_metric(total.value - assigned, residual_quality, *total.reasons)
                    if total.value is not None else _metric(None, "UNKNOWN", "NET_GAIN_UNVERIFIED"))
+    value_evidence = {ref for proofs in value_proofs for proof in proofs.values() for ref in proof.evidence_refs}
     page = instruments[offset:offset + request.limit] if request.dimension in ("all", "instrument") else ()
     next_offset = offset + len(page)
     return PerformanceResult(
         requested_period=requested, effective_period=effective, period_in_progress=in_progress,
         opening_boundary=_reference(inputs.opening_boundary), closing_boundary=_reference(inputs.closing_boundary),
         scope_revision=inputs.scope_revision, evidence_digest=digest,
-        evidence_refs=tuple(sorted(set(inputs.evidence_refs) | {event.evidence_ref for event in events
+        evidence_refs=tuple(sorted(set(inputs.evidence_refs) | value_evidence | {event.evidence_ref for event in events
                                                                if event.evidence_ref})),
         portfolio=portfolio, sources=tuple(source_results), subset=subset, selected_account=selected,
         categories=categories if request.dimension in ("all", "category") else (), instruments=page,
         instruments_total=len(instruments), closed_count=sum(row.holding_status == "CLOSED" for row in instruments),
         next_cursor=f"{next_offset}.{digest}" if page and next_offset < len(instruments) else None,
         unallocated=unallocated,
+        issues=("PERFORMANCE_EVENT_INCLUSION_UNVERIFIED",) if invalid_inclusions else (),
     )
 
 
