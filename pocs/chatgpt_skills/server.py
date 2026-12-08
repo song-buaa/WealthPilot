@@ -23,7 +23,7 @@ from pydantic import StrictBool, Field, ValidationError
 from backend.services.instruments.tradability import TradabilityQuery
 from backend.services.market_data.standalone import DataType, MarketDataQuery, Parameters, Symbols
 from backend.services.action.open_orders import OpenOrdersQuery, OpenOrdersResult
-from pocs.chatgpt_skills.contracts import AccountSyncReceipt, AccountSyncStart, TradabilityResult
+from pocs.chatgpt_skills.contracts import AccountSyncReceipt, AccountSyncStart, InvestmentPerformanceQuery, TradabilityResult
 from typing import Annotated
 from pocs.chatgpt_skills.contracts import Details, ExplicitOrder, TradeResult, PrepareResult, TradeSyncMCPQuery, TradeSyncResult, TradeHistoryQuery, TradeHistoryResult, RetirementOverview
 from pocs.chatgpt_skills.trade_link import IBKRLinkOrder, LinkOrder, TradeLinkResult, prepare_link
@@ -209,6 +209,24 @@ class BusinessClient:
                 if not identifier:
                     self.close()  # Preserve non-analysis client cleanup and no-replay policy.
                 raise fail(category, exit_code=exit_code) from None
+
+
+def _register_investment_performance(server, client, security_meta):
+    # Kept outside create_server until 4.7 confirms the result DTO and read entrypoint.
+    @server.tool(meta=security_meta,
+        annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False),
+        description=(
+            "Read deterministic historical investment performance using stored evidence for the bound portfolio. "
+            "Use a week, month, quarter, year or YTD preset, or an inclusive custom date range. "
+            "Dates are Asia/Shanghai business days. Use dimensions to select portfolio, account, asset category "
+            "or instrument views. Use only returned account and instrument references. Reuse the same filters for "
+            "continued instrument pages. Preserve the effective period, source coverage, missing values, estimates "
+            "and supplied amount and Modified Dietz return exactly. No sync, snapshot preparation, network prices, "
+            "model research, trade or write."
+        ))
+    def get_investment_performance(request: InvestmentPerformanceQuery) -> dict:
+        return client.call("get_investment_performance", request.model_dump(mode="json"))
+
 
 
 def create_server(settings):

@@ -30,6 +30,8 @@ SAFE_ERRORS |= TRANSITION_REJECTION_CODES | {"REGISTERED_INVENTORY_VIEW_UNAVAILA
                                              "CONCENTRATION_POLICY_BINDING_MISMATCH"}
 from backend.services.portfolio_history.sources import ERRORS as HISTORY_ERRORS
 SAFE_ERRORS |= HISTORY_ERRORS
+SAFE_ERRORS |= {"PERFORMANCE_ACCOUNT_NOT_FOUND", "PERFORMANCE_INSTRUMENT_NOT_FOUND",
+                "PERFORMANCE_RESULT_CHANGED", "PERFORMANCE_INPUTS_UNAVAILABLE"}
 SAFE_ERRORS |= {"PUBLIC_KLINE_REQUEST_INVALID", "PUBLIC_KLINE_RANGE_INVALID"}
 SAFE_ERRORS |= {"S3_V11_ROOT_ARTIFACT_REQUIRED", "SIGNED_FIXED_PRICE_RECEIPT_REQUIRED",
                 "METHOD_DRIFT_REPLAY_REQUIRES_ORIGINAL_VERSION"}
@@ -420,6 +422,14 @@ def main():
                             config['portfolio_id'] if config else args.portfolio_id,a,
                             database_contract=config.get('database_contract_path') if config else None,
                             synthetic=args.synthetic_input or config is None)
+                    elif operation == "get_investment_performance" and args.real_config and not (
+                        workflow or args.synthetic_input or args.single_analysis
+                    ):
+                        from pocs.chatgpt_skills.reader import read_investment_performance
+                        result = read_investment_performance(
+                            config["database_path"], config["portfolio_id"], a,
+                            database_contract=config.get("database_contract_path"),
+                        )
                     elif operation == "get_trade_and_sync_status" and (workflow or config):
                         from pocs.poc02_wealth_mcp.reader import readonly_snapshot
                         from sqlalchemy.orm import Session
