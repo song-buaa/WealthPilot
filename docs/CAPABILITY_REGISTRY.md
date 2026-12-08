@@ -13,7 +13,7 @@
 | 4.4 量化策略 | [S3 入口](../backend/services/s3_research_entry.py)、[S3 Skill](../skills/wp-compare-quality-valuation/SKILL.md)、[离线回测](../research_backtest/__init__.py)、[签发方法校验](../backend/services/investment_policy/execution_timing.py) | S3 v1.1 已通过限定范围生产读回。签发方法 v1.1 已上线，真实市场证据资格仍 PARTIAL。策略研究保留原交易边界。 |
 | 4.5 组合评估 | [AllocationService](../backend/services/allocation_service.py)、[场景内核](../backend/services/allocation_scenarios.py)、[E/F 实现](../backend/services/investment_thesis/portfolio.py) | A–F 已有上线证据；一般组合读取与正式精确分母、正式风险及执行资格分别判定。 |
 | 4.6 IPO 申购 | 复用 Data Center 的发行证据、合约身份及账户资格 | 暂缓。以实际有证入口判断可用范围。 |
-| 4.7 收益分析 | [原当前表现](../decision_engine/llm_engine.py)、[Portfolio 历史域](../backend/services/portfolio_history)、[U1](../app/asset_views.py)、[WealthService](../backend/services/wealth_service.py) | 新模块规划；复用当前盈亏、历史成交/成本及资产快照，完整期间收益、全组合 TWR/MWR、资金流及归因资格尚待核查和建设。2027 年度基线准备为近期重点，不代表已实现。 |
+| 4.7 收益分析 | [期间计算服务](../backend/services/portfolio_history/period_performance.py)、[原当前表现](../decision_engine/llm_engine.py)、[Portfolio 历史域](../backend/services/portfolio_history) | C 包提供确定性期间金额、Modified Dietz 和四维贡献；依赖 4.1 的历史资产与经济事件覆盖。生产接入和真实六来源验收独立确认。 |
 | 4.8 消费分析 | [消费 API](../backend/api/consumption_mcp.py)、[Analytics](../backend/services/consumption/analytics.py)、[建行验收](CONSUMPTION_CCB_DUAL_FORMAT_ACCEPTANCE.md) | [#178](https://github.com/song-buaa/WealthPilot/pull/178) 已合入；最新生产注册含消费工具，正式入库、调度与自然运行按各自收据判定。 |
 | 4.9 养老规划 | [WealthService](../backend/services/wealth_service.py)、[三大支柱统一资产视图](ARCHITECTURE_CURRENT.md#49-三大支柱统一资产视图-v10) | 复用已登记养老资产、时效及金额级关联，返回三支柱已登记金额与质量限制。完整养老规划按需开展。 |
 | 4.10 住房规划 | [WealthService](../backend/services/wealth_service.py)、[原资产负债口径](ARCHITECTURE_CURRENT.md#8-分层依赖与数据权威)、`get_manual_wealth_items` | 复用既有住房公积金及资产负债读取能力，实际账户覆盖待核查；住房专项资金、房产、贷款及规划按真实需求建设，不代表独立住房服务已实现。 |
@@ -28,6 +28,11 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 ### 4.1 Data Center 能力建设原则
 
 以真实应用场景决定建设范围。优先选择满足需求且接入、研发、维护成本最低的方案，充分复用现有 Alpha Vantage Premium、券商 API 和已验证的数据源。应用优先使用现有 MCP 入口和数据路径，只有明确需要时才扩展工具或架构。来源、时效、质量及覆盖限制以实际证据披露。供应商 API 清单用于发现可复用能力，建设顺序由实际业务价值决定。
+
+### 4.7 期间收益确定性计算（C）
+
+- 权威入口：[Backend query_performance](../backend/services/portfolio_history/period_performance.py)、[期间输入/输出合同](../backend/services/portfolio_history/period_performance_contracts.py)。由 4.7 维护计算，复用 4.1 同一只读事务的日边界和期间经济事实，4.0 直接消费结果。[C 合同及隔离验收](PERIOD_PERFORMANCE_C.md)。
+- 覆盖：CNY 净收益、自然日初权重 Modified Dietz（组合/账户）、类别/标的贡献和已证清仓。六来源显式质量；缺资金流、FX 或边界保持部分或未知。当前盈亏与原成交成本合同不变。
 
 ### 4.1 每日投资资产状态（4.7 B-1）
 
