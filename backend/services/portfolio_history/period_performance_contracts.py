@@ -175,7 +175,8 @@ class CoverageInterval(EvidenceProjection):
 
 class SourceCoverage(Contract):
     source: Source
-    coverage: Coverage  # source/account inventory in the requested period
+    coverage: Coverage  # legacy source coverage
+    identity_coverage: Coverage | None = None  # historical account membership for the whole period
     accounts: tuple[AccountCoverage, ...] = ()
     intervals: tuple[CoverageInterval, ...] = ()
     reasons: tuple[str, ...] = ()
@@ -226,6 +227,36 @@ class PeriodEvent(EvidenceProjection):
     issues: tuple[str, ...] = ()
 
 
+class AccountNetValueProof(Contract):
+    account_ref: Ref
+    net_value_cny: Number | None
+    quality: FactQuality
+    evidence_refs: tuple[Ref, ...] = ()
+    reasons: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def supported_value(self):
+        if self.quality == "UNKNOWN":
+            if self.net_value_cny is not None:
+                raise ValueError("PERFORMANCE_BOUNDARY_UNKNOWN_VALUE")
+        elif self.net_value_cny is None or not self.evidence_refs:
+            raise ValueError("PERFORMANCE_BOUNDARY_VALUE_EVIDENCE_REQUIRED")
+        return self
+
+
+class BoundarySourceProof(Contract):
+    source: Source
+    identity_coverage: Coverage
+    accounts: tuple[AccountNetValueProof, ...] = ()
+
+
+class BoundaryQualification(Contract):
+    business_date: BusinessDate
+    revision: int = Field(ge=1)
+    evidence_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    sources: tuple[BoundarySourceProof, ...] = ()
+
+
 class PeriodInputsV1(Contract):
     schema_version: Literal["wealthpilot.period-inputs.v1"] = "wealthpilot.period-inputs.v1"
     portfolio_id: int = Field(gt=0)
@@ -233,6 +264,7 @@ class PeriodInputsV1(Contract):
     read_at: AwareDatetime
     opening_boundary: BoundaryState | None
     closing_boundary: BoundaryState | None
+    boundary_qualifications: tuple[BoundaryQualification, ...] = ()
     sources: tuple[SourceCoverage, ...]
     events: tuple[PeriodEvent, ...] = ()
     evidence_refs: tuple[Ref, ...] = ()
@@ -261,6 +293,25 @@ class PeriodInputsV1(Contract):
                             or len(refs) != len(set(refs))):
                         raise ValueError("PERFORMANCE_BOUNDARY_OWNERSHIP_INVALID")
                     seen.add(account.account_ref)
+        boundaries = {
+            (row.payload.business_date, row.revision, row.evidence_sha256): row
+            for row in (self.opening_boundary, self.closing_boundary) if row is not None
+        }
+        qualified = set()
+        for proof in self.boundary_qualifications:
+            key = (proof.business_date, proof.revision, proof.evidence_sha256)
+            if key in qualified or key not in boundaries:
+                raise ValueError("PERFORMANCE_BOUNDARY_QUALIFICATION_VERSION_INVALID")
+            qualified.add(key)
+            groups = {group.source: {row.account_ref for row in group.accounts}
+                      for group in boundaries[key].payload.sources}
+            sources = {source.source for source in proof.sources}
+            if len(sources) != len(proof.sources):
+                raise ValueError("PERFORMANCE_SOURCE_SCOPE_INVALID")
+            for source in proof.sources:
+                refs = {row.account_ref for row in source.accounts}
+                if len(refs) != len(source.accounts) or not refs <= groups[source.source]:
+                    raise ValueError("PERFORMANCE_BOUNDARY_QUALIFICATION_OWNERSHIP_INVALID")
         event_refs = {event.event_ref for event in self.events}
         if len(event_refs) != len(self.events) or any(event.account_ref not in owners for event in self.events):
             raise ValueError("PERFORMANCE_EVENT_OWNERSHIP_INVALID")
