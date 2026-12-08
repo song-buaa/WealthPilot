@@ -141,7 +141,7 @@ def _principal_flows(events, selected, owner_refs, transit_refs, account_boundar
     internal = defaultdict(list)
     by_ref = {event.event_ref: event for event in events}
     for event in events:
-        if event.kind not in PRINCIPAL or event.account_ref not in selected:
+        if event.kind not in PRINCIPAL or event.account_ref not in selected or event.included_in_event_ref:
             continue
         if event.kind not in TRANSFERS:
             flows.append(event)
@@ -334,7 +334,8 @@ def _instrument_row(key, start_rows, end_rows, start_account, end_account, event
     if gain.value is not None and any(unknown for _, unknown in charges):
         gain = _metric(gain.value, "PARTIAL", *gain.reasons, "EXECUTION_CHARGES_INCOMPLETE")
     q0, q1 = _quantity(start_rows, start_account), _quantity(end_rows, end_account)
-    quantity_events = [e for e in events if e.kind in {"EXECUTION", "SECURITY_TRANSFER", "SCOPE_CHANGE", "CORPORATE_ACTION"}]
+    quantity_events = [e for e in events if e.included_in_event_ref is None
+                       and e.kind in {"EXECUTION", "SECURITY_TRANSFER", "SCOPE_CHANGE", "CORPORATE_ACTION"}]
     deltas = [_quantity_delta(event) for event in quantity_events]
     quantities_balanced = (q0 is not None and q1 is not None
                            and all(delta is not None for delta in deltas)
@@ -473,6 +474,17 @@ def _digest(inputs, requested, period, request):
     return sha256(encoded.encode()).hexdigest()
 
 
+def _valid_inclusion(event, parent):
+    if parent is None or parent.account_ref != event.account_ref or parent.included_in_event_ref is not None:
+        return False
+    if event.instrument_ref is not None and parent.instrument_ref != event.instrument_ref:
+        return False
+    if event.kind == "SCOPE_CHANGE":
+        return (parent.kind in TRANSFERS and parent.transfer_scope in {"INTERNAL", "EXTERNAL"}
+                and event.direction in {"IN", "OUT"} and event.direction == parent.direction)
+    return event.kind in INCOME
+
+
 def _boundary_proofs(inputs):
     by_date = {proof.business_date: proof.sources for proof in inputs.boundary_qualifications}
     return tuple(
@@ -522,11 +534,8 @@ def _calculate(inputs, request, requested, effective, in_progress):
     events = _events_in_period(inputs.events, effective)
     event_by_ref = {event.event_ref: event for event in events}
     invalid_inclusions = {
-        event.event_ref for event in events if event.included_in_event_ref and (
-            event.kind not in INCOME or (parent := event_by_ref.get(event.included_in_event_ref)) is None
-            or parent.account_ref != event.account_ref or parent.included_in_event_ref is not None
-            or (event.instrument_ref is not None and parent.instrument_ref != event.instrument_ref)
-        )
+        event.event_ref for event in events if event.included_in_event_ref
+        and not _valid_inclusion(event, event_by_ref.get(event.included_in_event_ref))
     }
     if invalid_inclusions:
         events = tuple(event.model_copy(update={

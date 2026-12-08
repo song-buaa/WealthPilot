@@ -447,3 +447,14 @@ def test_unverified_fee_link_degrades_attribution_without_erasing_proven_gain():
     assert report.instruments[0].contribution.value is None
     assert report.unallocated.status == "PARTIAL"
     assert report.issues == ("PERFORMANCE_EVENT_INCLUSION_UNVERIFIED",)
+
+
+def test_scope_change_embedded_in_transfer_counts_principal_once():
+    report = result({"a": [cash(100)]}, {"a": [cash(155)]}, [
+        event("transfer", "CASH_TRANSFER", 50, direction="IN", transfer_scope="EXTERNAL"),
+        event("scope", "SCOPE_CHANGE", 50, direction="IN", included_in_event_ref="transfer"),
+    ])
+    assert report.portfolio.net_external_flow.value == 50
+    assert report.portfolio.net_investment_gain.value == 5
+    assert report.sources[0].accounts[0].performance.net_external_flow.value == 50
+    assert report.issues == ()
