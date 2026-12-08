@@ -458,3 +458,21 @@ def test_scope_change_embedded_in_transfer_counts_principal_once():
     assert report.portfolio.net_investment_gain.value == 5
     assert report.sources[0].accounts[0].performance.net_external_flow.value == 50
     assert report.issues == ()
+
+
+def test_verified_internal_same_currency_transfer_cancels_despite_different_daily_fx():
+    flows = [
+        transfer("out", "CASH_TRANSFER", -70, "a", currency="USD", native_amount="-10",
+                 matched_transfer_leg_ref="in"),
+        transfer("in", "CASH_TRANSFER", 72, "b", currency="USD", native_amount="10",
+                 matched_transfer_leg_ref="out", day=date(2026, 12, 4)),
+    ]
+    report = result({"a": [cash(100)], "b": [cash(80)]}, {"a": [cash(30)], "b": [cash(152)]}, flows)
+    assert report.portfolio.net_external_flow.value == 0
+    assert report.portfolio.net_investment_gain.value == 2
+    assert report.sources[0].accounts[0].performance.net_external_flow.value == -70
+    assert report.sources[1].accounts[0].performance.net_external_flow.value == 72
+
+    flows[1].pop("matched_transfer_leg_ref")
+    unpaired = result({"a": [cash(100)], "b": [cash(80)]}, {"a": [cash(30)], "b": [cash(152)]}, flows)
+    assert unpaired.portfolio.net_investment_gain.status == "UNKNOWN"

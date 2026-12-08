@@ -135,6 +135,20 @@ def _events_in_period(events, period):
                  if event.business_date is None or period.start <= event.business_date < period.end)
 
 
+def _same_currency_transfer_pair(legs):
+    if len(legs) != 2:
+        return False
+    left, right = legs
+    return (left.account_ref != right.account_ref
+            and left.matched_transfer_leg_ref == right.event_ref
+            and right.matched_transfer_leg_ref == left.event_ref
+            and left.kind == right.kind and left.currency is not None and left.currency == right.currency
+            and left.quality != "UNKNOWN" and right.quality != "UNKNOWN"
+            and left.native_amount is not None and right.native_amount is not None
+            and left.native_amount * right.native_amount < ZERO
+            and left.native_amount + right.native_amount == ZERO)
+
+
 def _principal_flows(events, selected, owner_refs, transit_refs, account_boundary):
     """Match internal movements using authoritative identity, never amount alone."""
     flows, issues = [], []
@@ -161,8 +175,9 @@ def _principal_flows(events, selected, owner_refs, transit_refs, account_boundar
                 internal[event.transfer_ref].append(event)
     for ref, legs in internal.items():
         values = [_event_value(leg).value for leg in legs]
-        pair = (len(legs) >= 2 and len({leg.account_ref for leg in legs}) >= 2
-                and all(value is not None for value in values) and sum(values, ZERO) == ZERO)
+        pair = (_same_currency_transfer_pair(legs)
+                or (len(legs) >= 2 and len({leg.account_ref for leg in legs}) >= 2
+                    and all(value is not None for value in values) and sum(values, ZERO) == ZERO))
         if not pair and ref not in transit_refs:
             issues.append("TRANSFER_RECONCILIATION_UNVERIFIED")
     return flows, tuple(issues)
