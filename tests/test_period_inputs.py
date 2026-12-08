@@ -44,7 +44,8 @@ def test_namespaced_events_shared_read_and_revision(database):
     with pytest.raises(ValueError, match="REVISION_CONFLICT"):
         ingest([{**event, "native_amount": "9"}], "c")
     ingest([{**event, "native_amount": "9", "supersedes_sha256": economic_revision(event)}], "c",
-           {"complete_kinds": sorted(KINDS), "definition_sha256": sha256(b"definition").hexdigest()})
+           {"complete_kinds": sorted(KINDS), "definition_sha256": sha256(b"definition").hexdigest(),
+            "identity_account_refs": ["wealth:6"]})
     with engine.connect() as connection:
         connection.exec_driver_sql("PRAGMA query_only=ON")
         connection.exec_driver_sql("BEGIN")
@@ -58,6 +59,7 @@ def test_namespaced_events_shared_read_and_revision(database):
             cmb = result["sources"][4]
             assert cmb["accounts"][0]["principal_coverage"] == "COMPLETE"
             assert cmb["coverage"] == "PARTIAL"
+            assert cmb["identity_coverage"] == "COMPLETE"
             assert any("INTEREST" in receipt["no_activity_kinds"] for receipt in cmb["intervals"])
             assert result["sources"][5]["accounts"][0]["principal_coverage"] == "UNKNOWN"
             legacy = query(session, 7)
@@ -153,3 +155,69 @@ def test_execution_matches_boundary_standard_symbol_only_when_proven(symbol, key
     assert event["instrument_ref"] == expected
     assert event["native_instrument_ref"] == key
     assert ("EVENT_CANONICAL_INSTRUMENT_UNPROVEN" in event["issues"]) is (expected is None)
+
+
+def test_spot_opening_estimate_reaches_period_reader_without_proving_principal(database, monkeypatch):
+    import json
+    from hashlib import sha256
+    from app import asset_views
+    from services.broker_sync.models import PositionSnapshotRun
+    from tests.test_daily_asset_state import _snapshot
+
+    path, contract, _ = database
+    day = daily.OPENING_DAY
+    view = _view(day)
+    view["captured_at"] = daily.OPENING_CAPTURE.isoformat()
+    view["data_quality"]["accounts"][0].update(broker="binance", source="binance_spot_account")
+    _snapshot(database, day, view)
+    # Signs and quantities are synthetic. This exercises the original #100
+    # byte-pin, B-1 projection, persisted scope, and the same A read path.
+    view["data_quality"]["security_inputs"][0].update(quantity=4, original_value=4, market_value_cny=4)
+    view["data_quality"]["security_inputs"][1].update(price_as_of="2026-11-30T14:00:00+00:00",
+                                                      currency="CNY", original_value=5, market_value_cny=5)
+    encoded = asset_views.dumps(view)
+    monkeypatch.setattr(daily, "OPENING_HASH", sha256(encoded.encode()).hexdigest())
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("UPDATE wealth_snapshots SET payload_json=? WHERE id=100", (encoded,))
+    daily.retain_opening(path, contract)
+    engine = create_engine(f"sqlite:///{path}")
+    with Session(engine) as session:
+        receipt = {"source": "binance_spot_account", "complete": True, "source_completeness": "SPOT_RESPONSE_ONLY",
+                   "coverage": ["SPOT_ONLY"], "outside_scope": ["MARGIN", "FUTURES"], "unvalued_assets": [],
+                   "published_positions": {"count": 2}, "balance_inventory": [
+                       {"asset": "USD", "quantity": "4", "free": "3", "locked": "1"},
+                       {"asset": "BTC", "quantity": "1", "free": "1", "locked": "0"}]}
+        session.add(PositionSnapshotRun(id=4, portfolio_id=7, broker="binance",
+                         account_id="spot-fixture", status="success", context_json=json.dumps(receipt)))
+        session.commit()
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA query_only=ON")
+        connection.exec_driver_sql("BEGIN")
+        with Session(bind=connection) as session:
+            out = read_period_inputs(session, 7, day, day + timedelta(days=1))
+    opening = out["opening_boundary"]
+    assert opening["status"] == "PARTIAL"
+    assert opening["payload"]["reference"]["u1_payload_sha256"] == daily.OPENING_HASH
+    qualification, = out["boundary_qualifications"]
+    assert qualification["evidence_sha256"] == opening["evidence_sha256"]
+    spot = next(r for r in qualification["sources"] if r["source"] == "BINANCE_SPOT")
+    assert spot["accounts"][0]["quality"] == "ESTIMATE"
+    assert spot["accounts"][0]["net_value_cny"] == "9"
+    source = next(r for r in out["sources"] if r["source"] == "BINANCE_SPOT")
+    assert source["identity_coverage"] == "PARTIAL"
+    assert source["accounts"][0]["principal_coverage"] == "UNKNOWN"
+    engine.dispose()
+
+
+def test_scope_change_cannot_double_count_a_linked_transfer():
+    from backend.services.portfolio_history.period_inputs import _link_embedded_events
+    event = {"kind": "SCOPE_CHANGE", "included_in_economic_id": "wire-1", "account_ref": "a",
+             "direction": "IN", "cny_amount": "20", "quality": "FACT", "issues": []}
+    leg = {"kind": "CASH_TRANSFER", "economic_id": "wire-1", "account_ref": "a",
+           "event_ref": "transfer-ref", "transfer_scope": "EXTERNAL", "direction": "IN"}
+    _link_embedded_events([event, leg])
+    assert event["included_in_event_ref"] == leg["event_ref"]
+    broken = {**event, "account_ref": "b", "issues": []}
+    broken.pop("included_in_event_ref")
+    _link_embedded_events([broken, leg])
+    assert broken["quality"] == "UNKNOWN" and broken["cny_amount"] is None

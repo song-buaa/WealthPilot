@@ -258,7 +258,7 @@ U0 只增加 run 的 context_json 和活动 owner 唯一索引；共享 SQLite �
 
 4.7 B-1 在原 Backend 调度中调用 [日状态服务](../backend/services/portfolio_history/daily_state.py)，复用已有固定 U1 或独立短命只读副本上的原 U1 事实提取。采集时点、北京时间日界、源有效及观察各自保留。独立短写入只追加 `portfolio_daily_asset_states`，原 U1、财富趋势和成交事实原样保留。状态缺口不推断无资金或零交易。
 
-4.7 A 的 [PeriodInputsV1](../backend/services/portfolio_history/period_inputs.py) 在调用方同一读事务内获取两端日状态、历史经济事件及六组来源覆盖。已存证券成交和 IBKR 换汇继续引用原 B2 证据。新增经济事实以 `period:v1:` 隔离收据及事件，旧 B2 在计数与证券分组前排除。历史账户未绑定、缺流水或内部转移缺对腿时，保留 UNKNOWN。账户分组齐全本身不证明资金流覆盖。
+4.7 A 的 [PeriodInputsV1](../backend/services/portfolio_history/period_inputs.py) 在调用方同一读事务内获取两端日状态、历史经济事件及六组来源覆盖。已存证券成交和 IBKR 换汇继续引用原 B2 证据。新增经济事实以 `period:v1:` 隔离收据及事件，旧 B2 在计数与证券分组前排除。历史账户未绑定、缺流水或内部转移缺对腿时，保留 UNKNOWN。账户分组齐全本身不证明资金流覆盖。 历史名单覆盖、边界净值、期间本金和归因有各自资格。边界补证带业务日、修订与原哈希。#100 可对原成功 Run 完整绑定的已登记 Spot 余额给出边界估值，仍保留原 PARTIAL，期间本金和历史账户范围另证。
 
 同一 SQLite Backup 版本上的原 Portfolio/Wealth/reader 结果持久化；原 PEER/Skills 在限时、私有、hash 验证且只读的任务输入上运行，不改 decision_engine 或主 Backend 的全局 engine。Web/MCP 按 snapshot_id 读原 payload，不能查询当前表冒充旧 ID。账户同步、证券/行情、FX 和手工日期分列；缺失/过期则降级并取消精确调仓资格。Issuer 映射只合并已证实直接权益的 CNY 敞口，保留证券/数量/成本，不按币种/同名猜测。
 

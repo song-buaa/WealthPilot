@@ -53,10 +53,14 @@ def _event(raw):
     allowed = {"economic_id", "source_event_id", "kind", "business_date", "event_at", "currency",
                "native_amount", "direction", "instrument_ref", "quantity", "price", "commission",
                "commission_currency", "taxes", "fx_ref", "legs", "transfer_ref", "transfer_scope",
-               "supersedes_sha256", "effective_at", "published_at", "observed_at"}
+               "supersedes_sha256", "effective_at", "published_at", "observed_at", "included_in_economic_id"}
     if set(raw) - allowed or not _identifier(raw.get("economic_id")) or not _identifier(raw.get("source_event_id")):
         raise ValueError("PERIOD_EVENT_IDENTITY_INVALID")
     event = dict(raw)
+    if event.get("included_in_economic_id") and (
+        not _identifier(event["included_in_economic_id"]) or event["included_in_economic_id"] == event["economic_id"]
+    ):
+        raise ValueError("PERIOD_EVENT_INCLUSION_INVALID")
     kind, currency = event.get("kind"), event.get("currency")
     if (kind not in KINDS or not _valid_currency(currency)
             or event.get("direction") not in {"IN", "OUT", "BUY", "SELL", "CHANGE"}):
@@ -120,8 +124,11 @@ def append_period_evidence(session, portfolio_id, broker, account_id, *, channel
         raise ValueError("HISTORY_IMPORT_REQUIRES_NEW_TRANSACTION")
     if coverage_proof is not None:
         kinds = coverage_proof.get("complete_kinds")
-        if (set(coverage_proof) != {"complete_kinds", "definition_sha256"}
+        owners = coverage_proof.get("identity_account_refs")
+        if (set(coverage_proof) - {"complete_kinds", "definition_sha256", "identity_account_refs"}
                 or not isinstance(kinds, list) or not kinds or not set(kinds) <= KINDS
+                or (owners is not None and (not isinstance(owners, list) or not owners or len(owners) > 100
+                    or not all(_identifier(ref) for ref in owners) or len(set(owners)) != len(owners)))
                 or not _sha(coverage_proof["definition_sha256"])
                 or coverage_proof["definition_sha256"] == source_sha256
                 or not isinstance(definition_document, bytes) or not 0 < len(definition_document) <= MAX_REPORT

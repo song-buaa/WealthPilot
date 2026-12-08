@@ -140,6 +140,107 @@ def _project(row, raw, account, source, *, uncertain):
     }
 
 
+def _spot_opening_run(session, portfolio_id, record, account):
+    # #100 is the byte-pinned, PO-approved partial opening observation.
+    # Bound Spot assets can be valued independently of other Binance wallets
+    # and of the unproven six-source historical roster.
+    ref = account.get("source_ref") or ""
+    if (record["payload"]["reference"].get("u1_payload_sha256") != daily.OPENING_HASH
+            or not re.fullmatch(r"position-sync-run:[0-9]{1,18}", ref)
+            or account.get("source_coverage") != "COMPLETE"
+            or account.get("source") != "binance_spot_account"):
+        return None
+    run = session.query(PositionSnapshotRun).filter_by(
+        id=int(ref.split(":")[-1]), portfolio_id=portfolio_id, broker="binance", status="success").one_or_none()
+    if run is None:
+        return None
+    meta = json.loads(run.context_json or "{}")
+    components = account["components"]
+    if (meta.get("source") != account["source"] or meta.get("complete") is not True
+            or meta.get("source_completeness") != "SPOT_RESPONSE_ONLY" or meta.get("coverage") != ["SPOT_ONLY"]
+            or not {"MARGIN", "FUTURES"} <= set(meta.get("outside_scope", []))
+            or meta.get("unvalued_assets") != [] or not meta.get("balance_inventory")
+            or (meta.get("published_positions") or {}).get("count") != len(components)
+            or any(c.get("kind") not in {"CASH", "SECURITY"} or c.get("source_ref") != ref
+                   or c.get("quantity") is None or Decimal(number(c["quantity"])) < 0 for c in components)):
+        return None
+    inventory = meta["balance_inventory"]
+    assets = {v["asset"] for v in inventory}
+    if len(assets) != len(inventory):
+        return None
+    totals = []
+    for v in inventory:
+        qty, free, locked = (Decimal(number(v[k])) for k in ("quantity", "free", "locked"))
+        if min(qty, free, locked) < 0 or qty != free + locked:
+            return None
+        if qty:
+            totals.append(qty)
+    observed = [Decimal(c["quantity"]) for c in components if Decimal(c["quantity"])]
+    return ref if sorted(totals) == sorted(observed) else None
+
+
+def _qualify_boundary(record, identities, *, session=None, portfolio_id=None):
+    payload = record["payload"]
+    sources = []
+    for group in payload["sources"]:
+        accounts = []
+        for account in group["accounts"]:
+            refs, seen, values, qualities = set(), set(), [], set()
+            issues = set()
+            for item in account["components"]:
+                ref = item["component_ref"]
+                if ref in seen:
+                    issues.add("BOUNDARY_COMPONENT_DUPLICATE")
+                seen.add(ref)
+                if item.get("source_ref"):
+                    refs.add(item["source_ref"])
+            for item in account["components"]:
+                included_in = item.get("included_in_component_ref")
+                if included_in:
+                    if included_in == item["component_ref"] or included_in not in seen:
+                        issues.add("BOUNDARY_COMPONENT_REFERENCE_UNPROVEN")
+                    elif not any(other["component_ref"] == included_in and not other.get("included_in_component_ref")
+                                 and other.get("cny_value") is not None for other in account["components"]):
+                        issues.add("BOUNDARY_COMPONENT_REFERENCE_UNPROVEN")
+                    continue
+                amount, quality = item.get("cny_value"), item.get("quality")
+                if amount is None or quality not in {"FACT", "ESTIMATE"}:
+                    issues.add("BOUNDARY_VALUE_UNVERIFIED")
+                    continue
+                values.append(Decimal(number(amount)))
+                qualities.add(quality)
+            spot_run = (_spot_opening_run(session, portfolio_id, record, account)
+                        if session is not None and group["source"] == "BINANCE_SPOT" else None)
+            if spot_run:
+                refs.update((spot_run, daily.OPENING_REF))
+                qualities.add("ESTIMATE")
+            if not spot_run and account["coverage"] != "COMPLETE":
+                issues.add("BOUNDARY_INVENTORY_COVERAGE_UNPROVEN")
+            if not spot_run and account.get("financing_coverage") not in {"COMPLETE", "NOT_APPLICABLE"}:
+                issues.add("BOUNDARY_FINANCING_COVERAGE_UNPROVEN")
+            if not spot_run and account.get("settlement_coverage") not in {"COMPLETE", "NOT_APPLICABLE"}:
+                issues.add("BOUNDARY_SETTLEMENT_COVERAGE_UNPROVEN")
+            if not values and account.get("source_inventory_empty_confirmed") is not True:
+                issues.add("BOUNDARY_EMPTY_INVENTORY_UNPROVEN")
+            if account.get("source_ref"):
+                refs.add(account["source_ref"])
+            if not refs:
+                issues.add("BOUNDARY_SOURCE_UNPROVEN")
+            accounts.append({"account_ref": account["account_ref"],
+                             "net_value_cny": None if issues else number(sum(values, Decimal(0))),
+                             "quality": "UNKNOWN" if issues else "ESTIMATE" if "ESTIMATE" in qualities else "FACT",
+                             "evidence_refs": sorted(refs),
+                             "reasons": sorted(issues | ({"PO_APPROVED_SPOT_OPENING_ESTIMATE"} if spot_run and not issues else set()))})
+        group_refs = {a["account_ref"] for a in accounts}
+        identity = identities[group["source"]]
+        identity_qualified = identity["coverage"] == "COMPLETE" and group_refs == identity["refs"]
+        sources.append({"source": group["source"],
+                        "identity_coverage": "COMPLETE" if identity_qualified else "PARTIAL" if accounts else "UNKNOWN",
+                        "accounts": accounts})
+    return {"business_date": payload["business_date"], "revision": record["revision"],
+            "evidence_sha256": record["evidence_sha256"], "sources": sources}
+
+
 def _endpoint_accounts(*boundaries):
     scope = {source: set() for source in daily.SOURCES}
     for record in filter(None, boundaries):
@@ -209,6 +310,21 @@ def _fx_projection(raw, receipt, account):
     }
 
 
+def _link_embedded_events(facts):
+    legs = {(event["account_ref"], event["economic_id"]): event for event in facts if
+            event["kind"] in TRANSFERS and event.get("economic_id")}
+    for event in facts:
+        if not event.get("included_in_economic_id"):
+            continue
+        parent = legs.get((event["account_ref"], event["included_in_economic_id"]))
+        if (event["kind"] != "SCOPE_CHANGE" or not parent or parent.get("included_in_economic_id")
+                or parent.get("transfer_scope") == "UNKNOWN" or parent["direction"] != event["direction"]):
+            event.update(quality="UNKNOWN", cny_amount=None)
+            event["issues"].append("EMBEDDED_EVENT_LINK_UNPROVEN")
+        else:
+            event["included_in_event_ref"] = parent["event_ref"]
+
+
 def _matched_transfers(facts, start, end):
     groups = {}
     for entry in facts:
@@ -225,6 +341,7 @@ def _matched_transfers(facts, start, end):
                         (legs[1]["instrument_ref"], legs[1]["quantity"]))):
             for leg, other in (legs, legs[::-1]):
                 leg["matched_transfer_leg_ref"] = other["event_ref"]
+                leg["counterparty_account_ref"] = other["account_ref"]
                 if not start <= other["business_date"] < end:
                     leg["issues"].append("TRANSFER_COUNTERLEG_OUTSIDE_PERIOD")
             continue
@@ -345,6 +462,7 @@ def read_period_inputs(session, portfolio_id, start, end):
                 "source_channel": receipt.source, "start_at": receipt.coverage_start,
                 "end_at": receipt.coverage_end, "coverage": "COMPLETE" if kinds else "PARTIAL",
                 "complete_kinds": kinds, "source_sha256": proof.get("source_sha256"),
+                "identity_account_refs": coverage.get("identity_account_refs"),
                 "no_activity_kinds": sorted(set(kinds) - {e["kind"] for e in proof.get("events", [])}),
                 "reason": None if kinds else "REPORT_INTERVAL_NOT_FULL_EVENT_COVERAGE"})
             if source != "IBKR" or receipt.source not in {"ibkr_flex", "ibkr_recent", "ibkr_trade_confirmation"}:
@@ -370,6 +488,7 @@ def read_period_inputs(session, portfolio_id, start, end):
         facts.extend(fx_facts.values())
 
     _matched_transfers(transfer_candidates, start.isoformat(), end.isoformat())
+    _link_embedded_events(facts)
     identities = {}
     for event in facts:
         if event.get("instrument_ref") and event.get("native_instrument_ref"):
@@ -385,6 +504,7 @@ def read_period_inputs(session, portfolio_id, start, end):
                 reasons[event["source_type"]].add(issue)
         activity[event["source_type"]].add(event["account_ref"])
     sources = []
+    identity_proofs = {}
     for source in daily.SOURCES:
         accounts = []
         for ref in sorted(scopes[source]):
@@ -394,11 +514,20 @@ def read_period_inputs(session, portfolio_id, start, end):
             if all(value == "COMPLETE" for value in status.values()):
                 account_reasons.discard("FLOW_COVERAGE_UNPROVEN")
             accounts.append({"account_ref": ref, **status, "reasons": sorted(account_reasons)})
-        # Endpoints alone do not establish continuous membership of all accounts in the source.
+        # A byte-bound roster must span the requested period and agree with known owners.
+        rosters = [set(r["identity_account_refs"]) for r in intervals[source] if r["identity_account_refs"]]
+        whole_rosters = [set(r["identity_account_refs"]) for r in intervals[source] if r["identity_account_refs"]
+                         and r["start_at"] <= start_utc and r["end_at"] >= end_utc]
+        proven = bool(whole_rosters and all(roster == scopes[source] for roster in rosters))
+        identity_coverage = "COMPLETE" if proven else "PARTIAL" if scopes[source] else "UNKNOWN"
+        identity_proofs[source] = {"coverage": identity_coverage, "refs": scopes[source]}
         sources.append({"source": source, "coverage": "PARTIAL" if activity[source] or intervals[source] else "UNKNOWN",
-                        "accounts": accounts, "intervals": sorted(intervals[source], key=lambda row: row["source_ref"]),
+                        "identity_coverage": identity_coverage, "accounts": accounts,
+                        "intervals": sorted(intervals[source], key=lambda row: row["source_ref"]),
                         "reasons": sorted(reasons[source])})
     return {"schema_version": SCHEMA, "portfolio_id": portfolio_id, "scope_revision": daily.SCOPE,
             "read_at": datetime.now(timezone.utc).isoformat(), "opening_boundary": opening,
             "closing_boundary": closing, "sources": sources,
+            "boundary_qualifications": [_qualify_boundary(record, identity_proofs, session=session, portfolio_id=portfolio_id)
+                                        for record in (opening, closing) if record],
             "events": sorted(facts, key=lambda event: (event["business_date"] or "", event["event_ref"]))}
