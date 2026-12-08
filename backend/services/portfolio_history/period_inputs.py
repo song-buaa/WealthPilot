@@ -9,6 +9,7 @@ from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
 from backend.services.action.ownership import stored_account_ref
+from app import asset_views
 from app.models import Position
 from services.broker_sync.models import PositionSnapshotRun
 from . import daily_state as daily
@@ -164,19 +165,51 @@ def _spot_opening_run(session, portfolio_id, record, account):
             or any(c.get("kind") not in {"CASH", "SECURITY"} or c.get("source_ref") != ref
                    or c.get("quantity") is None or Decimal(number(c["quantity"])) < 0 for c in components)):
         return None
-    inventory = meta["balance_inventory"]
-    assets = {v["asset"] for v in inventory}
-    if len(assets) != len(inventory):
-        return None
-    totals = []
-    for v in inventory:
+    inventory = {}
+    for v in meta["balance_inventory"]:
         qty, free, locked = (Decimal(number(v[k])) for k in ("quantity", "free", "locked"))
-        if min(qty, free, locked) < 0 or qty != free + locked:
+        if v["asset"] in inventory or min(qty, free, locked) < 0 or qty != free + locked:
             return None
-        if qty:
-            totals.append(qty)
-    observed = [Decimal(c["quantity"]) for c in components if Decimal(c["quantity"])]
-    return ref if sorted(totals) == sorted(observed) else None
+        inventory[v["asset"]] = qty
+
+    encoded = session.execute(text(
+        "SELECT payload_json FROM wealth_snapshots WHERE id=100 AND portfolio_id=:pid "
+        "AND analysis_request_id IS NOT NULL"), {"pid": portfolio_id}).scalar()
+    if not encoded or hashlib.sha256(encoded.encode()).hexdigest() != daily.OPENING_HASH:
+        return None
+    opening = asset_views.decode(encoded)
+    if opening.get("snapshot_id") != daily.OPENING_REF or opening.get("portfolio_id") != portfolio_id:
+        return None
+    raw_rows = opening["data_quality"].get("investable_security_inputs") or opening["data_quality"].get("security_inputs") or []
+    positions = {}
+    for raw in raw_rows:
+        if raw.get("broker") != "binance" or raw.get("account_ref") != account["account_ref"]:
+            continue
+        key = f'position:{raw["id"]}'
+        if key in positions:
+            return None
+        positions[key] = raw
+
+    mapped = {}
+    for component in components:
+        raw = positions.get(component["component_ref"])
+        if not raw:
+            return None
+        ticker = raw.get("ticker")
+        symbol = raw.get("security_symbol") or raw.get("symbol")
+        currency = raw.get("original_currency") or raw.get("currency")
+        security_type = raw.get("broker_security_type")
+        if security_type in {"CRYPTO_SPOT", "STABLECOIN"} and ticker and symbol == f"{ticker}:CRYPTO":
+            asset = ticker
+        elif security_type == "CASH" and currency and ticker == f"CASH-{currency}":
+            asset = currency
+        else:
+            return None
+        if (asset not in inventory or asset in mapped or currency != component["currency"]
+                or inventory[asset] != Decimal(component["quantity"])):
+            return None
+        mapped[asset] = inventory[asset]
+    return ref if all(asset in mapped for asset, qty in inventory.items() if qty) else None
 
 
 def _qualify_boundary(record, identities, *, session=None, portfolio_id=None):

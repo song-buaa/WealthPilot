@@ -172,9 +172,11 @@ def test_spot_opening_estimate_reaches_period_reader_without_proving_principal(d
     _snapshot(database, day, view)
     # Signs and quantities are synthetic. This exercises the original #100
     # byte-pin, B-1 projection, persisted scope, and the same A read path.
-    view["data_quality"]["security_inputs"][0].update(quantity=4, original_value=4, market_value_cny=4)
-    view["data_quality"]["security_inputs"][1].update(price_as_of="2026-11-30T14:00:00+00:00",
-                                                      currency="CNY", original_value=5, market_value_cny=5)
+    view["data_quality"]["security_inputs"][0].update(broker="binance", ticker="CASH-CNY",
+        symbol="CASH-CNY:SH", broker_security_type="CASH", quantity=4, original_value=4, market_value_cny=4)
+    view["data_quality"]["security_inputs"][1].update(broker="binance", ticker="BTC",
+        symbol="BTC:CRYPTO", broker_security_type="CRYPTO_SPOT", price_as_of="2026-11-30T14:00:00+00:00",
+        currency="CNY", original_value=5, market_value_cny=5)
     encoded = asset_views.dumps(view)
     monkeypatch.setattr(daily, "OPENING_HASH", sha256(encoded.encode()).hexdigest())
     with closing(sqlite3.connect(path)) as connection, connection:
@@ -185,7 +187,7 @@ def test_spot_opening_estimate_reaches_period_reader_without_proving_principal(d
         receipt = {"source": "binance_spot_account", "complete": True, "source_completeness": "SPOT_RESPONSE_ONLY",
                    "coverage": ["SPOT_ONLY"], "outside_scope": ["MARGIN", "FUTURES"], "unvalued_assets": [],
                    "published_positions": {"count": 2}, "balance_inventory": [
-                       {"asset": "USD", "quantity": "4", "free": "3", "locked": "1"},
+                       {"asset": "CNY", "quantity": "4", "free": "3", "locked": "1"},
                        {"asset": "BTC", "quantity": "1", "free": "1", "locked": "0"}]}
         session.add(PositionSnapshotRun(id=4, portfolio_id=7, broker="binance",
                          account_id="spot-fixture", status="success", context_json=json.dumps(receipt)))
@@ -206,6 +208,19 @@ def test_spot_opening_estimate_reaches_period_reader_without_proving_principal(d
     source = next(r for r in out["sources"] if r["source"] == "BINANCE_SPOT")
     assert source["identity_coverage"] == "PARTIAL"
     assert source["accounts"][0]["principal_coverage"] == "UNKNOWN"
+    # Same multiset but quantities assigned to the wrong assets must lose the estimate.
+    receipt["balance_inventory"][0] = {"asset": "CNY", "quantity": "1", "free": "1", "locked": "0"}
+    receipt["balance_inventory"][1] = {"asset": "BTC", "quantity": "4", "free": "3", "locked": "1"}
+    with closing(sqlite3.connect(path)) as fixture_writer, fixture_writer:
+        fixture_writer.execute("UPDATE position_snapshot_runs SET context_json=? WHERE id=4", (json.dumps(receipt),))
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA query_only=ON")
+        connection.exec_driver_sql("BEGIN")
+        with Session(bind=connection) as session:
+            rejected = read_period_inputs(session, 7, day, day + timedelta(days=1))
+    spot = next(r for r in rejected["boundary_qualifications"][0]["sources"] if r["source"] == "BINANCE_SPOT")
+    assert spot["accounts"][0]["net_value_cny"] is None
+    assert spot["accounts"][0]["quality"] == "UNKNOWN"
     engine.dispose()
 
 
