@@ -1,0 +1,16 @@
+# 4.7 期间收益计算（C 包）
+
+业务 Owner 4.7 Chat，计算实现 Owner 4.7 Codex，数据 Owner 4.1，公共只读入口 Owner 4.0，生产串行集成 PM7。以 PO 批准 PRD v1.0 为依据。此文只登记实施合同。
+
+## 消费与兼容
+
+- Backend 调用 `query_performance(session, portfolio_id, request, *, at=None)`。调用方使用原受保护 Reader 绑定 Portfolio，传入已经 BEGIN、SQLite query_only 的 mode=ro Session。4.1 的 `period_inputs.read_period_inputs` 和 `latest_business_date` 在该读视点内运行；C 包不另建数据库、写源或刷新。依赖尚未安装时返回 `PERFORMANCE_INPUTS_UNAVAILABLE`。隔离/独立复算使用 `calculate_period_performance` 和已验证的固定输入。
+- `PeriodInputsV1` 消费 4.1 的 `wealthpilot.period-inputs.v1`：Portfolio、范围版本、两端 B-1 payload 及 revision/hash、六来源及账户级覆盖、期间事实和证据引用。边界组件金额为带符号的净值。其他已含在主组件的融资/应收应付需要明确链接。省略资产行不能单独证明为零。
+- 本金和转移采用相对于账户的正入/负出。真实执行采用毛现金腿（买负、卖正）。费用为正成本、负返还，采用源证明的券商币种与 CNY 转换；通过明确的已含引用避免费税重复。跨界在途只有具备估值及原净值归属证据时才能计入。缺失资料保留原因，不推断零或短时插值。
+- 请求使用 `PerformanceRequest`，`period={preset:{kind,selection}}` 或 `period={dates:{start_date,end_date_inclusive}}`，支持 `dimension, account_ref, instrument_ref, limit, cursor`。账户及证券筛选校验绑定 Portfolio 的期间事实，未知引用使用 `PERFORMANCE_ACCOUNT_NOT_FOUND` / `PERFORMANCE_INSTRUMENT_NOT_FOUND`。工具筛选不修改全组合范围。新 DTO 不改变 P5/B2 行为。
+- `PerformanceResult` 的 Decimal 输出使用 `model_dump(mode="json")` 保留字符串，率用比例数，`Metric.display` 由 Backend 输出百分数两位，金额两位 CNY 采用 ROUND_HALF_UP。每指标有 status 和 reasons。六来源永远呈现；有证子集仍用实际子集资金边界计算，并以 PARTIAL 单列。分页版本绑定已选择的 Portfolio、请求/实际期间、维度/筛选和输入版本，变化返回 `PERFORMANCE_RESULT_CHANGED`。
+- 首期按自然日计算 G 和唯一的 Modified Dietz。截尾仅用于进行中的预设周期，历史和自定义保留请求日期。类别和标的给金额；价格已实现/未实现采用可核对长仓的期间期初市值锚点，并要求交易和数量顺序资格，真实历史成本仍由 B2 保存。无法合理分配的差额单列。当前时点与已批准 #100 的捕获时点由日状态证据提供。
+
+## 验证边界
+
+[隔离金样](../tests/test_period_performance.py)涵盖资金流时点、估算、融资、跨账户/跨币种/跨期转移、清仓、类别、费税、异常及版本。以真实 4.1 输入读取器和固定临时 SQLite 做联调，与生产数据资格、实际部署和 ChatGPT 发现分开记录。正式只读发布需满足依赖资格和 PM7 串行发布。新生产流水未经过业务核对时，完整组合仍保持 PARTIAL/UNKNOWN。

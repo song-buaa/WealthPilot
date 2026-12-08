@@ -1,0 +1,356 @@
+"""4.7 gold cases. The only database opened here is a temporary read view."""
+
+from datetime import date, datetime, timezone
+from decimal import Decimal, localcontext
+from types import SimpleNamespace
+import sqlite3
+
+import pytest
+from pydantic import ValidationError
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+from backend.services.portfolio_history import period_performance as service
+from backend.services.portfolio_history.period_performance_contracts import (
+    SOURCES, PerformanceRequest, Period, PeriodInputsV1,
+)
+
+
+START = date(2026, 12, 1)
+END = date(2026, 12, 11)
+READ = datetime(2026, 12, 12, tzinfo=timezone.utc)
+DEFAULT = {"period": {"dates": {"start_date": "2026-12-01", "end_date_inclusive": "2026-12-10"}}}
+
+
+def cash(amount, ref="cash", **fields):
+    return dict({"component_ref": ref, "kind": "CASH", "currency": "CNY",
+                 "cny_value": str(amount), "quality": "FACT"}, **fields)
+
+
+def stock(amount, quantity, symbol="ABC:US", category="EQUITY", **fields):
+    return dict({"component_ref": symbol, "kind": "SECURITY", "instrument_ref": symbol,
+                 "canonical_category": category, "currency": "CNY",
+                 "quantity": str(quantity), "cny_value": str(amount), "quality": "FACT"}, **fields)
+
+
+def event(ref, kind, amount, *, account="a", day=START, **fields):
+    return dict({"event_ref": ref, "account_ref": account, "kind": kind, "business_date": day,
+                 "cny_amount": str(amount) if amount is not None else None, "quality": "FACT"}, **fields)
+
+
+def inputs(opening, closing, events=(), *, start=START, end=END, unknown=(), revisions=(1, 1), attribution=None):
+    scope = {"a": "IBKR", "b": "TIGER", "c": "GUOJIN", "d": "BINANCE_SPOT",
+             "bank1": "CMB_CHAOCHAOBAO", "bank2": "HSBC_ONE"}
+    refs = set(opening or {}) | set(closing or {})
+
+    def groups(day, rows, revision):
+        if rows is None:
+            return None
+        return {"revision": revision, "status": "PARTIAL" if unknown else "COMPLETE",
+                "evidence_sha256": str(revision % 10) * 64,
+                "payload": {"business_date": day, "scope_revision": "scope-v1", "captured_at_utc": READ,
+                            "sources": [{"source": source, "coverage": "UNKNOWN" if source in unknown else "COMPLETE",
+                                         "accounts": [dict(account_ref=ref, coverage="COMPLETE", quality="FACT",
+                                                           source_inventory_empty_confirmed=not rows[ref],
+                                                           components=rows[ref])
+                                                      for ref in sorted(rows) if scope[ref] == source]}
+                                        for source in SOURCES]}}
+
+    return {"portfolio_id": 1, "scope_revision": "scope-v1", "read_at": READ,
+            "opening_boundary": groups(start, opening, revisions[0]),
+            "closing_boundary": groups(end, closing, revisions[1]), "events": events,
+            "sources": [{"source": source, "coverage": "UNKNOWN" if source in unknown else "COMPLETE",
+                         "accounts": [dict(account_ref=ref, principal_coverage="COMPLETE",
+                                           attribution_coverage=(attribution or {}).get(ref, "COMPLETE"))
+                                      for ref in sorted(refs) if scope[ref] == source]}
+                        for source in SOURCES]}
+
+
+def result(opening, closing, events=(), *, request=None, start=START, end=END, **kwargs):
+    evidence = inputs(opening, closing, events, start=start, end=end, **kwargs)
+    return calculate(evidence, request=request, start=start, end=end)
+
+
+def calculate(evidence, *, request=None, start=START, end=END):
+    period = Period(start=start, end=end)
+    return service.calculate_period_performance(PeriodInputsV1.model_validate(evidence),
+                                                PerformanceRequest.model_validate(request or DEFAULT),
+                                                period, period)
+
+
+def test_no_flow_and_no_double_count_financing():
+    result_ = result({"a": [stock(120, 1), cash(-20), cash(-20, "loan", kind="FINANCING",
+                                                           included_in_component_ref="cash")]},
+                     {"a": [stock(130, 1), cash(-20)]},
+                     [event("loan", "FINANCING_PRINCIPAL", 20)])
+    assert result_.portfolio.opening_value.value == 100
+    assert result_.portfolio.net_investment_gain.value == 10
+    assert result_.portfolio.modified_dietz.display == "10.00%"
+    assert result_.instruments[0].contribution.value == 10
+    assert result_.unallocated.value == 0
+    assert [source.source for source in result_.sources] == list(SOURCES)
+
+
+@pytest.mark.parametrize("day, rate", [(START, "5.00%"), (date(2026, 12, 10), "9.09%")])
+def test_dietz_whole_day_weights(day, rate):
+    perf = result({"a": [cash(100)]}, {"a": [cash(210)]},
+                  [event("in", "EXTERNAL_CASH", 100, day=day)]).portfolio
+    assert perf.net_investment_gain.value == 10
+    assert perf.modified_dietz.display == rate
+
+
+def test_multiple_flows_end_exclusive_and_scope_change():
+    events = [event("in", "EXTERNAL_CASH", 100),
+              event("out", "EXTERNAL_CASH", -40, day=date(2026, 12, 6)),
+              event("scope-entry", "SCOPE_CHANGE", 10, day=date(2026, 12, 10)),
+              event("next", "EXTERNAL_CASH", 999, day=END)]
+    perf = result({"a": [cash(100)]}, {"a": [cash(189)]}, events).portfolio
+    assert perf.net_external_flow.value == 70
+    assert perf.net_investment_gain.value == 19
+    with localcontext() as context:
+        context.prec = 60
+        assert perf.modified_dietz.value == Decimal(19) / Decimal(181)
+
+
+def transfer(ref, kind, amount, account, *, day=START, **fields):
+    return event(ref, kind, amount, account=account, day=day, transfer_ref="paired",
+                 transfer_scope="INTERNAL", counterparty_account_ref="a" if account == "b" else "b", **fields)
+
+
+def test_cross_currency_internal_transfer_and_fx_is_not_contribution_twice():
+    events = [transfer("out", "CASH_TRANSFER", -20, "a", native_amount="-20", currency="CNY"),
+              transfer("in", "CASH_TRANSFER", 20, "b", native_amount="3", currency="USD",
+                       day=date(2026, 12, 3), fx_ref="source-ref"),
+              event("exchange", "FX_CONVERSION", 200, account="b")]
+    r = result({"a": [cash(100)], "b": [cash(30)]}, {"a": [cash(80)], "b": [cash(50)]}, events)
+    assert r.portfolio.net_external_flow.value == 0 and r.portfolio.net_investment_gain.value == 0
+    assert r.sources[0].accounts[0].performance.net_external_flow.value == -20
+    assert r.sources[1].performance.net_external_flow.value == 20
+
+
+def test_in_transit_at_period_end_needs_evidence():
+    before = {"a": [cash(100)], "b": [cash(10)]}
+    after = {"a": [cash(80)], "b": [cash(10)]}
+    out = transfer("out", "CASH_TRANSFER", -20, "a", day=date(2026, 12, 10))
+    evidence = inputs(before, after, [out])
+    assert calculate(evidence).portfolio.net_investment_gain.status == "UNKNOWN"
+    evidence["closing_boundary"]["payload"]["transit"] = [
+        cash(20, "transit", kind="IN_TRANSIT", transfer_ref="paired")]
+    assert calculate(evidence).portfolio.net_investment_gain.value == 0
+
+
+def test_transfer_and_same_instrument_aggregate_and_closed():
+    events = [transfer("ship", "SECURITY_TRANSFER", -100, "a", instrument_ref="ABC:US", quantity_delta="-1"),
+              transfer("receive", "SECURITY_TRANSFER", 100, "b", instrument_ref="ABC:US", quantity_delta="1"),
+              event("sell", "EXECUTION", 120, account="b", instrument_ref="ABC:US", quantity_delta="-1")]
+    r = result({"a": [stock(100, 1)], "b": [cash(10)]},
+               {"a": [], "b": [cash(130)]}, events)
+    symbol = r.instruments[0]
+    assert symbol.holding_status == "CLOSED"
+    assert symbol.contribution.value == r.portfolio.net_investment_gain.value == 20
+    assert r.sources[0].accounts[0].performance.net_investment_gain.value == 0
+    assert r.sources[1].accounts[0].performance.net_investment_gain.value == 20
+
+
+def test_intraperiod_round_trip_distributions_and_fees():
+    events = [event("buy", "EXECUTION", -80, instrument_ref="ABC:US", quantity_delta="1"),
+              event("dividend", "DIVIDEND", 5, instrument_ref="ABC:US"),
+              event("sell", "EXECUTION", 95, day=date(2026, 12, 5), instrument_ref="ABC:US", quantity_delta="-1"),
+              event("fee", "FEE", -2, instrument_ref="ABC:US"),
+              event("duplicate-fee", "FEE", -2, instrument_ref="ABC:US", included_in_event_ref="fee")]
+    before, after = {"a": [cash(100)]}, {"a": [cash(118)]}
+    r = result(before, after, events)
+    instrument, = r.instruments
+    assert instrument.holding_status == "CLOSED"
+    assert instrument.realized_price_gain.value == 15 and instrument.unrealized_price_gain.value == 0
+    assert instrument.contribution.value == r.portfolio.net_investment_gain.value == 18
+    assert r.unallocated.value == 0
+
+
+def test_period_market_anchor_excludes_old_pnl_and_preserves_unknown_fees():
+    r = result({"a": [stock(100, 1)]}, {"a": [stock(109, 1)]}, attribution={"a": "PARTIAL"})
+    assert r.portfolio.net_investment_gain.value == 9
+    assert r.instruments[0].contribution.status == "UNKNOWN"
+    assert r.unallocated.value == 9
+    r = result({"a": [stock(100, 1)]}, {"a": [stock(109, 1)]})
+    assert r.instruments[0].unrealized_price_gain.value == 9
+
+
+def test_classification_cannot_create_artificial_gain():
+    left = {"a": [stock(100, 1)]}
+    right = {"a": [stock(120, 1, category="OTHER")]}
+    r = result(left, right)
+    amounts = {category.category: category.contribution.value for category in r.categories}
+    assert amounts["UNCLASSIFIED"] == 20
+    assert amounts["EQUITY"] is None and amounts["OTHER"] is None
+    reclass = [event("old", "RECLASSIFICATION", -110, instrument_ref="ABC:US", category="EQUITY"),
+               event("new", "RECLASSIFICATION", 110, instrument_ref="ABC:US", category="OTHER")]
+    r = result(left, right, reclass)
+    amounts = {category.category: category.contribution.value for category in r.categories}
+    assert amounts["EQUITY"] == amounts["OTHER"] == 10
+    assert r.unallocated.value == 0
+
+
+def test_missing_dates_fx_endpoints_and_near_zero():
+    r = result({"a": [cash(100)]}, {"a": [cash(115)]}, [event("in", "EXTERNAL_CASH", 10, day=None)])
+    assert r.portfolio.net_investment_gain.value == 5
+    assert r.portfolio.modified_dietz.reasons == ("FLOW_DATE_UNVERIFIED",)
+    for left, right in [(None, {"a": [cash(100)]}), ({"a": [cash(100)]}, None),
+                        ({"a": [cash(100, currency="USD")]}, {"a": [cash(110)]})]:
+        assert result(left, right).portfolio.net_investment_gain.status == "UNKNOWN"
+    for base in (0, "-1", "0.004"):
+        perf = result({"a": [cash(base)]}, {"a": [cash(10)]}).portfolio
+        assert perf.modified_dietz.reasons == ("LOW_CAPITAL_BASE",)
+
+
+def test_coverage_partial_subset_and_qualified_estimate():
+    left = {"a": [cash(100, quality="ESTIMATE")], "b": [cash(20)]}
+    right = {"a": [cash(110)], "b": [cash(30)]}
+    evidence = inputs(left, right, unknown=("TIGER",))
+    evidence["sources"][1]["accounts"][0]["principal_coverage"] = "UNKNOWN"
+    r = calculate(evidence)
+    assert r.portfolio.net_investment_gain.value is None
+    assert r.subset.account_refs == ("a",)
+    assert r.subset.performance.net_investment_gain.status == "PARTIAL"
+    assert r.sources[0].accounts[0].performance.net_investment_gain.status == "ESTIMATED"
+    assert len(r.sources) == 6
+    assert r.model_dump(mode="json")["sources"][0]["accounts"][0]["performance"]["modified_dietz"]["value"] == "0.1"
+
+
+def test_bank_cash_and_unallocated_account_fee():
+    r = result({"bank1": [cash(100)], "a": [cash(100)]},
+               {"bank1": [cash(110)], "a": [cash(98)]},
+               [event("interest", "INTEREST", 10, account="bank1", cash_component_ref="cash"),
+                event("account-fee", "FEE", -2)])
+    assert r.portfolio.net_investment_gain.value == 8
+    assert next(item for item in r.categories if item.category == "CASH").contribution.value == 10
+    assert r.unallocated.value == -2
+
+
+def test_revisions_pagination_and_adjacent_periods():
+    begin, bridge, final = ({"a": [stock(i, 1), stock(i, 1, "XYZ:US")]} for i in (100, 110, 120))
+    req = {**DEFAULT, "limit": 1}
+    first = result(begin, bridge, request=req, revisions=(1, 2))
+    next_ = result(begin, bridge, request={**req, "cursor": first.next_cursor}, revisions=(1, 2))
+    assert first.instruments[0].instrument_ref != next_.instruments[0].instrument_ref
+    assert first.portfolio == next_.portfolio
+    with pytest.raises(ValueError, match="PERFORMANCE_RESULT_CHANGED"):
+        result(begin, bridge, request={**req, "cursor": first.next_cursor}, revisions=(1, 3))
+    with pytest.raises(ValueError, match="PERFORMANCE_RESULT_CHANGED"):
+        result(begin, bridge, request={**req, "account_ref": "a", "cursor": first.next_cursor}, revisions=(1, 2))
+    adjacent = result(bridge, final, start=END, end=date(2026, 12, 21), revisions=(2, 1))
+    assert adjacent.opening_boundary == first.closing_boundary
+    assert adjacent.portfolio.opening_value == first.portfolio.closing_value
+
+
+def test_filters_and_owner_rejection():
+    left = {"a": [stock(100, 1)], "b": [stock(50, 1, "XYZ:US")]}
+    right = {"a": [stock(110, 1)], "b": [stock(55, 1, "XYZ:US")]}
+    r = result(left, right, request={**DEFAULT, "account_ref": "a", "dimension": "instrument"})
+    assert r.selected_account.account_ref == "a" and r.portfolio.net_investment_gain.value == 15
+    assert [item.instrument_ref for item in r.instruments] == ["ABC:US"]
+    with pytest.raises(ValueError, match="PERFORMANCE_INSTRUMENT_NOT_FOUND"):
+        result(left, right, request={**DEFAULT, "account_ref": "a", "instrument_ref": "XYZ:US"})
+    with pytest.raises(ValueError, match="PERFORMANCE_ACCOUNT_NOT_FOUND"):
+        result(left, right, request={**DEFAULT, "account_ref": "some-other-portfolio"})
+
+
+@pytest.mark.parametrize("kind,start,end", [
+    ("week", date(2026, 12, 7), date(2026, 12, 14)),
+    ("month", date(2026, 12, 1), date(2027, 1, 1)),
+    ("quarter", date(2026, 10, 1), date(2027, 1, 1)),
+    ("year", date(2026, 1, 1), date(2027, 1, 1)),
+    ("ytd", date(2026, 1, 1), date(2026, 12, 8)),
+])
+def test_calendar_presets(kind, start, end):
+    req = PerformanceRequest(period={"preset": {"kind": kind, "selection": "current"}})
+    interval, progressing = service.resolve_period(req, date(2026, 12, 8))
+    assert (interval.start, interval.end, progressing) == (start, end, True)
+
+
+def test_reader_requires_and_consumes_one_read_only_view(tmp_path, monkeypatch):
+    path = tmp_path / "states.sqlite"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE portfolio_daily_asset_states (portfolio_id, business_date)")
+        db.executemany("INSERT INTO portfolio_daily_asset_states VALUES (?, ?)",
+                       [(1, "2026-12-08"), (1, "2026-12-09"), (2, "2026-12-10")])
+    original = path.read_bytes()
+    engine = create_engine(f"sqlite:///file:{path}?mode=ro&uri=true")
+    seen = []
+
+    def loader(session, portfolio_id, start, end):
+        seen.append((session.get_bind(), portfolio_id, start, end))
+        assert session.connection().exec_driver_sql("PRAGMA query_only").scalar() == 1
+        return inputs({"a": [cash(100)]}, {"a": [cash(113)]}, start=start, end=end)
+
+    def latest(session, portfolio_id, start, end):
+        row = session.connection().exec_driver_sql(
+            "SELECT max(business_date) FROM portfolio_daily_asset_states WHERE portfolio_id=? AND business_date>? AND business_date<=?",
+            (portfolio_id, start.isoformat(), end.isoformat()),
+        ).scalar()
+        return date.fromisoformat(row) if row else None
+
+    provider = SimpleNamespace(read_period_inputs=loader, latest_business_date=latest)
+    monkeypatch.setattr(service, "_period_source", lambda: provider)
+    with engine.connect() as conn, Session(bind=conn, join_transaction_mode="rollback_only") as session:
+        with pytest.raises(ValueError, match="PERFORMANCE_READ_SNAPSHOT_REQUIRED"):
+            service.query_performance(session, 1, DEFAULT, at=READ)
+        conn.exec_driver_sql("PRAGMA query_only=ON")
+        conn.exec_driver_sql("BEGIN")
+        complete = service.query_performance(session, 1, DEFAULT, at=READ)
+        assert complete.effective_period.end == END
+        request = {"period": {"preset": {"kind": "month", "selection": "current"}}}
+        current = service.query_performance(session, 1, request, at=READ)
+        assert current.effective_period.end == date(2026, 12, 9)
+        assert seen == [(conn, 1, START, END), (conn, 1, START, date(2026, 12, 9))]
+        assert current.portfolio.net_investment_gain.value == 13
+    assert original == path.read_bytes()
+
+
+def test_input_contract_rejects_float_duplicate_and_unknown_account():
+    raw = inputs({"a": [cash(10)]}, {"a": [cash(15)]})
+    raw["opening_boundary"]["payload"]["sources"][0]["accounts"][0]["components"][0]["cny_value"] = 10.1
+    with pytest.raises(ValidationError):
+        calculate(raw)
+    e = event("bad", "EXTERNAL_CASH", 15, account="b")
+    with pytest.raises(ValidationError, match="PERFORMANCE_EVENT_OWNERSHIP_INVALID"):
+        result({"a": [cash(10)]}, {"a": [cash(15)]}, [e])
+    with pytest.raises(ValidationError):
+        PerformanceRequest.model_validate({**DEFAULT, "portfolio_id": 2})
+
+
+def test_source_fee_taxes_attributed_once_and_keep_unknown_fee_visible():
+    before = {"a": [cash(100)]}
+    after = {"a": [cash(117)]}
+    events = [
+        event("buy", "EXECUTION", -75, instrument_ref="ABC:US", quantity_delta="1"),
+        event("sell", "EXECUTION", 95, instrument_ref="ABC:US", quantity_delta="-1", day=date(2026, 12, 2),
+              source_type="IBKR", commission="2", commission_currency="CNY", taxes="1", currency="CNY"),
+        event("fee-duplicate", "FEE", -2, instrument_ref="ABC:US", included_in_event_ref="sell"),
+    ]
+    assert result(before, after, events).instruments[0].contribution.value == 17
+    events[1]["taxes"] = None
+    r = result(before, after, events)
+    assert r.instruments[0].contribution.status == "PARTIAL"
+    assert r.portfolio.net_investment_gain.value == 17
+
+
+def test_unsupported_quantity_change_does_not_create_instrument_pnl():
+    r = result({"a": [stock(100, 1)]}, {"a": [stock(200, 2)]})
+    assert r.instruments[0].contribution.reasons == ("INSTRUMENT_QUANTITY_UNRECONCILED",)
+    assert r.unallocated.value == 100
+
+
+def test_available_endpoint_and_subset_survive_missing_sources():
+    before, after = {"a": [cash(100)]}, {"a": [cash(110)]}
+    r = result(None, after)
+    assert r.portfolio.closing_value.value == 110
+    r = result(before, after, unknown=("GUOJIN",))
+    assert r.portfolio.net_investment_gain.value is None
+    assert r.subset.performance.net_investment_gain.value == 10
+
+
+@pytest.mark.parametrize("bad", [1234567890, "2026-12-01T00:00:00Z", "2026-2-1"])
+def test_dates_are_strict_calendar_strings(bad):
+    with pytest.raises(ValidationError):
+        PerformanceRequest.model_validate({"period": {"dates": {"start_date": bad, "end_date_inclusive": "2026-12-10"}}})
