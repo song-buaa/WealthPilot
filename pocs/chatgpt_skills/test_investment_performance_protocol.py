@@ -45,6 +45,13 @@ def test_invalid_selector_or_extra_argument_is_rejected(changes):
         InvestmentPerformanceQuery.model_validate({"period": PRESET, **changes})
 
 
+def test_bank_ref_is_forwarded_without_account_id_conversion():
+    request = InvestmentPerformanceQuery.model_validate({
+        "period": PRESET, "dimension": "account", "account_ref": "wealth:19",
+    })
+    assert request.model_dump(mode="json")["account_ref"] == "wealth:19"
+
+
 def test_discovery_and_transport_preserve_opaque_results_without_rounding():
     # Arbitrary sentinel fields are deliberate. C owns the actual output DTO.
     result = {

@@ -47,8 +47,8 @@ class InvestmentPerformanceQuery(BaseModel):
         description="One natural period preset or inclusive YYYY-MM-DD dates, in Asia/Shanghai.")
     dimension: Literal["all", "portfolio", "account", "category", "instrument"] = "all"
     account_ref: str | None = Field(default=None, max_length=128,
-        pattern=r"^account_[0-9a-f]{20}$",
-        description="Use an opaque account reference returned for the bound portfolio. Never pass a broker account ID.")
+        pattern=r"^(?:account_[0-9a-f]{20}|wealth:[1-9][0-9]{0,17})$",
+        description="Use an account reference returned for the bound portfolio. Never pass a broker account ID.")
     instrument_ref: str | None = Field(default=None, max_length=80,
         pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$",
         description="Canonical instrument reference returned for the bound portfolio.")
