@@ -1,6 +1,7 @@
 """Opt-in MCP iteration endpoint; does not alter the deployed PoC02 server."""
 import argparse
 from contextlib import asynccontextmanager
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
@@ -211,6 +212,33 @@ class BusinessClient:
                 raise fail(category, exit_code=exit_code) from None
 
 
+def _period_performance_available(settings):
+    return bool(settings.real_config and not getattr(settings, "mock_database", None) and all(
+        find_spec(f"backend.services.portfolio_history.{name}") is not None
+        for name in ("period_performance_contracts", "period_performance", "period_inputs")
+    ))
+
+
+def _register_investment_performance(server, client, security_meta):
+    from backend.services.portfolio_history.period_performance_contracts import PerformanceRequest, PerformanceResult
+
+    @server.tool(meta=security_meta,
+        annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False),
+        description=(
+            "Read deterministic historical investment performance using stored evidence for the bound portfolio. "
+            "Use a week, month, quarter, year or YTD preset, or an inclusive custom date range. "
+            "Dates are Asia/Shanghai business days. Use dimensions to select portfolio, account, asset category "
+            "or instrument views. Use only returned account and instrument references. Reuse the same filters for "
+            "continued instrument pages. Preserve the effective period, source coverage, missing values, estimates "
+            "and supplied amount and Modified Dietz return exactly. No sync, snapshot preparation, network prices, "
+            "model research, trade or write."
+        ))
+    def get_investment_performance(request: PerformanceRequest) -> PerformanceResult:
+        result = client.call("get_investment_performance", request.model_dump(mode="json"))
+        return PerformanceResult.model_validate(result)
+
+
+
 def create_server(settings):
     client = BusinessClient(settings)
     analysis_settings = SimpleNamespace(**vars(settings))
@@ -226,6 +254,7 @@ def create_server(settings):
             client.close()
             analysis_client.close()
     prepare_config = getattr(settings, "prepare_config", None)
+    period_performance = _period_performance_available(settings)
     if settings.real_config:
         instructions = [
             "Choose the smallest tool for the user's intent. Use get_market_quote for simple prices or changes "
@@ -259,6 +288,12 @@ def create_server(settings):
             "view is not a live balance. If it cannot support a requested operation, disclose the limitation; "
             "never silently substitute live data or propose precise orders without the required qualification."
         )
+        if period_performance:
+            instructions.append(
+                "Use get_investment_performance for historical period returns. Preserve the backend's effective "
+                "period, source coverage, quality, amounts and rendered Modified Dietz return. For current "
+                "holding P&L use the existing current holdings or analysis tools."
+            )
         if os.environ.get("WEALTHPILOT_POLICY_DB_PATH"):
             instructions.append(
                 "For execution timing, request the approved investment decision evidence method through "
@@ -292,6 +327,8 @@ def create_server(settings):
                        instructions="\n\n".join(instructions))
     overview.settings = settings
     security_meta = {"securitySchemes": [{"type": "noauth"}]}  # Private Tunnel supplies access control.
+    if period_performance:
+        _register_investment_performance(server, client, security_meta)
     read = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
     @server.tool(meta=security_meta, annotations=read,
         description="Read public market quotes for 1–20 symbols. Prefer this for simple prices and changes; do not start PEER research. Use explicit market, e.g. AAPL:US, 3690.HK, IB01:LSE, or BTCUSDT. Defaults to regular equities. Use session=current for US pre-market or after-hours; check current_session_available and the timestamp before comparing prices. BTCUSDT Spot uses rolling 24 hours. Preserve missing data, source times and freshness. No portfolio, orders or model calls.")
