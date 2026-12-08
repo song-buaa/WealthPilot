@@ -117,3 +117,21 @@ def test_transfer_counterleg_across_period_is_evidence_not_a_second_event():
     _matched_transfers([sole], "2026-12-01", "2027-01-01")
     assert sole["quality"] == sole["transfer_scope"] == "UNKNOWN"
     assert sole["cny_amount"] is None
+
+
+def test_historical_alias_can_resolve_retired_position_from_exact_owner_run(database):
+    from services.broker_sync.models import PositionSnapshotRun
+    from backend.services.portfolio_history.period_inputs import _account_aliases
+    path, contract, _ = database
+    day = date(2026, 12, 31)
+    daily.publish(path, contract, 7, daily.project(day, _view(day)), reason="DAILY_CAPTURE")
+    record = daily.read_latest(path, contract, day)
+    engine = create_engine(f"sqlite:///{path}")
+    with Session(engine) as session:
+        session.add(PositionSnapshotRun(id=4, portfolio_id=7, broker="snowball",
+                                        account_id="retired-fixture", status="success"))
+        session.commit()
+    with Session(engine) as session:
+        assert _account_aliases(session, 7, record)[("IBKR", "retired-fixture")] == {"a"}
+        assert _account_aliases(session, 8, record) == {}
+    engine.dispose()

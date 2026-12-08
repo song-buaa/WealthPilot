@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from backend.services.action.ownership import stored_account_ref
 from app.models import Position
+from services.broker_sync.models import PositionSnapshotRun
 from . import daily_state as daily
 from .imports import owner_scope
 from .models import HistoryEvent, HistoryImport, PERIOD_NAMESPACE
@@ -137,15 +138,34 @@ def _endpoint_accounts(*boundaries):
     return scope
 
 
-def _account_aliases(session, portfolio_id):
+def _account_aliases(session, portfolio_id, *boundaries):
+    pinned = {}
+    for record in filter(None, boundaries):
+        for group in record["payload"]["sources"]:
+            for account in group["accounts"]:
+                run_ref = account.get("source_ref") or ""
+                prefix, _, value = run_ref.rpartition(":")
+                if prefix == "position-sync-run" and value.isascii() and value.isdecimal() and len(value) <= 18:
+                    pinned.setdefault(int(value), set()).add((group["source"], account["account_ref"]))
+    aliases = {}
+    if pinned:
+        runs = _bounded(session.query(PositionSnapshotRun).filter(
+            PositionSnapshotRun.portfolio_id == portfolio_id, PositionSnapshotRun.id.in_(pinned),
+            PositionSnapshotRun.status == "success"))
+        for run in runs:
+            source = daily.BROKERS.get(run.broker)
+            for group, ref in pinned[run.id]:
+                if group == source:
+                    aliases.setdefault((source, run.account_id), set()).add(ref)
+    frozen = set(aliases)
     rows = _bounded(session.query(Position.broker, Position.broker_account_id, Position.platform)
                     .filter(Position.portfolio_id == portfolio_id, Position.broker.in_(daily.BROKERS))
                     .distinct())
-    aliases = {}
     for row in rows:
         if row.broker_account_id:
-            aliases.setdefault((daily.BROKERS[row.broker], row.broker_account_id), set()).add(
-                stored_account_ref(portfolio_id, row))
+            key = (daily.BROKERS[row.broker], row.broker_account_id)
+            if key not in frozen:
+                aliases.setdefault(key, set()).add(stored_account_ref(portfolio_id, row))
     return aliases
 
 
@@ -236,7 +256,7 @@ def read_period_inputs(session, portfolio_id, start, end):
     activity = {source: set() for source in daily.SOURCES}
     intervals = {source: [] for source in daily.SOURCES}
     if {"portfolio_history_events", "portfolio_history_imports", "positions"} <= tables:
-        aliases = _account_aliases(session, portfolio_id)
+        aliases = _account_aliases(session, portfolio_id, opening, closing)
         owners = {}
 
         def account_scope(broker, native):
