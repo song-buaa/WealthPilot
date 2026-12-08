@@ -345,17 +345,22 @@ def retain_late_annual_evidence(database, contract_path, *, at=None, snapshot_id
         raise ValueError("DAILY_STATE_ANNUAL_BOUNDARY_NOT_REACHED")
     if not enabled(database, contract_path):
         return "DISABLED", None
+    exact_restatement = snapshot_id is not None or evidence_sha256 is not None
     with _reader(database, contract_path) as (conn, portfolio_id):
         existing = read_boundary(conn, portfolio_id, ANNUAL_BOUNDARY_DAY)
         if existing is None:
             return "NO_ANNUAL_BOUNDARY", None
         if expected_revision is not None and expected_revision != existing["revision"]:
             return "REVISION_CONFLICT", existing["revision"]
-        if snapshot_id is None and evidence_sha256 is None:
-            payload = _snapshot(conn, portfolio_id, ANNUAL_BOUNDARY_DAY)
-        else:
+        if exact_restatement:
+            if type(expected_revision) is not int or expected_revision < 1:
+                return "ANNUAL_RESTATEMENT_EXPECTED_REVISION_REQUIRED", existing["revision"]
             payload = _annual_source(conn, portfolio_id, snapshot_id, evidence_sha256, at)
-    if not _improves_boundary(existing, payload) or not _preserves_annual_inventory(existing["payload"], payload):
+            qualified = _qualifies_annual_restatement(existing["payload"], payload)
+        else:
+            payload = _snapshot(conn, portfolio_id, ANNUAL_BOUNDARY_DAY)
+            qualified = _improves_boundary(existing, payload)
+    if not qualified or not _preserves_annual_inventory(existing["payload"], payload):
         return "NO_BETTER_BOUNDARY_EVIDENCE", existing["revision"]
     if _digest(payload) == existing["evidence_sha256"]:
         return "UNCHANGED", existing["revision"]
@@ -455,14 +460,29 @@ def _coverage_score(payload):
                for source in payload["sources"] for account in source["accounts"] for item in account["components"])
 
 
-def _preserves_annual_inventory(previous, candidate):
-    def known_fields(payload):
-        return {(source["source"], account["account_ref"], item["component_ref"], field)
-                for source in payload["sources"] for account in source["accounts"]
-                for item in account["components"] for field in ("quantity", "cny_value")
-                if item[field] is not None}
+def _annual_facts(payload):
+    return {(source["source"], account["account_ref"], item["component_ref"], field): item[field]
+            for source in payload["sources"] for account in source["accounts"]
+            for item in account["components"] for field in ("quantity", "cny_value")
+            if item[field] is not None}
 
-    return known_fields(previous) <= known_fields(candidate)
+
+def _preserves_annual_inventory(previous, candidate):
+    return _annual_facts(previous).keys() <= _annual_facts(candidate).keys()
+
+
+def _qualifies_annual_restatement(previous, candidate):
+    def owners(payload):
+        return {(source["source"], account["account_ref"]) for source in payload["sources"]
+                for account in source["accounts"]}
+
+    if (candidate["status"] == "UNKNOWN" or candidate["scope_revision"] != previous["scope_revision"]
+            or candidate["boundary_at_utc"] != previous["boundary_at_utc"]
+            or _instant(candidate["captured_at_utc"]) < _instant(previous["captured_at_utc"])
+            or not owners(previous) <= owners(candidate)):
+        return False
+    # A newer observation clock by itself must not revise a closed period.
+    return _annual_facts(previous) != _annual_facts(candidate)
 
 
 def _improves_boundary(existing, payload):

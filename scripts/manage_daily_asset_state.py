@@ -28,8 +28,8 @@ def main():
     args = parser.parse_args()
     if args.operation == "revise-annual":
         if (not args.snapshot_id or not re.fullmatch(r"[0-9a-f]{64}", args.evidence_sha256 or "")
-                or (args.apply and not args.expected_revision)):
-            parser.error("revise-annual requires --snapshot-id and --evidence-sha256; --apply requires --expected-revision")
+                or not args.expected_revision or args.expected_revision < 1):
+            parser.error("revise-annual requires --snapshot-id, --evidence-sha256 and --expected-revision")
     elif args.snapshot_id is not None or args.evidence_sha256 is not None or args.expected_revision is not None or args.apply:
         parser.error("Revision arguments require revise-annual")
     db, contract_file = Path(args.database), Path(args.contract)
