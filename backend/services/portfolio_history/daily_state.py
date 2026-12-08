@@ -337,8 +337,8 @@ def read_annual_transition(database, contract_path):
             "annual_opening": shared}
 
 
-def retain_late_annual_evidence(database, contract_path, *, at=None):
-    """Re-evaluate stored pre-boundary evidence outside the normal two-day recovery window."""
+def retain_late_annual_evidence(database, contract_path, *, at=None, snapshot_id=None, evidence_sha256=None):
+    """Re-evaluate stored boundary facts, optionally from an exact late-discovered U1."""
     at = at or datetime.now(timezone.utc)
     if at < boundary(ANNUAL_BOUNDARY_DAY):
         raise ValueError("DAILY_STATE_ANNUAL_BOUNDARY_NOT_REACHED")
@@ -348,11 +348,33 @@ def retain_late_annual_evidence(database, contract_path, *, at=None):
         existing = read_boundary(conn, portfolio_id, ANNUAL_BOUNDARY_DAY)
         if existing is None:
             return "NO_ANNUAL_BOUNDARY", None
-        payload = _snapshot(conn, portfolio_id, ANNUAL_BOUNDARY_DAY)
+        if snapshot_id is None and evidence_sha256 is None:
+            payload = _snapshot(conn, portfolio_id, ANNUAL_BOUNDARY_DAY)
+        else:
+            payload = _annual_source(conn, portfolio_id, snapshot_id, evidence_sha256, at)
     if not _improves_boundary(existing, payload) or not _preserves_annual_inventory(existing["payload"], payload):
         return "NO_BETTER_BOUNDARY_EVIDENCE", existing["revision"]
     return publish(database, contract_path, portfolio_id, payload,
                    expected_revision=existing["revision"], reason="LATE_BOUNDARY_EVIDENCE")
+
+
+def _annual_source(conn, portfolio_id, snapshot_id, evidence_sha256, at):
+    if type(snapshot_id) is not int or snapshot_id < 1 or snapshot_id == 100 or not evidence_sha256:
+        raise ValueError("DAILY_STATE_ANNUAL_SOURCE_INVALID")
+    row = conn.execute("SELECT payload_json FROM wealth_snapshots WHERE id=? AND portfolio_id=? "
+                       "AND analysis_request_id IS NOT NULL", (snapshot_id, portfolio_id)).fetchone()
+    if not row or hashlib.sha256(row[0].encode()).hexdigest() != evidence_sha256:
+        raise ValueError("DAILY_STATE_ANNUAL_SOURCE_INVALID")
+    view = asset_views.decode(row[0])
+    ref = f"asset-view:v1:{snapshot_id}"
+    captured = _instant(view.get("captured_at"))
+    if (view.get("portfolio_id") != portfolio_id or view.get("snapshot_id") != ref
+            or view.get("state") != "ready" or captured is None
+            or not boundary(ANNUAL_BOUNDARY_DAY) - timedelta(days=1) <= captured <= at):
+        raise ValueError("DAILY_STATE_ANNUAL_SOURCE_INVALID")
+    # The original projection excludes post-boundary effective data. A newer
+    # U1 alone is not evidence for a late restatement.
+    return project(ANNUAL_BOUNDARY_DAY, view, source_ref=ref, source_hash=evidence_sha256)
 
 
 def publish(database, contract_path, portfolio_id, payload, *, expected_revision=0, reason):

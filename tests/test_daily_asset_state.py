@@ -258,3 +258,38 @@ def test_annual_boundary_is_shared_and_prior_revision_remains_readable(database,
             "annual_opening"]["evidence_sha256"]
     assert daily.retain_late_annual_evidence(db, contract, at=cutoff + timedelta(days=46)) == (
         "NO_BETTER_BOUNDARY_EVIDENCE", 2)
+
+
+def test_late_annual_uses_only_proven_boundary_facts_from_exact_u1(database, monkeypatch):
+    db, contract, _ = database
+    day = daily.ANNUAL_BOUNDARY_DAY
+    cutoff = daily.boundary(day)
+    initial_view = _view(day)
+    first = daily.project(day, initial_view)
+    daily.publish(db, contract, 7, first, reason="DAILY_CAPTURE")
+    monkeypatch.setattr(daily, "enabled", lambda *_: True)
+    late = _view(day)
+    late["captured_at"] = (cutoff + timedelta(days=2)).isoformat()
+    late["snapshot_id"] = "asset-view:v1:105"
+    late["internal"]["registered_bank_scope"]["snapshot_id"] = late["snapshot_id"]
+    manual = late["views"]["get_manual_wealth_items"]["items"]
+    manual[0]["current_value"] = 101
+    manual[1]["current_value"] = 999  # Updated after midnight, still ineligible.
+    raw = asset_views.dumps(late)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("""INSERT INTO wealth_snapshots
+          (id,portfolio_id,recorded_at,total_assets,total_liabilities,net_worth,investment_assets,
+           non_investment_assets,pension_benefit_value,analysis_request_id,payload_json)
+           VALUES (105,7,?,0,0,0,0,0,0,'late-test',?)""",
+          (daily._sql_time(cutoff + timedelta(days=2)), raw))
+    with pytest.raises(ValueError, match="ANNUAL_SOURCE_INVALID"):
+        daily.retain_late_annual_evidence(db, contract, snapshot_id=105, evidence_sha256="f" * 64,
+                                          at=cutoff + timedelta(days=3))
+    assert daily.retain_late_annual_evidence(db, contract, snapshot_id=105,
+        evidence_sha256=hashlib.sha256(raw.encode()).hexdigest(),
+        at=cutoff + timedelta(days=3)) == ("PUBLISHED", 2)
+    result = daily.read_annual_transition(db, contract)
+    assert result["december_closing"] is result["annual_opening"]
+    sources = result["annual_opening"]["payload"]["sources"]
+    assert sources[4]["accounts"][0]["components"][0]["cny_value"] == "101"
+    assert sources[5]["accounts"][0]["components"][0]["cny_value"] is None
