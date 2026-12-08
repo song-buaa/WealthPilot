@@ -236,3 +236,33 @@ def test_scope_change_cannot_double_count_a_linked_transfer():
     broken.pop("included_in_event_ref")
     _link_embedded_events([broken, leg])
     assert broken["quality"] == "UNKNOWN" and broken["cny_amount"] is None
+
+
+@pytest.mark.parametrize(("mode", "expected"), [
+    ("valid", "INTERNAL"), ("wrong_date", "UNKNOWN"), ("missing_fx", "UNKNOWN"),
+    ("different_cny_values", "UNKNOWN"), ("missing_counterleg", "UNKNOWN"),
+])
+def test_cross_currency_transfer_requires_exact_common_value_and_authoritative_legs(mode, expected):
+    from backend.services.portfolio_history.period_inputs import _matched_transfers
+
+    out = {"kind": "CASH_TRANSFER", "transfer_scope": "INTERNAL", "transfer_ref": "linked-receipt",
+           "event_ref": "out", "direction": "OUT", "native_amount": "-10", "cny_amount": "-70",
+           "currency": "USD", "business_date": "2027-01-01", "account_ref": "a",
+           "fx_ref": {"pair": "USD/CNY", "source": "fixture", "rate_date": "2027-01-01", "rate": "7"},
+           "quality": "FACT", "issues": []}
+    into = {**out, "currency": "CNY", "event_ref": "into", "direction": "IN", "native_amount": "70",
+            "cny_amount": "70", "business_date": "2027-01-02", "fx_ref": None,
+            "account_ref": "b", "issues": []}
+    if mode == "wrong_date":
+        out["fx_ref"]["rate_date"] = "2027-01-03"
+    if mode == "missing_fx":
+        out["fx_ref"] = None
+    if mode == "different_cny_values":
+        into.update(cny_amount="69", native_amount="69")
+    _matched_transfers([out] if mode == "missing_counterleg" else [out, into], "2027-01-01", "2027-02-01")
+    assert out["transfer_scope"] == expected
+    if expected == "INTERNAL":
+        assert out["matched_transfer_leg_ref"] == "into"
+        assert into["matched_transfer_leg_ref"] == "out"
+    else:
+        assert out["quality"] == "UNKNOWN" and out["cny_amount"] is None

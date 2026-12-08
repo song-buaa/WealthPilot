@@ -358,6 +358,27 @@ def _link_embedded_events(facts):
             event["included_in_event_ref"] = parent["event_ref"]
 
 
+def _transfer_amounts_agree(legs):
+    same_currency = legs[0]["currency"] == legs[1]["currency"]
+    field = "native_amount" if same_currency else "cny_amount"
+    if not same_currency:
+        for leg in legs:
+            if leg["currency"] == "CNY":
+                if leg.get("native_amount") != leg.get("cny_amount"):
+                    return False
+                continue
+            fx = leg.get("fx_ref")
+            if (not isinstance(fx, dict) or fx.get("pair") != leg["currency"] + "/CNY"
+                    or fx.get("rate_date") != leg["business_date"] or not fx.get("source")
+                    or leg.get("native_amount") is None
+                    or _money(leg["native_amount"], leg["currency"], fx) != leg.get("cny_amount")):
+                return False
+    if any(leg.get(field) is None for leg in legs):
+        return False
+    amounts = {leg["direction"]: Decimal(leg[field]) for leg in legs}
+    return amounts["OUT"] < 0 < amounts["IN"] and amounts["OUT"] + amounts["IN"] == 0
+
+
 def _matched_transfers(facts, start, end):
     groups = {}
     for entry in facts:
@@ -366,9 +387,8 @@ def _matched_transfers(facts, start, end):
     for legs in groups.values():
         if (len(legs) == 2 and len({r["account_ref"] for r in legs}) == 2
                 and {r["direction"] for r in legs} == {"IN", "OUT"}
-                and len({r["currency"] for r in legs}) == 1
-                and all(r.get("native_amount") is not None for r in legs)
-                and sum(Decimal(r["native_amount"]) for r in legs) == 0
+                and all(r["quality"] == "FACT" for r in legs)
+                and _transfer_amounts_agree(legs)
                 and (legs[0]["kind"] == "CASH_TRANSFER"
                      or (legs[0]["instrument_ref"], legs[0]["quantity"]) ==
                         (legs[1]["instrument_ref"], legs[1]["quantity"]))):
