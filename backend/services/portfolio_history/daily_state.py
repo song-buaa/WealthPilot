@@ -27,6 +27,7 @@ BROKERS = {"snowball": "IBKR", "ibkr": "IBKR", "tiger": "TIGER", "guojin": "GUOJ
 # binding for each observation. Each tuple can contain multiple accounts.
 BANK_ITEMS = {"CMB_CHAOCHAOBAO": (6,), "HSBC_ONE": (7,)}
 OPENING_DAY = date(2026, 12, 1)
+ANNUAL_BOUNDARY_DAY = date(2027, 1, 1)
 OPENING_REF = "asset-view:v1:100"
 OPENING_CAPTURE = datetime.fromisoformat("2026-11-30T15:53:37.079416+00:00")
 OPENING_HASH = "15dc42bc18d5efc4f0f06846f790c479c8efb16e30900051f7111f2c0a956808"
@@ -301,22 +302,62 @@ def _matching_ready_snapshot(row, portfolio_id, cutoff):
             and stamp is not None and cutoff - timedelta(days=1) <= stamp < cutoff)
 
 
+def read_boundary(conn, portfolio_id, day, *, revision=None):
+    """Resolve an exact day in the caller's read transaction. Never substitute another day."""
+    filters = "portfolio_id=? AND business_date=?"
+    params = (portfolio_id, day.isoformat())
+    if revision is not None:
+        filters += " AND revision=?"
+        params += (revision,)
+    row = conn.execute(f"""SELECT revision, status, evidence_sha256, payload_json, revision_reason
+        FROM {TABLE} WHERE {filters} ORDER BY revision DESC LIMIT 1""", params).fetchone()
+    if row is None:
+        return None
+    payload = json.loads(row[3])
+    if (_digest(payload) != row[2] or payload.get("status") != row[1]
+            or payload.get("business_date") != day.isoformat()
+            or _instant(payload.get("boundary_at_utc")) != boundary(day)):
+        raise ValueError("DAILY_STATE_RECORD_INVALID")
+    return dict(revision=row[0], status=row[1], evidence_sha256=row[2],
+                payload=payload, revision_reason=row[4])
+
+
 def read_latest(database, contract_path, day):
-    """Read the existing scoped record. Useful for a later B-2 or C consumer."""
+    """Read the latest existing record for the bound Portfolio and exact business day."""
     with _reader(database, contract_path) as (conn, portfolio_id):
-        row = conn.execute(f"""SELECT revision, status, evidence_sha256, payload_json, revision_reason
-            FROM {TABLE} WHERE portfolio_id=? AND business_date=? ORDER BY revision DESC LIMIT 1""",
-                           (portfolio_id, day.isoformat())).fetchone()
-        if row is None:
-            return None
-        payload = json.loads(row[3])
-        if _digest(payload) != row[2] or payload.get("status") != row[1]:
-            raise ValueError("DAILY_STATE_RECORD_INVALID")
-        return dict(revision=row[0], status=row[1], evidence_sha256=row[2],
-                    payload=payload, revision_reason=row[4])
+        return read_boundary(conn, portfolio_id, day)
+
+
+def read_annual_transition(database, contract_path):
+    """Resolve December close and 2027 opening once, with the same revision and evidence."""
+    with _reader(database, contract_path) as (conn, portfolio_id):
+        december_opening = read_boundary(conn, portfolio_id, OPENING_DAY)
+        shared = read_boundary(conn, portfolio_id, ANNUAL_BOUNDARY_DAY)
+    return {"december_opening": december_opening, "december_closing": shared,
+            "annual_opening": shared}
+
+
+def retain_late_annual_evidence(database, contract_path, *, at=None):
+    """Re-evaluate stored pre-boundary evidence outside the normal two-day recovery window."""
+    at = at or datetime.now(timezone.utc)
+    if at < boundary(ANNUAL_BOUNDARY_DAY):
+        raise ValueError("DAILY_STATE_ANNUAL_BOUNDARY_NOT_REACHED")
+    if not enabled(database, contract_path):
+        return "DISABLED", None
+    with _reader(database, contract_path) as (conn, portfolio_id):
+        existing = read_boundary(conn, portfolio_id, ANNUAL_BOUNDARY_DAY)
+        if existing is None:
+            return "NO_ANNUAL_BOUNDARY", None
+        payload = _snapshot(conn, portfolio_id, ANNUAL_BOUNDARY_DAY)
+    if not _improves_boundary(existing, payload) or not _preserves_annual_inventory(existing["payload"], payload):
+        return "NO_BETTER_BOUNDARY_EVIDENCE", existing["revision"]
+    return publish(database, contract_path, portfolio_id, payload,
+                   expected_revision=existing["revision"], reason="LATE_BOUNDARY_EVIDENCE")
 
 
 def publish(database, contract_path, portfolio_id, payload, *, expected_revision=0, reason):
+    if payload["business_date"] == OPENING_DAY.isoformat() and reason != "PO_APPROVED_U1_100":
+        raise ValueError("DAILY_STATE_OPENING_IMMUTABLE")
     evidence = _digest(payload)
     with closing(writer_connection(database, contract_path)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -385,6 +426,25 @@ def _coverage_score(payload):
                for source in payload["sources"] for account in source["accounts"] for item in account["components"])
 
 
+def _preserves_annual_inventory(previous, candidate):
+    def known_fields(payload):
+        return {(source["source"], account["account_ref"], item["component_ref"], field)
+                for source in payload["sources"] for account in source["accounts"]
+                for item in account["components"] for field in ("quantity", "cny_value")
+                if item[field] is not None}
+
+    return known_fields(previous) <= known_fields(candidate)
+
+
+def _improves_boundary(existing, payload):
+    if not payload or existing["status"] == "COMPLETE" or payload["status"] == "UNKNOWN":
+        return False
+    previous = existing["payload"]
+    return (_coverage_score(payload) >= _coverage_score(previous)
+            and (not previous["reference"].get("u1_ref")
+                 or payload["captured_at_utc"] > previous["captured_at_utc"]))
+
+
 def run_retention(database, contract_path, *, at=None):
     if not enabled(database, contract_path):
         return []
@@ -399,12 +459,9 @@ def run_retention(database, contract_path, *, at=None):
         with _reader(database, contract_path) as (conn, portfolio_id):
             payload = _snapshot(conn, portfolio_id, day)
         if existing:
-            if not payload or existing["status"] == "COMPLETE" or payload["status"] == "UNKNOWN":
+            if not _improves_boundary(existing, payload):
                 continue
-            previous = existing["payload"]
-            if (_coverage_score(payload) < _coverage_score(previous) or
-                    (previous["reference"].get("u1_ref") and
-                     payload["captured_at_utc"] <= previous["captured_at_utc"])):
+            if day == ANNUAL_BOUNDARY_DAY and not _preserves_annual_inventory(existing["payload"], payload):
                 continue
         elif pending_window(day, at):
             try:

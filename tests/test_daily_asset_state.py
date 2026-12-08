@@ -222,3 +222,39 @@ def test_distinct_accounts_preserved_but_duplicate_owner_is_ambiguous():
     assert [a["account_ref"] for a in ibkr["accounts"]] == ["a", "b"]
     assert ibkr["accounts"][0]["reason"] == "ACCOUNT_SCOPE_AMBIGUOUS"
     assert ibkr["accounts"][0]["components"] == []
+
+
+def test_annual_boundary_is_shared_and_prior_revision_remains_readable(database, monkeypatch):
+    db, contract, _ = database
+    day = daily.ANNUAL_BOUNDARY_DAY
+    cutoff = daily.boundary(day)
+    assert cutoff.astimezone(daily.BJT).isoformat() == "2027-01-01T00:00:00+08:00"
+    assert daily.read_annual_transition(db, contract)["annual_opening"] is None
+    with pytest.raises(ValueError, match="ANNUAL_BOUNDARY_NOT_REACHED"):
+        daily.retain_late_annual_evidence(db, contract, at=cutoff - timedelta(seconds=1))
+
+    view = _view(day)
+    cmb = view["views"]["get_manual_wealth_items"]["items"][0]
+    cmb.update(current_value=120, original_value=120, value_as_of="2026-12-31",
+               updated_at=(cutoff - timedelta(hours=1)).isoformat())
+    first = daily.project(day, view)
+    assert first["sources"][4]["accounts"][0]["components"][0]["cny_value"] == "120"
+    assert first["sources"][5]["coverage"] == "UNKNOWN"
+    assert daily.publish(db, contract, 7, first, reason="DAILY_CAPTURE") == ("PUBLISHED", 1)
+    result = daily.read_annual_transition(db, contract)
+    assert result["december_closing"] is result["annual_opening"]
+    assert result["annual_opening"]["revision"] == 1
+
+    candidate_view = {**view, "captured_at": (cutoff - timedelta(minutes=7)).isoformat()}
+    _snapshot(database, day, candidate_view)
+    monkeypatch.setattr(daily, "enabled", lambda *_: True)
+    assert daily.retain_late_annual_evidence(db, contract, at=cutoff + timedelta(days=45)) == ("PUBLISHED", 2)
+    result = daily.read_annual_transition(db, contract)
+    assert result["december_closing"] is result["annual_opening"]
+    assert result["annual_opening"]["revision"] == 2
+    assert result["annual_opening"]["payload"]["previous_revision"] == 1
+    with daily._reader(db, contract) as (conn, pid):
+        assert daily.read_boundary(conn, pid, day, revision=1)["evidence_sha256"] != result[
+            "annual_opening"]["evidence_sha256"]
+    assert daily.retain_late_annual_evidence(db, contract, at=cutoff + timedelta(days=46)) == (
+        "NO_BETTER_BOUNDARY_EVIDENCE", 2)
