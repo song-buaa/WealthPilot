@@ -62,7 +62,8 @@ def test_mock_discovery_never_exposes_real_performance():
     asyncio.run(run())
 
 
-def test_real_private_protocol_with_a_and_c(request_model, tmp_path):
+@pytest.mark.parametrize("qualified_account", [True, False])
+def test_real_private_protocol_with_a_and_c(request_model, tmp_path, qualified_account):
     pytest.importorskip("backend.services.portfolio_history.period_performance", exc_type=ModuleNotFoundError)
     # The business-runtime loader uses packages absent from the MCP SDK venv.
     from importlib.util import find_spec
@@ -72,11 +73,12 @@ def test_real_private_protocol_with_a_and_c(request_model, tmp_path):
     fixture = """from pathlib import Path
 import sys
 from tests.test_investment_performance_mcp_reader import seed_period_contract
-seed_period_contract(Path(sys.argv[1]))
+seed_period_contract(Path(sys.argv[1]), qualified_account=sys.argv[2] == "yes")
 """
     python = os.environ["WP_BUSINESS_PYTHON"]
     root = Path(__file__).resolve().parents[2]
-    subprocess.run([python, "-c", fixture, str(tmp_path)], cwd=root, check=True,
+    subprocess.run([python, "-c", fixture, str(tmp_path), "yes" if qualified_account else "no"],
+                   cwd=root, check=True,
                    env={**os.environ, "PYTHONPATH": os.pathsep.join((str(root), str(root / "backend"))),
                         "PYTHON_DOTENV_DISABLED": "1", "PUBLIC_DEMO_MODE": "false",
                         "WEALTHPILOT_DB_PATH": str(tmp_path / "shared.db")})
@@ -107,7 +109,10 @@ seed_period_contract(Path(sys.argv[1]))
             assert tuple(row["source"] for row in first["sources"]) == SOURCES
             assert first["portfolio"]["net_investment_gain"]["status"] == "UNKNOWN"
             assert first["portfolio"]["net_investment_gain"]["value"] is None
-            assert first["subset"]["performance"]["net_investment_gain"]["status"] == "PARTIAL"
+            if qualified_account:
+                assert first["subset"]["performance"]["net_investment_gain"]["status"] == "PARTIAL"
+            else:
+                assert first["subset"] is None
             assert first["next_cursor"] and len(first["instruments"]) == 1
             second = await read(cursor=first["next_cursor"], limit=1)
             assert first["evidence_digest"] == second["evidence_digest"]
@@ -118,9 +123,13 @@ seed_period_contract(Path(sys.argv[1]))
             account = await read(dimension="account", account_ref="wealth:6")
             measure = account["selected_account"]["performance"]["net_investment_gain"]
             rate = account["selected_account"]["performance"]["modified_dietz"]
-            assert measure["value"] == "11.123456" and measure["display"] == "11.12"
-            assert rate["value"] == "0.05561728" and rate["status"] == "ESTIMATED"
-            assert rate["display"] == "5.56%"
+            if qualified_account:
+                assert measure["value"] == "11.123456" and measure["display"] == "11.12"
+                assert rate["value"] == "0.05561728" and rate["status"] == "ESTIMATED"
+                assert rate["display"] == "5.56%"
+            else:
+                assert measure["value"] is None and measure["status"] == "UNKNOWN"
+                assert rate["value"] is None and rate["status"] == "UNKNOWN"
             assert (await read(dimension="portfolio"))["portfolio"] == first["portfolio"]
             assert (await read(dimension="category"))["categories"]
             assert (await read(dimension="instrument", instrument_ref="SPY:US"))["instruments"]

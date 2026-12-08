@@ -135,7 +135,7 @@ def test_worker_uses_only_private_config_for_dispatch(isolated_db, monkeypatch, 
         assert replies[2]["error"] == "PERFORMANCE_ACCOUNT_NOT_FOUND"
 
 
-def seed_period_contract(tmp_path):
+def seed_period_contract(tmp_path, *, qualified_account):
     """Prepare temporary A/B evidence for the independent MCP SDK test."""
     from datetime import date
     import json
@@ -166,7 +166,10 @@ def seed_period_contract(tmp_path):
         # Explicit gold evidence for this isolated bank boundary. Ordinary B-1
         # snapshots without evidence retain their original PARTIAL status.
         bank = next(source for source in snapshot["sources"] if source["source"] == "CMB_CHAOCHAOBAO")
-        bank["accounts"][0].update(coverage="COMPLETE", reason=None)
+        if qualified_account:
+            bank["accounts"][0].update(coverage="COMPLETE", reason=None,
+                                       financing_coverage="NOT_APPLICABLE",
+                                       settlement_coverage="NOT_APPLICABLE")
         assert daily.publish(path, contract, 7, snapshot, reason="DAILY_CAPTURE") == ("PUBLISHED", 1)
     other_contract = tmp_path / "other-contract.json"
     write_private(other_contract, {**json.loads(contract.read_text()), "portfolio_id": 8})
@@ -188,7 +191,7 @@ def seed_period_contract(tmp_path):
                      "business_date": start.isoformat(), "currency": "CNY", "native_amount": "100",
                      "direction": "IN"}],
             source_document=statement, definition_document=definition,
-            coverage_proof={"complete_kinds": sorted(KINDS),
+            coverage_proof={"complete_kinds": sorted(KINDS), "identity_account_refs": ["wealth:6"],
                             "definition_sha256": hashlib.sha256(definition).hexdigest()})
     engine.dispose()
     (tmp_path / "config.json").write_text(json.dumps({"database_path": str(path),
