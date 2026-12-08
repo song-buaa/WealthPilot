@@ -97,3 +97,11 @@ v2 使用 macOS 卷 UUID、inode 和文件创建时间保持同一文件跨重�
 若曾用单次设备编号修正恢复 v1 服务，升级时用 `--identity-predecessor` 指定当时保存的原私有合同，以保留正式 Policy 和快速发布收据的原始身份。该文件必须与现役 v1 合同除设备编号外一致。合法备份恢复仍走原 `--restore-manifest` 及停写门禁，以恢复后的实际文件生成新物理身份，保留历史 Policy 证明。数据库被替换或迁移来源无法证明时即停止。
 
 依次验收 Backend、私有 Web、MCP、本机 Worker 和真实 ChatGPT MCP，另核对 ACTIVE 政策及原日程。已记录的定时任务无需为恢复而重跑。整机重启验证单独授权，分别记录数据卷解锁和服务恢复。
+
+## 4.7 B-1 每日资产状态迁移
+
+沿本指南原计划、备份、隔离恢复、应用、绑定、验收及恢复路径，显式选 `--stage daily_state`。PM7 串行协调最终候选、执行人和写入停止窗口。仅新增 `portfolio_daily_asset_states`，禁止数据纠正参数。复用相同 SQLite 文件及 Portfolio 绑定，核对实际启动配置、WAL、摘要、备份 manifest 和隔离恢复，所有写者停止后再生成最终 plan。迁移前后的其他表库存应一致，摘要只出现新增表。以原 `verify` 及 `mark-writers-enabled` 完成留证再重启写者。
+
+部署后复核受保护版本、原 Web/Backend/MCP 读取、旧 U1 和财富趋势。使用 `scripts/manage_daily_asset_state.py seed-opening --database … --contract …` 从原 #100 追加批准的 PARTIAL 期初并核对原始哈希和捕获时间。该命令幂等。通过生产门禁后，用相同脚本的 `enable` 更新私有启用文件，`status --day YYYY-MM-DD` 只回传摘要及六来源覆盖。既有 APScheduler 在 00:10 BJT 触发，业务边界始终为 00:00 BJT。后补留存依赖已有效的原始事实或已存 U1，缺日仍披露，不提取后到的最新数值填历史。区分调度注册、自然执行、历史读回及源质量。
+
+如需暂停写入，按原运营权限撤下私有 `daily-asset-state-enabled.json`，保留新增表及全部修订。标记重新开放写入后，或 B-1 已经持久化新事实时，只允许前向修复或保持新表的代码回退，禁止用旧备份覆盖当前数据库。断点处保留原迁移收据并遵循原 `resume-contract` 范围。

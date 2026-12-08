@@ -256,6 +256,8 @@ U0 只增加 run 的 context_json 和活动 owner 唯一索引；共享 SQLite �
 
 [原 prepare 编排](../backend/services/asset_analysis.py) 复用 U0 SyncExecutor/账户 claim/Last-good。显式 prepare 由受保护 loopback Backend 接收；存量读取入口保持只读，prepare 为显式启用的非纯只读工具，不能以原只读权限暗中刷新。任务 ID 与 Portfolio 在原 WealthSnapshot 的 nullable 身份字段和 partial unique 索引约束，payload 保存不可变派生视图；原趋势观察排除分析行。
 
+4.7 B-1 在原 Backend 调度中调用 [日状态服务](../backend/services/portfolio_history/daily_state.py)，复用已有固定 U1 或独立短命只读副本上的原 U1 事实提取。采集时点、北京时间日界、源有效及观察各自保留。独立短写入只追加 `portfolio_daily_asset_states`，原 U1、财富趋势和成交事实原样保留。状态缺口不推断无资金或零交易。
+
 同一 SQLite Backup 版本上的原 Portfolio/Wealth/reader 结果持久化；原 PEER/Skills 在限时、私有、hash 验证且只读的任务输入上运行，不改 decision_engine 或主 Backend 的全局 engine。Web/MCP 按 snapshot_id 读原 payload，不能查询当前表冒充旧 ID。账户同步、证券/行情、FX 和手工日期分列；缺失/过期则降级并取消精确调仓资格。Issuer 映射只合并已证实直接权益的 CNY 敞口，保留证券/数量/成本，不按币种/同名猜测。
 
 权限、字段必要性、输入期限、状态/恢复和生产迁移边界见 [U1 实现说明](U1_IMPLEMENTATION.md)。U1没有新持仓库、财富算法或订单状态机；后续U2复用该视图合同。U1已生产交付，历史Schema部署步骤仍按原Runbook追溯，本次不执行迁移。

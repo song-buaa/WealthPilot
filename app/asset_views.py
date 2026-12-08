@@ -428,9 +428,9 @@ def cleanup(root):
             continue
 
 
-def create_frozen_copy(database, contract=None):
+def create_frozen_copy(database, contract=None, *, scratch_root=None):
     """SQLite Backup API, never copy an active WAL or keep an LLM read txn."""
-    root = cache_root()
+    root = cache_root() if scratch_root is None else Path(scratch_root)
     # Serialize capacity checks across prepare processes, not just threads.
     lock_path = root / "capacity.lock"
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
