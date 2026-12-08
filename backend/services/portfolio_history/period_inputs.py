@@ -1,0 +1,360 @@
+"""Portfolio History's internal, read-only production input for period analysis."""
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+import hashlib
+import json
+
+from sqlalchemy import inspect, text
+from sqlalchemy.orm import Session
+
+from backend.services.action.ownership import stored_account_ref
+from app.models import Position
+from . import daily_state as daily
+from .imports import owner_scope
+from .models import HistoryEvent, HistoryImport, PERIOD_NAMESPACE
+from .period_events import KINDS, TRANSFERS, economic_revision
+from .sources import MAX_EVENTS, dumps, event_bounds, number, window_membership
+
+SCHEMA = "wealthpilot.period-inputs.v1"
+PRINCIPAL_KINDS = {"EXTERNAL_CASH", "SCOPE_CHANGE", "CASH_TRANSFER", "SECURITY_TRANSFER"}
+SECURITY_KINDS = {"EXECUTION", "DIVIDEND", "INCOME_TAX", "INTEREST", "FEE"}
+
+
+def _connection(session: Session, portfolio_id):
+    if type(portfolio_id) is not int or portfolio_id < 1 or session.new or session.dirty or session.deleted:
+        raise ValueError("PERIOD_INPUTS_READ_SCOPE_INVALID")
+    connection = session.connection()
+    if not connection.connection.driver_connection.in_transaction:
+        raise ValueError("PERIOD_INPUTS_REQUIRES_READ_TRANSACTION")
+    return connection
+
+
+def _boundary_rows(connection, portfolio_id, start, end):
+    rows = connection.execute(text(f"""SELECT business_date, revision, status, evidence_sha256,
+        payload_json, revision_reason FROM {daily.TABLE} AS state
+        WHERE portfolio_id=:pid AND business_date IN (:start,:end) AND revision=(
+            SELECT MAX(revision) FROM {daily.TABLE} AS other
+            WHERE other.portfolio_id=state.portfolio_id AND other.business_date=state.business_date)"""),
+        {"pid": portfolio_id, "start": start.isoformat(), "end": end.isoformat()})
+    result = {}
+    for day, revision, status, digest, encoded, reason in rows:
+        payload = json.loads(encoded)
+        if (daily._digest(payload) != digest or payload.get("status") != status or
+                payload.get("business_date") != day or
+                daily._instant(payload.get("boundary_at_utc")) != daily.boundary(date.fromisoformat(day))):
+            raise ValueError("DAILY_STATE_RECORD_INVALID")
+        result[day] = dict(revision=revision, status=status, evidence_sha256=digest,
+                           payload=payload, revision_reason=reason)
+    return result.get(start.isoformat()), result.get(end.isoformat())
+
+
+def latest_business_date(session, portfolio_id, start, through):
+    connection = _connection(session, portfolio_id)
+    if type(start) is not date or type(through) is not date or through < start:
+        raise ValueError("PERIOD_INPUTS_RANGE_INVALID")
+    if not inspect(connection).has_table(daily.TABLE):
+        return None
+    day = connection.execute(text(f"""SELECT MAX(business_date) FROM {daily.TABLE}
+        WHERE portfolio_id=:pid AND business_date>=:start AND business_date<=:through"""),
+        {"pid": portfolio_id, "start": start.isoformat(), "through": through.isoformat()}).scalar()
+    return date.fromisoformat(day) if day else None
+
+
+def _bounded(query):
+    rows = query.limit(MAX_EVENTS + 1).all()
+    if len(rows) > MAX_EVENTS:
+        raise ValueError("PERIOD_INPUTS_LIMIT")
+    return rows
+
+
+def _clock(raw):
+    bounds = event_bounds(raw)
+    if bounds is None:
+        return None, None
+    lower, upper = bounds
+    on = lower.astimezone(daily.BJT).date()
+    if lower == upper:
+        return on.isoformat(), lower.isoformat()
+    if (upper.astimezone(daily.BJT) - timedelta(microseconds=1)).date() == on:
+        return on.isoformat(), None
+    return None, None
+
+
+def _money(amount, currency, fx):
+    if amount is None:
+        return None
+    if currency == "CNY":
+        return amount
+    if fx and fx.get("pair") == f"{currency}/CNY" and fx.get("source") and fx.get("rate_date"):
+        return number(Decimal(amount) * Decimal(number(fx["rate"], positive=True)))
+    return None
+
+
+def _opaque(*parts):
+    return hashlib.sha256(dumps(parts).encode()).hexdigest()
+
+
+def _project(row, raw, account, source, *, uncertain):
+    business_date, event_at = _clock(raw)
+    execution = row.kind == "EXECUTION"
+    if execution:
+        gross = Decimal(raw["price"]) * Decimal(raw["quantity"]) * Decimal(raw["multiplier"])
+        amount = number(-gross if raw["side"] == "BUY" else gross)
+    else:
+        amount = number(raw["amount"])
+    fx = raw.get("fx")
+    issues = []
+    if uncertain or business_date is None:
+        issues.append("EVENT_BUSINESS_DAY_UNPROVEN")
+    cny = _money(amount, row.currency, fx) if not issues else None
+    if cny is None:
+        issues.append("EVENT_CNY_AMOUNT_UNAVAILABLE")
+    return {
+        "event_ref": _opaque(source, account, row.kind, row.external_id),
+        "source_type": source, "source_event_id": _opaque(source, account, row.external_id),
+        "source_ref": row.import_id, "revision": _opaque(raw),
+        "evidence_ref": row.import_id, "evidence_refs": raw.get("evidence_import_ids", [row.import_id]),
+        "account_ref": account, "kind": "TAX" if row.kind == "INCOME_TAX" else row.kind,
+        "business_date": business_date, "event_at": event_at,
+        "date_precision": "INSTANT" if event_at else "DATE",
+        "direction": raw.get("side") if execution else "IN" if Decimal(amount) >= 0 else "OUT",
+        "instrument_ref": row.instrument_key,
+        "symbol": row.symbol, "quantity": raw.get("quantity"), "price": raw.get("price"),
+        "multiplier": raw.get("multiplier"), "commission": raw.get("commission"),
+        "commission_currency": raw.get("commission_currency"), "taxes": raw.get("taxes"),
+        "currency": row.currency, "native_amount": amount, "cny_amount": cny, "fx_ref": fx,
+        "category": None, "transfer_ref": None, "transfer_scope": None,
+        "quality": "UNKNOWN" if business_date is None or uncertain else "FACT",
+        "issues": issues,
+    }
+
+
+def _endpoint_accounts(*boundaries):
+    scope = {source: set() for source in daily.SOURCES}
+    for record in filter(None, boundaries):
+        for group in record["payload"]["sources"]:
+            scope[group["source"]].update(account["account_ref"] for account in group["accounts"])
+    return scope
+
+
+def _account_aliases(session, portfolio_id):
+    rows = _bounded(session.query(Position.broker, Position.broker_account_id, Position.platform)
+                    .filter(Position.portfolio_id == portfolio_id, Position.broker.in_(daily.BROKERS))
+                    .distinct())
+    aliases = {}
+    for row in rows:
+        if row.broker_account_id:
+            aliases.setdefault((daily.BROKERS[row.broker], row.broker_account_id), set()).add(
+                stored_account_ref(portfolio_id, row))
+    return aliases
+
+
+def _period_projection(row, raw, account, source):
+    return {**raw, "event_ref": _opaque(source, account, raw["kind"], raw["economic_id"]),
+            "source_event_id": _opaque(source, account, raw["source_event_id"]),
+            "source_type": source, "source_ref": row.import_id, "evidence_ref": row.import_id,
+            "revision": economic_revision(raw), "account_ref": account,
+            "date_precision": "INSTANT" if raw.get("event_at") else "DATE",
+            "cny_amount": _money(raw.get("native_amount"), raw["currency"], raw.get("fx_ref")),
+            "quality": "FACT", "issues": []}
+
+
+def _fx_projection(raw, receipt, account):
+    day, when = _clock(raw)
+    base, quote = raw["pair"].split(".")
+    base_amount = Decimal(raw["quantity"]) * (1 if raw["side"] == "BUY" else -1)
+    quote_amount = -base_amount * Decimal(raw["price"])
+    return {
+        "event_ref": _opaque("IBKR", account, "FX_CONVERSION", raw["external_id"]),
+        "source_event_id": _opaque("IBKR", account, raw["external_id"]), "source_type": "IBKR",
+        "source_ref": receipt.id, "evidence_ref": receipt.id, "revision": _opaque(raw),
+        "account_ref": account, "kind": "FX_CONVERSION", "business_date": day,
+        "event_at": when, "date_precision": "INSTANT", "direction": raw["side"],
+        "currency": quote, "native_amount": number(quote_amount), "cny_amount": None,
+        "legs": [{"currency": base, "amount": number(base_amount)},
+                 {"currency": quote, "amount": number(quote_amount)}],
+        "quantity": raw["quantity"], "price": raw["price"],
+        "commission": raw.get("commission"), "commission_currency": raw.get("commission_currency"),
+        "quality": "FACT", "issues": [],
+    }
+
+
+def _matched_transfers(facts, start, end):
+    groups = {}
+    for entry in facts:
+        if entry["kind"] in TRANSFERS and entry.get("transfer_scope") == "INTERNAL":
+            groups.setdefault((entry["kind"], entry["transfer_ref"]), []).append(entry)
+    for legs in groups.values():
+        if (len(legs) == 2 and len({r["account_ref"] for r in legs}) == 2
+                and {r["direction"] for r in legs} == {"IN", "OUT"}
+                and len({r["currency"] for r in legs}) == 1
+                and all(r.get("native_amount") is not None for r in legs)
+                and sum(Decimal(r["native_amount"]) for r in legs) == 0
+                and (legs[0]["kind"] == "CASH_TRANSFER"
+                     or (legs[0]["instrument_ref"], legs[0]["quantity"]) ==
+                        (legs[1]["instrument_ref"], legs[1]["quantity"]))):
+            for leg, other in (legs, legs[::-1]):
+                leg["matched_transfer_leg_ref"] = other["event_ref"]
+                if not start <= other["business_date"] < end:
+                    leg["issues"].append("TRANSFER_COUNTERLEG_OUTSIDE_PERIOD")
+            continue
+        for leg in legs:
+            leg.update(transfer_scope="UNKNOWN", quality="UNKNOWN", cny_amount=None)
+            leg["issues"].append("TRANSFER_MATCH_UNPROVEN")
+
+
+def _coverage(ref, receipts, events, start_utc, end_utc):
+    def complete(kind):
+        cursor = start_utc
+        for report in sorted(receipts, key=lambda row: row["start_at"]):
+            if kind in report["complete_kinds"] and report["start_at"] <= cursor:
+                cursor = max(cursor, report["end_at"])
+        return cursor >= end_utc
+
+    known = [event for event in events if event["account_ref"] == ref]
+    results = {}
+    for field, kinds in (("principal_coverage", PRINCIPAL_KINDS), ("attribution_coverage", KINDS - PRINCIPAL_KINDS)):
+        relevant = [event for event in known if event["kind"] in kinds]
+        if all(complete(kind) for kind in kinds) and all(event["quality"] == "FACT" for event in relevant):
+            results[field] = "COMPLETE"
+        else:
+            results[field] = "PARTIAL" if relevant or any(kinds & set(row["complete_kinds"]) for row in receipts) else "UNKNOWN"
+    return results
+
+
+def read_period_inputs(session, portfolio_id, start, end):
+    """Read exact BJT [start,end) in the caller's already pinned read transaction."""
+    if type(start) is not date or type(end) is not date or not 0 < (end - start).days <= 3660:
+        raise ValueError("PERIOD_INPUTS_RANGE_INVALID")
+    connection = _connection(session, portfolio_id)
+    tables = set(inspect(connection).get_table_names())
+    start_utc, end_utc = daily.boundary(start).isoformat(), daily.boundary(end).isoformat()
+    opening, closing = _boundary_rows(connection, portfolio_id, start, end) if daily.TABLE in tables else (None, None)
+    scopes = _endpoint_accounts(opening, closing)
+    facts, transfer_candidates = [], []
+    reasons = {source: {"FLOW_COVERAGE_UNPROVEN"} for source in daily.SOURCES}
+    activity = {source: set() for source in daily.SOURCES}
+    intervals = {source: [] for source in daily.SOURCES}
+    if {"portfolio_history_events", "portfolio_history_imports", "positions"} <= tables:
+        aliases = _account_aliases(session, portfolio_id)
+        owners = {}
+
+        def account_scope(broker, native):
+            source = daily.BROKERS.get(broker, broker)
+            if source not in scopes:
+                return None, None
+            if broker in daily.BANK_ITEMS:
+                if native in scopes[source]:
+                    return source, native
+                return source, None
+            key = (broker, native)
+            if key not in owners:
+                try:
+                    owner_scope(session, portfolio_id, *key)
+                except ValueError:
+                    owners[key] = False
+                else:
+                    owners[key] = True
+            refs = aliases.get((source, native), set())
+            if not owners[key] or len(refs) != 1:
+                reasons[source].add("EVENT_OWNER_ALIAS_UNPROVEN")
+                return source, None
+            account, = refs
+            if account not in scopes[source]:
+                reasons[source].add("EVENT_HISTORICAL_SCOPE_UNPROVEN")
+                return source, None
+            return source, account
+
+        rows = _bounded(session.query(HistoryEvent, HistoryImport)
+                        .join(HistoryImport, HistoryEvent.import_id == HistoryImport.id)
+                        .filter(HistoryEvent.portfolio_id == portfolio_id,
+                                HistoryImport.portfolio_id == portfolio_id)
+                        .order_by(HistoryEvent.id.desc()))
+        selected, legacy, additional = set(), set(), []
+        for row, receipt in rows:
+            if (row.broker, row.account_id) != (receipt.broker, receipt.account_id):
+                continue
+            source, account = account_scope(row.broker, row.account_id)
+            if not account:
+                continue
+            raw = json.loads(row.payload_json)
+            if row.kind.startswith(PERIOD_NAMESPACE) and receipt.source.startswith(PERIOD_NAMESPACE):
+                key = (source, account, raw["kind"], raw["economic_id"])
+                if key not in selected:
+                    selected.add(key)
+                    additional.append((key, _period_projection(row, raw, account, source)))
+            elif row.kind in SECURITY_KINDS and not receipt.source.startswith(PERIOD_NAMESPACE):
+                key = (source, account, "TAX" if row.kind == "INCOME_TAX" else row.kind, row.external_id)
+                legacy.add(key)
+                membership = window_membership(raw, start_utc, end_utc)
+                if membership != "outside":
+                    facts.append(_project(row, raw, account, source, uncertain=membership == "uncertain"))
+        for key, event in additional:
+            if key in legacy:
+                reasons[key[0]].add("CROSS_CHANNEL_SECURITY_EVENT_REQUIRES_REVIEW")
+                continue
+            if event["kind"] in TRANSFERS:
+                transfer_candidates.append(event)
+            if start.isoformat() <= event["business_date"] < end.isoformat():
+                facts.append(event)
+
+        imports = _bounded(session.query(HistoryImport).filter(
+            HistoryImport.portfolio_id == portfolio_id, HistoryImport.coverage_start < end_utc,
+            HistoryImport.coverage_end > start_utc))
+        fx_facts = {}
+        for receipt in imports:
+            source, account = account_scope(receipt.broker, receipt.account_id)
+            if not account:
+                continue
+            proof = json.loads(receipt.evidence_json)
+            coverage = (proof.get("coverage_proof") or {}) if receipt.source.startswith(PERIOD_NAMESPACE) else {}
+            kinds = coverage.get("complete_kinds", [])
+            intervals[source].append({"account_ref": account, "source_ref": receipt.id,
+                "source_channel": receipt.source, "start_at": receipt.coverage_start,
+                "end_at": receipt.coverage_end, "coverage": "COMPLETE" if kinds else "PARTIAL",
+                "complete_kinds": kinds, "source_sha256": proof.get("source_sha256"),
+                "no_activity_kinds": sorted(set(kinds) - {e["kind"] for e in proof.get("events", [])}),
+                "reason": None if kinds else "REPORT_INTERVAL_NOT_FULL_EVENT_COVERAGE"})
+            if source != "IBKR" or receipt.source not in {"ibkr_flex", "ibkr_recent", "ibkr_trade_confirmation"}:
+                continue
+            for raw in proof.get("source_metadata", {}).get("fx_conversions", []):
+                if window_membership(raw, start_utc, end_utc) != "inside":
+                    continue
+                event = _fx_projection(raw, receipt, account)
+                key = event["event_ref"]
+                if key not in fx_facts:
+                    fx_facts[key] = event
+                    continue
+                old = fx_facts[key]
+                fields = ("event_at", "direction", "native_amount", "legs")
+                if (any(event[f] != old[f] for f in fields) or
+                        (event["commission"] is not None and old["commission"] is not None and
+                         (event["commission"], event["commission_currency"]) !=
+                         (old["commission"], old["commission_currency"]))):
+                    old.update(quality="UNKNOWN", native_amount=None, legs=None)
+                    old["issues"].append("FX_ECONOMIC_FACT_CONFLICT")
+                elif not old["issues"] and old["commission"] is None and event["commission"] is not None:
+                    fx_facts[key] = event
+        facts.extend(fx_facts.values())
+
+    _matched_transfers(transfer_candidates, start.isoformat(), end.isoformat())
+    for event in facts:
+        activity[event["source_type"]].add(event["account_ref"])
+    sources = []
+    for source in daily.SOURCES:
+        accounts = []
+        for ref in sorted(scopes[source]):
+            receipts = [entry for entry in intervals[source] if entry["account_ref"] == ref]
+            status = _coverage(ref, receipts, facts, start_utc, end_utc)
+            account_reasons = set(reasons[source])
+            if all(value == "COMPLETE" for value in status.values()):
+                account_reasons.discard("FLOW_COVERAGE_UNPROVEN")
+            accounts.append({"account_ref": ref, **status, "reasons": sorted(account_reasons)})
+        # Endpoints alone do not establish continuous membership of all accounts in the source.
+        sources.append({"source": source, "coverage": "PARTIAL" if activity[source] or intervals[source] else "UNKNOWN",
+                        "accounts": accounts, "intervals": sorted(intervals[source], key=lambda row: row["source_ref"]),
+                        "reasons": sorted(reasons[source])})
+    return {"schema_version": SCHEMA, "portfolio_id": portfolio_id, "scope_revision": daily.SCOPE,
+            "read_at": datetime.now(timezone.utc).isoformat(), "opening_boundary": opening,
+            "closing_boundary": closing, "sources": sources,
+            "events": sorted(facts, key=lambda event: (event["business_date"] or "", event["event_ref"]))}

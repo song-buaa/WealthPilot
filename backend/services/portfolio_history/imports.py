@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import text, inspect
 from backend.services.broker_sync.binance import valid_asset_code
-from .models import HistoryImport, HistoryEvent
+from .models import HistoryImport, HistoryEvent, PERIOD_PATTERN
 from .sources import dumps, timestamp, number, MAX_EVENTS, fail, cashflow_fx_date, window_membership
 
 
@@ -135,7 +135,8 @@ def owner_scope(db, portfolio_id, broker, account):
     for table in ('portfolio_history_imports','portfolio_history_events'):
         if table in inspect(db.connection()).get_table_names():
             owners.update(r[0] for r in db.execute(text(f'SELECT DISTINCT portfolio_id FROM {table} '
-                'WHERE broker=:b AND account_id=:a'),dict(b=broker,a=account)))
+                f'WHERE broker=:b AND account_id=:a AND {"source" if table.endswith("imports") else "kind"} NOT LIKE :period'),
+                dict(b=broker,a=account,period=PERIOD_PATTERN)))
     if not owners:fail('HISTORY_OWNER_UNPROVEN')
     if owners!={portfolio_id}:fail('HISTORY_ACCOUNT_AMBIGUOUS')
 
@@ -224,7 +225,7 @@ def import_batch(db, portfolio_id, broker, account, source, source_sha256, event
             source=source,digest=digest,imported_at=datetime.now(timezone.utc).isoformat(),
             coverage_start=coverage.coverage_start,coverage_end=coverage.coverage_end,evidence_json=dumps(evidence))
         db.add(record);db.flush()
-        stored=db.query(HistoryEvent).filter_by(broker=broker,account_id=account).limit(MAX_EVENTS+1).all()
+        stored=db.query(HistoryEvent).filter_by(broker=broker,account_id=account).filter(~HistoryEvent.kind.like(PERIOD_PATTERN)).limit(MAX_EVENTS+1).all()
         if len(stored)>MAX_EVENTS:fail('HISTORY_QUERY_LIMIT')
         by_id={(r.kind,r.external_id):r for r in stored}
         families={r.external_id.rsplit('.',1)[0] for r in stored if r.kind=='EXECUTION' and '.' in r.external_id}
