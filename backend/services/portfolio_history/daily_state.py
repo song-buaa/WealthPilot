@@ -23,7 +23,9 @@ SCOPE = "registered-investment-sources.v1"
 SOURCES = ("IBKR", "TIGER", "GUOJIN", "BINANCE_SPOT", "CMB_CHAOCHAOBAO", "HSBC_ONE")
 BROKERS = {"snowball": "IBKR", "ibkr": "IBKR", "tiger": "TIGER", "guojin": "GUOJIN",
            "binance": "BINANCE_SPOT"}
-BANK_ITEMS = {"CMB_CHAOCHAOBAO": 6, "HSBC_ONE": 7}
+# Explicit source membership in scope v1, verified against the original Owner
+# binding for each observation. Each tuple can contain multiple accounts.
+BANK_ITEMS = {"CMB_CHAOCHAOBAO": (6,), "HSBC_ONE": (7,)}
 OPENING_DAY = date(2026, 12, 1)
 OPENING_REF = "asset-view:v1:100"
 OPENING_CAPTURE = datetime.fromisoformat("2026-11-30T15:53:37.079416+00:00")
@@ -46,7 +48,7 @@ def _instant(value):
 def _before(value, cutoff):
     """For date-only evidence require a date strictly earlier than the boundary date."""
     if stamp := _instant(value):
-        return stamp <= cutoff
+        return stamp < cutoff
     try:
         return len(value) == 10 and date.fromisoformat(value) < cutoff.astimezone(BJT).date()
     except (ValueError, TypeError):
@@ -55,7 +57,7 @@ def _before(value, cutoff):
 
 def _after(value, cutoff):
     if stamp := _instant(value):
-        return stamp > cutoff
+        return stamp >= cutoff
     try:
         return len(value) == 10 and date.fromisoformat(value) >= cutoff.astimezone(BJT).date()
     except (ValueError, TypeError):
@@ -104,8 +106,9 @@ def _clocks_and_values(item, cutoff, *, count_ok, effective_at, observed_at, man
     valued = count_ok and price_ok
     amount = item.get("current_value" if manual else "market_value_cny")
     kind = "CASH" if cash else "SECURITY"
-    fact = (valued and fx_ok and _instant(effective_at) == cutoff
-            and (cash or _instant(price_at) == cutoff))
+    # An earlier verified source observation is evidence for its own instant.
+    # Without continuity proof it is only an estimate of the boundary state.
+    observed_fact = count_ok and _before(effective_at, cutoff)
     return {
         "component_ref": ("wealth:" if manual else "position:") + str(item["id"]),
         "kind": kind, "instrument_ref": None if cash else item.get("security_symbol") or item.get("symbol"),
@@ -120,7 +123,8 @@ def _clocks_and_values(item, cutoff, *, count_ok, effective_at, observed_at, man
                             "quality": fx.get("quality") if fx_ok else "UNKNOWN"},
         "canonical_category": item.get("economic_asset_class") or ("CASH" if cash else "UNKNOWN"),
         "classification_version": item.get("classification_version"),
-        "quality": "FACT" if fact else "ESTIMATE" if count_ok else "UNKNOWN",
+        "observed_fact_quality": "FACT" if observed_fact else "UNKNOWN",
+        "quality": "ESTIMATE" if count_ok else "UNKNOWN",
         "reason": None if valued and fx_ok else "BOUNDARY_VALUE_UNVERIFIED",
     }
 
@@ -140,7 +144,7 @@ def _account(account, items, cutoff, captured):
         cash = item.get("vehicle_type") == "CASH"
         effective = account.get("cash_as_of" if cash else "positions_as_of")
         eligible = matched and published_before and not _after(effective, cutoff)
-        if captured > cutoff:
+        if captured >= cutoff:
             eligible = eligible and _before(effective, cutoff)
         component = _clocks_and_values(item, cutoff, count_ok=eligible,
                                       effective_at=effective, observed_at=native_observed or observed)
@@ -178,35 +182,49 @@ def project(day, view, *, source_ref=None, source_hash=None, opening=False):
     for account in facts.get("investable_accounts") or facts.get("accounts") or []:
         if (source := BROKERS.get(account.get("broker"))) and account.get("account_ref"):
             by_source[source].append(_account(account, by_account.get(account["account_ref"], []), cutoff, captured))
-    for source, item_id in BANK_ITEMS.items():
-        item = manual.get(item_id)
-        if not item or str(item.get("kind", "")).lower() != "asset" or item.get("item_type") != "bank_cash":
-            continue
-        effective, observed = item.get("value_as_of"), item.get("updated_at")
-        eligible = _before(effective, cutoff) and (captured <= cutoff or _before(observed, cutoff))
-        eligible = eligible and not item.get("already_investment_accounted")
-        row = _clocks_and_values(item, cutoff, count_ok=eligible,
-                                 effective_at=effective, observed_at=observed, manual=True)
-        row["source_ref"] = f"wealth:{item_id}"
-        by_source[source].append({"account_ref": f"wealth:{item_id}", "source_ref": row["source_ref"],
-                                  "source": item.get("source_type"), "coverage": "PARTIAL" if eligible else "UNKNOWN",
-                                  "quality": row["quality"], "reason": row["reason"] or "BOUNDARY_COVERAGE_UNVERIFIED",
-                                  "components": [row]})
+    bank_scope = view.get("internal", {}).get("registered_bank_scope") or {}
+    bound_banks = bank_scope.get("dispositions", {}) if (
+        bank_scope.get("portfolio_id") == view.get("portfolio_id")
+        and bank_scope.get("snapshot_id") == view.get("snapshot_id")) else {}
+    unmatched_banks = set()
+    for source, item_ids in BANK_ITEMS.items():
+        for item_id in item_ids:
+            item = manual.get(item_id)
+            ref = f"wealth:{item_id}"
+            if not item or str(item.get("kind", "")).lower() != "asset" or item.get("item_type") != "bank_cash":
+                unmatched_banks.add(source)
+                continue
+            # Only the byte-pinned, PO-authorized #100 may supply the old
+            # identities without a frozen registered_bank_scope.
+            if not opening and ref not in bound_banks:
+                unmatched_banks.add(source)
+                continue
+            effective, observed = item.get("value_as_of"), item.get("updated_at")
+            eligible = _before(effective, cutoff) and (captured < cutoff or _before(observed, cutoff))
+            eligible = eligible and not item.get("already_investment_accounted")
+            row = _clocks_and_values(item, cutoff, count_ok=eligible,
+                                     effective_at=effective, observed_at=observed, manual=True)
+            row["source_ref"] = ref
+            by_source[source].append({"account_ref": ref, "source_ref": ref, "source": item.get("source_type"),
+                                      "coverage": "PARTIAL" if eligible else "UNKNOWN", "quality": row["quality"],
+                                      "reason": row["reason"] or "BOUNDARY_COVERAGE_UNVERIFIED", "components": [row]})
     sources = []
     for name in SOURCES:
         accounts = sorted(by_source[name], key=lambda row: (row["account_ref"], row.get("source_ref") or ""))
         known = any(row["quality"] != "UNKNOWN" for row in accounts)
         reasons = sorted({row["reason"] for row in accounts if row["reason"]})
+        if name in unmatched_banks:
+            reasons.append("BANK_IDENTITY_BINDING_UNVERIFIED")
         sources.append({"source": name, "accounts": accounts, "coverage": "PARTIAL" if known else "UNKNOWN",
                         "quality": "ESTIMATE" if known else "UNKNOWN",
-                        "reasons": reasons if accounts else ["UNCONNECTED"]})
+                        "reasons": reasons or ["UNCONNECTED"]})
     # Manual liabilities are contextual and are never netted into the six source groups.
     liabilities = []
     for item in sorted(manual.values(), key=lambda row: row["id"]):
         if str(item.get("kind", "")).lower() != "liability":
             continue
         observed, effective = item.get("updated_at"), item.get("value_as_of")
-        eligible = _before(effective, cutoff) and (captured <= cutoff or _before(observed, cutoff))
+        eligible = _before(effective, cutoff) and (captured < cutoff or _before(observed, cutoff))
         liabilities.append({"source_ref": f"wealth:{item['id']}", "category": item.get("category"),
                             "currency": item.get("currency"), "effective_at": effective, "observed_at": observed,
                             "cny_value": _decimal(item.get("current_value")) if eligible else None,
@@ -273,7 +291,7 @@ def _matching_ready_snapshot(row, portfolio_id, cutoff):
     payload = asset_views.decode(row[1])
     stamp = _instant(payload.get("captured_at"))
     return (payload.get("state") == "ready" and payload.get("portfolio_id") == portfolio_id
-            and stamp is not None and cutoff - timedelta(days=1) <= stamp <= cutoff)
+            and stamp is not None and cutoff - timedelta(days=1) <= stamp < cutoff)
 
 
 def read_latest(database, contract_path, day):
@@ -326,12 +344,15 @@ def retain_opening(database, contract_path):
 
 def _current_observation(database, contract_path, portfolio_id, day):
     from backend.services.asset_analysis import worker_call
+    from backend.services.wealth_service import freeze_investable_scope
 
     with TemporaryDirectory(prefix="wealthpilot-daily-state-") as scratch:
         internal, path = asset_views.create_frozen_copy(database, contract_path, scratch_root=scratch)
         # The existing frozen capture worker disables networking during this
         # base projection. Its scratch copy is not part of the U1 cache.
         view = worker_call(path, portfolio_id, "capture_asset_view", {"internal": internal}, frozen=True)
+    view["snapshot_id"] = "current-observation"
+    freeze_investable_scope(view)
     return project(day, view)
 
 

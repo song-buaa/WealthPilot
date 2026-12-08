@@ -53,6 +53,8 @@ def _view(day, *, cash=-20, future=False):
     change = (cutoff + timedelta(minutes=4)).isoformat()
     return {"schema_version": asset_views.VERSION, "pipeline": asset_views.PIPELINE, "state": "ready",
             "portfolio_id": 7, "snapshot_id": daily.OPENING_REF,
+            "internal": {"registered_bank_scope": {"portfolio_id": 7, "snapshot_id": daily.OPENING_REF,
+                         "dispositions": {"wealth:6": {}, "wealth:7": {}}}},
             "captured_at": (cutoff + timedelta(minutes=10)).isoformat(),
             "data_quality": {"status": "partial", "accounts": [
                 {"account_ref": "a", "broker": "snowball", "publication_status": "matched",
@@ -194,3 +196,18 @@ def test_scheduler_has_one_shanghai_cron_and_bounded_recovery(monkeypatch):
         assert calls == [True, True]
     finally:
         scheduler.shutdown()
+
+
+def test_midnight_is_exclusive_and_bank_bindings_are_per_capture():
+    day = date(2026, 12, 8)
+    cut = daily.boundary(day).isoformat()
+    view = _view(day)
+    view["data_quality"]["accounts"][0]["account_synced_at"] = cut
+    manual = view["views"]["get_manual_wealth_items"]["items"]
+    manual[0]["updated_at"] = cut
+    view["internal"]["registered_bank_scope"]["dispositions"].pop("wealth:7")
+    out = daily.project(day, view)
+    assert out["sources"][0]["accounts"][0]["components"][0]["cny_value"] is None
+    assert out["sources"][4]["accounts"][0]["components"][0]["cny_value"] is None
+    assert out["sources"][5]["accounts"] == []
+    assert out["sources"][5]["reasons"] == ["BANK_IDENTITY_BINDING_UNVERIFIED"]
