@@ -36,7 +36,7 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 
 ### 4.1 每日投资资产状态（4.7 B-1）
 
-[日状态服务](../backend/services/portfolio_history/daily_state.py)在原 Backend APScheduler 00:10 BJT 对 00:00 BJT 边界留存六个已登记来源，原持仓、现金及手工事实经既有 U1 只读投影提取。附加表 `portfolio_daily_asset_states` 按组合、业务日期及修订保留原时钟和证据。共享库显式迁移、原 #100 初始记录及部署验证后再启用写入。六组缺一仍留原因。B-1 不新增 MCP 入口或收益计算。参见[生产迁移指南](B0_PRODUCTION_RUNBOOK.md)。
+[日状态服务](../backend/services/portfolio_history/daily_state.py)在原 Backend APScheduler 00:10 BJT 对 00:00 BJT 边界留存六个已登记来源，原持仓、现金及手工事实经既有 U1 只读投影提取。附加表 `portfolio_daily_asset_states` 按组合、业务日期及修订保留原时钟和证据。共享库显式迁移、原 #100 初始记录及部署验证后再启用写入。六组缺一仍留原因。B-1 不新增 MCP 入口或收益计算。 B-2 在原表读事务内将 2027-01-01 BJT 日界同时解析为 12 月期末与 2027 年期初。历史结果可按原修订读取。年切后可通过原 `manage_daily_asset_state.py revise-annual` 命令预检已存 U1 的 ID 和 SHA-256；预检需期望修订号，正式追加还需显式 `--apply`。确切已存原件可更正既有 COMPLETE；新修订按自身证据标记质量，原修订永久保留。自然留存仍不会改写 COMPLETE。参见[生产迁移指南](B0_PRODUCTION_RUNBOOK.md)。
 
 ## MCP 工具清单
 

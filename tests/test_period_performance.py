@@ -354,3 +354,125 @@ def test_available_endpoint_and_subset_survive_missing_sources():
 def test_dates_are_strict_calendar_strings(bad):
     with pytest.raises(ValidationError):
         PerformanceRequest.model_validate({"period": {"dates": {"start_date": bad, "end_date_inclusive": "2026-12-10"}}})
+
+
+def six_source_qualification(*, estimated=False):
+    refs = ("a", "b", "c", "d", "bank1", "bank2")
+    evidence = inputs({ref: [cash(100)] for ref in refs}, {ref: [cash(110)] for ref in refs},
+                      [event("principal", "EXTERNAL_CASH", 50, day=date(2026, 12, 6))],
+                      attribution={"a": "PARTIAL"})
+    for source in evidence["sources"]:
+        source.update(coverage="PARTIAL", identity_coverage="COMPLETE")
+    qualifications = []
+    for side, value in (("opening_boundary", "100"), ("closing_boundary", "110")):
+        boundary = evidence[side]
+        boundary["status"] = "PARTIAL"
+        proof = dict(business_date=boundary["payload"]["business_date"], revision=boundary["revision"],
+                     evidence_sha256=boundary["evidence_sha256"], sources=[])
+        for group in boundary["payload"]["sources"]:
+            group["coverage"] = "PARTIAL"
+            account, = group["accounts"]
+            account.update(coverage="PARTIAL", quality="UNKNOWN")
+            ref = account["account_ref"]
+            row = dict(account_ref=ref, net_value_cny=value, quality="FACT",
+                       evidence_refs=[f"net-liquidation:{side}:{ref}"])
+            if estimated and side == "opening_boundary" and ref == "a":
+                row.update(quality="ESTIMATE", reasons=["PROVEN_CARRY_FORWARD"])
+            proof["sources"].append(dict(source=group["source"], identity_coverage="COMPLETE", accounts=[row]))
+        qualifications.append(proof)
+    evidence["boundary_qualifications"] = qualifications
+    return evidence
+
+
+@pytest.mark.parametrize(("estimated", "status"), [(False, "KNOWN"), (True, "ESTIMATED")])
+def test_six_sources_calculable_with_bound_valuation_and_partial_attribution(estimated, status):
+    report = calculate(six_source_qualification(estimated=estimated))
+    assert report.portfolio.opening_value.value == 600
+    assert report.portfolio.closing_value.value == 660
+    assert report.portfolio.net_external_flow.value == 50
+    assert report.portfolio.net_investment_gain.value == 10
+    assert report.portfolio.net_investment_gain.status == status
+    assert report.portfolio.modified_dietz.value == Decimal("0.016")
+    assert report.portfolio.modified_dietz.status == status
+    assert report.opening_boundary.status == "PARTIAL"
+    assert len(report.evidence_refs) == 12
+    assert report.sources[0].principal_coverage == "COMPLETE"
+    assert report.sources[0].attribution_coverage == "PARTIAL"
+
+
+@pytest.mark.parametrize("missing", ["scope", "endpoint_scope", "principal", "valuation"])
+def test_missing_critical_qualification_keeps_portfolio_unknown(missing):
+    evidence = six_source_qualification(estimated=True)
+    group = evidence["sources"][1]
+    endpoint = evidence["boundary_qualifications"][1]["sources"][1]
+    if missing == "scope":
+        group["identity_coverage"] = "UNKNOWN"
+    elif missing == "endpoint_scope":
+        endpoint["identity_coverage"] = "UNKNOWN"
+    elif missing == "principal":
+        group["accounts"][0]["principal_coverage"] = "UNKNOWN"
+    else:
+        endpoint["accounts"][0].update(quality="UNKNOWN", net_value_cny=None)
+    report = calculate(evidence)
+    assert report.portfolio.net_investment_gain.status == "UNKNOWN"
+    assert report.portfolio.modified_dietz.value is None
+    assert report.subset.performance.net_investment_gain.status == "PARTIAL"
+    assert "QUALIFIED_SUBSET_ESTIMATED" in report.subset.performance.net_investment_gain.reasons
+    if missing in {"principal", "valuation"}:
+        assert "b" not in report.subset.account_refs
+
+
+@pytest.mark.parametrize("mutation", ["hash", "revision", "account", "no_evidence"])
+def test_valuation_proof_cannot_be_rebound_or_emit_unsupported_money(mutation):
+    evidence = six_source_qualification()
+    proof = evidence["boundary_qualifications"][0]
+    account = proof["sources"][0]["accounts"][0]
+    if mutation == "hash":
+        proof["evidence_sha256"] = "f" * 64
+    elif mutation == "revision":
+        proof["revision"] += 1
+    elif mutation == "account":
+        account["account_ref"] = "b"
+    else:
+        account["evidence_refs"] = []
+    with pytest.raises(ValidationError):
+        PeriodInputsV1.model_validate(evidence)
+
+
+def test_unverified_fee_link_degrades_attribution_without_erasing_proven_gain():
+    report = result({"a": [stock(100, 1)]}, {"a": [stock(110, 1)]}, [
+        event("unlinked-fee", "FEE", -2, instrument_ref="ABC:US", included_in_event_ref="not-observed")
+    ])
+    assert report.portfolio.net_investment_gain.value == 10
+    assert report.instruments[0].contribution.value is None
+    assert report.unallocated.status == "PARTIAL"
+    assert report.issues == ("PERFORMANCE_EVENT_INCLUSION_UNVERIFIED",)
+
+
+def test_scope_change_embedded_in_transfer_counts_principal_once():
+    report = result({"a": [cash(100)]}, {"a": [cash(155)]}, [
+        event("transfer", "CASH_TRANSFER", 50, direction="IN", transfer_scope="EXTERNAL"),
+        event("scope", "SCOPE_CHANGE", 50, direction="IN", included_in_event_ref="transfer"),
+    ])
+    assert report.portfolio.net_external_flow.value == 50
+    assert report.portfolio.net_investment_gain.value == 5
+    assert report.sources[0].accounts[0].performance.net_external_flow.value == 50
+    assert report.issues == ()
+
+
+def test_verified_internal_same_currency_transfer_cancels_despite_different_daily_fx():
+    flows = [
+        transfer("out", "CASH_TRANSFER", -70, "a", currency="USD", native_amount="-10",
+                 matched_transfer_leg_ref="in"),
+        transfer("in", "CASH_TRANSFER", 72, "b", currency="USD", native_amount="10",
+                 matched_transfer_leg_ref="out", day=date(2026, 12, 4)),
+    ]
+    report = result({"a": [cash(100)], "b": [cash(80)]}, {"a": [cash(30)], "b": [cash(152)]}, flows)
+    assert report.portfolio.net_external_flow.value == 0
+    assert report.portfolio.net_investment_gain.value == 2
+    assert report.sources[0].accounts[0].performance.net_external_flow.value == -70
+    assert report.sources[1].accounts[0].performance.net_external_flow.value == 72
+
+    flows[1].pop("matched_transfer_leg_ref")
+    unpaired = result({"a": [cash(100)], "b": [cash(80)]}, {"a": [cash(30)], "b": [cash(152)]}, flows)
+    assert unpaired.portfolio.net_investment_gain.status == "UNKNOWN"
