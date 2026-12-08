@@ -285,9 +285,15 @@ def test_late_annual_uses_only_proven_boundary_facts_from_exact_u1(database, mon
     with pytest.raises(ValueError, match="ANNUAL_SOURCE_INVALID"):
         daily.retain_late_annual_evidence(db, contract, snapshot_id=105, evidence_sha256="f" * 64,
                                           at=cutoff + timedelta(days=3))
-    assert daily.retain_late_annual_evidence(db, contract, snapshot_id=105,
-        evidence_sha256=hashlib.sha256(raw.encode()).hexdigest(),
-        at=cutoff + timedelta(days=3)) == ("PUBLISHED", 2)
+    args = {"snapshot_id": 105, "evidence_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+            "at": cutoff + timedelta(days=3)}
+    assert daily.retain_late_annual_evidence(db, contract, expected_revision=1, dry_run=True,
+                                             **args) == ("WOULD_APPEND_REVISION", 1)
+    assert daily.read_latest(db, contract, day)["revision"] == 1
+    assert daily.retain_late_annual_evidence(db, contract, expected_revision=9,
+                                             **args) == ("REVISION_CONFLICT", 1)
+    assert daily.retain_late_annual_evidence(db, contract, expected_revision=1,
+                                             **args) == ("PUBLISHED", 2)
     result = daily.read_annual_transition(db, contract)
     assert result["december_closing"] is result["annual_opening"]
     sources = result["annual_opening"]["payload"]["sources"]

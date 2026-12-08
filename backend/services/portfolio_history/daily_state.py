@@ -337,7 +337,8 @@ def read_annual_transition(database, contract_path):
             "annual_opening": shared}
 
 
-def retain_late_annual_evidence(database, contract_path, *, at=None, snapshot_id=None, evidence_sha256=None):
+def retain_late_annual_evidence(database, contract_path, *, at=None, snapshot_id=None, evidence_sha256=None,
+                                expected_revision=None, dry_run=False):
     """Re-evaluate stored boundary facts, optionally from an exact late-discovered U1."""
     at = at or datetime.now(timezone.utc)
     if at < boundary(ANNUAL_BOUNDARY_DAY):
@@ -348,12 +349,18 @@ def retain_late_annual_evidence(database, contract_path, *, at=None, snapshot_id
         existing = read_boundary(conn, portfolio_id, ANNUAL_BOUNDARY_DAY)
         if existing is None:
             return "NO_ANNUAL_BOUNDARY", None
+        if expected_revision is not None and expected_revision != existing["revision"]:
+            return "REVISION_CONFLICT", existing["revision"]
         if snapshot_id is None and evidence_sha256 is None:
             payload = _snapshot(conn, portfolio_id, ANNUAL_BOUNDARY_DAY)
         else:
             payload = _annual_source(conn, portfolio_id, snapshot_id, evidence_sha256, at)
     if not _improves_boundary(existing, payload) or not _preserves_annual_inventory(existing["payload"], payload):
         return "NO_BETTER_BOUNDARY_EVIDENCE", existing["revision"]
+    if _digest(payload) == existing["evidence_sha256"]:
+        return "UNCHANGED", existing["revision"]
+    if dry_run:
+        return "WOULD_APPEND_REVISION", existing["revision"]
     return publish(database, contract_path, portfolio_id, payload,
                    expected_revision=existing["revision"], reason="LATE_BOUNDARY_EVIDENCE")
 

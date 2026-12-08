@@ -3,6 +3,7 @@
 import argparse
 from datetime import date
 import json
+import re
 from pathlib import Path
 import sys
 
@@ -16,13 +17,30 @@ from scripts.migrate_b0_safety import write_private
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("seed-opening", "enable", "status"))
+    parser.add_argument("operation", choices=("seed-opening", "enable", "status", "revise-annual"))
     parser.add_argument("--database", required=True)
     parser.add_argument("--contract", required=True)
     parser.add_argument("--day", type=date.fromisoformat, default=daily.OPENING_DAY)
+    parser.add_argument("--snapshot-id", type=int)
+    parser.add_argument("--evidence-sha256")
+    parser.add_argument("--expected-revision", type=int)
+    parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
+    if args.operation == "revise-annual":
+        if (not args.snapshot_id or not re.fullmatch(r"[0-9a-f]{64}", args.evidence_sha256 or "")
+                or (args.apply and not args.expected_revision)):
+            parser.error("revise-annual requires --snapshot-id and --evidence-sha256; --apply requires --expected-revision")
+    elif args.snapshot_id is not None or args.evidence_sha256 is not None or args.expected_revision is not None or args.apply:
+        parser.error("Revision arguments require revise-annual")
     db, contract_file = Path(args.database), Path(args.contract)
     contract = verify(db, contract_file)
+    if args.operation == "revise-annual":
+        outcome, revision = daily.retain_late_annual_evidence(
+            db, contract_file, snapshot_id=args.snapshot_id, evidence_sha256=args.evidence_sha256,
+            expected_revision=args.expected_revision, dry_run=not args.apply)
+        print(json.dumps({"outcome": outcome, "revision": revision, "evidence_sha256": args.evidence_sha256,
+                          "business_date": daily.ANNUAL_BOUNDARY_DAY.isoformat(), "dry_run": not args.apply}))
+        return
     if args.operation == "seed-opening":
         outcome, revision = daily.retain_opening(db, contract_file)
         if outcome == "REVISION_CONFLICT":
