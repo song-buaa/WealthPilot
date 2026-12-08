@@ -211,3 +211,14 @@ def test_midnight_is_exclusive_and_bank_bindings_are_per_capture():
     assert out["sources"][4]["accounts"][0]["components"][0]["cny_value"] is None
     assert out["sources"][5]["accounts"] == []
     assert out["sources"][5]["reasons"] == ["BANK_IDENTITY_BINDING_UNVERIFIED"]
+
+
+def test_distinct_accounts_preserved_but_duplicate_owner_is_ambiguous():
+    day = date(2026, 12, 8)
+    view = _view(day)
+    accounts = view["data_quality"]["accounts"]
+    accounts.append({**accounts[0], "last_good_run_id": 5})
+    ibkr = daily.project(day, view)["sources"][0]
+    assert [a["account_ref"] for a in ibkr["accounts"]] == ["a", "b"]
+    assert ibkr["accounts"][0]["reason"] == "ACCOUNT_SCOPE_AMBIGUOUS"
+    assert ibkr["accounts"][0]["components"] == []

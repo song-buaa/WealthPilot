@@ -179,9 +179,16 @@ def project(day, view, *, source_ref=None, source_hash=None, opening=False):
         if position.get("account_ref") and position.get("segment") == "投资":
             by_account.setdefault(position["account_ref"], []).append({**raw_positions.get(position["id"], {}), **position})
     by_source = {source: [] for source in SOURCES}
+    owners = {}
     for account in facts.get("investable_accounts") or facts.get("accounts") or []:
-        if (source := BROKERS.get(account.get("broker"))) and account.get("account_ref"):
-            by_source[source].append(_account(account, by_account.get(account["account_ref"], []), cutoff, captured))
+        if (source := BROKERS.get(account.get("broker"))) and (ref := account.get("account_ref")):
+            owners.setdefault((source, ref), []).append(account)
+    for (source, ref), receipts in owners.items():
+        if len(receipts) == 1:
+            by_source[source].append(_account(receipts[0], by_account.get(ref, []), cutoff, captured))
+        else:
+            by_source[source].append({"account_ref": ref, "coverage": "UNKNOWN", "quality": "UNKNOWN",
+                                      "reason": "ACCOUNT_SCOPE_AMBIGUOUS", "components": []})
     bank_scope = view.get("internal", {}).get("registered_bank_scope") or {}
     bound_banks = bank_scope.get("dispositions", {}) if (
         bank_scope.get("portfolio_id") == view.get("portfolio_id")
