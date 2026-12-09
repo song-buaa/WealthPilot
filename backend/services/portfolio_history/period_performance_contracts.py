@@ -106,7 +106,8 @@ class Component(EvidenceProjection):
     instrument_ref: Ref | None = None
     quantity: Number | None = None
     effective_at: str | None = None
-    observed_at: str | None = None
+    # Native broker exports can retain one observation clock per report.
+    observed_at: str | dict[str, str | None] | None = None
     price_at: str | None = None
     price_basis: str | None = None
     multiplier: Number | None = None
