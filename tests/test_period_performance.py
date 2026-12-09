@@ -476,3 +476,22 @@ def test_verified_internal_same_currency_transfer_cancels_despite_different_dail
     flows[1].pop("matched_transfer_leg_ref")
     unpaired = result({"a": [cash(100)], "b": [cash(80)]}, {"a": [cash(30)], "b": [cash(152)]}, flows)
     assert unpaired.portfolio.net_investment_gain.status == "UNKNOWN"
+
+
+
+def test_native_report_observation_clocks_preserve_partial_boundary_and_other_sources():
+    clocks = {"fund": None, "stock": "2026-11-30T12:00:00+00:00"}
+    evidence = inputs(
+        {"a": [cash(100)], "c": [cash(None, quality="UNKNOWN", cny_value=None, observed_at=clocks)]},
+        {"a": [cash(110)], "c": [cash(None, quality="UNKNOWN", cny_value=None, observed_at=clocks)]},
+    )
+    parsed = PeriodInputsV1.model_validate(evidence)
+    boundary = parsed.opening_boundary
+    guojin = next(source for source in boundary.payload.sources if source.source == "GUOJIN")
+    assert guojin.accounts[0].components[0].observed_at == clocks
+
+    report = calculate(evidence)
+    assert report.opening_boundary.evidence_sha256 == boundary.evidence_sha256
+    assert report.portfolio.net_investment_gain.status == "UNKNOWN"
+    assert report.sources[2].accounts[0].performance.opening_value.status == "UNKNOWN"
+    assert report.subset.performance.net_investment_gain.value == Decimal("10")
