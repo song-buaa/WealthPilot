@@ -15,11 +15,10 @@ from services.broker_sync.models import PositionSnapshotRun
 from . import daily_state as daily
 from .imports import owner_scope
 from .models import HistoryEvent, HistoryImport, PERIOD_NAMESPACE
-from .period_events import KINDS, TRANSFERS, economic_revision
+from .period_events import KINDS, PRINCIPAL_KINDS, TRANSFERS, boundary_valuation_proof, economic_revision, valuation_owner_binding
 from .sources import MAX_EVENTS, dumps, event_bounds, number, window_membership
 
 SCHEMA = "wealthpilot.period-inputs.v1"
-PRINCIPAL_KINDS = {"EXTERNAL_CASH", "SCOPE_CHANGE", "CASH_TRANSFER", "SECURITY_TRANSFER"}
 SECURITY_KINDS = {"EXECUTION", "DIVIDEND", "INCOME_TAX", "INTEREST", "FEE"}
 
 
@@ -212,7 +211,7 @@ def _spot_opening_run(session, portfolio_id, record, account):
     return ref if all(asset in mapped for asset, qty in inventory.items() if qty) else None
 
 
-def _qualify_boundary(record, identities, *, session=None, portfolio_id=None):
+def _qualify_boundary(record, identities, *, session=None, portfolio_id=None, reviewed=None):
     payload = record["payload"]
     sources = []
     for group in payload["sources"]:
@@ -259,6 +258,20 @@ def _qualify_boundary(record, identities, *, session=None, portfolio_id=None):
                 refs.add(account["source_ref"])
             if not refs:
                 issues.add("BOUNDARY_SOURCE_UNPROVEN")
+            key = (group["source"], account["account_ref"], payload["business_date"],
+                   record["revision"], record["evidence_sha256"])
+            supplied = (reviewed or {}).get(key, [])
+            if supplied:
+                refs.update(ref for _, ref in supplied)
+                refs.update(proof["source_ref"] for proof, _ in supplied)
+                signatures = {(proof["net_value_cny"], proof["quality"]) for proof, _ in supplied}
+                if len(signatures) == 1:
+                    amount, quality = signatures.pop()
+                    accounts.append({"account_ref": account["account_ref"], "net_value_cny": amount,
+                                     "quality": quality, "evidence_refs": sorted(refs),
+                                     "reasons": ["INDEPENDENT_BOUNDARY_VALUATION_REVIEWED"]})
+                    continue
+                issues.add("BOUNDARY_VALUATION_EVIDENCE_CONFLICT")
             accounts.append({"account_ref": account["account_ref"],
                              "net_value_cny": None if issues else number(sum(values, Decimal(0))),
                              "quality": "UNKNOWN" if issues else "ESTIMATE" if "ESTIMATE" in qualities else "FACT",
@@ -407,7 +420,7 @@ def _coverage(ref, receipts, events, start_utc, end_utc):
     def complete(kind):
         cursor = start_utc
         for report in sorted(receipts, key=lambda row: row["start_at"]):
-            if kind in report["complete_kinds"] and report["start_at"] <= cursor:
+            if (kind in report["complete_kinds"] or kind in report.get("not_applicable_kinds", [])) and report["start_at"] <= cursor:
                 cursor = max(cursor, report["end_at"])
         return cursor >= end_utc
 
@@ -415,7 +428,13 @@ def _coverage(ref, receipts, events, start_utc, end_utc):
     results = {}
     for field, kinds in (("principal_coverage", PRINCIPAL_KINDS), ("attribution_coverage", KINDS - PRINCIPAL_KINDS)):
         relevant = [event for event in known if event["kind"] in kinds]
-        if all(complete(kind) for kind in kinds) and all(
+        conflicts = any(
+            event["kind"] in receipt.get("not_applicable_kinds", [])
+            and (not event["business_date"] or receipt["start_at"] <=
+                 daily.boundary(date.fromisoformat(event["business_date"])).isoformat() < receipt["end_at"])
+            for event in relevant for receipt in receipts
+        )
+        if not conflicts and all(complete(kind) for kind in kinds) and all(
                 event["quality"] == "FACT" and not any(issue.startswith("EVENT_CANONICAL_INSTRUMENT_")
                                                         for issue in event["issues"]) for event in relevant):
             results[field] = "COMPLETE"
@@ -437,6 +456,7 @@ def read_period_inputs(session, portfolio_id, start, end):
     reasons = {source: {"FLOW_COVERAGE_UNPROVEN"} for source in daily.SOURCES}
     activity = {source: set() for source in daily.SOURCES}
     intervals = {source: [] for source in daily.SOURCES}
+    reviewed = {}
     if {"portfolio_history_events", "portfolio_history_imports", "positions"} <= tables:
         aliases = _account_aliases(session, portfolio_id, opening, closing)
         owners = {}
@@ -501,15 +521,24 @@ def read_period_inputs(session, portfolio_id, start, end):
                 facts.append(event)
 
         imports = _bounded(session.query(HistoryImport).filter(
-            HistoryImport.portfolio_id == portfolio_id, HistoryImport.coverage_start < end_utc,
-            HistoryImport.coverage_end > start_utc))
+            HistoryImport.portfolio_id == portfolio_id, HistoryImport.coverage_start <= end_utc,
+            HistoryImport.coverage_end >= start_utc))
         fx_facts = {}
         for receipt in imports:
             source, account = account_scope(receipt.broker, receipt.account_id)
             if not account:
                 continue
             proof = json.loads(receipt.evidence_json)
-            coverage = (proof.get("coverage_proof") or {}) if receipt.source.startswith(PERIOD_NAMESPACE) else {}
+            namespaced = receipt.source.startswith(PERIOD_NAMESPACE)
+            if namespaced and (valuation := proof.get("boundary_valuation")):
+                raw = {k: v for k, v in valuation.items() if k != "quality"}
+                binding = valuation_owner_binding(portfolio_id, receipt.broker, receipt.account_id)
+                value = boundary_valuation_proof(raw, proof["source_sha256"], binding)
+                key = (source, account, value["business_date"], value["revision"], value["evidence_sha256"])
+                reviewed.setdefault(key, []).append((value, receipt.id))
+            if receipt.coverage_start >= end_utc or receipt.coverage_end <= start_utc:
+                continue
+            coverage = (proof.get("coverage_proof") or {}) if namespaced else {}
             kinds = coverage.get("complete_kinds", [])
             intervals[source].append({"account_ref": account, "source_ref": receipt.id,
                 "source_channel": receipt.source, "start_at": receipt.coverage_start,
@@ -517,6 +546,7 @@ def read_period_inputs(session, portfolio_id, start, end):
                 "complete_kinds": kinds, "source_sha256": proof.get("source_sha256"),
                 "identity_account_refs": coverage.get("identity_account_refs"),
                 "no_activity_kinds": sorted(set(kinds) - {e["kind"] for e in proof.get("events", [])}),
+                "not_applicable_kinds": coverage.get("not_applicable_kinds", []),
                 "reason": None if kinds else "REPORT_INTERVAL_NOT_FULL_EVENT_COVERAGE"})
             if source != "IBKR" or receipt.source not in {"ibkr_flex", "ibkr_recent", "ibkr_trade_confirmation"}:
                 continue
@@ -581,6 +611,7 @@ def read_period_inputs(session, portfolio_id, start, end):
     return {"schema_version": SCHEMA, "portfolio_id": portfolio_id, "scope_revision": daily.SCOPE,
             "read_at": datetime.now(timezone.utc).isoformat(), "opening_boundary": opening,
             "closing_boundary": closing, "sources": sources,
-            "boundary_qualifications": [_qualify_boundary(record, identity_proofs, session=session, portfolio_id=portfolio_id)
+            "boundary_qualifications": [_qualify_boundary(record, identity_proofs, session=session, portfolio_id=portfolio_id,
+                                                         reviewed=reviewed)
                                         for record in (opening, closing) if record],
             "events": sorted(facts, key=lambda event: (event["business_date"] or "", event["event_ref"]))}
