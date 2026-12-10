@@ -302,6 +302,8 @@ def test_reviewed_boundary_remains_partial_and_is_pinned_to_revision(database):
                 source_sha256=sha, start=start, end=end, events=[], source_document=raw,
                 reviewed_boundary_document=json.dumps(value).encode())
 
+    with pytest.raises(ValueError, match="OPENING_PROOF_IMMUTABLE"):
+        write({**proof, "business_date": daily.OPENING_DAY.isoformat()})
     with pytest.raises(ValueError, match="CLOCK_INVALID"):
         write({**proof, "valuation_at": (cutoff + timedelta(minutes=1)).isoformat()})
     with pytest.raises(ValueError, match="CONTINUITY"):

@@ -77,6 +77,7 @@ def reconcile_spot_boundary(day, metadata, positions, snapshots, *, unreconciled
     observed = datetime.fromisoformat(metadata["account_response_at"])
     if (unreconciled_change is not False or metadata.get("complete") is not True
             or metadata.get("source") != "binance_spot_account"
+            or metadata.get("source_completeness") != "SPOT_RESPONSE_ONLY"
             or metadata.get("coverage") != ["SPOT_ONLY"]
             or not {"MARGIN", "FUTURES"} <= set(metadata.get("outside_scope", []))
             or metadata.get("unvalued_assets") != []

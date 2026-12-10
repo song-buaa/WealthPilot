@@ -8,7 +8,7 @@ import re
 from sqlalchemy import text
 
 from app.models import WealthItem
-from .daily_state import BANK_ITEMS, BROKERS, boundary
+from .daily_state import BANK_ITEMS, BROKERS, OPENING_DAY, boundary
 from .imports import owner_scope
 from .models import HistoryImport, HistoryEvent, PERIOD_NAMESPACE
 from .sources import MAX_EVENTS, MAX_REPORT, dumps, number
@@ -123,7 +123,10 @@ def boundary_valuation_proof(proof, source_sha256):
             or proof["finance_coverage"] not in {"COMPLETE", "NOT_APPLICABLE"}
             or proof["settlement_coverage"] not in {"COMPLETE", "NOT_APPLICABLE"}):
         raise ValueError("PERIOD_BOUNDARY_PROOF_INVALID")
-    cutoff = boundary(date.fromisoformat(proof["business_date"]))
+    day = date.fromisoformat(proof["business_date"])
+    if day == OPENING_DAY:
+        raise ValueError("PERIOD_OPENING_PROOF_IMMUTABLE")
+    cutoff = boundary(day)
     valued = datetime.fromisoformat(proof["valuation_at"])
     observed = datetime.fromisoformat(proof["observed_at"])
     if valued.utcoffset() is None or observed.utcoffset() is None or not (

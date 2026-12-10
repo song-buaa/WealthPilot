@@ -43,7 +43,7 @@ def test_spot_estimate_uses_pre_boundary_price_and_rejects_changed_inventory():
           "fetched_at": before.isoformat(), "rate": "7", "valuation_currency": "USD"}
     balance = {"asset": "BTC", "free": "1", "locked": "0", "quantity": "1"}
     metadata = {"account_response_at": before.isoformat(), "complete": True, "coverage": ["SPOT_ONLY"],
-                "source": "binance_spot_account", "outside_scope": ["MARGIN", "FUTURES"],
+                "source": "binance_spot_account", "source_completeness": "SPOT_RESPONSE_ONLY", "outside_scope": ["MARGIN", "FUTURES"],
                 "unvalued_assets": [], "published_positions": {"count": 1}, "balance_inventory": [balance],
                 "asset_price_times": {"BTC:CRYPTO": {"pair": "BTCUSDT", "price_as_of": price_clock.isoformat()}},
                 "fx": {"USDT": fx}}
