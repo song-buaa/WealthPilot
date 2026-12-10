@@ -26,7 +26,7 @@ def london_daily_identity(symbol):
     return None
 
 
-def av_rows(symbol, period, *, adjusted=False, month=None, full=False, deadline=None, cancel=None, on_stage=None, min_budget=0):
+def av_rows(symbol, period, *, adjusted=False, month=None, full=False, deadline=None, cancel=None, on_stage=None, min_budget=0, extended_hours=False):
     from backend.services.market_data import av_fundamentals_service as av
     from backend.utils.symbol import symbol_to_av_ticker
 
@@ -36,15 +36,17 @@ def av_rows(symbol, period, *, adjusted=False, month=None, full=False, deadline=
             raise ValueError("AV_LSE_RAW_DAILY_UNSUPPORTED")
         ticker = identity.local_symbol + ".LON"
     else:
-        ticker = symbol_to_av_ticker(symbol)
+        ticker = "BRK-B" if extended_hours and symbol == "BRK.B:US" else symbol_to_av_ticker(symbol)
     key = av.get_next_av_key()
     if not ticker or key == "demo":
         raise ValueError("AV_NOT_CONFIGURED")
     intraday = period in MINUTES
+    if extended_hours and (not intraday or not symbol.endswith(":US")):
+        raise ValueError("AV_EXTENDED_HOURS_UNSUPPORTED")
     if intraday:
         interval = f"{MINUTES[period]}min"
         endpoint, series_key = "TIME_SERIES_INTRADAY", f"Time Series ({interval})"
-        options = dict(interval=interval, adjusted="false", extended_hours="false", entitlement="delayed")
+        options = dict(interval=interval, adjusted="false", extended_hours="true" if extended_hours else "false", entitlement="delayed")
         if month:
             options["month"] = month
         if month or full:
@@ -56,6 +58,8 @@ def av_rows(symbol, period, *, adjusted=False, month=None, full=False, deadline=
         series_key, options = "Time Series (Daily)", {"outputsize": "full" if full else "compact"}
 
     cache_key = f"public-kline:av:{hash(key)}:{symbol}:{period}:{adjusted}:{month}:{full}"
+    if extended_hours:
+        cache_key += ":extended"
     if cached := get_cached(cache_key):
         if not symbol.endswith(":LSE"):
             return cached

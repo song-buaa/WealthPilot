@@ -431,3 +431,91 @@ def test_after_hours_uses_same_day_formal_close_and_leaves_boundary_gaps(monkeyp
         assert first["market_session"] == phase and first["price"] is None
         assert first["last_regular_close"]["price"] == 100
         assert first["current_session_available"] is False and first["overnight_supported"] is False
+
+
+def test_extended_delayed_fallback_keeps_source_and_does_not_reuse_old_bars(monkeypatch):
+    import pandas as pd
+    from backend.services.execution_plan.kline_provider import KlineResult
+    from backend.services.market_data import public_kline
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return cls(2026, 12, 10, 14, 24, tzinfo=tz)
+
+    requested = []
+
+    def av_rows(symbol, period, **kwargs):
+        assert period == "5m" and kwargs["extended_hours"]
+        requested.append(symbol)
+        day = "2026-12-10" if symbol == "NVDA:US" else "2026-12-09"
+        bars = pd.DataFrame([
+            {"date": day + " 09:00:00", "close": 140, "volume": 3},
+            {"date": day + " 09:05:00", "close": 999, "volume": 4},
+        ])
+        return KlineResult(bars, "alphavantage", diagnostics={"fetched_at": Clock.now(timezone.utc).isoformat()})
+
+    monkeypatch.setattr(svc, "datetime", Clock)
+    monkeypatch.setattr(public_kline, "av_rows", av_rows)
+    monkeypatch.setattr(svc, "_ibkr_extended_batch", lambda symbols: (
+        {}, {s: "IBKR_LISTING_MISMATCH" if s == "ANT:US" else "IBKR_TRADE_BARS_TIMEOUT" for s in symbols},
+    ))
+    _cache.clear()
+    rows, failures = svc._extended_quotes(["NVDA:US", "AAPL:US", "ANT:US"], "PRE_MARKET")
+    assert set(requested) == {"NVDA:US", "AAPL:US"}
+    assert rows["NVDA:US"]["price"] == 140
+    assert rows["NVDA:US"]["provider"] == "alphavantage"
+    assert rows["NVDA:US"]["delayed_minutes"] == 15
+    assert rows["NVDA:US"]["reasons"] == ["IBKR_TRADE_BARS_TIMEOUT"]
+    assert failures == {
+        "AAPL:US": ["IBKR_TRADE_BARS_TIMEOUT", "AV_EXTENDED_NO_COMPLETE_BAR_IN_CURRENT_SESSION"],
+        "ANT:US": "IBKR_LISTING_MISMATCH",
+    }
+    repeat, failures = svc._extended_quotes(["NVDA:US"], "PRE_MARKET")
+    assert repeat["NVDA:US"]["cache_hit"] is True
+    assert repeat["NVDA:US"]["fetched_at"] == rows["NVDA:US"]["fetched_at"]
+    assert len(requested) == 2 and not failures
+    _cache.clear()
+
+
+def test_ibkr_extended_distinguishes_completed_empty_timeout_and_partial(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from ib_async.wrapper import RequestError
+    from backend.services.pattern_data.ibkr_source import IBKRHistoricalDataSource
+
+    pending, canceled = {}, []
+    next_id = iter(range(1, 10))
+
+    def start(req, contract, container):
+        future = asyncio.get_running_loop().create_future()
+        pending[req] = future
+        return future
+
+    def request(req, contract, end, duration, size, show, rth, fmt, update, options):
+        assert (end, duration, size, show, rth, fmt, update, options) == (
+            "", "3600 S", "5 mins", "TRADES", False, 2, False, [],
+        )
+        if contract.symbol == "QQQ":
+            pending[req].set_result(None)
+        elif contract.symbol == "SPMO":
+            pending[req].set_exception(RequestError(req, 162, "historical data response"))
+
+    async def listing(contract):
+        contract.conId, contract.primaryExchange = 123, "NASDAQ"
+        return [SimpleNamespace(contract=contract)]
+
+    source = IBKRHistoricalDataSource(timeout=0.01)
+    source._ib = SimpleNamespace(
+        reqContractDetailsAsync=listing,
+        client=SimpleNamespace(getReqId=lambda: next(next_id), reqHistoricalData=request,
+                               cancelHistoricalData=canceled.append),
+        wrapper=SimpleNamespace(startReq=start, _endReq=lambda req: pending.pop(req)),
+    )
+    monkeypatch.setattr(source, "_ensure_connected", lambda: None)
+    monkeypatch.setattr(source, "_run_on_loop", lambda call, **kwargs: asyncio.run(call()))
+    outcomes = source.fetch_recent_us_trade_bars(("NVDA", "QQQ", "SPMO"))
+    assert outcomes["NVDA"] == ((), "IBKR_TRADE_BARS_TIMEOUT", None)
+    assert outcomes["QQQ"][:2] == ((), "IBKR_TRADE_BARS_UNAVAILABLE")
+    assert outcomes["SPMO"] == ((), "IBKR_TRADE_BARS_API_ERROR_162", None)
+    assert canceled == [1] and not pending

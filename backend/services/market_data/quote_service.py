@@ -788,7 +788,7 @@ def _us_session_window(calendar, stamp):
     return "CLOSED", None, None
 
 
-def _completed_ibkr_bar(symbol, observations, fetched_at, now, calendar):
+def _completed_us_trade_bar(symbol, observations, fetched_at, now, calendar):
     phase, start, end = _us_session_window(calendar, now)
     if phase not in {"PRE_MARKET", "AFTER_HOURS"}:
         return None
@@ -836,19 +836,78 @@ def _ibkr_extended_batch(symbols):
     rows, failures = {}, {}
     for ticker, symbol in tickers.items():
         observations, reason, fetched_at = facts.get(ticker, ((), "IBKR_EXTENDED_QUERY_BUDGET_EXHAUSTED", None))
-        if fetched_at and (result := _completed_ibkr_bar(symbol, observations, fetched_at, now, calendar)):
+        if fetched_at and (result := _completed_us_trade_bar(symbol, observations, fetched_at, now, calendar)):
             rows[symbol] = result
-            set_cached("mcp:market_quote:ibkr_extended:" + symbol, result, 60)
         else:
             failures[symbol] = reason or "IBKR_NO_COMPLETE_BAR_IN_CURRENT_SESSION"
     return rows, failures
 
 
+def _av_extended(symbol, deadline):
+    from backend.services.market_data.public_kline import av_rows
+
+    job = _CURRENT_JOB.get()
+    try:
+        data = av_rows(symbol, "5m", extended_hours=True, deadline=deadline, cancel=job.stop,
+                       on_stage=_trace, min_budget=1.5)
+        fetched_at = datetime.fromisoformat(data.diagnostics["fetched_at"])
+        now = datetime.now(timezone.utc)
+        calendar, _, _ = _session("US", now)
+        observations = (
+            (datetime.strptime(row.date, "%Y-%m-%d %H:%M:%S").replace(tzinfo=calendar.tz),
+             row.close, row.volume)
+            for row in data.bars.itertuples(index=False)
+        )
+        row = _completed_us_trade_bar(symbol, observations, fetched_at, now, calendar)
+    except ValueError as exc:
+        reason = str(exc)
+        return {}, ("AV_EXTENDED_" + reason[3:] if re.fullmatch(r"AV_[A-Z_]+", reason)
+                    else "AV_EXTENDED_INVALID_RESPONSE")
+    if not row:
+        return {}, "AV_EXTENDED_NO_COMPLETE_BAR_IN_CURRENT_SESSION"
+    row.update(provider="alphavantage", freshness="DELAYED", delayed_minutes=15,
+               entitlement="DELAYED", access="BAR_REFERENCE")
+    return {symbol: row}, ""
+
+
+def _av_extended_fallback(symbols, deadline):
+    waiting = iter(symbols)
+    pending, rows, failures = {}, {}, {}
+    while time.monotonic() < deadline:
+        while len(pending) < 4 and time.monotonic() < deadline:
+            symbol = next(waiting, None)
+            if symbol is None:
+                break
+            task, reason = _submit("AV_EXTENDED", symbol, (symbol,), _av_extended, (symbol, deadline))
+            if task:
+                pending[task[0]] = (symbol, task[1])
+            else:
+                failures[symbol] = reason
+        if not pending:
+            break
+        done, _ = wait(pending, timeout=max(0, deadline - time.monotonic()), return_when=FIRST_COMPLETED)
+        for future in done:
+            symbol, _ = pending.pop(future)
+            found, reason = future.result()
+            rows.update(found)
+            if reason:
+                failures[symbol] = reason
+    for future, (symbol, job) in pending.items():
+        job.stop.set()
+        future.cancel()
+        failures[symbol] = job.budget_reason()
+    failures.update(dict.fromkeys(waiting, "AV_EXTENDED_DISPATCH_BUDGET_EXHAUSTED"))
+    return rows, failures
+
+
 def _extended_quotes(symbols, phase):
     now = datetime.now(timezone.utc)
+    # After the unchanged 8.5s regular path this leaves margin within the
+    # 45s Worker request. Only a failed IBKR attempt spends AV quota.
+    deadline = time.monotonic() + 33
     rows, missing = {}, []
     for symbol in symbols:
-        cached = get_cached("mcp:market_quote:ibkr_extended:" + symbol)
+        cached = get_cached("mcp:market_quote:extended:" + symbol)
         if (cached and cached["session"] == phase and
                 timedelta(0) <= now - datetime.fromisoformat(cached["quote_time"]) <= timedelta(minutes=30)):
             rows[symbol] = dict(cached, cache_hit=True)
@@ -857,17 +916,32 @@ def _extended_quotes(symbols, phase):
     if not missing:
         return rows, {}
     task, reason = _submit("IBKR_EXTENDED", "US", missing, _ibkr_extended_batch, (missing,))
+    found = {}
     if task is None:
-        return rows, dict.fromkeys(missing, reason)
-    future, job = task
-    try:
-        found, failures = future.result(timeout=22)
-    except TimeoutError:
-        job.stop.set()
-        future.cancel()
-        return rows, dict.fromkeys(missing, "IBKR_EXTENDED_QUERY_BUDGET_EXHAUSTED")
+        failures = dict.fromkeys(missing, reason)
+    else:
+        future, job = task
+        try:
+            found, failures = future.result(timeout=15)
+        except TimeoutError:
+            job.stop.set()
+            future.cancel()
+            failures = dict.fromkeys(missing, "IBKR_EXTENDED_QUERY_BUDGET_EXHAUSTED")
+        if not isinstance(failures, dict):
+            failures = dict.fromkeys(missing, failures)
+    fallback = [symbol for symbol in missing if symbol not in found and
+                failures.get(symbol) not in {"IBKR_LISTING_UNVERIFIED", "IBKR_LISTING_MISMATCH"}]
+    if fallback:
+        recovered, av_failures = _av_extended_fallback(fallback, deadline)
+        for symbol, row in recovered.items():
+            row["reasons"] = [failures.pop(symbol)] if symbol in failures else []
+        found.update(recovered)
+        for symbol, reason in av_failures.items():
+            failures[symbol] = [item for item in (failures.get(symbol), reason) if item]
+    for symbol, row in found.items():
+        set_cached("mcp:market_quote:extended:" + symbol, row, 60)
     rows.update(found)
-    return rows, failures if isinstance(failures, dict) else dict.fromkeys(missing, failures)
+    return rows, failures
 
 
 def _current_market_quotes(raw_symbols, allow_network):
@@ -926,7 +1000,8 @@ def _current_market_quotes(raw_symbols, allow_network):
                           "US_EXTENDED_WINDOW_CLOSED_OVERNIGHT_UNAVAILABLE" if phase == "CLOSED" else
                           "NO_QUALIFIED_CURRENT_SESSION_PRICE")
             row = _unavailable(symbol, "US", list(dict.fromkeys(
-                [reason, *(original.get("reasons", []) if phase == "REGULAR" else [])])))
+                [*(reason if isinstance(reason, list) else [reason]),
+                 *(original.get("reasons", []) if phase == "REGULAR" else [])])))
         row.update(market_state=original.get("market_state") if original.get("market_state") == "HALTED" else state,
                    market_session=phase, current_session_available=current,
                    last_regular_close=close, queried_at=now.isoformat(),
