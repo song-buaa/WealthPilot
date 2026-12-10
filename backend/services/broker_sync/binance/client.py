@@ -62,10 +62,43 @@ class NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
+# History lookups use these exact GET routes. None is called by a sync job.
+HISTORY_PARAMS = {
+    "/sapi/v1/account/apiRestrictions": set(),
+    "/sapi/v1/accountSnapshot": {"type", "startTime", "endTime", "limit"},
+    "/sapi/v1/capital/deposit/hisrec": {"startTime", "endTime", "offset", "limit"},
+    "/sapi/v1/capital/withdraw/history": {"startTime", "endTime", "offset", "limit"},
+    "/sapi/v1/asset/transfer": {"type", "startTime", "endTime", "current", "size"},
+}
+SPOT_TRANSFER_TYPES = frozenset({
+    "MAIN_FUNDING", "FUNDING_MAIN", "MAIN_MARGIN", "MARGIN_MAIN",
+    "MAIN_UMFUTURE", "UMFUTURE_MAIN", "MAIN_CMFUTURE", "CMFUTURE_MAIN",
+    "MAIN_OPTION", "OPTION_MAIN",
+})
+
+
+def _valid_history_parameters(path, params):
+    if not HISTORY_PARAMS[path]:
+        return not params
+    if set(params) != HISTORY_PARAMS[path]:
+        return False
+    for key in set(params) - {"type"}:
+        if type(params[key]) is not int:
+            return False
+    if not 0 < params["startTime"] <= params["endTime"] < params["startTime"] + 30 * 86400000:
+        return False
+    if path == "/sapi/v1/accountSnapshot":
+        return params["type"] == "SPOT" and 7 <= params["limit"] <= 30
+    if path == "/sapi/v1/asset/transfer":
+        kind = params["type"]
+        return isinstance(kind, str) and kind in SPOT_TRANSFER_TYPES and 1 <= params["current"] <= 20 and 1 <= params["size"] <= 100
+    return 0 <= params["offset"] <= 20000 and 1 <= params["limit"] <= 1000
+
+
 class BinanceReadonlyClient:
     HOST = "https://api.binance.com"
     PUBLIC = {"/api/v3/time", "/api/v3/ticker/price", "/api/v3/aggTrades", "/api/v3/ticker/24hr", "/api/v3/klines"}
-    SIGNED = {"/api/v3/account", "/api/v3/myTrades", "/api/v3/openOrders"}
+    SIGNED = {"/api/v3/account", "/api/v3/myTrades", "/api/v3/openOrders"} | HISTORY_PARAMS.keys()
 
     def __init__(self, config, *, transport=None, clock=time.time, sleep=time.sleep, timeout=6, attempts=2):
         self.config = config
@@ -129,7 +162,7 @@ class BinanceReadonlyClient:
         return int(self.clock() * 1000) + self.offset_ms
 
     def get(self, path, parameters=None):
-        if path not in self.PUBLIC | self.SIGNED:
+        if path not in self.PUBLIC | self.SIGNED or (path == "/sapi/v1/asset/transfer" and not parameters):
             raise ValueError("BINANCE_READONLY_ENDPOINT_REQUIRED")
         params = dict(parameters or {})
         allowed = {
@@ -139,8 +172,9 @@ class BinanceReadonlyClient:
             "/api/v3/ticker/price": {"symbol"}, "/api/v3/aggTrades": {"symbol", "limit"},
             "/api/v3/ticker/24hr": {"symbol"},
             "/api/v3/klines": {"symbol", "interval", "limit", "startTime", "endTime"},
+            **HISTORY_PARAMS,
         }[path]
-        if set(params) - allowed:
+        if set(params) - allowed or (path in HISTORY_PARAMS and not _valid_history_parameters(path, params)):
             raise ValueError("BINANCE_PARAMETER_REJECTED")
         if path == "/api/v3/openOrders" and params.get("symbol") != "BTCUSDT":
             raise ValueError("BINANCE_SYMBOL_UNSUPPORTED")
@@ -209,7 +243,8 @@ class BinanceReadonlyClient:
                 raise ValueError("BINANCE_SIGNATURE_INVALID")
             if status in {401, 403, 451} or code in {-2014, -2015}:
                 raise ValueError("BINANCE_PERMISSION_DENIED")
-            if status != 200 or code is not None:
+            wrapped_snapshot = path == "/sapi/v1/accountSnapshot" and code == 200
+            if status != 200 or (code is not None and not wrapped_snapshot):
                 raise ValueError("BINANCE_SOURCE_UNAVAILABLE")
             return data
         raise ValueError("BINANCE_SOURCE_UNAVAILABLE")

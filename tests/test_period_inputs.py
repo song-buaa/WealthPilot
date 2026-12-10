@@ -266,3 +266,75 @@ def test_cross_currency_transfer_requires_exact_common_value_and_authoritative_l
         assert into["matched_transfer_leg_ref"] == "out"
     else:
         assert out["quality"] == "UNKNOWN" and out["cny_amount"] is None
+
+
+def test_reviewed_boundary_remains_partial_and_is_pinned_to_revision(database):
+    import json
+    from hashlib import sha256
+    path, contract, _ = database
+    start, end = date(2026, 12, 7), date(2026, 12, 9)
+    start_view, end_view = _view(start), _view(end)
+    daily.publish(path, contract, 7, daily.project(start, start_view), reason="DAILY_CAPTURE")
+    daily.publish(path, contract, 7, daily.project(end, end_view), reason="DAILY_CAPTURE")
+    last = daily.read_latest(path, contract, end)
+    from sqlite3 import connect
+    with closing(connect(path)) as db, db:
+        db.execute("""INSERT INTO wealth_items (id,portfolio_id,kind,name,item_type,category,source_type,
+                   sync_mode,current_value,currency,fx_rate_to_cny,included_in_net_worth,
+                   already_investment_accounted,value_as_of,last_verified_at,updated_at,created_at)
+                   VALUES (6,7,'ASSET','fixture','bank_cash','bank','MANUAL','MANUAL',100,'CNY',
+                   1,1,0,'2026-12-06','2026-12-06','2026-12-06','2026-12-06')""")
+    raw = b"fixture private report"
+    sha = sha256(raw).hexdigest()
+    cutoff = daily.boundary(end)
+    proof = {"business_date": end.isoformat(), "revision": last["revision"],
+             "evidence_sha256": last["evidence_sha256"], "source_sha256": sha,
+             "basis": "RECONCILED_COMPONENTS", "source_ref": "fixture:bank",
+             "valuation_at": (cutoff - timedelta(hours=2)).isoformat(),
+             "observed_at": (cutoff + timedelta(hours=1)).isoformat(),
+             "finance_coverage": "NOT_APPLICABLE", "settlement_coverage": "COMPLETE",
+             "inventory_coverage": "COMPLETE", "continuity": "RECONCILED", "net_value_cny": "123.45"}
+    engine = create_engine(f"sqlite:///{path}")
+
+    def write(value):
+        with Session(engine) as session:
+            return append_period_evidence(session, 7, "CMB_CHAOCHAOBAO", "wealth:6", channel="review",
+                source_sha256=sha, start=start, end=end, events=[], source_document=raw,
+                reviewed_boundary_document=json.dumps(value).encode())
+
+    with pytest.raises(ValueError, match="CLOCK_INVALID"):
+        write({**proof, "valuation_at": (cutoff + timedelta(minutes=1)).isoformat()})
+    with pytest.raises(ValueError, match="CONTINUITY"):
+        write({**proof, "continuity": "UNKNOWN"})
+    write(proof)
+
+    def read():
+        with engine.connect() as connection:
+            connection.exec_driver_sql("PRAGMA query_only=ON")
+            connection.exec_driver_sql("BEGIN")
+            with Session(bind=connection) as session:
+                out = read_period_inputs(session, 7, start, end)
+        assert out["closing_boundary"]["status"] == "PARTIAL"
+        return next(group["accounts"][0] for group in out["boundary_qualifications"][1]["sources"]
+                    if group["source"] == "CMB_CHAOCHAOBAO")
+
+    assert read()["net_value_cny"] == "123.45" and read()["quality"] == "ESTIMATE"
+    assert daily.read_latest(path, contract, end)["evidence_sha256"] == last["evidence_sha256"]
+    daily.publish(path, contract, 7, daily.project(end, _view(end, cash=-30)),
+                  expected_revision=1, reason="LATE_BOUNDARY_EVIDENCE")
+    assert read()["net_value_cny"] is None
+    engine.dispose()
+
+
+def test_reviewed_non_applicable_principal_kind_needs_interval_and_yields_to_conflict():
+    from backend.services.portfolio_history.period_inputs import _coverage
+    from backend.services.portfolio_history.period_events import PRINCIPAL_KINDS
+    start, end = date(2026, 12, 1), date(2026, 12, 9)
+    a, b = daily.boundary(start).isoformat(), daily.boundary(end).isoformat()
+    receipt = {"start_at": a, "end_at": b, "complete_kinds": sorted(PRINCIPAL_KINDS - {"SECURITY_TRANSFER"}),
+               "not_applicable_kinds": ["SECURITY_TRANSFER"]}
+    assert _coverage("a", [receipt], [], a, b)["principal_coverage"] == "COMPLETE"
+    assert _coverage("a", [{**receipt, "not_applicable_kinds": []}], [], a, b)["principal_coverage"] == "PARTIAL"
+    fact = {"account_ref": "a", "kind": "SECURITY_TRANSFER", "business_date": "2026-12-04",
+            "quality": "FACT", "issues": []}
+    assert _coverage("a", [receipt], [fact], a, b)["principal_coverage"] == "PARTIAL"

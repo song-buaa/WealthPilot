@@ -1,5 +1,5 @@
 """Validate and append source-attested period events in the existing History tables."""
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
@@ -19,6 +19,8 @@ KINDS = frozenset({
     "FINANCING_PRINCIPAL", "CORPORATE_ACTION",
 })
 TRANSFERS = {"CASH_TRANSFER", "SECURITY_TRANSFER"}
+PRINCIPAL_KINDS = {"EXTERNAL_CASH", "SCOPE_CHANGE", *TRANSFERS}
+MAX_BOUNDARY_ESTIMATE_LOOKBACK = timedelta(hours=4)
 
 
 def fingerprint(value):
@@ -47,7 +49,7 @@ def _bank_owner(session, portfolio_id, broker, account_id):
         raise ValueError("PERIOD_EVENT_OWNER_UNPROVEN")
 
 
-def _event(raw):
+def _event(raw, *, broker=None):
     # A typed adapter must supply the stable economic id. A matching amount,
     # ticker or date on its own cannot establish cross-source identity.
     allowed = {"economic_id", "source_event_id", "kind", "business_date", "event_at", "currency",
@@ -62,7 +64,7 @@ def _event(raw):
     ):
         raise ValueError("PERIOD_EVENT_INCLUSION_INVALID")
     kind, currency = event.get("kind"), event.get("currency")
-    if (kind not in KINDS or not _valid_currency(currency)
+    if (kind not in KINDS or not (_valid_currency(currency) or broker == "binance" and currency == "USDT")
             or event.get("direction") not in {"IN", "OUT", "BUY", "SELL", "CHANGE"}):
         raise ValueError("PERIOD_EVENT_SHAPE_INVALID")
     day = date.fromisoformat(event["business_date"])
@@ -107,13 +109,42 @@ def _event(raw):
     return event
 
 
+def boundary_valuation_proof(proof, source_sha256):
+    """Normalize an owner's reviewed attestation of an existing boundary value."""
+    required = {"business_date", "revision", "evidence_sha256", "source_sha256", "basis", "source_ref",
+                "valuation_at", "observed_at", "finance_coverage", "settlement_coverage",
+                "inventory_coverage", "continuity", "net_value_cny"}
+    if (not isinstance(proof, dict) or set(proof) != required
+            or proof["source_sha256"] != source_sha256 or not _sha(source_sha256)
+            or not _sha(proof["evidence_sha256"]) or not _identifier(proof["source_ref"])
+            or type(proof["revision"]) is not int or proof["revision"] < 1
+            or proof["basis"] not in {"AUTHORITATIVE_NET_VALUE", "RECONCILED_COMPONENTS"}
+            or proof["inventory_coverage"] != "COMPLETE"
+            or proof["finance_coverage"] not in {"COMPLETE", "NOT_APPLICABLE"}
+            or proof["settlement_coverage"] not in {"COMPLETE", "NOT_APPLICABLE"}):
+        raise ValueError("PERIOD_BOUNDARY_PROOF_INVALID")
+    cutoff = boundary(date.fromisoformat(proof["business_date"]))
+    valued = datetime.fromisoformat(proof["valuation_at"])
+    observed = datetime.fromisoformat(proof["observed_at"])
+    if valued.utcoffset() is None or observed.utcoffset() is None or not (
+            cutoff - MAX_BOUNDARY_ESTIMATE_LOOKBACK <= valued <= cutoff and valued <= observed):
+        raise ValueError("PERIOD_BOUNDARY_PROOF_CLOCK_INVALID")
+    exact = valued == cutoff and proof["basis"] == "AUTHORITATIVE_NET_VALUE"
+    if proof["continuity"] not in ({"EXACT", "RECONCILED"} if exact else {"RECONCILED"}):
+        raise ValueError("PERIOD_BOUNDARY_CONTINUITY_UNPROVEN")
+    return {**proof, "valuation_at": valued.astimezone(timezone.utc).isoformat(),
+            "observed_at": observed.astimezone(timezone.utc).isoformat(),
+            "net_value_cny": number(proof["net_value_cny"]), "quality": "FACT" if exact else "ESTIMATE"}
+
+
 def economic_revision(event):
     return fingerprint({k: v for k, v in event.items() if k not in
                         {"source_event_id", "supersedes_sha256", "observed_at", "published_at"}})
 
 
 def append_period_evidence(session, portfolio_id, broker, account_id, *, channel, source_sha256,
-                           start, end, events, source_document, coverage_proof=None, definition_document=None):
+                           start, end, events, source_document, coverage_proof=None, definition_document=None,
+                           reviewed_boundary_document=None):
     """Caller owns the import policy and authorization. Only verified adapters should call this."""
     if (not _identifier(channel) or not _sha(source_sha256) or not start < end
             or not isinstance(source_document, bytes) or not 0 < len(source_document) <= MAX_REPORT
@@ -125,8 +156,11 @@ def append_period_evidence(session, portfolio_id, broker, account_id, *, channel
     if coverage_proof is not None:
         kinds = coverage_proof.get("complete_kinds")
         owners = coverage_proof.get("identity_account_refs")
-        if (set(coverage_proof) - {"complete_kinds", "definition_sha256", "identity_account_refs"}
-                or not isinstance(kinds, list) or not kinds or not set(kinds) <= KINDS
+        excluded = coverage_proof.get("not_applicable_kinds", [])
+        if (set(coverage_proof) - {"complete_kinds", "definition_sha256", "identity_account_refs", "not_applicable_kinds"}
+                or not isinstance(kinds, list) or not set(kinds) <= KINDS
+                or not isinstance(excluded, list) or not set(excluded) <= PRINCIPAL_KINDS
+                or not (kinds or excluded) or set(kinds) & set(excluded)
                 or (owners is not None and (not isinstance(owners, list) or not owners or len(owners) > 100
                     or not all(_identifier(ref) for ref in owners) or len(set(owners)) != len(owners)))
                 or not _sha(coverage_proof["definition_sha256"])
@@ -135,13 +169,28 @@ def append_period_evidence(session, portfolio_id, broker, account_id, *, channel
                 or hashlib.sha256(definition_document).hexdigest() != coverage_proof["definition_sha256"]):
             raise ValueError("PERIOD_COVERAGE_PROOF_INVALID")
         coverage_proof = {**coverage_proof, "complete_kinds": sorted(set(kinds))}
-    records = [_event(e) for e in events]
+    boundary_proof = None
+    if reviewed_boundary_document is not None:
+        if (not isinstance(reviewed_boundary_document, bytes)
+                or not 0 < len(reviewed_boundary_document) <= MAX_REPORT
+                or hashlib.sha256(reviewed_boundary_document).hexdigest() == source_sha256):
+            raise ValueError("PERIOD_BOUNDARY_PROOF_INVALID")
+        boundary_proof = boundary_valuation_proof(json.loads(reviewed_boundary_document), source_sha256)
+        if not start.isoformat() <= boundary_proof["business_date"] <= end.isoformat():
+            raise ValueError("PERIOD_EVIDENCE_RANGE_INVALID")
+    records = [_event(e, broker=broker) for e in events]
+    if coverage_proof and set(coverage_proof.get("not_applicable_kinds", [])) & {e["kind"] for e in records}:
+        raise ValueError("PERIOD_COVERAGE_PROOF_CONTRADICTS_EVENTS")
     if len({(e["kind"], e["economic_id"]) for e in records}) != len(records):
         raise ValueError("PERIOD_EVENT_DUPLICATE")
     if any(not start.isoformat() <= event["business_date"] < end.isoformat() for event in records):
         raise ValueError("PERIOD_EVIDENCE_RANGE_INVALID")
     source = PERIOD_NAMESPACE + channel
-    digest = fingerprint([source_sha256, start.isoformat(), end.isoformat(), coverage_proof, sorted(records, key=lambda e: (e['kind'], e['economic_id']))])
+    signed = [source_sha256, start.isoformat(), end.isoformat(), coverage_proof,
+              sorted(records, key=lambda e: (e["kind"], e["economic_id"]))]
+    if boundary_proof is not None:
+        signed.append(boundary_proof)
+    digest = fingerprint(signed)
     session.execute(text("BEGIN IMMEDIATE"))
     try:
         if broker in BANK_ITEMS:
@@ -168,6 +217,9 @@ def append_period_evidence(session, portfolio_id, broker, account_id, *, channel
             coverage_start=boundary(start).isoformat(), coverage_end=boundary(end).isoformat(),
             evidence_json=dumps({"source_sha256": source_sha256, "schema": PERIOD_NAMESPACE,
                                  "coverage_proof": coverage_proof,
+                                 "boundary_valuation": boundary_proof,
+                                 "boundary_review_sha256": hashlib.sha256(reviewed_boundary_document).hexdigest()
+                                 if reviewed_boundary_document else None,
                                  "events": [{"kind": e["kind"], "economic_id": e["economic_id"],
                                              "source_event_id": e["source_event_id"],
                                              "revision": economic_revision(e)} for e in records]})))
