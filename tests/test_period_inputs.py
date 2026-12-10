@@ -269,6 +269,7 @@ def test_cross_currency_transfer_requires_exact_common_value_and_authoritative_l
 
 
 def test_reviewed_boundary_remains_partial_and_is_pinned_to_revision(database):
+    from backend.services.portfolio_history.period_events import valuation_owner_binding
     import json
     from hashlib import sha256
     path, contract, _ = database
@@ -290,6 +291,7 @@ def test_reviewed_boundary_remains_partial_and_is_pinned_to_revision(database):
     proof = {"business_date": end.isoformat(), "revision": last["revision"],
              "evidence_sha256": last["evidence_sha256"], "source_sha256": sha,
              "basis": "RECONCILED_COMPONENTS", "source_ref": "fixture:bank",
+             "owner_binding": valuation_owner_binding(7, "CMB_CHAOCHAOBAO", "wealth:6"),
              "valuation_at": (cutoff - timedelta(hours=2)).isoformat(),
              "observed_at": (cutoff + timedelta(hours=1)).isoformat(),
              "finance_coverage": "NOT_APPLICABLE", "settlement_coverage": "COMPLETE",
@@ -306,6 +308,8 @@ def test_reviewed_boundary_remains_partial_and_is_pinned_to_revision(database):
         write({**proof, "business_date": daily.OPENING_DAY.isoformat()})
     with pytest.raises(ValueError, match="CLOCK_INVALID"):
         write({**proof, "valuation_at": (cutoff + timedelta(minutes=1)).isoformat()})
+    with pytest.raises(ValueError, match="OWNER_MISMATCH"):
+        write({**proof, "owner_binding": valuation_owner_binding(7, "HSBC_ONE", "wealth:7")})
     with pytest.raises(ValueError, match="CONTINUITY"):
         write({**proof, "continuity": "UNKNOWN"})
     write(proof)

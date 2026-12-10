@@ -15,7 +15,7 @@ from services.broker_sync.models import PositionSnapshotRun
 from . import daily_state as daily
 from .imports import owner_scope
 from .models import HistoryEvent, HistoryImport, PERIOD_NAMESPACE
-from .period_events import KINDS, PRINCIPAL_KINDS, TRANSFERS, boundary_valuation_proof, economic_revision
+from .period_events import KINDS, PRINCIPAL_KINDS, TRANSFERS, boundary_valuation_proof, economic_revision, valuation_owner_binding
 from .sources import MAX_EVENTS, dumps, event_bounds, number, window_membership
 
 SCHEMA = "wealthpilot.period-inputs.v1"
@@ -532,7 +532,8 @@ def read_period_inputs(session, portfolio_id, start, end):
             namespaced = receipt.source.startswith(PERIOD_NAMESPACE)
             if namespaced and (valuation := proof.get("boundary_valuation")):
                 raw = {k: v for k, v in valuation.items() if k != "quality"}
-                value = boundary_valuation_proof(raw, proof["source_sha256"])
+                binding = valuation_owner_binding(portfolio_id, receipt.broker, receipt.account_id)
+                value = boundary_valuation_proof(raw, proof["source_sha256"], binding)
                 key = (source, account, value["business_date"], value["revision"], value["evidence_sha256"])
                 reviewed.setdefault(key, []).append((value, receipt.id))
             if receipt.coverage_start >= end_utc or receipt.coverage_end <= start_utc:

@@ -109,11 +109,15 @@ def _event(raw, *, broker=None):
     return event
 
 
-def boundary_valuation_proof(proof, source_sha256):
+def valuation_owner_binding(portfolio_id, broker, account_id):
+    return fingerprint(["period_boundary_valuation", portfolio_id, broker, account_id])
+
+
+def boundary_valuation_proof(proof, source_sha256, owner_binding):
     """Normalize an owner's reviewed attestation of an existing boundary value."""
     required = {"business_date", "revision", "evidence_sha256", "source_sha256", "basis", "source_ref",
                 "valuation_at", "observed_at", "finance_coverage", "settlement_coverage",
-                "inventory_coverage", "continuity", "net_value_cny"}
+                "inventory_coverage", "continuity", "net_value_cny", "owner_binding"}
     if (not isinstance(proof, dict) or set(proof) != required
             or proof["source_sha256"] != source_sha256 or not _sha(source_sha256)
             or not _sha(proof["evidence_sha256"]) or not _identifier(proof["source_ref"])
@@ -126,6 +130,8 @@ def boundary_valuation_proof(proof, source_sha256):
     day = date.fromisoformat(proof["business_date"])
     if day == OPENING_DAY:
         raise ValueError("PERIOD_OPENING_PROOF_IMMUTABLE")
+    if proof["owner_binding"] != owner_binding:
+        raise ValueError("PERIOD_BOUNDARY_PROOF_OWNER_MISMATCH")
     cutoff = boundary(day)
     valued = datetime.fromisoformat(proof["valuation_at"])
     observed = datetime.fromisoformat(proof["observed_at"])
@@ -178,7 +184,8 @@ def append_period_evidence(session, portfolio_id, broker, account_id, *, channel
                 or not 0 < len(reviewed_boundary_document) <= MAX_REPORT
                 or hashlib.sha256(reviewed_boundary_document).hexdigest() == source_sha256):
             raise ValueError("PERIOD_BOUNDARY_PROOF_INVALID")
-        boundary_proof = boundary_valuation_proof(json.loads(reviewed_boundary_document), source_sha256)
+        binding = valuation_owner_binding(portfolio_id, broker, account_id)
+        boundary_proof = boundary_valuation_proof(json.loads(reviewed_boundary_document), source_sha256, binding)
         if not start.isoformat() <= boundary_proof["business_date"] <= end.isoformat():
             raise ValueError("PERIOD_EVIDENCE_RANGE_INVALID")
     records = [_event(e, broker=broker) for e in events]
