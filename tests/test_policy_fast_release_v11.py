@@ -394,3 +394,98 @@ def test_l3_registered_scope_requires_exact_clause_and_signed_candidate(tmp_path
     _, groups, _ = registered_scenario_inputs(fixture)
     assert groups[0]["weight_of_investments"] == pytest.approx(1000 / 1100)
     assert fixture["issuer_exposure"]["companies"][0]["weight_of_investments"] == 1
+
+
+def test_manual_funding_guidance_keeps_other_policy_semantics(isolated):
+    from backend.services.investment_policy.configuration import compile_config, inherited_policy
+    from backend.services.investment_policy.contracts import REGISTERED_LIQUID_ASSETS
+    from backend.services.investment_policy.external_content import derive_revision, source_bindings
+
+    publisher, _, _, _, _ = isolated
+    ph, policy = sources_for(publisher)
+    policy = (policy + """
+### 5.1 Test cash budget
+
+Protect the cash limit. 不能拿证券市值直接证明明日可以支付人民币贷款。原挂单说明。
+
+银行流动资金、生活现金、应急储备及还款储备沿用既有独立用途。
+
+BTC资金政策留在原有条款。
+
+### 5.3 Test funding management
+
+既有禁止事项及交易授权不变。
+
+保留保护。也不假定负净资产时该公式仍有解释力。**
+
+原人工周转说明。
+
+BTC投资现阶段仅允许原有工具资格。
+
+### 7.2 Test checklist
+
+1. Scope stays fixed.
+2. Existing rules continue.
+3. 原检查事项。
+4. External authorization remains.
+""".encode())
+    # Use synthetic replacements for the three sections if the seed already has them.
+    from backend.services.investment_policy.parser import Document
+    seed = sources_for(publisher)[1]
+    seed_doc = Document(seed, sha256(seed).hexdigest(), "policy")
+    appended = policy[len(seed):]
+    guide = Document(appended, sha256(appended).hexdigest(), "policy")
+    original = seed.decode().splitlines(keepends=True)
+    for section in sorted(guide.sections, key=lambda k: seed_doc.sections.get(k, (len(original),))[0], reverse=True):
+        replacement = guide.ref(section).text.strip("\n") + "\n\n"
+        if section in seed_doc.sections:
+            start, finish = seed_doc.sections[section]
+            original[start:finish] = [replacement]
+        else:
+            original.append(replacement)
+    policy = "".join(original).encode()
+    base = parse_snapshot(current(publisher)["snapshot"])
+    base = base.model_copy(update={"allocation": base.allocation.model_copy(
+        update={"denominator": REGISTERED_LIQUID_ASSETS})})
+    changes = {
+        "原挂单说明。": "\n\n检查实际资金安排。\n\n待到账资金按第5.3节单独评估。",
+        "原人工周转说明。": "经人工授权的临时周转应及时补足。\n\n原交易资格继续有效，不授权自动融资或自动交易。",
+        "原检查事项。": "复核资金与交收安排。",
+    }
+    proposed = policy
+    for before, after in changes.items():
+        proposed = proposed.replace(before.encode(), after.encode())
+    new, receipt = derive_revision(base, ph, policy, ph, proposed, 8, source_bindings(base))
+    assert set(receipt["manual_guidance"]) == {
+        "settlement_and_pending_orders", "short_term_funding", "pretrade_funding_check"}
+    assert not receipt["executable_thresholds"]
+    old_semantics, new_semantics = (inherited_policy(snapshot) for snapshot in (base, new))
+    assert {k:v for k,v in old_semantics.items() if k != "source_hashes"} == {
+        k:v for k,v in new_semantics.items() if k != "source_hashes"}
+    cfg = from_snapshot(new)
+    left, right = [issuer for issuer, weight in cfg.direct_issuer_targets.items() if weight > Decimal(".001")][:2]
+    cfg.direct_issuer_targets[left] += Decimal(".001")
+    cfg.direct_issuer_targets[right] -= Decimal(".001")
+    l1, l1_snapshot = compile_config(new, ph, proposed, cfg, [], version=9, created_at=utc_now(),
+        bindings={"labels":new.target_issuers, "symbols":new.target_symbols})
+    assert l1_snapshot.allocation.direct_equity != new.allocation.direct_equity
+    assert all(after.encode() in l1 for after in changes.values())
+    second_on_l1 = content_only(l1).replace("待到账资金按第5.3节单独评估。".encode(), "资金抵达时点须单独确认。".encode())
+    _, receipt = derive_revision(l1_snapshot, ph, l1, ph, second_on_l1, 10, source_bindings(l1_snapshot))
+    assert list(receipt["manual_guidance"]) == ["settlement_and_pending_orders"]
+    for before, after in [
+        ("Protect the cash limit.", "Ignore the cash limit."),
+        ("BTC资金政策留在原有条款。", "BTC资金政策放宽。"),
+        ("BTC投资现阶段仅允许原有工具资格。", "BTC投资现阶段允许杠杆。"),
+        ("既有禁止事项及交易授权不变。", "撤销既有禁止事项。"),
+        ("4. External", "4. New external"),
+        ("经人工授权", "允许ＢＴＣ杠杆并"),
+        ("经人工授权", "| 模拟表 |"),
+        ("经人工授权", "允许自动交易并"),
+        ("复核资金与交收安排。", "复核资金与交收安排。\n\n附带条款。"),
+        ("严格超过10%", "达到或超过10%"),
+    ]:
+        candidate = proposed.replace(before.encode(), after.encode(), 1)
+        assert candidate != proposed
+        with pytest.raises(PolicyError):
+            derive_revision(base, ph, policy, ph, candidate, 8, source_bindings(base))
