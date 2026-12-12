@@ -1,0 +1,132 @@
+from copy import deepcopy
+from datetime import datetime, timezone
+import json
+
+import pytest
+
+from backend.services.investment_policy import runtime
+from backend.services.s3_phase2 import entry, research, sources
+from backend.services.s3_research_entry import CompanyPoolRequest, read_company_pool, run_company_pool
+
+T0 = datetime(2026, 12, 12, 8, tzinfo=timezone.utc)
+REQUEST = dict(scope='active_cross_asset',method='phase2',purpose='复验跨资产研究')
+
+
+def policy():
+    allocation = dict(
+        direct_equity={label:'.04' for label in (
+            'AAPL（苹果）','ANT（Anthropic, PBC；Nasdaq Class A普通股）',
+            'Alphabet（GOOG、GOOGL合并）','BRK.B（伯克希尔）','META',
+            'MSFT（微软）','NVDA（NVIDIA）','TSLA（特斯拉）')},
+        etf_internal={'QQQ':'.5','VOO':'.3','SPMO':'.2'},
+        neutral=dict(us_direct='.3', china='.05',gold='.03',btc='.02',ib01='.2',cbu3='.1'),
+        source_clauses={'3.3':{'text':'美团、拼多多长期逐步退出；理想汽车分阶段降低集中度'}})
+    return dict(status='ACTIVE',snapshot={'allocation':allocation},effective_at='2026-12-10T00:00:00Z',
+        policy_reference=dict(bundle_version=9,bundle_id='policy-test',scope='portfolio:7'))
+
+
+def quote(symbol,value,*,isin=None):
+    return dict(symbol=symbol,price=value,provider='owner',status='AVAILABLE',price_type='CLOSE',
+                freshness='RECENT_CLOSE',currency='USD',trading_date='2026-12-11',
+                time_precision='DATE',fetched_at='2026-12-12T07:58:00Z',quote_time=None,isin=isin)
+
+
+def inputs():
+    return dict(quotes={'BTC:USD':quote('BTC:USD',47000),'QQQ:US':quote('QQQ:US',640),
+                        'IB01:LSE':quote('IB01:LSE',123,isin='IE00BGSF1X88')},
+        profiles={'QQQ:US':dict(fetched_at='2026-12-12T07:58:00Z',status='PARTIAL',
+                               data={'net_expense_ratio':.0018})},official={},
+        bonds={'IB01':dict(isin='IE00BGSF1X88',fee=.0007,ytm=.0436,duration=.35,as_of='2026-12-08',
+                          fetched_at='2026-12-12T07:58:00Z')},
+        history=dict(cards={},original_endpoint='2031-11-28T01:53:01.323224Z',d10={'count':810}),
+        calls=dict(model_calls=0,full_peer_calls=0))
+
+
+@pytest.mark.parametrize('extra',[{'symbols':['AAPL']},{'scope':'explicit'},{'method':'professional'},
+                                   {'parent_artifact_id':'f'*64}])
+def test_phase2_conflicting_requests_rejected(extra):
+    with pytest.raises(ValueError,match='S3_PHASE2_ACTIVE_SCOPE_REQUIRED'):
+        CompanyPoolRequest.model_validate(REQUEST|extra)
+
+
+def test_old_default_preserved():
+    assert CompanyPoolRequest(symbols=['AAPL'],purpose='old').method=='standard'
+
+
+def test_phase2_archive_replays_report_and_19_cards_without_sources(tmp_path,monkeypatch):
+    monkeypatch.setattr(runtime,'resolve',lambda portfolio_id: policy() if portfolio_id==7 else {'status':'NOT_ACTIVE'})
+    monkeypatch.setattr(sources,'utcnow',lambda:T0)
+    seen = []
+    def capture(root,scope,path):
+        seen.append(scope['reference'])
+        return inputs()
+    monkeypatch.setattr(sources,'capture',capture)
+    archive = tmp_path/'archive'
+    result = run_company_pool(REQUEST,archive_root=archive,portfolio_id=7)
+    assert result['evidence']['verification']['verified']
+    assert len(result['professional_result']['cards']) == 19
+    assert result['conclusion'].count('\n### ') == 19
+    assert result['professional_result']['common_five_year_endpoint'].startswith('2031-12-12T08:00')
+    assert not result['execution_authorized'] and not result['order_created']
+    assert result['scope']['holdings_used'] is False
+    assert result['evidence']['policy_reference']['bundle_version']==9
+    def forbidden(*args):
+        pytest.fail('Archive read called a data owner')
+    monkeypatch.setattr(runtime,'resolve',forbidden)
+    monkeypatch.setattr(sources,'capture',forbidden)
+    read = read_company_pool(result['evidence']['artifact_id'],archive_root=archive)
+    assert read==result and len(seen)==1
+    pdd = next(c['current_financial'] for c in read['professional_result']['cards'] if c['symbol']=='PDD:US')
+    assert pdd['method']=='OWNER_CASH' and pdd['annual'] is None
+    path=archive/result['evidence']['artifact_id']/'comparison.md'
+    path.write_text('tampered')
+    with pytest.raises(ValueError,match='ARCHIVED_VIEW_HASH_MISMATCH'):
+        read_company_pool(result['evidence']['artifact_id'],archive_root=archive)
+
+
+def test_changed_price_yield_and_partial_source_are_recomputed():
+    source=inputs()
+    scoped=research.active_scope(policy())
+    profile=json.loads((entry.archive.ROOT/entry.PROFILE).read_bytes())
+    original=research.build(REQUEST,scoped,source,profile,T0.isoformat())
+    changed=deepcopy(source)
+    changed['quotes']['BTC:USD']['price']=56000
+    changed['bonds']['IB01']['ytm']=.04
+    changed['profiles'].clear()
+    update=research.build(REQUEST,scoped,changed,profile,T0.isoformat())
+    a,b=(v['books']['cases']['base'] for v in (original,update))
+    assert b['BTC']['annual'] < a['BTC']['annual']
+    assert a['IB01']['modes']!=b['IB01']['modes']
+    assert 'QQQ' not in b and a['QQQ']['modes']['COMMON_IB01_REINVESTMENT'] is not None
+    assert len(update['cards'])==19
+
+
+def test_policy_changes_during_capture_fail_before_archive(tmp_path,monkeypatch):
+    first=policy()
+    second=deepcopy(first)
+    second['policy_reference']['bundle_version']=10
+    candidates=iter([first,second])
+    monkeypatch.setattr(runtime,'resolve',lambda _:next(candidates))
+    monkeypatch.setattr(sources,'capture',lambda *a:inputs())
+    archive=tmp_path/'archive'
+    with pytest.raises(ValueError,match='ACTIVE_POLICY_CHANGED'):
+        run_company_pool(REQUEST,archive_root=archive,portfolio_id=7)
+    assert list(archive.iterdir())==[]
+
+
+def test_scope_changes_and_future_market_receipts_fail_closed():
+    altered=policy()
+    altered['snapshot']['allocation']['etf_internal']['OTHER']='0.001'
+    with pytest.raises(ValueError,match='UNSUPPORTED_SCOPE'):
+        research.active_scope(altered)
+    q=quote('QQQ:US',640)|{'fetched_at':'2026-12-12T08:00:01Z'}
+    assert research.price_check(q,'QQQ:US','USD',T0)=='MARKET_QUOTE_CLOCK_UNQUALIFIED'
+    assert research.price_check(quote('QQQ:US',640),'QQQ:US','HKD',T0)=='MARKET_QUOTE_IDENTITY_OR_CURRENCY_UNQUALIFIED'
+
+
+def test_btc_exact_completed_utc_candle_has_no_open_day_fallback():
+    day=int(datetime(2026,12,11,tzinfo=timezone.utc).timestamp())
+    result=sources.btc_close(json.dumps([[day,1,6,3,4,15],[day+86400,1,9,3,8,20]]).encode(),T0)
+    assert result['price']==4 and result['quote_time']=='2026-12-12T00:00:00+00:00'
+    with pytest.raises(ValueError,match='COMPLETED_DAY_UNAVAILABLE'):
+        sources.btc_close(json.dumps([[day+86400,1,9,3,8,20]]).encode(),T0)

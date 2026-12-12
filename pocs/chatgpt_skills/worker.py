@@ -36,6 +36,8 @@ SAFE_ERRORS |= {"PERFORMANCE_ACCOUNT_NOT_FOUND", "PERFORMANCE_INSTRUMENT_NOT_FOU
 SAFE_ERRORS |= {"PUBLIC_KLINE_REQUEST_INVALID", "PUBLIC_KLINE_RANGE_INVALID"}
 SAFE_ERRORS |= {"S3_V11_ROOT_ARTIFACT_REQUIRED", "SIGNED_FIXED_PRICE_RECEIPT_REQUIRED",
                 "METHOD_DRIFT_REPLAY_REQUIRES_ORIGINAL_VERSION"}
+SAFE_ERRORS |= {"S3_PHASE2_ACTIVE_POLICY_UNSUPPORTED_SCOPE", "S3_PHASE2_ACTIVE_POLICY_CHANGED",
+                "S3_ACTIVE_POLICY_REQUIRED"}
 SAFE_ERRORS |= {"S3_RESEARCH_UNAVAILABLE", "S3_ARTIFACT_UNAVAILABLE", "S3_ARCHIVE_INVALID", "S3_SYNTHETIC_SOURCE_REQUIRED"}
 
 # Transport metadata only; importing it must not load a model client in the
@@ -185,7 +187,7 @@ def pool_worker(args):
                 result = run_company_pool_research(arguments, archive_root=args.s3_archive_root,
                     source_root=args.s3_source_root, reuse_sources=args.s3_reuse_sources,
                     synthetic=args.synthetic_input, **({'portfolio_id': args.portfolio_id}
-                        if arguments.get('scope') == 'active_us_direct' else {}))
+                        if arguments.get('scope') in ('active_us_direct','active_cross_asset') else {}))
         response = dict(ok=True, result=result)
     except Exception as error:
         code = str(error) if str(error) in SAFE_ERRORS else (

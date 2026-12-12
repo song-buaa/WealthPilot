@@ -320,7 +320,9 @@ def create_server(settings):
             instructions.append(
                 "For an authorized new company-pool study use start_company_pool_research and poll "
                 "get_company_pool_research_result with the original job ID. It requires no holdings or prepare. "
-                "Keep artifact_id for later read_company_pool_research. Preserve all cards and noncomparability."
+                "Keep artifact_id for later read_company_pool_research. Preserve all cards and noncomparability. "
+                "For an explicit request to run S3 Phase 2 cross-asset research for the ACTIVE policy, "
+                "use request method=phase2 and scope=active_cross_asset; omit symbols and parent_artifact_id."
             )
     else:
         instructions = [

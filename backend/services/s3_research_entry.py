@@ -15,10 +15,10 @@ from backend.utils.symbol import normalize_symbol, parse_symbol
 class CompanyPoolRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     symbols: list[str] | None = Field(default=None, min_length=1, max_length=20)
-    scope: Literal['explicit', 'active_us_direct'] = 'explicit'
+    scope: Literal['explicit', 'active_us_direct', 'active_cross_asset'] = 'explicit'
     parent_artifact_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
     purpose: str = Field(min_length=1, max_length=1000)
-    method: Literal['standard','professional','v1.1'] = 'standard'
+    method: Literal['standard','professional','v1.1','phase2'] = 'standard'
 
     @field_validator('symbols')
     @classmethod
@@ -44,6 +44,11 @@ class CompanyPoolRequest(BaseModel):
 
     @model_validator(mode='after')
     def scope_contract(self):
+        if self.method == 'phase2' or self.scope == 'active_cross_asset':
+            if (self.scope != 'active_cross_asset' or self.method != 'phase2'
+                    or self.symbols is not None or self.parent_artifact_id):
+                raise ValueError('S3_PHASE2_ACTIVE_SCOPE_REQUIRED')
+            return self
         if self.method == 'v1.1':
             from backend.services.s3_v11_entry import SYMBOLS
             if self.scope != 'explicit' or set(self.symbols or ()) != set(SYMBOLS):
@@ -189,6 +194,12 @@ def run_company_pool(request, *, archive_root, source_root=None, reuse_sources=N
     from backend.services import quality_valuation_research as store
     request = CompanyPoolRequest.model_validate(request)
     root = private_archive(archive_root)
+    if request.method == 'phase2':
+        from backend.services.s3_phase2.entry import start
+        if frozen_at is not None or (source_root is not None and not synthetic):
+            raise ValueError('S3_PHASE2_LIVE_CLOCK_OVERRIDE_FORBIDDEN')
+        return start(request,root,portfolio_id,synthetic=synthetic,
+                     frozen_inputs=Path(source_root)/'phase2-inputs.json' if source_root else None)
     if request.method == 'v1.1':
         from backend.services.s3_v11_entry import start
         return start(request, root)
@@ -255,6 +266,9 @@ def read_company_pool(artifact_id, *, archive_root, synthetic=False):
     bundle = store.read_bundle(path)
     if bundle['artifact_id'] != artifact_id:
         raise ValueError('S3_ARTIFACT_INVALID')
+    if bundle['payload']['result']['method_version'] == 's3-phase2.cross-asset.v1':
+        from backend.services.s3_phase2.entry import read
+        return read(bundle,synthetic=synthetic)
     if bundle['payload']['result']['method_version'] == 's3-v1.1.signed-dual-channel.v1':
         from backend.services.s3_v11_entry import read
         return read(path.parent.parent, artifact_id, bundle)

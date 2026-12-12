@@ -1,0 +1,278 @@
+{
+  "version": "round3.1.production.v1",
+  "etfs": {
+    "QQQ": {
+      "growth": [
+        0.025,
+        0.075,
+        0.115
+      ],
+      "terminal_multiple_ratio": [
+        0.68,
+        0.88,
+        1.04
+      ],
+      "rationale": "Sponsor NDX composition, v1 QQQ PE refs 27.03 vs 24.44 imply 10.6% near-term only under consistent aggregation. Base 7.5% fades near-term pace; cautious 2.5% tests concentration/AI capital impairment. Terminal trailing 18.38/23.79/28.11, conditional below/near/above observed premium; no proven same-definition historical PE series.",
+      "approved_fee": 0.0018,
+      "net_distribution_anchor": {
+        "distribution_usd": 3.09,
+        "nav_usd": 739.62,
+        "fiscal_end": "2026-09-30",
+        "url": "https://www.sec.gov/Archives/edgar/data/1067839/000119312526488043/8df522241e0b31c.htm"
+      }
+    },
+    "VOO": {
+      "growth": [
+        0.025,
+        0.065,
+        0.105
+      ],
+      "terminal_multiple_ratio": [
+        0.75,
+        0.94,
+        1.06
+      ],
+      "rationale": "Dated FactSet Dec 4 shows CY27 EPS +16.5%, revenue +10%, FTM PE 17.5 vs 5Y 19.7 and 10Y 19.1; trailing 23.7 vs 24.4/23.7. Vanguard trailing fund PE 24.7 remains starting convention. Five-year growth fades sharply from short estimate; terminal trailing 18.53/23.22/26.18 uses recession, nearby historical mean and modest rerating. Forward and trailing gauges never spliced.",
+      "approved_fee": 0.0003
+    },
+    "SPMO": {
+      "growth": [
+        0.005,
+        0.065,
+        0.1
+      ],
+      "terminal_multiple_ratio": [
+        0.67,
+        0.9,
+        1.06
+      ],
+      "rationale": "Uses broad-market 6.5% growth in base, zero structural momentum alpha; fast reversal weakens growth and valuation in cautious book. Sector/holdings rotations make the ratios conditional; no dated comparable absolute PE accepted.",
+      "approved_fee": 0.0013
+    }
+  },
+  "bonds": {
+    "IB01": {
+      "fee": 0.0007,
+      "isins": "IE00BGSF1X88",
+      "roll": [
+        [
+          0.034,
+          0.025,
+          0.0225,
+          0.0225
+        ],
+        [
+          0.04,
+          0.036,
+          0.034,
+          0.033
+        ],
+        [
+          0.049,
+          0.049,
+          0.047,
+          0.045
+        ]
+      ]
+    },
+    "CBU3": {
+      "fee": 0.0007,
+      "isins": "IE00B3VWN179",
+      "roll": [
+        [
+          0.036,
+          0.027,
+          0.025,
+          0.025
+        ],
+        [
+          0.042,
+          0.038,
+          0.036,
+          0.035
+        ],
+        [
+          0.051,
+          0.051,
+          0.049,
+          0.047
+        ]
+      ]
+    }
+  },
+  "gold": {
+    "annual_inflation": [
+      0.02,
+      0.025,
+      0.032
+    ],
+    "real_loose_tight_factor": [
+      0.72,
+      0.99,
+      1.25
+    ]
+  },
+  "btc": {
+    "cap_usd": [
+      450000000000,
+      1350000000000,
+      2700000000000
+    ],
+    "terminal_units": 20700000
+  },
+  "meituan": {
+    "core_growth": [
+      0.01,
+      0.06,
+      0.1
+    ],
+    "initiatives_growth": [
+      0.03,
+      0.1,
+      0.15
+    ],
+    "core_ebit_margin": [
+      0.03,
+      0.075,
+      0.1
+    ],
+    "initiatives_ebit_margin": [
+      -0.06,
+      0,
+      0.03
+    ],
+    "fixed_corporate_cost_growth": 0.02,
+    "ev_ebit": [
+      10,
+      14,
+      18
+    ],
+    "recover_liquidity": [
+      0.6,
+      0.8,
+      0.95
+    ],
+    "cash_reserve": [
+      40,
+      30,
+      25
+    ],
+    "dilution": [
+      0.1,
+      0.05,
+      0.02
+    ]
+  },
+  "stress": {
+    "GROWTH_SLOWDOWN": {
+      "etf": {
+        "QQQ": [
+          -0.025,
+          0.94,
+          0.95
+        ],
+        "VOO": [
+          -0.018,
+          0.95,
+          0.96
+        ],
+        "SPMO": [
+          -0.023,
+          0.92,
+          0.94
+        ]
+      },
+      "gold_real_multiplier": 1.05,
+      "btc_cap_multiplier": 0.77,
+      "bond_yield_shift": -0.01
+    },
+    "REAL_DISCOUNT_RATE_UP": {
+      "etf": {
+        "QQQ": [
+          0,
+          0.83,
+          1
+        ],
+        "VOO": [
+          0,
+          0.88,
+          1
+        ],
+        "SPMO": [
+          0,
+          0.85,
+          1
+        ]
+      },
+      "gold_real_multiplier": 0.85,
+      "btc_cap_multiplier": 0.78,
+      "bond_yield_shift": 0.01
+    },
+    "AI_CAPEX_MONETIZATION_MISS": {
+      "etf": {
+        "QQQ": [
+          -0.023,
+          0.91,
+          0.95
+        ],
+        "VOO": [
+          -0.012,
+          0.95,
+          0.98
+        ],
+        "SPMO": [
+          -0.016,
+          0.92,
+          0.96
+        ]
+      },
+      "gold_real_multiplier": 1,
+      "btc_cap_multiplier": 1,
+      "bond_yield_shift": 0
+    },
+    "DOLLAR_UP": {
+      "etf": {
+        "QQQ": [
+          -0.007,
+          1,
+          1
+        ],
+        "VOO": [
+          -0.005,
+          1,
+          1
+        ],
+        "SPMO": [
+          -0.005,
+          1,
+          1
+        ]
+      },
+      "gold_real_multiplier": 0.9,
+      "btc_cap_multiplier": 0.9,
+      "bond_yield_shift": 0
+    },
+    "LIQUIDITY_SHOCK_PARTIAL_RECOVERY": {
+      "etf": {
+        "QQQ": [
+          -0.01,
+          0.88,
+          0.96
+        ],
+        "VOO": [
+          -0.007,
+          0.92,
+          0.96
+        ],
+        "SPMO": [
+          -0.012,
+          0.85,
+          0.94
+        ]
+      },
+      "gold_real_multiplier": 0.95,
+      "btc_cap_multiplier": 0.55,
+      "bond_yield_shift": -0.005
+    }
+  }
+}
