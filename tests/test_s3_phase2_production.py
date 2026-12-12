@@ -194,3 +194,27 @@ def test_historical_risk_no_future_or_gap_returns():
     assert risk['summaries']['3Y']['AAPL:US']['coverage']=='PARTIAL'
     assert risk['pairs']['3Y'][0]['correlation'] == pytest.approx(1)
     assert risk['source_issues']['SPY:US']=='INSUFFICIENT_QUALIFIED_WEEKS'
+
+
+def test_professional_archive_discovery_preserves_policy_and_review_cutoff(tmp_path,monkeypatch):
+    from backend.services.s3_phase2 import professional
+
+    current=research.active_scope(policy())['us_direct']
+    inspected=[]
+    parents={}
+    def parent(name, policy_ref, decision, review):
+        folder=tmp_path/name
+        folder.mkdir()
+        result=dict(decision_at=decision,cards=[{'symbol':'AAPL:US','scenarios':{'base':{'annualized_return':'.05'}}}])
+        payload=dict(entry_provenance=dict(synthetic=False,policy_pool=policy_ref),result=result,
+            professional_context=dict(reviewed_at=review,companies={}))
+        parents[name]=dict(artifact_id=name,payload=payload)
+        (folder/'bundle.json').write_text(json.dumps(parents[name]))
+
+    stale, mismatch, eligible='1'*64,'2'*64,'3'*64
+    parent(stale,current,'2026-11-01T10:00:00Z','2026-11-01T10:00:00Z')
+    parent(mismatch,{'different_policy':True},'2026-12-11T10:00:00Z','2026-12-11T10:00:00Z')
+    parent(eligible,current,'2026-12-11T18:00:00Z','2026-12-10T10:00:00Z')
+    monkeypatch.setattr(professional.original,'verified_parent',lambda root,name:inspected.append(name) or parents[name])
+    assert professional.parent_option(tmp_path,current,T0,[mismatch,stale,eligible]) == (eligible,eligible)
+    assert inspected == [stale,eligible]

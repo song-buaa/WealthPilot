@@ -59,14 +59,14 @@ def parent_option(root, policy, cutoff, names):
     return None,recent_attempt
 
 
-def select_result(projection, mode):
+def select_result(projection, mode, *, parent_id=None):
     result=projection['professional_result']
     envelope=projection['evidence']
     queried = projection['queried_at']
     endpoint = result.get('forecast_endpoint') or original.endpoint(stamp(queried)).isoformat()
     return dict(artifact_id=envelope['artifact_id'],decision_at=queried,
                 method=result.get('method_version'), endpoint=endpoint,
-                parent_artifact_id=envelope.get('execution',{}).get('parent_artifact_id'),
+                parent_artifact_id=parent_id,
                 remaining_years=result.get('remaining_years'),
                 status=projection['status'], mode=mode,
                 verification=envelope.get('verification'),
@@ -93,7 +93,7 @@ def acquire(root, policy, portfolio_id, cutoff, purpose):
         parent,attempt=parent_option(root,policy,cutoff,archive_candidates(root))
         if parent:
             try:
-                result=select_result(original.run(root,parent,policy),'ORIGINAL_FIXED_ENDPOINT')
+                result=select_result(original.run(root,parent,policy),'ORIGINAL_FIXED_ENDPOINT',parent_id=parent)
                 if any(c.get('scenarios') for c in result['cards']):
                     return result,'PROFESSIONAL_OWNER_FIXED_ENDPOINT'
                 return result,'PROFESSIONAL_OWNER_LOCAL_REJECTIONS'
