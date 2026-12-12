@@ -349,3 +349,48 @@ def test_exact_annual_restatement_corrects_complete_boundary_without_automatic_r
     with daily._reader(db, contract) as (connection, pid):
         old = daily.read_boundary(connection, pid, day, revision=1)
     assert old["status"] == "COMPLETE" and old["evidence_sha256"] != shared["annual_opening"]["evidence_sha256"]
+
+
+def test_annual_observation_publishes_linked_u1_once(database, monkeypatch):
+    db, contract, plan = database
+    day = daily.ANNUAL_BOUNDARY_DAY
+    view = _view(day)
+    view["totals"] = dict.fromkeys(daily.WEALTH_TOTALS, 0)
+    monkeypatch.setattr("backend.services.wealth_service.freeze_investable_scope", lambda _: None)
+
+    assert daily._retain_annual_observation(db, contract, 7, day, view) == ("PUBLISHED", 1)
+    assert daily._retain_annual_observation(db, contract, 7, day, view) == ("UNCHANGED", 1)
+    state = daily.read_annual_transition(db, contract)
+    record = state["annual_opening"]
+    assert record is state["december_closing"]
+    ref = record["payload"]["reference"]
+    frozen = asset_views.load_view(db, 7, ref["u1_ref"], contract)
+    assert ref["wealth_binding"] == daily.ANNUAL_BINDING
+    assert ref["u1_payload_sha256"] == hashlib.sha256(asset_views.dumps(frozen).encode()).hexdigest()
+    assert frozen["annual_wealth_boundary"]["revision"] == record["revision"] == 1
+    assert verify(db, contract)["schema_sha256"] == plan["target_schema_sha256"]
+    with pytest.raises(ValueError, match="ASSET_VIEW_NOT_FOUND"):
+        asset_views.latest_view(db, 7, contract)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE wealth_snapshots SET payload_json=payload_json || ' ' WHERE id=?",
+                     (asset_views.snapshot_number(ref["u1_ref"]),))
+    with pytest.raises(ValueError, match="DAILY_STATE_RECORD_INVALID"):
+        daily.read_latest(db, contract, day)
+
+
+def test_annual_observation_rolls_back_u1_when_boundary_write_fails(database, monkeypatch):
+    db, contract, _ = database
+    day = daily.ANNUAL_BOUNDARY_DAY
+    view = _view(day)
+    view["totals"] = dict.fromkeys(daily.WEALTH_TOTALS, 0)
+    monkeypatch.setattr("backend.services.wealth_service.freeze_investable_scope", lambda _: None)
+
+    def reject(*_):
+        raise RuntimeError("simulated boundary failure")
+
+    monkeypatch.setattr(daily, "_insert_revision", reject)
+    with pytest.raises(RuntimeError, match="simulated boundary failure"):
+        daily._retain_annual_observation(db, contract, 7, day, view)
+    assert daily.read_latest(db, contract, day) is None
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT count(*) FROM wealth_snapshots").fetchone()[0] == 0

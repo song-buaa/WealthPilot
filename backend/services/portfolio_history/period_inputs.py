@@ -45,6 +45,7 @@ def _boundary_rows(connection, portfolio_id, start, end):
                 payload.get("business_date") != day or
                 daily._instant(payload.get("boundary_at_utc")) != daily.boundary(date.fromisoformat(day))):
             raise ValueError("DAILY_STATE_RECORD_INVALID")
+        daily.verify_annual_binding(connection, portfolio_id, revision, payload)
         result[day] = dict(revision=revision, status=status, evidence_sha256=digest,
                            payload=payload, revision_reason=reason)
     return result.get(start.isoformat()), result.get(end.isoformat())

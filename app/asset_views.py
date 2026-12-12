@@ -17,6 +17,7 @@ import uuid
 VERSION = "wealthpilot.asset-view.v1"
 PIPELINE = "u1.1"
 VIEW_TTL = 1800
+ANNUAL_REQUEST_GLOB = "@annual:*"
 MAX_PAYLOAD = 4 * 1024 * 1024
 MAX_DATABASE = 256 * 1024 * 1024
 MAX_COPIES = 8
@@ -78,7 +79,8 @@ def latest_view(path, portfolio_id, contract=None):
             raise ValueError('ASSET_VIEW_NOT_FOUND')
     with closing(sqlite3.connect(Path(path).resolve(strict=True).as_uri() + '?mode=ro', uri=True)) as db:
         row = db.execute('SELECT id FROM wealth_snapshots WHERE portfolio_id=? '
-                         'AND analysis_request_id IS NOT NULL ORDER BY id DESC LIMIT 1', (portfolio_id,)).fetchone()
+                         'AND analysis_request_id IS NOT NULL AND analysis_request_id NOT GLOB ? ORDER BY id DESC LIMIT 1',
+                         (portfolio_id, ANNUAL_REQUEST_GLOB)).fetchone()
     if not row:
         raise ValueError('ASSET_VIEW_NOT_FOUND')
     return load_view(path, portfolio_id, f'asset-view:v1:{row[0]}', contract)
@@ -89,7 +91,8 @@ def public_view(payload, *, symbol=None, analysis_scope=None):
     at = now()
     captured = datetime.fromisoformat(payload["captured_at"])
     valid_clock = captured.tzinfo is not None and captured <= at
-    result["context_current"] = valid_clock and (at - captured).total_seconds() < VIEW_TTL
+    result["context_current"] = (valid_clock and not payload.get("annual_wealth_boundary")
+                                 and (at - captured).total_seconds() < VIEW_TTL)
     result["advisory_context_usable"] = valid_clock and (
         result["context_current"] or result["data_quality"].get("policy_version") == "d1.1"
     )
@@ -194,6 +197,8 @@ def qualify_view(view, *, at, symbol=None, analysis_scope="investments"):
         block("ABC", "SYNC_PUBLICATION_DIVERGED")
     if _source_in_future(view["captured_at"], at):
         block("ABC", "SOURCE_TIME_FUTURE")
+    if view.get("annual_wealth_boundary"):
+        block("C", "ANALYSIS_CONTEXT_EXPIRED")
     if not view.get("context_current", True):
         block("C", "ANALYSIS_CONTEXT_EXPIRED")
     if not _source_current(view["captured_at"], at):
