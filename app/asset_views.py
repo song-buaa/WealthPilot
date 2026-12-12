@@ -2,6 +2,7 @@
 from contextlib import contextmanager, closing
 from copy import deepcopy
 from datetime import datetime, timezone
+from decimal import Decimal
 import fcntl
 import hashlib
 import json
@@ -366,14 +367,44 @@ def manual_quality_issues(item):
     return issues
 
 
+def annual_wealth_fields(view, operation, *, kind=None, item_id=None):
+    """Expose the same boundary evidence from the existing fixed wealth reads."""
+    boundary = view.get("annual_wealth_boundary")
+    if not boundary or operation not in {"wealth_summary", "get_wealth_overview", "get_manual_wealth_items"}:
+        return {}
+    registered = view["annual_registered_wealth"]
+    items = registered["items"]
+    if kind or item_id is not None:
+        items = [item for item in items if
+                 (not kind or (item["scope"] == "LIABILITY") == (kind.upper() == "LIABILITY"))
+                 and (item_id is None or item["source_ref"] == f"wealth:{item_id}")]
+    by_scope = {}
+    for scope in ("REGISTERED_ASSET", "HOUSING", "RETIREMENT", "LIABILITY"):
+        selected = [item for item in items if item["scope"] == scope]
+        covered = [Decimal(item["boundary_cny_amount"]) for item in selected
+                   if item["boundary_cny_amount"] is not None
+                   and (scope == "RETIREMENT" or item["included_in_core_wealth"])]
+        by_scope[scope] = {"qualified_subtotal_cny": format(sum(covered).quantize(Decimal("0.01")), "f") if covered else None,
+                           "qualified_count": len(covered),
+                           "unknown_count": sum(item["boundary_cny_amount"] is None for item in selected)}
+    return {**boundary, "snapshot_id": view["snapshot_id"], "captured_at": view["captured_at"],
+            "observation_totals": view["totals"] if not kind and item_id is None else None,
+            "observation_basis": "FROZEN_OBSERVATION",
+            "boundary_core_net_worth_cny": None,
+            "boundary_core_status": "UNKNOWN",
+            "registered": {**registered, "items": items, "coverage_by_scope": by_scope}}
+
+
+
 def frozen_result(payload, operation, arguments):
     view = public_view(payload, symbol=arguments.get("symbol") if operation == "get_investment_details" else None)
     result = json.loads(json.dumps(view["views"][operation]))
+    annual = annual_wealth_fields(view, operation, kind=arguments.get("kind"), item_id=arguments.get("item_id"))
     if operation == "get_manual_wealth_items":
         kind, item = arguments.get("kind"), arguments.get("item_id")
         result["items"] = [i for i in result["items"] if (not kind or i["kind"].upper() == kind.upper())
                            and (item is None or i["id"] == item)]
-        if item is not None and not result["items"]:
+        if item is not None and not result["items"] and not annual.get("registered", {}).get("items"):
             raise ValueError("ITEM_NOT_FOUND")
     elif operation == "get_investment_details":
         ref, symbol = arguments.get("account_ref"), arguments.get("symbol")
@@ -386,7 +417,10 @@ def frozen_result(payload, operation, arguments):
     if operation == "get_manual_wealth_items":
         for item in result["items"]:
             item["quality_issues"] = manual_quality_issues(item)
-    result.update(snapshot_id=view["snapshot_id"], data_quality=view["data_quality"])
+    quality = view["data_quality"]
+    if annual:
+        quality = {**quality, "annual_wealth": annual}
+    result.update(snapshot_id=view["snapshot_id"], data_quality=quality)
     result["issues"] = sorted(set(result["issues"] + view["data_quality"]["issues"]) - MANUAL_AGE_CODES)
     if result["status"] == "ok" and result["issues"]:
         result["status"] = "partial"

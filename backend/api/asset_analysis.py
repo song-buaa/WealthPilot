@@ -5,7 +5,7 @@ from fastapi import APIRouter, BackgroundTasks, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from app import state
-from app.asset_views import load_view, public_view, ERRORS
+from app.asset_views import annual_wealth_fields, load_view, public_view, ERRORS
 from app.database import DB_PATH
 from backend.services.asset_analysis import AssetAnalysisPreparation, worker_call, REQUEST_PATTERN
 from pocs.chatgpt_skills.analysis import AnalysisRequest
@@ -72,7 +72,10 @@ def fixed_view(snapshot_id):
 
 def fixed_projection(snapshot_id, key):
     view = public_view(fixed_view(snapshot_id))
-    return {**view["views"][key], "snapshot_id":snapshot_id, "data_quality":view["data_quality"]}
+    quality = view["data_quality"]
+    if annual := annual_wealth_fields(view, key):
+        quality = {**quality, "annual_wealth": annual}
+    return {**view["views"][key], "snapshot_id":snapshot_id, "data_quality":quality}
 
 
 @router.get("/views/{snapshot_id}")

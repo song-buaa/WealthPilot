@@ -216,7 +216,7 @@ def _qualify_boundary(record, identities, *, session=None, portfolio_id=None, re
     payload = record["payload"]
     # The reader verifies that a wealth-only revision preserved the investment facts.
     anchor = payload["reference"].get("investment_anchor_sha256")
-    proof_revision = 1 if anchor else record["revision"]
+    proof_revision = int(payload["reference"].get("investment_anchor_revision", "1")) if anchor else record["revision"]
     proof_digest = anchor or record["evidence_sha256"]
     sources = []
     for group in payload["sources"]:
