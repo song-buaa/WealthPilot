@@ -53,6 +53,25 @@ def _activity_fx(statement, currency, business_day):
             "rate_date": business_day, "rate": number(target[currency] / target["CNY"], positive=True)}
 
 
+def _matches_funding_leg(cash, amount, funds, account_base):
+    if funds.get("activityCode") != ("DEP" if amount > 0 else "WITH"):
+        return False
+    try:
+        posted = Decimal(number(funds.get("amount")))
+        if posted * amount <= 0:
+            return False
+        if funds.get("currency") == cash.get("currency"):
+            return posted == amount
+        if not account_base or funds.get("currency") != account_base:
+            return False
+        rate = Decimal(number(cash.get("fxRateToBase"), positive=True))
+        # FX translation may round to half one minor unit in a USD base report.
+        return account_base == "USD" and abs(posted - amount * rate) <= Decimal("0.005")
+    except (TypeError, ValueError):
+        return False
+
+
+
 def parse_ibkr_performance(data, account, *, zone, requested_start, requested_end):
     """Verify daily Flex statements and separate NAV, cash, settlement and booked events."""
     root = parse_xml(data)
@@ -74,6 +93,8 @@ def parse_ibkr_performance(data, account, *, zone, requested_start, requested_en
         cash = statement.findall("CashReport/CashReportCurrency")
         if not equity or not cash:
             raise ValueError("PERFORMANCE_REPORT_REQUIRED_SECTIONS_MISSING")
+        currencies = {row.get("currency") for row in equity}
+        account_base = next(iter(currencies)) if len(currencies) == 1 else None
         for row in equity:
             point = date.fromisoformat(row.get("reportDate") or "")
             if point > day:
@@ -101,6 +122,9 @@ def parse_ibkr_performance(data, account, *, zone, requested_start, requested_en
                            and ids & ({r.get("transactionID"), r.get("actionID")} - {None, "", "0"})]
                 if len(matches) != 1:
                     issues.add("IBKR_EXTERNAL_CASH_ID_UNRECONCILED")
+                    continue
+                if not _matches_funding_leg(row, amount, matches[0], account_base):
+                    issues.add("IBKR_EXTERNAL_CASH_CONFLICT")
                     continue
                 deposits[(currency, "deposits" if amount > 0 else "withdrawals")] += amount
             raw_time = row.get("dateTime")
