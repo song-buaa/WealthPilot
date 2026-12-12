@@ -119,7 +119,14 @@ def financial_views(inputs, cutoff):
                 result[asset]['annual'] = {c:owner['scenarios'][c]['annualized_return'] for c in CASES}
         elif asset=='LI':
             result[asset].update(method='4.2_ADS_RECOVERY', inputs=financial_research.build_valuation_inputs(assessment),
-                valuation=quality_valuation.propose_foreign_ads_conditional_research(assessment))
+                valuation=quality_valuation.propose_foreign_ads_conditional_research(assessment),
+                historical_evidence=dict(scope='HISTORICAL_CONDITIONAL_AND_REFUSAL',decision_at='2026-11-03T03:59:33.703649Z',
+                    f08=dict(method='s3-foreign-ads-operating-recovery.v1',status='CONDITIONAL_RESEARCH_ONLY',
+                        file='frozen/reuse/LI-F08.json',
+                        sha256='b5a4b4770c9060e354ebb3bc7de802ffc57a6f7fa773254cad1e3031167cc3b1'),
+                    f13=dict(status='HYPOTHESES_REQUIRED',file='frozen/reuse/LI-F13.json',
+                        sha256='e158f9350cf1001d133e9fb8037f5cfdc7476f369a3bf358f594e5061779253e'),
+                    interpretation='F08在原研究假设下复算为条件恢复估值，F13保留对当前股本、完整净现金和终值依据的拒绝。'))
         else:
             result[asset].update(method='BOUNDED_OPERATING_EV_RESIDUAL_DIAGNOSTIC',
                 blocker='CURRENT_HKEX_SEGMENT_AND_SHAREHOLDER_CASH_BRIDGE_NOT_CONNECTED',

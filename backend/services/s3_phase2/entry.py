@@ -144,6 +144,9 @@ def render(result):
             f=card['current_financial']
             lines.append(f"  - {f['method']}，原财务源记录 {f['official_count']}，"
                          f"当前完整股东回报 {json.dumps(f['annual'],sort_keys=True) if f['annual'] else 'UNKNOWN'}。")
+            if f.get('valuation'):
+                view = f['valuation']
+                lines.append(f"  - 原4.2方法诊断 {view.get('status')}，缺口 {', '.join(view.get('missing',[])) or '见原口径'}。")
             if f.get('historical_evidence'):
                 lines.append('  - 原结论边界 '+f['historical_evidence']['interpretation'])
         professional = card.get('native_professional')
@@ -180,6 +183,9 @@ def project(bundle,verification):
             financial = card['current_financial']
             compact['current_financial'] = {k:financial[k] for k in
                 ('method','annual','issues','source_qualification','blocker','historical_evidence') if k in financial}
+            if financial.get('valuation'):
+                compact['current_financial']['owner_diagnostic'] = {k:v for k,v in financial['valuation'].items()
+                    if k in ('status','method_version','missing','reverse_equation','limitations')}
         cards.append(compact)
     return dict(synthetic=result['synthetic'],scenario='cross_asset_research',status=result['status'],
                 issues=result['issues'],queried_at=result['decision_at'],conclusion=text,
