@@ -57,7 +57,7 @@ def test_phase2_archive_replays_report_and_19_cards_without_sources(tmp_path,mon
     monkeypatch.setattr(runtime,'resolve',lambda portfolio_id: policy() if portfolio_id==7 else {'status':'NOT_ACTIVE'})
     monkeypatch.setattr(sources,'utcnow',lambda:T0)
     seen = []
-    def capture(root,scope,path):
+    def capture(root,scope,path,**kwargs):
         seen.append(scope['reference'])
         return inputs()
     monkeypatch.setattr(sources,'capture',capture)
@@ -107,7 +107,7 @@ def test_policy_changes_during_capture_fail_before_archive(tmp_path,monkeypatch)
     second['policy_reference']['bundle_version']=10
     candidates=iter([first,second])
     monkeypatch.setattr(runtime,'resolve',lambda _:next(candidates))
-    monkeypatch.setattr(sources,'capture',lambda *a:inputs())
+    monkeypatch.setattr(sources,'capture',lambda *a,**kw:inputs())
     archive=tmp_path/'archive'
     with pytest.raises(ValueError,match='ACTIVE_POLICY_CHANGED'):
         run_company_pool(REQUEST,archive_root=archive,portfolio_id=7)
@@ -154,3 +154,43 @@ def test_pdd_binding_uses_completed_session_date_and_preserves_exact_source_cloc
     assert captured['PDD:US']['quote']['data_as_of']=='2026-12-11'
     assert source['quotes']['PDD:US']['quote_time']=='2026-12-11T21:00:00Z'
     assert result['PDD:US']['annual'] is None
+
+def test_real_owner_projection_isolated_from_common_five_year(monkeypatch):
+    scoped=research.active_scope(policy())
+    profile=json.loads((entry.archive.ROOT/entry.PROFILE).read_bytes())
+    source=inputs()
+    receipt=dict(decision_at='2026-12-12T07:58:00Z',endpoint='2031-11-28T01:53:01.323224Z',
+        artifact_id='a'*64,method='existing-owner',mode='ORIGINAL_FIXED_ENDPOINT',
+        cards=[dict(symbol='AAPL:US',scenarios={'base':{'annualized_return':'.05'}},
+                    holder_return_scope='BOUNDED_CONDITIONAL')],verification={'verified':True})
+    source['fixed_endpoint_professional']=receipt
+    result=research.build(REQUEST,scoped,source,profile,T0.isoformat())
+    card=next(c for c in result['cards'] if c['symbol']=='AAPL:US')
+    assert card['native_professional']['scenarios']['base']['annualized_return']=='.05'
+    assert not card['current_cases'] and card['rank'] is None
+    assert '5.00%' in entry.render(result)
+    assert entry.comparisons(result)['us_vs_us_etfs']['difference'].startswith('UNKNOWN')
+    for bad in ({'decision_at':'2026-12-13T00:00:00Z'},{'mode':'RECENT_REQUALIFICATION_REFERENCE'},
+                {'verification':{'verified':False}}):
+        again=research.build(REQUEST,scoped,source | {'fixed_endpoint_professional':receipt|bad},profile,T0.isoformat())
+        assert all(not c['native_professional'] for c in again['cards'])
+
+
+def test_historical_risk_no_future_or_gap_returns():
+    from datetime import timedelta
+    from backend.services.s3_phase2.history import historical_risk
+    start = T0.date()-timedelta(days=1)
+    samples = []
+    for i in reversed(range(25)):
+        if i==5:
+            continue
+        day = (start-timedelta(weeks=i)).isoformat()
+        samples.append([day,day+'T21:00:00Z',100+i*(-1)**i])
+    a=dict(status='AVAILABLE',currency='USD',source='alphavantage',price_basis='VENDOR_ADJUSTED_CLOSE',
+           fetched_at=T0.isoformat(),observations=samples)
+    b=a|dict(observations=[[d,t,v*2] for d,t,v in samples])
+    risk=historical_risk({'AAPL:US':a,'QQQ:US':b,'SPY:US':a|dict(fetched_at='2026-12-13T00:00:00Z')},T0)
+    assert risk['summaries']['3Y']['AAPL:US']['n']==22
+    assert risk['summaries']['3Y']['AAPL:US']['coverage']=='PARTIAL'
+    assert risk['pairs']['3Y'][0]['correlation'] == pytest.approx(1)
+    assert risk['source_issues']['SPY:US']=='INSUFFICIENT_QUALIFIED_WEEKS'

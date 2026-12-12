@@ -16,16 +16,22 @@ def test_mcp_phase2_route_job_dedup_and_full_read(tmp_path,monkeypatch):
     entered, release = Event(), Event()
     archive=tmp_path/'archive'
     work=[]
+    failures=[]
     probe = """
-import json, sys
+import json, os, sys
 from types import SimpleNamespace
 from backend.services.investment_policy import runtime
 from backend.services.s3_phase2 import sources
 from pocs.chatgpt_skills.worker import pool_worker
+from research_v2 import sec_disclosures
 from tests.test_s3_phase2_production import T0, inputs, policy
+os.umask(0o077)
 runtime.resolve = lambda _: policy()
+sec_disclosures.request_identity = lambda: None
+import pocs.chatgpt_skills.worker as worker
+worker.load_analysis_environment = lambda *args, **kwargs: None
 sources.utcnow = lambda: T0
-sources.capture = lambda *args: inputs()
+sources.capture = lambda *args, **kwargs: inputs()
 pool_worker(SimpleNamespace(synthetic_input=False, s3_source_root=None,
     analysis_env_file=None, s3_archive_root=sys.argv[1], s3_reuse_sources=None, portfolio_id=7))
 """
@@ -43,9 +49,18 @@ pool_worker(SimpleNamespace(synthetic_input=False, s3_source_root=None,
                 assert operation=='read_company_pool_research'
             completed = subprocess.run([os.environ['WP_BUSINESS_PYTHON'],'-c',probe,str(archive)],
                 input=json.dumps(dict(operation=operation,arguments=args))+'\n',
-                text=True,capture_output=True,check=True,timeout=20)
-            envelope=json.loads(completed.stdout)
-            assert envelope['ok'], envelope
+                text=True,capture_output=True,timeout=20)
+            if completed.returncode:
+                failures.append((completed.returncode,completed.stderr[-1500:]))
+                raise RuntimeError('Isolated worker process failed')
+            try:
+                envelope=json.loads(completed.stdout)
+            except ValueError:
+                failures.append(('NON_JSON_WORKER_STDOUT',completed.stderr[-1500:]))
+                raise
+            if not envelope['ok']:
+                failures.append(envelope.get('error'))
+                raise RuntimeError('Isolated worker rejected fixture')
             return envelope['result']
 
         def close(self):
@@ -71,12 +86,12 @@ pool_worker(SimpleNamespace(synthetic_input=False, s3_source_root=None,
             second=await call(client,'start_company_pool_research',start)
             assert first['job_id']==second['job_id']
             release.set()
-            for _ in range(300):
+            for _ in range(240):
                 row=await call(client,'get_company_pool_research_result',{'job_id':first['job_id']})
-                if row.get('result'):
+                if row['state']!='running':
                     break
-                await asyncio.sleep(.03)
-            assert row.get('result'), row
+                await asyncio.sleep(.1)
+            assert row.get('result'), (row,failures)
             assert row['result']['evidence']['report_card_count']==19
             report=row['result']
             artifact=report['evidence']['artifact_id']

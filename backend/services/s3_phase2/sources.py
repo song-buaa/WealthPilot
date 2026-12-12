@@ -133,12 +133,11 @@ def signed_history(root):
     return history
 
 
-def capture(root, policy, directory):
+def capture(root, policy, directory, *, portfolio_id, purpose):
     from backend.services.market_data.quote_service import market_quotes
     from backend.services.market_data.standalone import get_market_data
     from research_v2 import official_disclosures
-    from backend.services import s3_relative_value
-    from backend.services.s3_v11.research import A_ID
+    from backend.services.s3_phase2 import history, professional
 
     started = monotonic()
     symbols = [item['quote_symbol'] for item in policy['assets'] if item['quote_symbol'] and item['id'] != 'BTC']
@@ -193,24 +192,13 @@ def capture(root, policy, directory):
         except (ValueError, OSError):
             receipt['official'][symbol] = []
 
-    # The Phase 1 Owner validates policy, archive identity, age, filings and rights.
-    # Its historical model must not be rebound to a changed ACTIVE reference.
-    try:
-        parent = s3_relative_value.verified_parent(root, A_ID)
-        parent_payload = parent['payload']
-        if parent_payload['entry_provenance']['policy_pool'] != policy['us_direct']:
-            raise ValueError('S3_REPRICE_POLICY_CHANGED_REBUILD_POOL')
-        age = utcnow() - datetime.fromisoformat(parent_payload['professional_context']['reviewed_at'])
-        if age > s3_relative_value.MAX_REVIEW_AGE:
-            raise ValueError('S3_REPRICE_REVIEW_WINDOW_EXPIRED')
-        value = s3_relative_value.run(root, A_ID, policy['us_direct'])
-        receipt['fixed_endpoint_professional'] = dict(
-            artifact_id=value['evidence']['artifact_id'],
-            decision_at=value['queried_at'], result=value['professional_result'],
-            provider_counts=value['evidence'].get('execution',{}).get('provider_call_counts',{}))
-    except (ValueError, KeyError, OSError) as error:
-        known = {'S3_REPRICE_POLICY_CHANGED_REBUILD_POOL','S3_REPRICE_REVIEW_WINDOW_EXPIRED'}
-        receipt['fixed_endpoint_status'] = str(error) if str(error) in known else 'S3_PROFESSIONAL_PARENT_UNAVAILABLE'
+    receipt['history_observations'] = history.capture(utcnow())
+    receipt['calls']['history_owner_calls'] = len(receipt['history_observations'])
+    value, status = professional.acquire(root, policy['us_direct'], portfolio_id, utcnow(), purpose)
+    receipt['fixed_endpoint_professional'] = value
+    receipt['fixed_endpoint_status'] = status
+    receipt['calls']['professional_owner'] = status
+    receipt['calls']['professional_provider_counts'] = value.get('provider_counts') if value else None
     receipt['calls']['model_calls'] = 0
     receipt['calls']['full_peer_calls'] = 0
     receipt['calls']['elapsed_seconds'] = round(monotonic()-started, 3)

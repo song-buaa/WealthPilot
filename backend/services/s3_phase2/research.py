@@ -5,6 +5,7 @@ import re
 
 from backend.services import quality_valuation_research as archive, s3_relative_value
 from backend.services.market_data.evidence import stamp
+from backend.services.s3_phase2.history import historical_risk
 from backend.services.s3_phase2.economics import CASES, CASH, MODES, REINVEST, attribution, bond, etf, returns
 
 VERSION = 's3-phase2.cross-asset.v1'
@@ -121,7 +122,11 @@ def financial_views(inputs, cutoff):
                 valuation=quality_valuation.propose_foreign_ads_conditional_research(assessment))
         else:
             result[asset].update(method='BOUNDED_OPERATING_EV_RESIDUAL_DIAGNOSTIC',
-                blocker='CURRENT_HKEX_SEGMENT_AND_SHAREHOLDER_CASH_BRIDGE_NOT_CONNECTED')
+                blocker='CURRENT_HKEX_SEGMENT_AND_SHAREHOLDER_CASH_BRIDGE_NOT_CONNECTED',
+                historical_evidence=dict(scope='HISTORICAL_DIAGNOSTIC_ONLY',method='BOUNDED_OPERATING_EV_RESIDUAL_DIAGNOSTIC',
+                    decision_at='2026-12-07T23:11:45.256088Z',artifact='WealthPilot_S3_Phase2_Round3_1_20261208',
+                    package_sha256='10ab7da880a175b4934d4b6d33ec84d07266a1ffd1d4638c08f9ad751bbb34a0',
+                    interpretation='Q3分部与静态现金桥支持经营价值剩余诊断，五年累计可归属自由现金流没有完整资格。'))
     return result
 
 
@@ -244,8 +249,15 @@ def build(request, policy, inputs, params, decision_at, *, synthetic=False):
     books = market_books(inputs,params,cutoff)
     china = financial_views(inputs,cutoff)
     endpoint = s3_relative_value.endpoint(cutoff).isoformat()
+    risk = historical_risk(inputs.get('history_observations',{}),cutoff)
+    native = inputs.get('fixed_endpoint_professional') or {}
+    eligible_native = (native.get('mode') in ('ORIGINAL_FIXED_ENDPOINT','FRESH_OWNER_REQUALIFICATION')
+                       and (native.get('verification') or {}).get('verified') is True
+                       and stamp(native.get('decision_at')) is not None
+                       and stamp(native['decision_at']) <= cutoff)
+    native_cards = {c['symbol']:c for c in native.get('cards',[])} if eligible_native else {}
     result = dict(method_version=VERSION, decision_at=cutoff.isoformat(), common_five_year_endpoint=endpoint,
-                  policy=policy, books=books, history=inputs['history'], status='partial', synthetic=synthetic,
+                  policy=policy, books=books, assumption_version=params['version'], history=inputs['history'], historical_risk=risk, status='partial', synthetic=synthetic,
                   costs=inputs['calls'], cards=[], issues=[], purpose=request['purpose'],
                   fixed_endpoint_professional=inputs.get('fixed_endpoint_professional'),
                   fixed_endpoint_status=inputs.get('fixed_endpoint_status'),
@@ -275,9 +287,12 @@ def build(request, policy, inputs, params, decision_at, *, synthetic=False):
             quote_issue = 'GLDM_IS_VEHICLE_NOT_SPOT'
         if s=='BTC' and not cases:
             limitation = 'BTC_USD_COMPLETED_DAY_UNAVAILABLE'
+        risk_windows = {window:summary[q] for window,summary in risk['summaries'].items() if q in summary}
         result['cards'].append(dict(symbol=s, role=asset['role'], rank=None, group=None, ranking_unstable=None,
             rank_reason=limitation or 'RESEARCH_ONLY', quote_issue=quote_issue, observation=observation,
             scenarios={}, current_cases=cases, historical=inputs['history'].get('cards',{}).get(s),
-            current_financial=china.get(s), risk_status='HISTORICAL_SERIES_NOT_AVAILABLE_IN_PRODUCTION',
+            current_financial=china.get(s), native_professional=native_cards.get(s),
+            historical_risk=risk_windows, risk_status=('OBSERVED_WEEKLY_PRICE_HISTORY'
+                if risk_windows else risk['source_issues'].get(q,'HISTORICAL_SERIES_NOT_AVAILABLE')),
             profile_observation=inputs['profiles'].get(q)))
     return result
