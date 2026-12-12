@@ -330,8 +330,9 @@ def create_server(settings):
         ]
     if weekly is not None:
         instructions.append(weekly_investment.INSTRUCTIONS)
-    server = MCPServer("WealthPilot ChatGPT Skills", version="0.1.0", lifespan=lifespan,
-                       instructions="\n\n".join(instructions))
+    server_type = weekly_investment.WeeklyProtectedServer if weekly is not None else MCPServer
+    server = server_type("WealthPilot ChatGPT Skills", version="0.1.0", lifespan=lifespan,
+                         instructions="\n\n".join(instructions))
     overview.settings = settings
     security_meta = {"securitySchemes": [{"type": "noauth"}]}  # Private Tunnel supplies access control.
     if weekly is not None:

@@ -6,9 +6,10 @@ import os
 from pathlib import Path
 from typing import Annotated, Literal
 
+from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import Field, StrictBool
+from pydantic import Field, StrictBool, ValidationError
 
 from backend.services.weekly_investment.archive import (
     Archive, DEFAULT_QUOTA, HEX, MAX_BODY, ReportFiles, Slot, WeeklyError,
@@ -29,6 +30,26 @@ INSTRUCTIONS = (
     "For archival, show the complete frozen preview, then wait for explicit user confirmation of that version. "
     "On uncertain save, inspect the original version before retrying the identical confirmation. No trading."
 )
+
+
+WEEKLY_TOOLS = frozenset({"get_weekly_investment_records", "preview_weekly_investment_record",
+                          "commit_weekly_investment_record"})
+
+
+class WeeklyProtectedServer(MCPServer):
+    async def call_tool(self, name, arguments, context=None):
+        if name not in WEEKLY_TOOLS:
+            return await super().call_tool(name, arguments, context)
+        # The SDK intentionally renders validation errors with input snippets.
+        # Weekly arguments may include the report or the human confirmation.
+        if name == "commit_weekly_investment_record" and "markdown" in arguments:
+            raise ToolError("WEEKLY_COMMIT_BODY_NOT_ACCEPTED")
+        try:
+            return await super().call_tool(name, arguments, context)
+        except ToolError as exc:
+            if isinstance(exc.__cause__, ValidationError):
+                raise ToolError("WEEKLY_INVALID_ARGUMENTS") from None
+            raise
 
 
 CONFIG_NAME = "weekly-investment.json"

@@ -59,11 +59,18 @@ def test_protocol_registration_permissions_and_real_calls(tmp_path, monkeypatch)
             assert contract[COMMIT]["annotations"]["idempotentHint"]
             assert not contract[COMMIT]["annotations"]["readOnlyHint"]
             assert "markdown" not in contract[COMMIT]["inputSchema"]["properties"]
+            rejected = await client.call_tool(PREVIEW, {"year": 2026, "week": 50, "record_type": "review",
+                                                       "markdown": ["PRIVATE_SENTINEL"]})
+            assert rejected.is_error
+            error = " ".join(item.text for item in rejected.content)
+            assert "WEEKLY_INVALID_ARGUMENTS" in error and "PRIVATE_SENTINEL" not in error
             preview = await call(client, PREVIEW, {"year": 2026, "week": 50, "record_type": "review",
                                                    "markdown": "# Synthetic only\r\n"})
             args = {key: preview[key] for key in ("preview_token", "preview_fingerprint")}
             assert (await client.call_tool(COMMIT, args)).is_error
             args.update(confirmed=True, confirmation="Approve exact fixture")
+            bad_commit = await client.call_tool(COMMIT, dict(args, markdown="PRIVATE_SENTINEL"))
+            assert bad_commit.is_error and "PRIVATE_SENTINEL" not in str(bad_commit.content)
             saved = await call(client, COMMIT, args)
             assert saved["status"] == "SAVED_AND_READ_BACK" and not saved["execution_authorized"]
             window = await call(client, GET, {"year": 2026, "week": 51})
