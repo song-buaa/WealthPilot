@@ -392,6 +392,10 @@ C 风险、D 模拟、E 预览和 F 复核默认消费原 Allocation 的当前�
 - `get_market_kline` 复用 [原 KlineProvider Registry](../backend/services/execution_plan/kline_provider.py) 的[行情读取配置](../backend/services/market_data/public_kline.py)。支持单证券最多 500 根，明确实际周期、价格口径、时区、日期范围及完成状态。可选 US 日线列出单独的 adjusted close，OHLC 仍是原始价格。显式区间的覆盖按可核验的交易日日历判定，无法确认完整性时仅报告已观察范围。不启动专业研究，不进入交易或严格 PIT 合同。
 - `get_market_data` 一次选择一种金融数据类型。估值对比使用 `company_overview`；预测的财年和财季分别投影，收入与 EPS 分别保留样本数，预测默认取 UTC 查询日及之后最近财政期末，可按需读取已结束期或所有已提供期。财报和历史盈利默认每类最近 4 期，可指定年度或季度，上限 20。覆盖字段记录返回的实际期末、期数不足和逐期关键缺项。ETF 默认取 AV 原生有效权重降序前 20 项，上限 100；同权保持供应商顺序，无法排名的记录和全基金分布分别报告。缓存命中保留供应商原始抓取时间。目标价观测时点、ETF 成分生效日及净资产币种缺证时维持未知，来源观察不授予专业、PIT 或交易资格。简单金融数据问题可直接查询该工具。
 
+### S3 Phase 2 跨资产研究
+
+[ACTIVE 跨资产研究合同](v4.3/S3_PHASE2_CROSS_ASSET.md)沿原三个 S3 工具和私有归档，扩展显式 Phase 2 请求。生产、客户端和应用层验收分别记录。策略、政策和交易权限不变。
+
 ### S3 v1.1 签发历史研究
 
 - 原 [公司池 MCP](../pocs/chatgpt_skills/company_pool.py) 增加显式 `request.method=v1.1`。原工具、默认路由及原工件兼容。仅签发八股历史范围，从同一私人归档按精确内容地址核实输入，沿 [签发模型](../backend/services/s3_v11/research.py) 返回 M/E 双轨、资格及限定原因。无 Provider、账户和交易调用。
