@@ -144,13 +144,17 @@ class SnowballSyncService:
             CONFIRMATION_QUERY_ENV, FLEX_BUDGET_SECONDS, SYNC_FLEX_BUDGET_SECONDS, FlexHistory,
         )
 
+        from services.broker_sync.snowball.performance_history import (
+            PERFORMANCE_BUDGET_SECONDS, PERFORMANCE_QUERY_ENV, PerformanceHistory,
+        )
+
         repo = PositionSnapshotRepository(db_session)
-        history = flex = confirmation = None
+        history = flex = confirmation = performance = None
         attempted_confirmation = False
         confirmation_enabled = bool(os.getenv(CONFIRMATION_QUERY_ENV))
         flex_deadline = None
 
-        def fetch():
+        def fetch_core():
             nonlocal history, flex, confirmation, attempted_confirmation, flex_deadline
             self._source_metadata = {}
             positions = self.fetch_positions()
@@ -210,6 +214,17 @@ class SnowballSyncService:
             confirmation.fetch(days=1, through=through, budget=remaining)
             return positions
 
+        def fetch():
+            nonlocal performance
+            positions = fetch_core()
+            if os.getenv(PERFORMANCE_QUERY_ENV):
+                if performance is None:
+                    performance = PerformanceHistory(self.account_id)
+                    remaining = min(PERFORMANCE_BUDGET_SECONDS, flex_deadline - monotonic())
+                    performance.fetch(budget=remaining)
+                self._source_metadata["performance_flex_query"] = performance.receipt
+            return positions
+
         def publish(session, run_id):
             history.publish(session, run_id)
             flex.publish(session, run_id)
@@ -223,6 +238,8 @@ class SnowballSyncService:
                     confirmation.receipt.update(reason_code="IBKR_CONFIRMATION_PRELIMINARY_HISTORY_NOT_COMMITTED",
                                                 gap_reason_code="IBKR_CONFIRMATION_RECONCILIATION_UNKNOWN")
                 confirmation.publish(session, run_id)
+            if performance:
+                performance.publish(session, run_id)
 
         return repo.synchronize(
             "snowball", self.account_id, fetch, triggered_by=triggered_by,

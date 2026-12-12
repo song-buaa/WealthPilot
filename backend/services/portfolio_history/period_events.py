@@ -153,14 +153,14 @@ def economic_revision(event):
 
 def append_period_evidence(session, portfolio_id, broker, account_id, *, channel, source_sha256,
                            start, end, events, source_document, coverage_proof=None, definition_document=None,
-                           reviewed_boundary_document=None):
+                           reviewed_boundary_document=None, commit=True):
     """Caller owns the import policy and authorization. Only verified adapters should call this."""
     if (not _identifier(channel) or not _sha(source_sha256) or not start < end
             or not isinstance(source_document, bytes) or not 0 < len(source_document) <= MAX_REPORT
             or hashlib.sha256(source_document).hexdigest() != source_sha256
             or len(events) > MAX_EVENTS):
         raise ValueError("PERIOD_EVIDENCE_INVALID")
-    if session.in_transaction():
+    if (commit and session.in_transaction()) or (not commit and not session.in_nested_transaction()):
         raise ValueError("HISTORY_IMPORT_REQUIRES_NEW_TRANSACTION")
     if coverage_proof is not None:
         kinds = coverage_proof.get("complete_kinds")
@@ -201,7 +201,8 @@ def append_period_evidence(session, portfolio_id, broker, account_id, *, channel
     if boundary_proof is not None:
         signed.append(boundary_proof)
     digest = fingerprint(signed)
-    session.execute(text("BEGIN IMMEDIATE"))
+    if commit:
+        session.execute(text("BEGIN IMMEDIATE"))
     try:
         if broker in BANK_ITEMS:
             _bank_owner(session, portfolio_id, broker, account_id)
@@ -211,7 +212,8 @@ def append_period_evidence(session, portfolio_id, broker, account_id, *, channel
             raise ValueError("PERIOD_EVENT_OWNER_UNPROVEN")
         receipt_id = fingerprint([portfolio_id, broker, account_id, source, digest])
         if session.get(HistoryImport, receipt_id) is not None:
-            session.rollback()
+            if commit:
+                session.rollback()
             return receipt_id
         previous = session.query(HistoryEvent).filter(
             HistoryEvent.portfolio_id == portfolio_id, HistoryEvent.broker == broker,
@@ -247,8 +249,10 @@ def append_period_evidence(session, portfolio_id, broker, account_id, *, channel
                 kind=kind, instrument_key=identity, symbol=PERIOD_NAMESPACE, currency=event["currency"],
                 executed_at=event.get("event_at") or event["business_date"], import_id=receipt_id,
                 external_id=fingerprint([identity, revision, receipt_id]), payload_json=dumps(event)))
-        session.commit()
+        if commit:
+            session.commit()
         return receipt_id
     except Exception:
-        session.rollback()
+        if commit:
+            session.rollback()
         raise
