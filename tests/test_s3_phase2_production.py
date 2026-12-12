@@ -130,3 +130,27 @@ def test_btc_exact_completed_utc_candle_has_no_open_day_fallback():
     assert result['price']==4 and result['quote_time']=='2026-12-12T00:00:00+00:00'
     with pytest.raises(ValueError,match='COMPLETED_DAY_UNAVAILABLE'):
         sources.btc_close(json.dumps([[day+86400,1,9,3,8,20]]).encode(),T0)
+
+
+def test_pdd_binding_uses_completed_session_date_and_preserves_exact_source_clock(monkeypatch):
+    from backend.services.market_data import evidence, financial_research, l1_valuation
+
+    captured = {}
+    monkeypatch.setattr(evidence,'assess',lambda market,**kwargs:
+        captured.update({kwargs['symbol']:market}) or
+        {'symbol':kwargs['symbol'],'as_of':T0.isoformat(),'records':[],'issues':[]})
+    monkeypatch.setattr(financial_research,'build_current',lambda _: {'records':[]})
+    monkeypatch.setattr(financial_research,'annual_owner_cash_history',lambda _: [])
+    monkeypatch.setattr(financial_research,'build_valuation_inputs',lambda _: {})
+    from backend.services.market_data import quality_valuation
+    monkeypatch.setattr(quality_valuation,'propose_foreign_ads_conditional_research',
+                        lambda _: {'status':'INSUFFICIENT_EVIDENCE'})
+    monkeypatch.setattr(l1_valuation,'bind_inputs',lambda assessment,_:
+        assessment.update(l1_valuation_sources={'treasury':{'status':'MISSING'}}))
+    source=inputs()
+    source['quotes']['PDD:US'] = quote('PDD:US',90)|{
+        'quote_time':'2026-12-11T21:00:00Z','time_precision':'MILLISECOND'}
+    result=research.financial_views(source,T0)
+    assert captured['PDD:US']['quote']['data_as_of']=='2026-12-11'
+    assert source['quotes']['PDD:US']['quote_time']=='2026-12-11T21:00:00Z'
+    assert result['PDD:US']['annual'] is None

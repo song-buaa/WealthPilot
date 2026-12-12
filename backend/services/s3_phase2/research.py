@@ -90,7 +90,9 @@ def financial_views(inputs, cutoff):
         market = {}
         if not price_check(row,symbol,currency,cutoff):
             market['quote'] = dict(symbol=symbol, current_price=row['price'], currency=currency,
-                data_as_of=row.get('quote_time') or row['trading_date'], fetched_at=row['fetched_at'],
+                # The Owner Cash binder matches the completed exchange session date.
+                # Exact quote time remains unchanged in the frozen source receipt.
+                data_as_of=row['trading_date'], fetched_at=row['fetched_at'],
                 source=row['provider'], record_id='phase2-quote:'+archive.digest(row),
                 price_basis='close')
         assessment = evidence.assess(market, symbol=symbol, at=cutoff, research=rows,
