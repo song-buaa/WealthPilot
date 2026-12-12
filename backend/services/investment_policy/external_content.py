@@ -3,6 +3,7 @@ from hashlib import sha256
 from decimal import Decimal
 import difflib
 import re
+import unicodedata
 from typing import Literal
 
 from .btc_governance import BtcGovernance, verify_btc_scope
@@ -175,6 +176,69 @@ def _issuer_thresholds(old, new, rules):
     return changes
 
 
+# The editable ranges are bounded by the original protected text, never by
+# proposed section numbers supplied by the operator.
+MANUAL_GUIDANCE = {
+    "5.1": ("settlement_and_pending_orders", "不能拿证券市值直接证明明日可以支付人民币贷款。",
+            "\n\n银行流动资金、生活现金、应急储备及还款储备"),
+    "5.3": ("short_term_funding", "也不假定负净资产时该公式仍有解释力。**\n\n", "\n\nBTC投资现阶段"),
+    "7.2": ("pretrade_funding_check", "\n3. ", "\n4. "),
+}
+
+
+def _manual_ranges(raw, document, changed):
+    lines = raw.decode("utf-8").splitlines(keepends=True)
+    result = {}
+    for section in sorted(changed):
+        label, left, right = MANUAL_GUIDANCE[section]
+        start, end = document.sections[section]
+        text = "".join(lines[start:end])
+        if text.count(left) != 1 or text.count(right) != 1:
+            raise PolicyError("MANUAL_GUIDANCE_BOUNDARY_UNVERIFIED")
+        begin, finish = text.index(left) + len(left), text.index(right)
+        if begin >= finish:
+            raise PolicyError("MANUAL_GUIDANCE_BOUNDARY_UNVERIFIED")
+        result[label] = (len("".join(lines[:start])) + begin, len("".join(lines[:start])) + finish)
+    return result
+
+
+def _manual_guidance(old_raw, raw, old, new, changed):
+    before, after = old_raw.decode("utf-8"), raw.decode("utf-8")
+    before_ranges = _manual_ranges(old_raw, old, changed)
+    after_ranges = _manual_ranges(raw, new, changed)
+
+    def split(text, ranges):
+        offset = 0
+        fixed, editable = [], {}
+        for label, (start, end) in sorted(ranges.items(), key=lambda pair: pair[1]):
+            fixed.append(text[offset:start])
+            editable[label] = text[start:end]
+            offset = end
+        fixed.append(text[offset:])
+        return fixed, editable
+
+    old_fixed, old_guidance = split(before, before_ranges)
+    new_fixed, new_guidance = split(after, after_ranges)
+    if old_fixed != new_fixed:
+        raise PolicyError("MANUAL_GUIDANCE_PROTECTED_TEXT_CHANGED")
+    for label, text in new_guidance.items():
+        paragraphs = text.removeprefix("\n\n").split("\n\n")
+        if (label == "pretrade_funding_check" and len(paragraphs) != 1
+                or any(not re.fullmatch(r"(?:[^\W_]|[ ，。；、：！？（）《》“”‘’—–·./-])+", part)
+                       or part != part.strip() or re.match(r"(?:[-]+(?: |$)|[0-9]+\. )", part)
+                       for part in paragraphs)):
+            raise PolicyError("MANUAL_GUIDANCE_PLAIN_PROSE_REQUIRED")
+        # Separate BTC, asset qualification and budget topics have their own
+        # protected contracts. Reject direct references even inside these slots.
+        scoped = unicodedata.normalize("NFKC", text)
+        scoped = re.sub(r"(?:不授权|不得|禁止)自动(?:融资(?:或自动交易)?|交易)(?=[，。、；]|$)", "", scoped)
+        if re.search(r"BTC|比特币|Bitcoin|稳定币|USDT|USDC|衍生品|信用贷|永续|借币|分母|阈值|%"
+                     r"|自动(?:平仓|融资|交易|下单)", scoped, flags=re.IGNORECASE):
+            raise PolicyError("MANUAL_GUIDANCE_RESERVED_POLICY_TOPIC")
+    return {label: {"before": value, "after": new_guidance[label]}
+            for label, value in old_guidance.items() if value != new_guidance[label]}
+
+
 def derive_revision(base, previous_philosophy, previous_policy, philosophy, policy, version, bindings):
     if not isinstance(base, SnapshotV2) or not philosophy.strip() or not policy.strip():
         raise PolicyError("VERSIONED_POLICY_BASE_REQUIRED")
@@ -192,7 +256,14 @@ def derive_revision(base, previous_philosophy, previous_policy, philosophy, poli
     changed = {section for section in old.sections.keys() - {"6.1", "11"}
                if old.ref(section).text.rstrip("\n") != new.ref(section).text.rstrip("\n")}
     denominator = base.allocation.denominator
-    if changed:
+    manual_guidance = {}
+    if denominator == REGISTERED_LIQUID_ASSETS and changed and changed <= MANUAL_GUIDANCE.keys():
+        if philosophy != previous_philosophy:
+            raise PolicyError("MANUAL_GUIDANCE_MUST_BE_STANDALONE")
+        manual_guidance = _manual_guidance(old_raw, policy, old, new, changed)
+        if not manual_guidance:
+            raise PolicyError("MANUAL_GUIDANCE_CHANGE_REQUIRED")
+    elif changed:
         if denominator == REGISTERED_ASSETS and changed == set(LIQUID_SCOPE_EDITS):
             edits, next_denominator = LIQUID_SCOPE_EDITS, REGISTERED_LIQUID_ASSETS
         elif denominator not in REGISTERED_DENOMINATORS and changed == set(REGISTERED_SCOPE_EDITS):
@@ -235,7 +306,9 @@ def derive_revision(base, previous_philosophy, previous_policy, philosophy, poli
         snapshot = ExternalSnapshot(**fields)
     changes = {"executable_thresholds":{key:{"before":pct(prior_rules[key].threshold), "after":pct(value)}
                for key,value in changed_rules.items()}, "descriptive_diff":{}}
-    if changed:
+    if manual_guidance:
+        changes["manual_guidance"] = manual_guidance
+    elif changed:
         changes["registered_asset_scope"] = {"before":base.allocation.denominator, "after":denominator,
             "source_sections":sorted(changed), "funding_and_execution_authority":"UNCHANGED"}
     for label, previous, revised in (("philosophy", content_only(previous_philosophy) if changed else previous_philosophy, philosophy),
