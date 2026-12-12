@@ -205,4 +205,3 @@ def parse_guojin_performance(data, shareholders, *, start, end):
     return {"source_sha256": hashlib.sha256(data).hexdigest(), "rows": len(rows),
             "owner_matched_rows": matched, "counts": dict(counts), "cash_chain": cash_chain,
             "events": _events_unique(events), "issues": sorted(issues)}
-

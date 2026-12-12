@@ -139,4 +139,3 @@ def test_performance_archive_and_publish_do_not_change_gateway_sync(sync, monkey
         assert context["performance_flex_query"]["status"] == "evidence_rejected"
         assert db.query(HistoryEvent).count() == 2
     assert len(list(tmp_path.glob("*.xml"))) == 1
-
