@@ -244,9 +244,25 @@ def main():
     p = commands.add_parser("restore"); p.add_argument("--backup", required=True); p.add_argument("--target", required=True); p.add_argument("--manifest", required=True); p.add_argument("--archive-dir"); p.add_argument("--services-stopped", action="store_true")
     p = commands.add_parser("reference"); p.add_argument("--database", required=True); p.add_argument("--config", required=True); p.add_argument("--output", required=True)
     p = commands.add_parser("check-reference"); p.add_argument("--database", required=True); p.add_argument("--reference", required=True)
+    for command in ("weekly-backup", "weekly-restore", "weekly-import-w50"):
+        p = commands.add_parser(command)
+        p.add_argument("--source", required=True)
+        p.add_argument("--destination", required=True)
+        p.add_argument("--portfolio-id", required=True, type=int)
     args = parser.parse_args()
     result = {"ok": True, "command": args.command}
-    if args.command == "backup":
+    if args.command.startswith("weekly-"):
+        from backend.services.weekly_investment.archive import Archive
+        from backend.services.weekly_investment.maintenance import copy_archive, onboard_w50
+        if args.command == "weekly-import-w50":
+            with closing(Archive(args.destination, args.portfolio_id)) as archive:
+                receipt = onboard_w50(archive, args.source)
+            result.update({key: receipt[key] for key in ("record_id", "bytes", "sha256",
+                                                         "confirmed_on", "archived_at")})
+        else:
+            result.update(copy_archive(args.source, args.destination, args.portfolio_id,
+                                       restore=args.command == "weekly-restore"))
+    elif args.command == "backup":
         backup(args.source, args.destination)
     elif args.command == "verify":
         verify(args.database, private_json(args.manifest))
