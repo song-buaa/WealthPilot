@@ -733,16 +733,22 @@ def run_retention(database, contract_path, *, at=None):
     at = at or datetime.now(timezone.utc)
     today = at.astimezone(BJT).date()
     outcomes = []
-    for offset in (2, 1, 0):
-        day = today - timedelta(days=offset)
+    days = [today - timedelta(days=offset) for offset in (2, 1, 0)]
+    # Keep an unrelated prior-day recovery from blocking the annual capture.
+    if today == ANNUAL_BOUNDARY_DAY:
+        days.insert(0, days.pop())
+    for day in days:
         if day <= OPENING_DAY or at < boundary(day) + timedelta(minutes=10):
             continue
         existing = read_latest(database, contract_path, day)
-        if day == ANNUAL_BOUNDARY_DAY and pending_window(day, at) and existing is None:
-            with _reader(database, contract_path) as (_, portfolio_id):
-                pass
-            view = _capture_observation(database, contract_path, portfolio_id)
-            result, _ = _retain_annual_observation(database, contract_path, portfolio_id, day, view)
+        if day == ANNUAL_BOUNDARY_DAY and existing is None:
+            if pending_window(day, at):
+                with _reader(database, contract_path) as (_, portfolio_id):
+                    pass
+                view = _capture_observation(database, contract_path, portfolio_id)
+                result, _ = _retain_annual_observation(database, contract_path, portfolio_id, day, view)
+            else:
+                result = "NO_ANNUAL_BOUNDARY_EVIDENCE"
             outcomes.append((day.isoformat(), result))
             continue
         if existing and existing["payload"]["reference"].get("wealth_binding") == ANNUAL_BINDING:

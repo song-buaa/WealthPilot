@@ -473,6 +473,47 @@ def test_annual_wealth_only_revision_keeps_original_investment_qualification(dat
             daily.verify_annual_binding(conn, pid, 2, altered)
 
 
+def test_annual_job_reuses_one_frozen_view_and_never_backdates_a_missed_capture(database, monkeypatch):
+    from backend.services.portfolio_history import period_inputs
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    db, contract, _ = database
+    day = daily.ANNUAL_BOUNDARY_DAY
+    cutoff = daily.boundary(day)
+    calls = []
+    view = _view(day)
+    view["totals"] = dict.fromkeys(daily.WEALTH_TOTALS, 0)
+    monkeypatch.setattr(daily, "enabled", lambda *_: True)
+    monkeypatch.setattr("backend.services.wealth_service.freeze_investable_scope", lambda _: None)
+    monkeypatch.setattr(daily, "_snapshot", lambda *_: None)
+
+    def capture(*args):
+        calls.append(args)
+        return view
+
+    monkeypatch.setattr(daily, "_capture_observation", capture)
+    assert (day.isoformat(), "NO_ANNUAL_BOUNDARY_EVIDENCE") in daily.run_retention(
+        db, contract, at=cutoff + timedelta(hours=1))
+    assert not calls and daily.read_latest(db, contract, day) is None
+    assert daily.run_retention(db, contract, at=cutoff + timedelta(minutes=10))[0] == (
+        day.isoformat(), "PUBLISHED")
+    assert len(calls) == 1
+    daily.run_retention(db, contract, at=cutoff + timedelta(minutes=11))
+    assert len(calls) == 1
+
+    with Session(create_engine(f"sqlite:///{db}")) as session:
+        session.connection().exec_driver_sql("BEGIN")
+        december = period_inputs.read_period_inputs(session, 7, daily.OPENING_DAY, day)
+        january = period_inputs.read_period_inputs(session, 7, day, day + timedelta(days=1))
+    shared = daily.read_annual_transition(db, contract)["annual_opening"]
+    assert december["closing_boundary"] == january["opening_boundary"] == shared
+    annual = asset_views.load_view(db, 7, shared["payload"]["reference"]["u1_ref"], contract)
+    assert annual["captured_at"] == view["captured_at"]
+    assert annual["views"] == view["views"]
+    assert annual["totals"] == view["totals"]
+
+
 def test_annual_observation_rolls_back_u1_when_boundary_write_fails(database, monkeypatch):
     db, contract, _ = database
     day = daily.ANNUAL_BOUNDARY_DAY
