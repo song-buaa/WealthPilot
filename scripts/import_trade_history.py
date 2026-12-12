@@ -5,7 +5,7 @@ No order calls. Production apply/read-only broker access require separate approv
 """
 import argparse
 import contextlib
-from datetime import date
+from datetime import date, timedelta
 import hashlib
 import io
 import json
@@ -18,7 +18,81 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT));sys.path.append(str(ROOT/'backend'))
 
 
+def performance_main():
+    """Route reviewed broker-native evidence through the original history writer."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from app.shared_sqlite import private_file, writer_connection
+    from backend.services.portfolio_history.imports import owner_scope
+    from backend.services.portfolio_history.period_events import append_period_evidence
+    from backend.services.portfolio_history.provider_performance import (
+        parse_guojin_performance, parse_ibkr_performance,
+    )
+    from backend.services.portfolio_history.sources import MAX_REPORT
+    from pocs.poc02_wealth_mcp.reader import readonly_snapshot
+
+    parser = argparse.ArgumentParser(description="Preflight broker performance evidence. Default has no writes.")
+    parser.add_argument("--performance-file", required=True)
+    parser.add_argument("--broker", choices=["ibkr", "guojin"], required=True)
+    parser.add_argument("--database", required=True)
+    parser.add_argument("--contract", required=True)
+    parser.add_argument("--portfolio-id", type=int, required=True)
+    parser.add_argument("--start", type=date.fromisoformat, required=True)
+    parser.add_argument("--end", type=date.fromisoformat, required=True, help="Exclusive Beijing period boundary.")
+    parser.add_argument("--guojin-config")
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+    if args.start >= args.end:
+        raise ValueError("HISTORY_COVERAGE_INVALID")
+    source = private_file(args.performance_file, 0o600)
+    if source.stat().st_size > MAX_REPORT:
+        raise ValueError("HISTORY_QUERY_LIMIT")
+    data = source.read_bytes()
+    if args.broker == "ibkr":
+        account = os.environ["IBKR_ACCOUNT"]
+        result = parse_ibkr_performance(data, account,
+            zone=os.getenv("IBKR_FLEX_SOURCE_TIMEZONE", "America/New_York"),
+            requested_start=args.start - timedelta(days=1), requested_end=args.end)
+        channel = "ibkr-performance-flex"
+    else:
+        from services.broker_sync.guojin.native_exports import read_config
+
+        config = read_config(args.guojin_config)
+        account = config["account_id"]
+        if config["portfolio_id"] != args.portfolio_id:
+            raise ValueError("HISTORY_OWNER_UNPROVEN")
+        result = parse_guojin_performance(data, config["shareholder_accounts"], start=args.start, end=args.end)
+        channel = "guojin-native-period"
+    events = [event for event in result["events"]
+              if args.start.isoformat() <= event["business_date"] < args.end.isoformat()]
+    with readonly_snapshot(args.database, args.contract) as connection, Session(bind=connection, autoflush=False) as db:
+        owner_scope(db, args.portfolio_id, args.broker, account)
+    report = {"status": "validated_only", "events": len(events), "source_sha256": result["source_sha256"],
+              "issues": result["issues"]}
+    if args.apply:
+        if not events:
+            raise ValueError("HISTORY_COVERAGE_INVALID")
+        engine = create_engine("sqlite://", creator=lambda: writer_connection(args.database, args.contract))
+        try:
+            from app.b2_schema import verify as verify_history_schema
+
+            with engine.connect() as conn:
+                verify_history_schema(conn.connection.driver_connection)
+            with Session(engine) as db:
+                receipt = append_period_evidence(db, args.portfolio_id, args.broker, account, channel=channel,
+                    source_sha256=result["source_sha256"], start=args.start, end=args.end, events=events,
+                    source_document=data)
+            report.update(status="published", receipt_ref=receipt)
+        finally:
+            engine.dispose()
+    print(json.dumps(report))
+
+
+
 def main():
+    if "--performance-file" in sys.argv[1:]:
+        return performance_main()
     if "--download-flex-recent" in sys.argv[1:]:
         from services.broker_sync.snowball.flex_history import FlexHistory
 

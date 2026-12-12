@@ -1,0 +1,141 @@
+from datetime import date
+from hashlib import sha256
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+from app.models import Position
+from backend.services.action.ownership import stored_account_ref
+from backend.services.portfolio_history import daily_state as daily
+from backend.services.portfolio_history.period_events import append_period_evidence
+from backend.services.portfolio_history.period_inputs import read_period_inputs
+from backend.services.portfolio_history.provider_performance import parse_guojin_performance, parse_ibkr_performance
+from tests.test_daily_asset_state import _view, database  # noqa: F401
+from tests.test_period_performance import calculate
+from tests.test_ibkr_history_sync import history_db, sync  # noqa: F401
+
+
+START = date(2026, 12, 1)
+END = date(2026, 12, 9)
+OWNER = "fixture"
+IBKR = b"""<FlexQueryResponse type="AF"><FlexStatements>
+<FlexStatement accountId="fixture" fromDate="20261201" toDate="20261201">
+<EquitySummaryInBase><EquitySummaryByReportDateInBase reportDate="20261201" currency="USD" total="200"/></EquitySummaryInBase>
+<CashReport><CashReportCurrency currency="HKD" levelOfDetail="Currency" deposits="15" endingCash="18" endingSettledCash="16"/></CashReport>
+<StmtFunds><StatementOfFundsLine activityCode="DEP" transactionID="x"/></StmtFunds>
+<CashTransactions><CashTransaction type="Deposits/Withdrawals" transactionID="x" dateTime="20261130;22:00:00" currency="HKD" amount="15"/></CashTransactions>
+<ConversionRates><ConversionRate fromCurrency="HKD" toCurrency="USD" reportDate="20261201" rate="0.12"/>
+<ConversionRate fromCurrency="CNY" toCurrency="USD" reportDate="20261201" rate="0.15"/></ConversionRates>
+</FlexStatement></FlexStatements></FlexQueryResponse>"""
+
+
+def test_flex_daily_nav_cash_date_and_matched_principal(database):
+    parsed = parse_ibkr_performance(IBKR, OWNER, zone="America/New_York",
+                                    requested_start=START, requested_end=END)
+    assert parsed["nav"][0]["total"] == "200"
+    assert parsed["days"]["2026-12-01"]["cash"][0]["endingSettledCash"] == "16"
+    event, = parsed["events"]
+    assert event["business_date"] == "2026-12-01"
+    assert event["event_at"] == "2026-12-01T03:00:00+00:00"
+    assert event["fx_ref"]["rate"] == "0.8"
+    with pytest.raises(ValueError, match="OWNER_UNPROVEN"):
+        parse_ibkr_performance(IBKR, "wrong", zone="America/New_York",
+                               requested_start=START, requested_end=END)
+    with pytest.raises(ValueError, match="CASH_REPORT_MISMATCH"):
+        parse_ibkr_performance(IBKR.replace(b'deposits="15"', b'deposits="14"'), OWNER,
+                               zone="America/New_York", requested_start=START, requested_end=END)
+
+    path, contract, _ = database
+    view = _view(START)
+    ref = stored_account_ref(7, SimpleNamespace(broker="snowball", broker_account_id=OWNER, platform="IBKR"))
+    view["data_quality"]["accounts"][0]["account_ref"] = ref
+    daily.publish(path, contract, 7, daily.project(START, view), reason="PO_APPROVED_U1_100")
+    engine = create_engine(f"sqlite:///{path}")
+    with Session(engine) as session:
+        session.add(Position(portfolio_id=7, name="fixture", platform="IBKR", asset_class="固收",
+                             broker="snowball", broker_account_id=OWNER, currency="USD", quantity=1))
+        session.commit()
+    with Session(engine) as session, session.begin():
+        session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        args = {"channel": "ibkr-performance-flex", "source_sha256": sha256(IBKR).hexdigest(),
+                "start": START, "end": END, "events": parsed["events"], "source_document": IBKR, "commit": False}
+        with session.begin_nested():
+            receipt = append_period_evidence(session, 7, "ibkr", OWNER, **args)
+            assert append_period_evidence(session, 7, "ibkr", OWNER, **args) == receipt
+    with Session(engine) as session:
+        session.connection().exec_driver_sql("BEGIN")
+        evidence = read_period_inputs(session, 7, START, END)
+    event, = evidence["events"]
+    assert event["cny_amount"] == "12"
+    assert evidence["sources"][0]["accounts"][0]["principal_coverage"] == "PARTIAL"
+    output = calculate(evidence, start=START, end=END)
+    assert output.portfolio.net_investment_gain.status == "UNKNOWN"
+
+
+def test_guojin_wrong_channel_cannot_contribute_financial_event():
+    raw = """日期	成交日期	流水号	操作	发生金额	本次金额	交易市场	股东帐户	货币单位
+20261201	20261201	id1	港股通组合费收取	-1	9	沪HK	="APPROVED"	人民币
+20261201	20261201	id2	港股通组合费收取	-1	8	深HK	="UNPROVEN"	人民币
+20261201	20261201	id3	银行转取	-2	6	上海Ａ股		人民币
+""".encode("gb18030")
+    parsed = parse_guojin_performance(raw, {"APPROVED"}, start=START, end=END)
+    assert parsed["cash_chain"] == 2
+    assert parsed["owner_matched_rows"] == 1
+    assert [event["kind"] for event in parsed["events"]] == ["FEE"]
+    assert "GUOJIN_ROW_OWNER_UNVERIFIED" in parsed["issues"]
+    with pytest.raises(ValueError, match="OWNER_UNPROVEN"):
+        parse_guojin_performance(raw, {"WRONG"}, start=START, end=END)
+
+
+
+def test_performance_archive_and_publish_do_not_change_gateway_sync(sync, monkeypatch, tmp_path):
+    from datetime import datetime
+    import json
+
+    from backend.services.portfolio_history.models import HistoryEvent
+    from services.broker_sync.models import PositionSnapshotRun
+    from services.broker_sync.snowball import performance_history
+    from services.broker_sync.snowball.flex_client import FlexClient, FlexReport
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, zone):
+            return cls(2026, 12, 2, 12, tzinfo=zone)
+
+    observed = []
+    document = [IBKR]
+
+    def download(self, start, end, *, budget):
+        observed.append((start, end, budget))
+        return FlexReport(document[0], "2026-12-02T17:00:00+00:00")
+
+    tmp_path.chmod(0o700)
+    monkeypatch.setenv("IBKR_FLEX_ARCHIVE_DIR", str(tmp_path))
+    monkeypatch.setenv("IBKR_FLEX_TOKEN", "123456")
+    monkeypatch.setenv(performance_history.PERFORMANCE_QUERY_ENV, "123")
+    monkeypatch.delenv("IBKR_FLEX_QUERY_ID", raising=False)
+    monkeypatch.delenv("IBKR_TRADE_CONFIRMATION_QUERY_ID", raising=False)
+    monkeypatch.setattr(performance_history, "datetime", Clock)
+    monkeypatch.setattr(FlexClient, "download", download)
+
+    first = sync.run()
+    with sync.db() as db:
+        run = db.get(PositionSnapshotRun, first)
+        assert run.status == "success"
+        context = json.loads(run.context_json)
+        assert context["performance_flex_query"]["committed"]
+        assert db.query(HistoryEvent).count() == 2
+    assert observed[0][1:] == (START, performance_history.PERFORMANCE_BUDGET_SECONDS)
+    assert len(list(tmp_path.glob("*.xml"))) == 1
+
+    document[0] = IBKR.replace(b'accountId="fixture"', b'accountId="wrong"')
+    second = sync.run()
+    with sync.db() as db:
+        run = db.get(PositionSnapshotRun, second)
+        assert run.status == "success"
+        context = json.loads(run.context_json)
+        assert context["performance_flex_query"]["status"] == "evidence_rejected"
+        assert db.query(HistoryEvent).count() == 2
+    assert len(list(tmp_path.glob("*.xml"))) == 1
