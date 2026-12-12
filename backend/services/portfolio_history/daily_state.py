@@ -332,6 +332,29 @@ def verify_annual_binding(conn, portfolio_id, revision, payload):
             or view.get("portfolio_id") != portfolio_id or view.get("snapshot_id") != ref.get("u1_ref")
             or _instant(view.get("captured_at")) != _instant(payload["captured_at_utc"])):
         raise ValueError("DAILY_STATE_RECORD_INVALID")
+    anchor_digest = ref.get("investment_anchor_sha256")
+    if anchor_digest:
+        anchor = execute(
+            f"SELECT evidence_sha256, payload_json FROM {TABLE} WHERE portfolio_id=? "
+            "AND business_date=? AND revision=1",
+            (portfolio_id, payload["business_date"]),
+        ).fetchone()
+        if not anchor or revision <= 1:
+            raise ValueError("DAILY_STATE_RECORD_INVALID")
+        original = json.loads(anchor[1])
+        if (anchor[0] != anchor_digest or _digest(original) != anchor_digest
+                or _investment_facts(original) != _investment_facts(payload)):
+            raise ValueError("DAILY_STATE_RECORD_INVALID")
+        verify_annual_binding(conn, portfolio_id, 1, original)
+
+
+def _investment_facts(payload):
+    """The published investment boundary, excluding wealth-only revision metadata."""
+    reference = {key: value for key, value in payload["reference"].items() if key not in {
+        "u1_ref", "u1_payload_sha256", "wealth_revision", "investment_anchor_sha256",
+    }}
+    return {**{key: value for key, value in payload.items()
+               if key not in {"reference", "previous_revision"}}, "reference": reference}
 
 
 def read_boundary(conn, portfolio_id, day, *, revision=None):
@@ -383,11 +406,13 @@ def retain_late_annual_evidence(database, contract_path, *, at=None, snapshot_id
         existing = read_boundary(conn, portfolio_id, ANNUAL_BOUNDARY_DAY)
         if existing is None:
             return "NO_ANNUAL_BOUNDARY", None
-        if existing["payload"]["reference"].get("wealth_binding") == ANNUAL_BINDING:
-            raise ValueError("ANNUAL_WEALTH_RESTATEMENT_REQUIRES_BOUND_SOURCE")
         if expected_revision is not None and expected_revision != existing["revision"]:
             return "REVISION_CONFLICT", existing["revision"]
-        if exact_restatement:
+        bound = existing["payload"]["reference"].get("wealth_binding") == ANNUAL_BINDING
+        if bound:
+            if not exact_restatement or type(expected_revision) is not int or expected_revision < 1:
+                return "ANNUAL_RESTATEMENT_EXPECTED_REVISION_REQUIRED", existing["revision"]
+        elif exact_restatement:
             if type(expected_revision) is not int or expected_revision < 1:
                 return "ANNUAL_RESTATEMENT_EXPECTED_REVISION_REQUIRED", existing["revision"]
             payload = _annual_source(conn, portfolio_id, snapshot_id, evidence_sha256, at)
@@ -395,6 +420,9 @@ def retain_late_annual_evidence(database, contract_path, *, at=None, snapshot_id
         else:
             payload = _snapshot(conn, portfolio_id, ANNUAL_BOUNDARY_DAY)
             qualified = _improves_boundary(existing, payload)
+    if bound:
+        return _retain_bound_wealth_revision(database, contract_path, portfolio_id, snapshot_id,
+                                             evidence_sha256, at, expected_revision, dry_run)
     if not qualified or not _preserves_annual_inventory(existing["payload"], payload):
         return "NO_BETTER_BOUNDARY_EVIDENCE", existing["revision"]
     if _digest(payload) == existing["evidence_sha256"]:
@@ -405,11 +433,12 @@ def retain_late_annual_evidence(database, contract_path, *, at=None, snapshot_id
                    expected_revision=existing["revision"], reason="LATE_BOUNDARY_EVIDENCE")
 
 
-def _annual_source(conn, portfolio_id, snapshot_id, evidence_sha256, at):
+def _annual_source_view(conn, portfolio_id, snapshot_id, evidence_sha256, at):
     if type(snapshot_id) is not int or snapshot_id < 1 or snapshot_id == 100 or not evidence_sha256:
         raise ValueError("DAILY_STATE_ANNUAL_SOURCE_INVALID")
     row = conn.execute("SELECT payload_json FROM wealth_snapshots WHERE id=? AND portfolio_id=? "
-                       "AND analysis_request_id IS NOT NULL", (snapshot_id, portfolio_id)).fetchone()
+                       "AND analysis_request_id IS NOT NULL AND analysis_request_id NOT GLOB ?",
+                       (snapshot_id, portfolio_id, asset_views.ANNUAL_REQUEST_GLOB)).fetchone()
     if not row or hashlib.sha256(row[0].encode()).hexdigest() != evidence_sha256:
         raise ValueError("DAILY_STATE_ANNUAL_SOURCE_INVALID")
     view = asset_views.decode(row[0])
@@ -419,9 +448,12 @@ def _annual_source(conn, portfolio_id, snapshot_id, evidence_sha256, at):
             or view.get("state") != "ready" or captured is None
             or not boundary(ANNUAL_BOUNDARY_DAY) - timedelta(days=1) <= captured <= at):
         raise ValueError("DAILY_STATE_ANNUAL_SOURCE_INVALID")
-    # The original projection excludes post-boundary effective data. A newer
-    # U1 alone is not evidence for a late restatement.
-    return project(ANNUAL_BOUNDARY_DAY, view, source_ref=ref, source_hash=evidence_sha256)
+    return view
+
+
+def _annual_source(conn, portfolio_id, snapshot_id, evidence_sha256, at):
+    view = _annual_source_view(conn, portfolio_id, snapshot_id, evidence_sha256, at)
+    return project(ANNUAL_BOUNDARY_DAY, view, source_ref=view["snapshot_id"], source_hash=evidence_sha256)
 
 
 def publish(database, contract_path, portfolio_id, payload, *, expected_revision=0, reason):
@@ -522,7 +554,6 @@ def _annual_registered_wealth(view, day):
 
 def _retain_annual_observation(database, contract_path, portfolio_id, day, view):
     """Publish a single retained U1 and the first annual revision atomically."""
-    from backend.services.wealth_service import freeze_investable_scope
 
     captured = _instant(view.get("captured_at"))
     if (day != ANNUAL_BOUNDARY_DAY or view.get("portfolio_id") != portfolio_id
@@ -535,26 +566,100 @@ def _retain_annual_observation(database, contract_path, portfolio_id, day, view)
         verify_schema(conn)
         if existing := read_boundary(conn, portfolio_id, day):
             return "UNCHANGED", existing["revision"]
-        totals = view["totals"]
-        cursor = conn.execute("""INSERT INTO wealth_snapshots
-            (portfolio_id, recorded_at, analysis_request_id, total_assets, total_liabilities,
-             net_worth, investment_assets, investment_profit_loss, non_investment_assets,
-             pension_benefit_value) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (portfolio_id, _sql_time(captured), f"@annual:{day.isoformat()}:1",
-             *(totals[key] for key in WEALTH_TOTALS)))
-        ref = f"asset-view:v1:{cursor.lastrowid}"
-        view = {**view, "snapshot_id": ref, "annual_wealth_boundary": {
-            "binding": ANNUAL_BINDING, "business_date": day.isoformat(), "revision": 1,
-            "boundary_at_utc": boundary(day).isoformat(),
-        }}
-        freeze_investable_scope(view)
-        view["annual_registered_wealth"] = _annual_registered_wealth(view, day)
-        encoded = asset_views.dumps(view)
-        conn.execute("UPDATE wealth_snapshots SET payload_json=? WHERE id=?", (encoded, cursor.lastrowid))
+        from backend.services.wealth_service import freeze_investable_scope
+
+        view = {**view, "annual_registered_wealth": _annual_registered_wealth(view, day)}
+        view, encoded = _write_annual_view(conn, portfolio_id, day, view, 1, freeze_investable_scope)
+        ref = view["snapshot_id"]
         payload = project(day, view, source_ref=ref, source_hash=hashlib.sha256(encoded.encode()).hexdigest())
         payload["reference"].update(wealth_binding=ANNUAL_BINDING, wealth_revision="1")
         _insert_revision(conn, portfolio_id, payload, 1, "DAILY_CAPTURE")
     return "PUBLISHED", 1
+
+
+def _write_annual_view(conn, portfolio_id, day, view, revision, bind_scope):
+    cursor = conn.execute("""INSERT INTO wealth_snapshots
+        (portfolio_id, recorded_at, analysis_request_id, total_assets, total_liabilities,
+         net_worth, investment_assets, investment_profit_loss, non_investment_assets,
+         pension_benefit_value) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (portfolio_id, _sql_time(_instant(view["captured_at"])), f"@annual:{day.isoformat()}:{revision}",
+         *(view["totals"][key] for key in WEALTH_TOTALS)))
+    ref = f"asset-view:v1:{cursor.lastrowid}"
+    view = {**view, "snapshot_id": ref, "annual_wealth_boundary": {
+        "binding": ANNUAL_BINDING, "business_date": day.isoformat(), "revision": revision,
+        "boundary_at_utc": boundary(day).isoformat(),
+    }}
+    bind_scope(view)
+    encoded = asset_views.dumps(view)
+    conn.execute("UPDATE wealth_snapshots SET payload_json=? WHERE id=?", (encoded, cursor.lastrowid))
+    return view, encoded
+
+
+def _wealth_amendments(previous, candidate, excluded_refs):
+    prior = {item["source_ref"]: item for item in previous["items"]}
+    replacements = {}
+    for item in candidate["items"]:
+        ref = item["source_ref"]
+        original = prior.get(ref)
+        if (ref in excluded_refs or original is None or item["boundary_quality"] == "UNKNOWN"
+                or original["boundary_cny_amount"] == item["boundary_cny_amount"]):
+            continue
+        identity = ("scope", "item_type", "currency", "amount_semantics", "included_in_core_wealth")
+        if all(item[field] == original[field] for field in identity):
+            replacements[ref] = item
+    return replacements
+
+
+def _retain_bound_wealth_revision(database, contract_path, portfolio_id, snapshot_id,
+                                  digest, at, expected_revision, dry_run):
+    day = ANNUAL_BOUNDARY_DAY
+    with closing(writer_connection(database, contract_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if verify(database, contract_path, connection=conn)["portfolio_id"] != portfolio_id:
+            raise ValueError("DAILY_STATE_PORTFOLIO_MISMATCH")
+        verify_schema(conn)
+        current = read_boundary(conn, portfolio_id, day)
+        if not current or current["revision"] != expected_revision:
+            return "REVISION_CONFLICT", current["revision"] if current else None
+        payload = current["payload"]
+        reference = payload["reference"]
+        if reference.get("wealth_binding") != ANNUAL_BINDING:
+            raise ValueError("DAILY_STATE_RECORD_INVALID")
+        candidate = _annual_source_view(conn, portfolio_id, snapshot_id, digest, at)
+        row = conn.execute("SELECT payload_json FROM wealth_snapshots WHERE id=? AND portfolio_id=?",
+                           (asset_views.snapshot_number(reference["u1_ref"]), portfolio_id)).fetchone()
+        original = asset_views.decode(row[0])
+        wealth = original["annual_registered_wealth"]
+        excluded = {item["component_ref"] for source in payload["sources"] for account in source["accounts"]
+                    for item in account["components"]}
+        excluded.update(f"wealth:{item_id}" for item_ids in BANK_ITEMS.values() for item_id in item_ids)
+        updates = _wealth_amendments(wealth, _annual_registered_wealth(candidate, day), excluded)
+        if not updates:
+            return "NO_BETTER_BOUNDARY_EVIDENCE", expected_revision
+        if dry_run:
+            return "WOULD_APPEND_REVISION", expected_revision
+        amendment = {"u1_ref": candidate["snapshot_id"], "u1_payload_sha256": digest,
+                     "captured_at": candidate["captured_at"]}
+        revised = {**original, "annual_registered_wealth": {
+            **wealth, "items": [{**updates[item["source_ref"]], "amendment_source": amendment}
+                                if item["source_ref"] in updates else item for item in wealth["items"]],
+        }}
+
+        def keep_scope(view):
+            internal = view.get("internal", {})
+            scope = internal.get("registered_bank_scope")
+            if scope is not None:
+                view["internal"] = {**internal, "registered_bank_scope": {**scope, "snapshot_id": view["snapshot_id"]}}
+
+        revision = expected_revision + 1
+        view, encoded = _write_annual_view(conn, portfolio_id, day, revised, revision, keep_scope)
+        reference = {**reference, "u1_ref": view["snapshot_id"],
+                     "u1_payload_sha256": hashlib.sha256(encoded.encode()).hexdigest(), "wealth_revision": str(revision),
+                     "investment_anchor_sha256": reference.get("investment_anchor_sha256", current["evidence_sha256"])}
+        payload = {**payload, "previous_revision": expected_revision, "reference": reference}
+        verify_annual_binding(conn, portfolio_id, revision, payload)
+        _insert_revision(conn, portfolio_id, payload, revision, "LATE_BOUNDARY_EVIDENCE")
+        return "PUBLISHED", revision
 
 
 def _current_observation(database, contract_path, portfolio_id, day):

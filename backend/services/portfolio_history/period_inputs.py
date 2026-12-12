@@ -214,6 +214,10 @@ def _spot_opening_run(session, portfolio_id, record, account):
 
 def _qualify_boundary(record, identities, *, session=None, portfolio_id=None, reviewed=None):
     payload = record["payload"]
+    # The reader verifies that a wealth-only revision preserved the investment facts.
+    anchor = payload["reference"].get("investment_anchor_sha256")
+    proof_revision = 1 if anchor else record["revision"]
+    proof_digest = anchor or record["evidence_sha256"]
     sources = []
     for group in payload["sources"]:
         accounts = []
@@ -260,7 +264,7 @@ def _qualify_boundary(record, identities, *, session=None, portfolio_id=None, re
             if not refs:
                 issues.add("BOUNDARY_SOURCE_UNPROVEN")
             key = (group["source"], account["account_ref"], payload["business_date"],
-                   record["revision"], record["evidence_sha256"])
+                   proof_revision, proof_digest)
             supplied = (reviewed or {}).get(key, [])
             if supplied:
                 refs.update(ref for _, ref in supplied)
