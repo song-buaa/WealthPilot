@@ -9,6 +9,7 @@ import subprocess
 
 
 AREAS = (
+    ("backend/services/weekly_investment/", ("tests/test_weekly_investment.py",)),
     ("app/asset_views.py", ("tests/test_u1_asset_views.py", "tests/test_u1_api.py")),
     ("app/fx_service.py", ("tests/test_cnh_fx.py", "tests/test_u1_asset_views.py")),
     ("backend/services/asset_analysis.py", ("tests/test_u1_api.py", "tests/test_u1_asset_views.py")),

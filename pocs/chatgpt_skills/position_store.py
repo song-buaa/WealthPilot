@@ -127,7 +127,11 @@ class PositionStore:
             raise StoreError('RESULT_ARTIFACT_CORRUPT') from None
 
     def write(self, name, value, *, immutable=False):
-        raw = encode(value)
+        self.write_bytes(name, encode(value), immutable=immutable)
+
+    def write_bytes(self, name, raw, *, immutable=False):
+        if not re.fullmatch(self.NAME_PATTERN, name):
+            raise StoreError('RESULT_STORAGE_UNSAFE')
         used = 0
         for entry in os.listdir(self.fd):
             info = os.stat(entry, dir_fd=self.fd, follow_symlinks=False)

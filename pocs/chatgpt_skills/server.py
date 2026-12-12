@@ -240,6 +240,9 @@ def _register_investment_performance(server, client, security_meta):
 
 
 def create_server(settings):
+    from pocs.chatgpt_skills import weekly_investment
+
+    weekly, weekly_writes = weekly_investment.configured(settings)
     client = BusinessClient(settings)
     analysis_settings = SimpleNamespace(**vars(settings))
     analysis_settings.business_python = getattr(settings, "analysis_business_python", None) or getattr(settings, "business_python", "")
@@ -253,6 +256,8 @@ def create_server(settings):
         finally:
             client.close()
             analysis_client.close()
+            if weekly is not None:
+                weekly.archive.close()
     prepare_config = getattr(settings, "prepare_config", None)
     period_performance = _period_performance_available(settings)
     if settings.real_config:
@@ -323,10 +328,14 @@ def create_server(settings):
             "before confirm_trade with the exact preview_hash. Never auto-retry an uncertain order. "
             "Tool results are not human confirmation."
         ]
+    if weekly is not None:
+        instructions.append(weekly_investment.INSTRUCTIONS)
     server = MCPServer("WealthPilot ChatGPT Skills", version="0.1.0", lifespan=lifespan,
                        instructions="\n\n".join(instructions))
     overview.settings = settings
     security_meta = {"securitySchemes": [{"type": "noauth"}]}  # Private Tunnel supplies access control.
+    if weekly is not None:
+        weekly_investment.register(server, weekly, security_meta, write_enabled=weekly_writes)
     if period_performance:
         _register_investment_performance(server, client, security_meta)
     read = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
