@@ -471,6 +471,55 @@ def _capture_observation(database, contract_path, portfolio_id):
         return worker_call(path, portfolio_id, "capture_asset_view", {"internal": internal}, frozen=True)
 
 
+def _annual_registered_wealth(view, day):
+    """Distinguish a stored registered amount from an eligible boundary estimate."""
+    from backend.services.wealth_service import _RETIREMENT_TYPES
+
+    cutoff = boundary(day)
+    entries = []
+    for item in view["views"]["get_manual_wealth_items"]["items"]:
+        recorded = item.get("updated_at")
+        effective = item.get("value_as_of")
+        reviewed = item.get("last_verified_at")
+        eligible = (_before(effective, cutoff) and _before(recorded, cutoff)
+                    and (not reviewed or _before(reviewed, cutoff))
+                    and not item.get("already_investment_accounted"))
+        values = _clocks_and_values(item, cutoff, count_ok=eligible,
+                                    effective_at=effective, observed_at=reviewed, manual=True)
+        item_type = item.get("item_type")
+        kind = str(item.get("kind", "")).lower()
+        retirement = _RETIREMENT_TYPES.get(item_type)
+        scope = ("RETIREMENT" if retirement else "LIABILITY" if kind == "liability"
+                 else "HOUSING" if item_type == "housing_fund" else "REGISTERED_ASSET")
+        semantics = (retirement[1] if retirement else
+                     "registered_liability_amount" if kind == "liability" else "registered_account_value")
+        limitations = list(retirement[2]) if retirement else []
+        if _instant(recorded) is None and recorded:
+            limitations.append("REGISTERED_UPDATE_TIMEZONE_UNVERIFIED")
+        if item.get("already_investment_accounted"):
+            limitations.append("REGISTERED_AMOUNT_ALREADY_ACCOUNTED")
+        if semantics == "unknown":
+            values["cny_value"] = None
+        if values["cny_value"] is None:
+            limitations.append("BOUNDARY_VALUE_UNVERIFIED")
+        entries.append({
+            "source_ref": values["component_ref"], "scope": scope, "item_type": item_type,
+            "amount_semantics": semantics, "source_type": item.get("source_type"),
+            "included_in_core_wealth": bool(item.get("included_in_net_worth")) and not retirement,
+            "already_investment_accounted": bool(item.get("already_investment_accounted")),
+            "currency": values["currency"], "registered_native_amount": _decimal(item.get("original_value")),
+            "registered_cny_amount": _decimal(item.get("current_value")),
+            "effective_at": effective, "recorded_at_raw": recorded, "observed_at_raw": reviewed,
+            "recorded_at_utc": _instant(recorded).isoformat() if _instant(recorded) else None,
+            "fx_quote_to_cny": values["fx_quote_to_cny"],
+            "boundary_cny_amount": values["cny_value"],
+            "boundary_quality": "ESTIMATE" if values["cny_value"] is not None else "UNKNOWN",
+            "issues": sorted(set(limitations)),
+        })
+    return {"status": "PARTIAL", "items": sorted(entries, key=lambda item: item["source_ref"]),
+            "financing_coverage": "UNKNOWN", "settlement_coverage": "UNKNOWN", "in_transit_coverage": "UNKNOWN"}
+
+
 def _retain_annual_observation(database, contract_path, portfolio_id, day, view):
     """Publish a single retained U1 and the first annual revision atomically."""
     from backend.services.wealth_service import freeze_investable_scope
@@ -499,6 +548,7 @@ def _retain_annual_observation(database, contract_path, portfolio_id, day, view)
             "boundary_at_utc": boundary(day).isoformat(),
         }}
         freeze_investable_scope(view)
+        view["annual_registered_wealth"] = _annual_registered_wealth(view, day)
         encoded = asset_views.dumps(view)
         conn.execute("UPDATE wealth_snapshots SET payload_json=? WHERE id=?", (encoded, cursor.lastrowid))
         payload = project(day, view, source_ref=ref, source_hash=hashlib.sha256(encoded.encode()).hexdigest())

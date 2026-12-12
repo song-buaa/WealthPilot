@@ -378,6 +378,28 @@ def test_annual_observation_publishes_linked_u1_once(database, monkeypatch):
         daily.read_latest(db, contract, day)
 
 
+def test_annual_registered_wealth_keeps_ineligible_balances_as_observations():
+    day = daily.ANNUAL_BOUNDARY_DAY
+    view = _view(day)
+    items = view["views"]["get_manual_wealth_items"]["items"]
+    items.append({**items[0], "id": 8, "updated_at": items[0]["updated_at"][:19]})
+    items.append({**items[0], "id": 9, "already_investment_accounted": True})
+    items.append({**items[0], "id": 10, "last_verified_at": items[0]["updated_at"][:19]})
+    report = daily._annual_registered_wealth(view, day)
+    entries = {item["source_ref"]: item for item in report["items"]}
+
+    assert report["status"] == "PARTIAL"
+    assert report["settlement_coverage"] == "UNKNOWN"
+    assert entries["wealth:6"]["boundary_cny_amount"] == "100"
+    assert entries["wealth:6"]["boundary_quality"] == "ESTIMATE"
+    for key in ("wealth:7", "wealth:8", "wealth:9", "wealth:10"):
+        assert entries[key]["boundary_cny_amount"] is None
+        assert entries[key]["boundary_quality"] == "UNKNOWN"
+        assert entries[key]["registered_cny_amount"] is not None
+    assert "REGISTERED_UPDATE_TIMEZONE_UNVERIFIED" in entries["wealth:8"]["issues"]
+    assert "REGISTERED_AMOUNT_ALREADY_ACCOUNTED" in entries["wealth:9"]["issues"]
+
+
 def test_annual_observation_rolls_back_u1_when_boundary_write_fails(database, monkeypatch):
     db, contract, _ = database
     day = daily.ANNUAL_BOUNDARY_DAY
