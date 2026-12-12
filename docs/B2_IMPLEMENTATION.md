@@ -140,6 +140,14 @@ Run 的 `history_query` 投影查询完成信号、Gateway 可见范围、查询
 - IBKR 来源的真实 `CASH` 币对逐笔归为 `FX_CONVERSION`，保留执行、费用及排除依据。Flex 以私有 XML 和 B2 证据元数据保留，Gateway 以原私有 Run 证据保留。历史遗留的 IBKR `CASH` 执行在证券读取与收益中排除并披露原因，持久记录保持原样。异常或未知类型报告拒绝原因。逐笔金额与佣金仍用原 Decimal，缺完整期初、转仓、公司行动及窗口证据时成本/收益资格保留 UNKNOWN。
 
 
+### 期间收益证据
+
+独立可选 Backend 私有键 `IBKR_PERFORMANCE_FLEX_QUERY_ID` 指向同一账户的按日报告 Activity Flex 模板。复用原 Token、原件目录和下载节奏。原 22:00 或指定账户同步先处理原 Activity、TCF 和持仓，收益证据仅占其余原总 Flex 预算的最多 16 秒。同一任务最多发起一次收益证据报表，失败由独立 Run 回执展现。未配置时不调用，凭据不传给只读 MCP Worker。
+
+原报表保留日结 NAV、原币账面现金、已结算现金和币对。收益投影独立核对 Cash Transactions、Statement of Funds 的稳定身份及 Cash Report 的原币合计后才保存本金事件。原件日结时钟不能直接作为北京时间零点，缺乏确认的本金覆盖、转账、融资、结算和零活动不能自动升级为完整。已验证经济事件通过原 HistoryImport/HistoryEvent 期间命名空间保存；原 B2 成交、币对换汇及普通收益不重复归集。收益写入使用原同步事务内 savepoint，证据冲突不覆盖既有历史事实。
+
+显式历史补证沿同一导入脚本的 `--performance-file` 分支。选择 IBKR 或国金、私有共享库合同与北京日期区间（右开）；国金还须提供现有私有 Native 账户配置。默认预检，真实导入须明确授权后才可用 `--apply`。国金资金明细中的股东标识逐行匹配原 allowlist；未核深圳或无股东身份的行保留缺证，不能输出已核事件。无柜台发生额的冻结/解冻不当作本金或费用。端点对账单与流水证据分开核实。
+
 ### Trade Confirmation Flex 条件式补证
 
 - 可选私有配置 `IBKR_TRADE_CONFIRMATION_QUERY_ID` 指向不同于 Activity 的同账户 XML / Execution 模板。复用原 `IBKR_FLEX_TOKEN`、归档目录和报表时区。配置缺省保留原路径。没有新增调度、接口或权限。部署时只需由原 Backend 私有启动环境注入此键。

@@ -349,3 +349,247 @@ def test_exact_annual_restatement_corrects_complete_boundary_without_automatic_r
     with daily._reader(db, contract) as (connection, pid):
         old = daily.read_boundary(connection, pid, day, revision=1)
     assert old["status"] == "COMPLETE" and old["evidence_sha256"] != shared["annual_opening"]["evidence_sha256"]
+
+
+def test_annual_observation_publishes_linked_u1_once(database, monkeypatch):
+    db, contract, plan = database
+    day = daily.ANNUAL_BOUNDARY_DAY
+    view = _view(day)
+    view["totals"] = dict.fromkeys(daily.WEALTH_TOTALS, 0)
+    monkeypatch.setattr("backend.services.wealth_service.freeze_investable_scope", lambda _: None)
+
+    assert daily._retain_annual_observation(db, contract, 7, day, view) == ("PUBLISHED", 1)
+    assert daily._retain_annual_observation(db, contract, 7, day, view) == ("UNCHANGED", 1)
+    state = daily.read_annual_transition(db, contract)
+    record = state["annual_opening"]
+    assert record is state["december_closing"]
+    ref = record["payload"]["reference"]
+    frozen = asset_views.load_view(db, 7, ref["u1_ref"], contract)
+    assert ref["wealth_binding"] == daily.ANNUAL_BINDING
+    assert ref["u1_payload_sha256"] == hashlib.sha256(asset_views.dumps(frozen).encode()).hexdigest()
+    assert frozen["annual_wealth_boundary"]["revision"] == record["revision"] == 1
+    assert verify(db, contract)["schema_sha256"] == plan["target_schema_sha256"]
+    with pytest.raises(ValueError, match="ASSET_VIEW_NOT_FOUND"):
+        asset_views.latest_view(db, 7, contract)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE wealth_snapshots SET payload_json=payload_json || ' ' WHERE id=?",
+                     (asset_views.snapshot_number(ref["u1_ref"]),))
+    with pytest.raises(ValueError, match="DAILY_STATE_RECORD_INVALID"):
+        daily.read_latest(db, contract, day)
+
+
+def test_annual_registered_wealth_keeps_ineligible_balances_as_observations():
+    day = daily.ANNUAL_BOUNDARY_DAY
+    view = _view(day)
+    items = view["views"]["get_manual_wealth_items"]["items"]
+    items.append({**items[0], "id": 8, "updated_at": items[0]["updated_at"][:19]})
+    items.append({**items[0], "id": 9, "already_investment_accounted": True})
+    items.append({**items[0], "id": 10, "last_verified_at": items[0]["updated_at"][:19]})
+    report = daily._annual_registered_wealth(view, day)
+    entries = {item["source_ref"]: item for item in report["items"]}
+
+    assert report["status"] == "PARTIAL"
+    assert report["settlement_coverage"] == "UNKNOWN"
+    assert entries["wealth:6"]["boundary_cny_amount"] == "100"
+    assert entries["wealth:6"]["boundary_quality"] == "ESTIMATE"
+    for key in ("wealth:7", "wealth:8", "wealth:9", "wealth:10"):
+        assert entries[key]["boundary_cny_amount"] is None
+        assert entries[key]["boundary_quality"] == "UNKNOWN"
+        assert entries[key]["registered_cny_amount"] is not None
+    assert "REGISTERED_UPDATE_TIMEZONE_UNVERIFIED" in entries["wealth:8"]["issues"]
+    assert "REGISTERED_AMOUNT_ALREADY_ACCOUNTED" in entries["wealth:9"]["issues"]
+
+
+def test_annual_wealth_only_revision_keeps_original_investment_qualification(database, monkeypatch):
+    from backend.api import asset_analysis
+    from backend.services.portfolio_history import period_inputs
+
+    def wealth_view(view):
+        view["data_quality"]["issues"] = []
+        view["totals"] = dict.fromkeys(daily.WEALTH_TOTALS, 0)
+        projection = {"status": "ok", "issues": [], "total_assets": 100, "total_liabilities": 100, "net_worth": 0}
+        view["views"]["wealth_summary"] = projection
+        view["views"]["get_wealth_overview"] = dict(
+            schema_version="poc02.wealth-overview.v1", synthetic=True, currency="CNY", amount_unit="minor",
+            minor_unit_scale=2, total_assets_minor=10000, total_liabilities_minor=10000, net_worth_minor=0,
+            queried_at=view["captured_at"], data_updated_date=None, oldest_component_date=None, status="ok",
+            issues=[], sources={}, scope="fixture", notice="isolated")
+        view["views"]["get_manual_wealth_items"].update(status="ok", issues=[], synthetic=True,
+                                                        queried_at=view["captured_at"], scope="fixture")
+        return view
+
+    db, contract, _ = database
+    day = daily.ANNUAL_BOUNDARY_DAY
+    cutoff = daily.boundary(day)
+    original = wealth_view(_view(day))
+    items_key = "get_manual_wealth_items"
+    items = original["views"][items_key]["items"]
+    items.append({**items[0], "id": 8, "kind": "liability", "item_type": "loan", "included_in_net_worth": True})
+    def bind_scope(view):
+        view["internal"]["registered_bank_scope"]["snapshot_id"] = view["snapshot_id"]
+
+    monkeypatch.setattr("backend.services.wealth_service.freeze_investable_scope", bind_scope)
+    monkeypatch.setattr(daily, "enabled", lambda *_: True)
+    assert daily._retain_annual_observation(db, contract, 7, day, original) == ("PUBLISHED", 1)
+    first = daily.read_latest(db, contract, day)
+
+    def source(view_id, *, amount, late=False, item_id=8):
+        candidate = wealth_view(_view(day))
+        rows = candidate["views"][items_key]["items"]
+        rows[0].update(current_value=999, original_value=999)
+        rows.append({**items[2], "id": item_id, "current_value": amount, "original_value": amount})
+        if late:
+            rows[-1]["updated_at"] = (cutoff + timedelta(hours=1)).isoformat()
+        ref = f"asset-view:v1:{view_id}"
+        candidate.update(snapshot_id=ref, captured_at=(cutoff + timedelta(days=1)).isoformat())
+        bind_scope(candidate)
+        encoded = asset_views.dumps(candidate)
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("""INSERT INTO wealth_snapshots
+              (id,portfolio_id,recorded_at,total_assets,total_liabilities,net_worth,investment_assets,
+               non_investment_assets,pension_benefit_value,analysis_request_id,payload_json)
+               VALUES (?,7,?,0,0,0,0,0,0,?,?)""",
+                         (view_id, daily._sql_time(cutoff + timedelta(days=1)), ref, encoded))
+        return {"snapshot_id": view_id, "evidence_sha256": hashlib.sha256(encoded.encode()).hexdigest(),
+                "at": cutoff + timedelta(days=2)}
+
+    late = source(109, amount=110, late=True)
+    assert daily.retain_late_annual_evidence(db, contract, expected_revision=1, **late) == (
+        "NO_BETTER_BOUNDARY_EVIDENCE", 1)
+    valid = source(110, amount=120)
+    assert daily.retain_late_annual_evidence(db, contract, expected_revision=1, dry_run=True, **valid) == (
+        "WOULD_APPEND_REVISION", 1)
+    assert daily.read_latest(db, contract, day) == first
+    assert daily.retain_late_annual_evidence(db, contract, expected_revision=1, **valid) == ("PUBLISHED", 2)
+    assert daily.retain_late_annual_evidence(db, contract, expected_revision=1, **valid) == ("REVISION_CONFLICT", 2)
+    assert daily.retain_late_annual_evidence(db, contract, expected_revision=2, **valid) == (
+        "NO_BETTER_BOUNDARY_EVIDENCE", 2)
+    shared = daily.read_annual_transition(db, contract)
+    second = shared["annual_opening"]
+    assert second == shared["december_closing"]
+    assert second["payload"]["sources"] == first["payload"]["sources"]
+    assert second["payload"]["reference"]["investment_anchor_sha256"] == first["evidence_sha256"]
+    assert second["evidence_sha256"] != first["evidence_sha256"]
+    frozen = asset_views.load_view(db, 7, second["payload"]["reference"]["u1_ref"], contract)
+    adopted = {row["source_ref"]: row for row in frozen["annual_registered_wealth"]["items"]}
+    assert adopted["wealth:6"]["boundary_cny_amount"] == "100"
+    assert adopted["wealth:8"]["boundary_cny_amount"] == "120"
+    assert adopted["wealth:8"]["amendment_source"]["u1_payload_sha256"] == valid["evidence_sha256"]
+
+    identities = {source: {"coverage": "UNKNOWN", "refs": set()} for source in daily.SOURCES}
+    reviewed = {("IBKR", "a", day.isoformat(), 1, first["evidence_sha256"]): [
+        ({"source_ref": "evidence:test", "net_value_cny": "150", "quality": "ESTIMATE"}, "receipt:test")
+    ]}
+    before = period_inputs._qualify_boundary(first, identities, reviewed=reviewed)
+    after = period_inputs._qualify_boundary(second, identities, reviewed=reviewed)
+    assert before["sources"] == after["sources"]
+    assert after["sources"][0]["accounts"][0]["net_value_cny"] == "150"
+    altered = {**second["payload"], "status": "UNKNOWN"}
+    with daily._reader(db, contract) as (conn, pid):
+        assert daily.read_boundary(conn, pid, day, revision=1) == first
+        with pytest.raises(ValueError, match="DAILY_STATE_RECORD_INVALID"):
+            daily.verify_annual_binding(conn, pid, 2, altered)
+
+
+
+    monkeypatch.setattr(asset_analysis, "fixed_view",
+                        lambda ref: asset_views.load_view(db, 7, ref, contract))
+    ref = second["payload"]["reference"]["u1_ref"]
+    web = asset_analysis.fixed_projection(ref, "wealth_summary")
+    mcp = asset_views.frozen_result(frozen, "get_wealth_overview", {})
+    from pocs.chatgpt_skills.contracts import Details
+    assert web["data_quality"]["annual_wealth"] == mcp["data_quality"]["annual_wealth"]
+    assert web["total_liabilities"] * 100 == mcp["total_liabilities_minor"]
+    assert web["data_quality"]["annual_wealth"]["revision"] == 2
+    assert web["data_quality"]["annual_wealth"]["observation_basis"] == "FROZEN_OBSERVATION"
+    assert web["total_liabilities"] == 100  # Original frozen presentation.
+    assert web["data_quality"]["annual_wealth"]["registered"]["coverage_by_scope"]["LIABILITY"]["qualified_subtotal_cny"] == "120.00"
+    assert web["data_quality"]["annual_wealth"]["boundary_core_net_worth_cny"] is None
+    filtered = asset_views.frozen_result(frozen, "get_manual_wealth_items", {"item_id": 8})
+    assert Details.model_validate(filtered).data_quality["annual_wealth"] == filtered["data_quality"]["annual_wealth"]
+    assert [item["source_ref"] for item in filtered["data_quality"]["annual_wealth"]["registered"]["items"]] == ["wealth:8"]
+
+    new = source(112, amount=35, late=True, item_id=9)
+    proof = {"portfolio_id": 7, "business_date": day.isoformat(), "u1_ref": "asset-view:v1:112",
+             "u1_payload_sha256": new["evidence_sha256"], "items": [{
+                 "source_ref": "wealth:9", "source_sha256": "a"*64, "amount_cny": "35",
+                 "effective_at": cutoff.isoformat(), "observed_at": (cutoff + timedelta(hours=1)).isoformat(),
+             }]}
+    assert daily.retain_late_annual_evidence(db, contract, expected_revision=2, **new) == (
+        "NO_BETTER_BOUNDARY_EVIDENCE", 2)
+    assert daily.retain_late_annual_evidence(db, contract, expected_revision=2, wealth_review=proof, **new) == (
+        "PUBLISHED", 3)
+    third = daily.read_annual_transition(db, contract)["annual_opening"]
+    assert third["payload"]["sources"] == first["payload"]["sources"]
+    third_view = asset_views.load_view(db, 7, third["payload"]["reference"]["u1_ref"], contract)
+    read = asset_views.frozen_result(third_view, "get_manual_wealth_items", {"item_id": 9})
+    amended, = read["data_quality"]["annual_wealth"]["registered"]["items"]
+    assert amended["boundary_cny_amount"] == "35"
+    assert amended["source_effective_at"] == cutoff.isoformat()
+    assert amended["source_observed_at"] != amended["source_effective_at"]
+
+    assert daily.retain_late_annual_evidence(db, contract, expected_revision=3, investment=True, **valid) == (
+        "PUBLISHED", 4)
+    fourth = daily.read_annual_transition(db, contract)
+    assert fourth["annual_opening"] == fourth["december_closing"]
+    assert fourth["annual_opening"]["payload"]["sources"] != first["payload"]["sources"]
+    assert "investment_anchor_sha256" not in fourth["annual_opening"]["payload"]["reference"]
+
+
+def test_annual_job_reuses_one_frozen_view_and_never_backdates_a_missed_capture(database, monkeypatch):
+    from backend.services.portfolio_history import period_inputs
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    db, contract, _ = database
+    day = daily.ANNUAL_BOUNDARY_DAY
+    cutoff = daily.boundary(day)
+    calls = []
+    view = _view(day)
+    view["totals"] = dict.fromkeys(daily.WEALTH_TOTALS, 0)
+    monkeypatch.setattr(daily, "enabled", lambda *_: True)
+    monkeypatch.setattr("backend.services.wealth_service.freeze_investable_scope", lambda _: None)
+    monkeypatch.setattr(daily, "_snapshot", lambda *_: None)
+
+    def capture(*args):
+        calls.append(args)
+        return view
+
+    monkeypatch.setattr(daily, "_capture_observation", capture)
+    assert (day.isoformat(), "NO_ANNUAL_BOUNDARY_EVIDENCE") in daily.run_retention(
+        db, contract, at=cutoff + timedelta(hours=1))
+    assert not calls and daily.read_latest(db, contract, day) is None
+    assert daily.run_retention(db, contract, at=cutoff + timedelta(minutes=10))[0] == (
+        day.isoformat(), "PUBLISHED")
+    assert len(calls) == 1
+    daily.run_retention(db, contract, at=cutoff + timedelta(minutes=11))
+    assert len(calls) == 1
+
+    with Session(create_engine(f"sqlite:///{db}")) as session:
+        session.connection().exec_driver_sql("BEGIN")
+        december = period_inputs.read_period_inputs(session, 7, daily.OPENING_DAY, day)
+        january = period_inputs.read_period_inputs(session, 7, day, day + timedelta(days=1))
+    shared = daily.read_annual_transition(db, contract)["annual_opening"]
+    assert december["closing_boundary"] == january["opening_boundary"] == shared
+    annual = asset_views.load_view(db, 7, shared["payload"]["reference"]["u1_ref"], contract)
+    assert annual["captured_at"] == view["captured_at"]
+    assert annual["views"] == view["views"]
+    assert annual["totals"] == view["totals"]
+
+
+def test_annual_observation_rolls_back_u1_when_boundary_write_fails(database, monkeypatch):
+    db, contract, _ = database
+    day = daily.ANNUAL_BOUNDARY_DAY
+    view = _view(day)
+    view["totals"] = dict.fromkeys(daily.WEALTH_TOTALS, 0)
+    monkeypatch.setattr("backend.services.wealth_service.freeze_investable_scope", lambda _: None)
+
+    def reject(*_):
+        raise RuntimeError("simulated boundary failure")
+
+    monkeypatch.setattr(daily, "_insert_revision", reject)
+    with pytest.raises(RuntimeError, match="simulated boundary failure"):
+        daily._retain_annual_observation(db, contract, 7, day, view)
+    assert daily.read_latest(db, contract, day) is None
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT count(*) FROM wealth_snapshots").fetchone()[0] == 0

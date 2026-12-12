@@ -13,7 +13,7 @@ import sys
 import uuid
 
 from sqlalchemy import text
-from app.asset_views import VERSION, PIPELINE, dumps, decode, now, create_frozen_copy, public_view, ERRORS
+from app.asset_views import ANNUAL_REQUEST_GLOB, VERSION, PIPELINE, dumps, decode, now, create_frozen_copy, public_view, ERRORS
 from app.models import WealthSnapshot, Portfolio
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -90,6 +90,7 @@ class AssetAnalysisPreparation:
                 return self.response(row, payload), None
             if db.query(WealthSnapshot.id).filter(WealthSnapshot.portfolio_id == self.portfolio_id,
                     WealthSnapshot.analysis_request_id.isnot(None),
+                    ~WealthSnapshot.analysis_request_id.op("GLOB")(ANNUAL_REQUEST_GLOB),
                     WealthSnapshot.recorded_at >= (now()-timedelta(minutes=1)).replace(tzinfo=None)).count() >= 6:
                 raise ValueError("ANALYSIS_RATE_LIMITED")
             token = uuid.uuid4().hex
