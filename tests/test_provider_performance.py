@@ -24,7 +24,7 @@ IBKR = b"""<FlexQueryResponse type="AF"><FlexStatements>
 <FlexStatement accountId="fixture" fromDate="20261201" toDate="20261201">
 <EquitySummaryInBase><EquitySummaryByReportDateInBase reportDate="20261201" currency="USD" total="200"/></EquitySummaryInBase>
 <CashReport><CashReportCurrency currency="HKD" levelOfDetail="Currency" deposits="15" endingCash="18" endingSettledCash="16"/></CashReport>
-<StmtFunds><StatementOfFundsLine activityCode="DEP" transactionID="x"/></StmtFunds>
+<StmtFunds><StatementOfFundsLine activityCode="DEP" transactionID="x" currency="HKD" amount="15"/></StmtFunds>
 <CashTransactions><CashTransaction type="Deposits/Withdrawals" transactionID="x" dateTime="20261130;22:00:00" currency="HKD" amount="15"/></CashTransactions>
 <ConversionRates><ConversionRate fromCurrency="HKD" toCurrency="USD" reportDate="20261201" rate="0.12"/>
 <ConversionRate fromCurrency="CNY" toCurrency="USD" reportDate="20261201" rate="0.15"/></ConversionRates>
@@ -72,6 +72,32 @@ def test_flex_daily_nav_cash_date_and_matched_principal(database):
     assert evidence["sources"][0]["accounts"][0]["principal_coverage"] == "PARTIAL"
     output = calculate(evidence, start=START, end=END)
     assert output.portfolio.net_investment_gain.status == "UNKNOWN"
+
+
+@pytest.mark.parametrize("code,currency,posted", [
+    ("WITH", "USD", "-99"),
+    ("DEP", "HKD", "14"),
+    ("DEP", "CNH", "15"),
+    ("DEP", "USD", "1.81"),
+])
+def test_flex_crosscheck_rejects_conflicting_funds_leg(code, currency, posted):
+    raw = IBKR.replace(b'activityCode="DEP" transactionID="x" currency="HKD" amount="15"',
+                       f'activityCode="{code}" transactionID="x" currency="{currency}" amount="{posted}"'.encode())
+    raw = raw.replace(b'currency="HKD" amount="15"/></CashTransactions>',
+                      b'currency="HKD" amount="15" fxRateToBase="0.12"/></CashTransactions>')
+    result = parse_ibkr_performance(raw, OWNER, zone="America/New_York", requested_start=START, requested_end=END)
+    assert not result["events"]
+    assert "IBKR_EXTERNAL_CASH_CONFLICT" in result["issues"]
+
+
+def test_flex_crosscheck_accepts_proven_base_translation():
+    raw = IBKR.replace(b'activityCode="DEP" transactionID="x" currency="HKD" amount="15"',
+                       b'activityCode="DEP" transactionID="x" currency="USD" amount="1.8"')
+    raw = raw.replace(b'currency="HKD" amount="15"/></CashTransactions>',
+                      b'currency="HKD" amount="15" fxRateToBase="0.12"/></CashTransactions>')
+    result = parse_ibkr_performance(raw, OWNER, zone="America/New_York", requested_start=START, requested_end=END)
+    assert [event["kind"] for event in result["events"]] == ["EXTERNAL_CASH"]
+
 
 
 def test_guojin_wrong_channel_cannot_contribute_financial_event():
