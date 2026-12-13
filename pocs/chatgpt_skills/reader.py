@@ -41,7 +41,7 @@ def read_history(path, portfolio_id, arguments, *, database_contract=None, synth
             return query(db,portfolio_id,**request.model_dump(mode='json',exclude={'snapshot_id'}),synthetic=synthetic)
 
 
-def read_investment_performance(path, portfolio_id, arguments, *, database_contract=None):
+def read_investment_performance(path, portfolio_id, arguments, *, database_contract=None, broker_reference_path=None):
     """Run the 4.7 calculation within the bound Portfolio's existing read snapshot."""
     from app.models import Portfolio
     from backend.services.portfolio_history.period_performance import query_performance
@@ -56,7 +56,12 @@ def read_investment_performance(path, portfolio_id, arguments, *, database_contr
         with Session(bind=connection, autoflush=False, join_transaction_mode="rollback_only") as session:
             if session.get(Portfolio, portfolio_id) is None:
                 raise ReadError("PORTFOLIO_NOT_FOUND")
-            return query_performance(session, portfolio_id, request).model_dump(mode="json")
+            result = query_performance(session, portfolio_id, request)
+            if getattr(request, "include_broker_reference", False) and broker_reference_path:
+                from backend.services.portfolio_history.broker_reference import load_broker_reference
+                references = load_broker_reference(broker_reference_path, portfolio_id, request, result)
+                result = result.model_copy(update={"broker_reference": references})
+            return result.model_dump(mode="json")
 
 
 

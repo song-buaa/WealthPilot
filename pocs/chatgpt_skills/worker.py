@@ -432,6 +432,7 @@ def main():
                         result = read_investment_performance(
                             config["database_path"], config["portfolio_id"], a,
                             database_contract=config.get("database_contract_path"),
+                            broker_reference_path=config.get("broker_reference_path"),
                         )
                     elif operation == "get_trade_and_sync_status" and (workflow or config):
                         from pocs.poc02_wealth_mcp.reader import readonly_snapshot

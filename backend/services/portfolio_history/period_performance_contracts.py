@@ -75,6 +75,7 @@ class PerformanceRequest(Contract):
     dimension: Dimension = "all"
     account_ref: Ref | None = None
     instrument_ref: Ref | None = None
+    include_broker_reference: bool = Field(default=False, strict=True)
     limit: int = Field(default=30, strict=True, ge=1, le=100)
     cursor: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,8}\.[0-9a-f]{64}$")] | None = None
 
@@ -385,6 +386,37 @@ class QualifiedSubset(Contract):
     performance: NetPerformance
 
 
+class BrokerCashPath(Contract):
+    instrument_ref: Ref
+    sale_ledger_date: BusinessDate
+    sale_ledger_updated_at: AwareDatetime
+    sale_currency: Literal["USD"]
+    sale_credit: Number
+    fees: Number
+    exchange_ledger_updated_at: AwareDatetime
+    exchange_out: Number
+    exchange_in_currency: Literal["HKD"]
+    exchange_in: Number
+    withdrawal_date: BusinessDate
+    withdrawal_recorded_at: AwareDatetime
+    withdrawal: Number
+    qualification: Literal["SAME_BROKER_ARITHMETIC_ONLY"] = "SAME_BROKER_ARITHMETIC_ONLY"
+
+
+class BrokerReference(Contract):
+    source: Literal["TIGER"]
+    account_ref: Ref
+    start_date: BusinessDate
+    end_date_inclusive: BusinessDate
+    report_timezone: Literal["America/New_York"]
+    currency: Literal["USD"]
+    pnl: Number
+    pnl_percentage: Number
+    annualized_return: Number
+    source_sha256: tuple[Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")], ...]
+    cash_paths: tuple[BrokerCashPath, ...] = ()
+
+
 class PerformanceResult(Contract):
     schema_version: Literal["wealthpilot.investment-performance.v1"] = "wealthpilot.investment-performance.v1"
     method_version: Literal["modified-dietz-bjt-day-open.v1"] = "modified-dietz-bjt-day-open.v1"
@@ -408,3 +440,4 @@ class PerformanceResult(Contract):
     selected_account: AccountResult | None = None
     unallocated: Metric
     issues: tuple[str, ...] = ()
+    broker_reference: tuple[BrokerReference, ...] = Field(default=(), exclude_if=lambda refs: not refs)

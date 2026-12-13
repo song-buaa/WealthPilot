@@ -165,3 +165,66 @@ def test_performance_archive_and_publish_do_not_change_gateway_sync(sync, monkey
         assert context["performance_flex_query"]["status"] == "evidence_rejected"
         assert db.query(HistoryEvent).count() == 2
     assert len(list(tmp_path.glob("*.xml"))) == 1
+
+
+def test_tiger_reference_is_bound_and_keeps_ledger_arithmetic_separate(tmp_path):
+    from datetime import datetime
+    from decimal import Decimal
+    import json
+    from zoneinfo import ZoneInfo
+
+    from backend.services.portfolio_history.broker_reference import load_broker_reference
+    from backend.services.portfolio_history.period_performance_contracts import PerformanceRequest
+
+    def archive(name, payload):
+        path = tmp_path / name
+        content = json.dumps(payload).encode()
+        path.write_bytes(content)
+        path.chmod(0o600)
+        return {"path": str(path), "sha256": sha256(content).hexdigest()}
+
+    def stamp(day, hour, zone):
+        return int(datetime(2026, 12, day, hour, tzinfo=ZoneInfo(zone)).timestamp())
+
+    sale_at, fx_at, paid_at = (stamp(day, hour, "Asia/Shanghai") for day, hour in ((7, 21), (7, 22), (8, 9)))
+
+    def ledger(kind, description, currency, amount, clock, day="2026-12-07", contract=None):
+        return {"type": kind, "desc": description, "currency": currency, "amount": amount,
+                "updated_at": clock, "business_date": day, "contract_name": contract}
+
+    rows = [ledger("交易", "卖出-PDD", "USD", "100", sale_at, contract="fixture")]
+    rows.extend(ledger(kind, "卖出-PDD", "USD", "-1", sale_at, contract="fixture")
+                for kind in ("平台费", "结算费", "证监会费", "佣金"))
+    rows.extend([ledger("换汇-基础货币", "USD兑HKD", "USD", "-96", fx_at * 1000),
+                 ledger("换汇-报价货币", "USD兑HKD", "HKD", "740", fx_at * 1000),
+                 ledger("出金", "fixture", "HKD", "-740", paid_at, day="2026-12-08")])
+    funding = {"matches": [{"type_desc": "出金", "completed_status": True, "business_date": "2026/12/08",
+                            "currency": "HKD", "amount": "-740", "ref_id": "fixture",
+                            "updated_at": paid_at * 1000}]}
+    analytics = {"history": [{"date": stamp(day, 0, "America/New_York") * 1000} for day in (1, 8)],
+                 "summary": {"pnl": "12.34", "pnl_percentage": "0.12", "annualized_return": "0.05"}}
+    entry = {"source": "TIGER", "account_ref": "owner", "currency": "USD",
+             "analytics": archive("analytics", analytics), "ledger": archive("ledger", rows),
+             "funding": archive("funding", funding)}
+
+    def catalog(value):
+        return archive("reference", {"version": 1, "portfolio_id": 7, "references": [value]})["path"]
+
+    result = SimpleNamespace(sources=[SimpleNamespace(source="TIGER", accounts=[SimpleNamespace(account_ref="owner")])],
+                             effective_period=None, requested_period=SimpleNamespace(start=START, end=END))
+    request = PerformanceRequest(period={"dates": {"start_date": START, "end_date_inclusive": date(2026, 12, 8)}},
+                                 include_broker_reference=True)
+    ref, = load_broker_reference(catalog(entry), 7, request, result)
+    assert (ref.currency, ref.start_date, ref.end_date_inclusive, ref.pnl) == ("USD", START, date(2026, 12, 8), Decimal("12.34"))
+    chain, = ref.cash_paths
+    assert (chain.instrument_ref, chain.fees, chain.exchange_out, chain.withdrawal) == (
+        "PDD:US", Decimal(4), Decimal(96), Decimal(740))
+    assert chain.qualification == "SAME_BROKER_ARITHMETIC_ONLY"
+    assert load_broker_reference(catalog(entry), 8, request, result) == ()
+    assert load_broker_reference(catalog({**entry, "account_ref": "another"}), 7, request, result) == ()
+    assert load_broker_reference(catalog({**entry, "analytics": {**entry["analytics"], "sha256": "a" * 64}}),
+                                 7, request, result) == ()
+
+    rows[-1]["amount"] = "-739.99"
+    reference, = load_broker_reference(catalog({**entry, "ledger": archive("ledger", rows)}), 7, request, result)
+    assert reference.pnl == ref.pnl and not reference.cash_paths
