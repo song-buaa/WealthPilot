@@ -495,3 +495,92 @@ def test_native_report_observation_clocks_preserve_partial_boundary_and_other_so
     assert report.portfolio.net_investment_gain.status == "UNKNOWN"
     assert report.sources[2].accounts[0].performance.opening_value.status == "UNKNOWN"
     assert report.subset.performance.net_investment_gain.value == Decimal("10")
+
+
+@pytest.mark.parametrize("direction,amount,expected", [
+    ("BUY", None, 2), ("SELL", None, -2), ("BUY", "15", None),
+    ("UNKNOWN", "-15", None), (None, "-15", 2), (None, None, None),
+])
+def test_trade_units_without_report_currency(direction, amount, expected):
+    trade = service.PeriodInputsV1.model_validate(inputs(
+        {"a": [cash(12)]}, None, [event("buy", "EXECUTION", None, quantity="2",
+                                      direction=direction, native_amount=amount, instrument_ref="ABC:US")]
+    )).events[0]
+    assert service._quantity_delta(trade) == expected
+    assert service._event_value(trade).value is None
+
+
+def test_base_asset_commission_deducted_once():
+    key = "ABC:CRYPTO"
+    trade = event("buy", "EXECUTION", -100, quantity="10", direction="BUY",
+                  instrument_ref=key, commission="1", commission_currency="ABC", commission_cny="10")
+    before, after = {"a": [cash(100)]}, {"a": [stock(90, 9, key)]}
+    for explicit in [None, "9"]:
+        trade["quantity_delta"] = explicit
+        r = result(before, after, [trade])
+        assert r.instruments[0].contribution.value == r.portfolio.net_investment_gain.value == -10
+        assert r.unallocated.value == 0
+    trade["cny_amount"] = None
+    row = result(before, None, [trade]).instruments[0]
+    assert row.holding_status == "UNKNOWN" and row.contribution.value is None
+
+
+def scoped_input(**changes):
+    data = inputs({"a": [stock(10, 1), stock(20, 1, "DEF:US", "FIXED_INCOME")]},
+                  {"a": [stock(16, 1), stock(24, 1, "DEF:US", "FIXED_INCOME")]},
+                  attribution={"a": "PARTIAL"})
+    proof = dict(account_ref="a", instrument_ref="DEF:US", coverage="COMPLETE",
+                 source_ref="report-1", source_sha256="a" * 64, start_at="2026-12-01T00:00:00+08:00",
+                 end_at="2026-12-11T00:00:00+08:00", complete_kinds=sorted(service._POSITION_KINDS))
+    data["sources"][0]["intervals"] = [{**proof, **changes}]
+    return data
+
+
+def test_local_coverage_preserves_residual_and_sibling_gap():
+    report = calculate(scoped_input())
+    first, second = report.instruments
+    assert first.contribution.value is None and second.contribution.value == 4
+    assert next(c for c in report.categories if c.category == "FIXED_INCOME").contribution.value == 4
+    assert report.portfolio.net_investment_gain.value == 10 and report.unallocated.value == 6
+    assert report.sources[0].attribution_coverage == "PARTIAL"
+    assert "report-1" in report.evidence_refs
+
+
+@pytest.mark.parametrize("changes", [
+    {"account_ref": "b"}, {"instrument_ref": None}, {"source_sha256": "invalid"},
+    {"coverage": "PARTIAL"}, {"end_at": "2026-12-10T15:59:59Z"},
+    {"start_at": "2026-12-01T00:00:01+08:00"}, {"complete_kinds": ["EXECUTION"]},
+])
+def test_scoped_proof_cannot_be_reused(changes):
+    assert all(i.contribution.value is None for i in calculate(scoped_input(**changes)).instruments)
+
+
+def test_local_evidence_must_not_override_conflicts():
+    data = scoped_input(no_activity_kinds=["DIVIDEND"])
+    data["events"] = [event("dist", "DIVIDEND", 1, instrument_ref="DEF:US")]
+    assert calculate(data).instruments[1].contribution.value is None
+    data["events"] = [event("trade", "EXECUTION", -1, quantity="1", instrument_ref="DEF:US")]
+    assert calculate(data).instruments[1].contribution.value is None
+
+
+def test_local_coverage_is_specific_to_owner_and_position():
+    data = scoped_input()
+    peer = inputs({"b": [stock(12, 1, "DEF:US")]}, {"b": [stock(13, 1, "DEF:US")]},
+                  attribution={"b": "PARTIAL"})
+    for side in ["opening_boundary", "closing_boundary"]:
+        data[side]["payload"]["sources"][1] = peer[side]["payload"]["sources"][1]
+    data["sources"][1] = peer["sources"][1]
+    r = calculate(data)
+    assert r.instruments[1].contribution.status == "PARTIAL"
+    assert r.instruments[1].contribution.value == 4
+    assert r.unallocated.value == 7
+    data["events"] = [event("unidentified", "EXECUTION", -15, quantity="1")]
+    assert calculate(data).instruments[1].contribution.value is None
+
+
+def test_no_false_close_when_local_proof_lacks_final_inventory():
+    data = scoped_input()
+    data["closing_boundary"] = None
+    data["events"] = [event("sale", "EXECUTION", None, direction="SELL", quantity="1", instrument_ref="DEF:US")]
+    row = calculate(data).instruments[1]
+    assert row.holding_status == "UNKNOWN" and row.contribution.value is None
