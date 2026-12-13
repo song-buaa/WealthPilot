@@ -102,6 +102,7 @@ class FXQuote(EvidenceProjection):
 
 
 class Component(EvidenceProjection):
+    observed_fact_quality: str | None = Field(default=None, exclude_if=lambda q: q is None)
     component_ref: Ref
     kind: Literal["CASH", "SECURITY", "FINANCING", "RECEIVABLE", "PAYABLE", "IN_TRANSIT"]
     instrument_ref: Ref | None = None

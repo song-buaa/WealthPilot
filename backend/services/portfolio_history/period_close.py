@@ -49,7 +49,8 @@ def eligible_close(quote, day):
 
 
 def _amounts(item, price, cutoff):
-    if (item.get("quality") not in {"FACT", "ESTIMATE"} or item.get("quantity") is None
+    if (item.get("observed_fact_quality") != "FACT"
+            or item.get("quality") not in {"FACT", "ESTIMATE"} or item.get("quantity") is None
             or not item.get("source_ref")
             or not daily._before(item.get("effective_at"), cutoff)
             or item.get("native_market_value") is not None or item.get("cny_value") is not None
@@ -88,7 +89,7 @@ def project_closes(record, portfolio_id, quotes):
     for group in record["payload"]["sources"]:
         for account in group["accounts"]:
             for item in account["components"]:
-                if item["kind"] != "SECURITY" or item.get("observed_fact_quality") != "FACT":
+                if item["kind"] != "SECURITY":
                     continue
                 matches = candidates.get((group["source"], account["account_ref"],
                                           item.get("instrument_ref"), item.get("currency")))

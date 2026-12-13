@@ -198,3 +198,30 @@ def test_date_only_holiday_after_short_session_never_creates_price_timestamp():
     assert eligible_close(quote, date(2026, 12, 29)) and quote.price_at is None
     assert not eligible_close(quote.model_copy(update={"price_at": "2026-12-24T16:30:00Z"}),
                               date(2026, 12, 29))
+
+
+@pytest.mark.parametrize("quality", ["UNKNOWN", "ESTIMATE", None])
+def test_replay_requires_original_quantity_attestation(quality):
+    from backend.services.portfolio_history.period_performance_contracts import PeriodInputsV1
+    data = sample()
+    record = project_closes(data["closing_boundary"], 1, [close()])
+    data["closing_boundary"] = record
+    model = PeriodInputsV1.model_validate(data)
+    assert PeriodInputsV1.model_validate(model.model_dump(mode="json")) == model
+    record["payload"]["sources"][0]["accounts"][0]["components"][0]["observed_fact_quality"] = quality
+    with pytest.raises(ValueError, match="PERFORMANCE_CLOSE_VALUE_INVALID"):
+        PeriodInputsV1.model_validate(data)
+    del record["close_projections"]
+    assert "close_projections" not in project_closes(record, 1, [close()])
+
+
+def test_pre_projection_cursor_compatibility_with_quantity_evidence():
+    data = sample()
+    rows = data["closing_boundary"]["payload"]["sources"][0]["accounts"][0]["components"]
+    rows.append(stock(90, 1, "XYZ:US"))
+    request = {**REQUEST, "limit": 1}
+    current = calculate(data, request=request, end=DAY)
+    del rows[0]["observed_fact_quality"]
+    legacy = calculate(data, request=request, end=DAY)
+    assert current.next_cursor and current.next_cursor == legacy.next_cursor
+    assert current.evidence_digest == legacy.evidence_digest

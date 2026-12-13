@@ -559,6 +559,14 @@ def _digest(inputs, requested, period, request):
     # An observation timestamp alone does not invalidate a page. Input values,
     # source coverage, revisions and the effective scope do.
     payload = inputs.model_dump(mode="json", exclude={"read_at"})
+    # Legacy cursors predate the quantity attestation. Bind it only when used.
+    for side in ("opening_boundary", "closing_boundary"):
+        boundary = payload[side]
+        if boundary and not boundary.get("close_projections"):
+            for source in boundary["payload"]["sources"]:
+                for account in source["accounts"]:
+                    for component in account["components"]:
+                        component.pop("observed_fact_quality", None)
     selection = request.model_dump(mode="json", exclude={"cursor", "limit", "include_broker_reference"})
     encoded = json.dumps((payload, requested.model_dump(mode="json"), period.model_dump(mode="json"), selection),
                          sort_keys=True, separators=(",", ":"))
