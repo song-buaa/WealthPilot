@@ -12,6 +12,12 @@
 - `PerformanceResult` 的 Decimal 输出使用 `model_dump(mode="json")` 保留字符串，率用比例数，`Metric.display` 由 Backend 输出百分数两位，金额两位 CNY 采用 ROUND_HALF_UP。每指标有 status 和 reasons。六来源永远呈现；有证子集仍用实际子集资金边界计算，并以 PARTIAL 单列。分页版本绑定已选择的 Portfolio、请求/实际期间、维度/筛选和输入版本，变化返回 `PERFORMANCE_RESULT_CHANGED`。
 - 首期按自然日计算 G 和唯一的 Modified Dietz。截尾仅用于进行中的预设周期，历史和自定义保留请求日期。类别和标的给金额；价格已实现/未实现采用可核对长仓的期间期初市值锚点，并要求交易和数量顺序资格，真实历史成本仍由 B2 保存。无法合理分配的差额单列。当前时点与已批准 #100 的捕获时点由日状态证据提供。
 
+## 券商原生参考
+
+`get_investment_performance` 默认维持原结果。显式请求 `include_broker_reference=true` 后，Reader 可读取私有配置中的 `broker_reference_path`。该路径指向已有本地授权配置的私有目录文件，内容包括 `version=1`、`portfolio_id` 和 `references`。每个老虎条目由数据 Owner 核准 `source=TIGER`、`account_ref`、`currency=USD`，并固定 `analytics` 的绝对私有路径与 SHA-256。`ledger` 和 `funding` 为可选的一对私有路径和 SHA-256；Reader 只在绑定组合的实际老虎账户内返回引用。
+
+原生结果保留纽约真实报告日期及 USD 原生指标。卖出记账、费用、换汇双腿和次日出金仅在原件能唯一做精确算术核对时展示。此结果没有签发成交时点、跨户转账或日界净值。未配置或证据不匹配时不返回参考；正式指标、覆盖及分页摘要不参与这些补充证据的计算。
+
 ## 验证边界
 
 [隔离金样](../tests/test_period_performance.py)涵盖资金流时点、估算、融资、跨账户/跨币种/跨期转移、清仓、类别、费税、异常及版本。以真实 4.1 输入读取器和固定临时 SQLite 做联调，与生产数据资格、实际部署和 ChatGPT 发现分开记录。正式只读发布需满足依赖资格和 PM7 串行发布。新生产流水未经过业务核对时，完整组合仍保持 PARTIAL/UNKNOWN。

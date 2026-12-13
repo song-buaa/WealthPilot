@@ -584,3 +584,11 @@ def test_no_false_close_when_local_proof_lacks_final_inventory():
     data["events"] = [event("sale", "EXECUTION", None, direction="SELL", quantity="1", instrument_ref="DEF:US")]
     row = calculate(data).instruments[1]
     assert row.holding_status == "UNKNOWN" and row.contribution.value is None
+
+
+def test_broker_reference_opt_in_preserves_formal_result_and_digest():
+    opened, closed = {"a": [cash(100)]}, {"a": [cash(130)]}
+    default = result(opened, closed).model_dump(mode="json")
+    opted_in = result(opened, closed, request={**DEFAULT, "include_broker_reference": True}).model_dump(mode="json")
+    assert default == opted_in
+    assert "broker_reference" not in default

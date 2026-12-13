@@ -230,7 +230,10 @@ def _register_investment_performance(server, client, security_meta):
             "Dates are Asia/Shanghai business days. Use dimensions to select portfolio, account, asset category "
             "or instrument views. Use only returned account and instrument references. Reuse the same filters for "
             "continued instrument pages. Preserve the effective period, source coverage, missing values, estimates "
-            "and supplied amount and Modified Dietz return exactly. No sync, snapshot preparation, network prices, "
+            "and supplied amount and Modified Dietz return exactly. Set include_broker_reference=true for "
+            "available broker-native figures on their original report dates and independently reconciled "
+            "cash postings. These references do not change formal returns or coverage. "
+            "No sync, snapshot preparation, network prices, "
             "model research, trade or write."
         ))
     def get_investment_performance(request: PerformanceRequest) -> PerformanceResult:
