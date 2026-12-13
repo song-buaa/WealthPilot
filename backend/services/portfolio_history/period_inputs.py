@@ -549,7 +549,8 @@ def read_period_inputs(session, portfolio_id, start, end):
                 continue
             coverage = (proof.get("coverage_proof") or {}) if namespaced else {}
             kinds = coverage.get("complete_kinds", [])
-            intervals[source].append({"account_ref": account, "source_ref": receipt.id,
+            instrument_scope = {"instrument_ref": coverage["instrument_ref"]} if coverage.get("instrument_ref") else {}
+            intervals[source].append({"account_ref": account, "source_ref": receipt.id, **instrument_scope,
                 "source_channel": receipt.source, "start_at": receipt.coverage_start,
                 "end_at": receipt.coverage_end, "coverage": "COMPLETE" if kinds else "PARTIAL",
                 "complete_kinds": kinds, "source_sha256": proof.get("source_sha256"),
@@ -599,16 +600,17 @@ def read_period_inputs(session, portfolio_id, start, end):
     identity_proofs = {}
     for source in daily.SOURCES:
         accounts = []
+        account_intervals = [entry for entry in intervals[source] if "instrument_ref" not in entry]
         for ref in sorted(scopes[source]):
-            receipts = [entry for entry in intervals[source] if entry["account_ref"] == ref]
+            receipts = [entry for entry in account_intervals if entry["account_ref"] == ref]
             status = _coverage(ref, receipts, facts, start_utc, end_utc)
             account_reasons = set(reasons[source])
             if all(value == "COMPLETE" for value in status.values()):
                 account_reasons.discard("FLOW_COVERAGE_UNPROVEN")
             accounts.append({"account_ref": ref, **status, "reasons": sorted(account_reasons)})
         # A byte-bound roster must span the requested period and agree with known owners.
-        rosters = [set(r["identity_account_refs"]) for r in intervals[source] if r["identity_account_refs"]]
-        whole_rosters = [set(r["identity_account_refs"]) for r in intervals[source] if r["identity_account_refs"]
+        rosters = [set(r["identity_account_refs"]) for r in account_intervals if r["identity_account_refs"]]
+        whole_rosters = [set(r["identity_account_refs"]) for r in account_intervals if r["identity_account_refs"]
                          and r["start_at"] <= start_utc and r["end_at"] >= end_utc]
         proven = bool(whole_rosters and all(roster == scopes[source] for roster in rosters))
         identity_coverage = "COMPLETE" if proven else "PARTIAL" if scopes[source] else "UNKNOWN"

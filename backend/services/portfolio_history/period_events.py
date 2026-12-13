@@ -166,7 +166,11 @@ def append_period_evidence(session, portfolio_id, broker, account_id, *, channel
         kinds = coverage_proof.get("complete_kinds")
         owners = coverage_proof.get("identity_account_refs")
         excluded = coverage_proof.get("not_applicable_kinds", [])
-        if (set(coverage_proof) - {"complete_kinds", "definition_sha256", "identity_account_refs", "not_applicable_kinds"}
+        instrument = coverage_proof.get("instrument_ref")
+        if (set(coverage_proof) - {"complete_kinds", "definition_sha256", "identity_account_refs", "not_applicable_kinds",
+                                  "instrument_ref"}
+                or ("instrument_ref" in coverage_proof and
+                    (not _identifier(instrument) or owners is not None or not kinds))
                 or not isinstance(kinds, list) or not set(kinds) <= KINDS
                 or not isinstance(excluded, list) or not set(excluded) <= PRINCIPAL_KINDS
                 or not (kinds or excluded) or set(kinds) & set(excluded)
@@ -189,6 +193,10 @@ def append_period_evidence(session, portfolio_id, broker, account_id, *, channel
         if not start.isoformat() <= boundary_proof["business_date"] <= end.isoformat():
             raise ValueError("PERIOD_EVIDENCE_RANGE_INVALID")
     records = [_event(e, broker=broker) for e in events]
+    if coverage_proof and (instrument := coverage_proof.get("instrument_ref")) and any(
+        event.get("instrument_ref") != instrument for event in records
+    ):
+        raise ValueError("PERIOD_COVERAGE_PROOF_CONTRADICTS_EVENTS")
     if coverage_proof and set(coverage_proof.get("not_applicable_kinds", [])) & {e["kind"] for e in records}:
         raise ValueError("PERIOD_COVERAGE_PROOF_CONTRADICTS_EVENTS")
     if len({(e["kind"], e["economic_id"]) for e in records}) != len(records):
