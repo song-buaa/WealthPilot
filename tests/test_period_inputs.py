@@ -67,6 +67,68 @@ def test_namespaced_events_shared_read_and_revision(database):
     engine.dispose()
 
 
+
+def test_instrument_receipt_is_visible_without_upgrading_account_or_roster(database):
+    from app.models import Position
+    from pocs.poc02_wealth_mcp.reader import readonly_snapshot
+
+    path, contract, _ = database
+    start, end = date(2026, 12, 28), date(2026, 12, 29)
+    account = stored_account_ref(7, SimpleNamespace(broker="snowball", broker_account_id="fixture", platform="IBKR"))
+    for day in (start, end):
+        view = _view(day)
+        view["data_quality"]["accounts"][0]["account_ref"] = account
+        security = view["data_quality"]["security_inputs"][1]
+        old = (daily.boundary(day) - timedelta(hours=2)).isoformat()
+        view["data_quality"]["security_inputs"] = [
+            {**security, "id": i, "account_ref": account, "security_symbol": symbol, "currency": "CNY",
+             "price_as_of": old, "original_value": amount, "market_value_cny": amount}
+            for i, symbol, amount in [(2, "SPY:US", 500), (3, "QQQ:US", 700)]
+        ]
+        daily.publish(path, contract, 7, daily.project(day, view), reason="DAILY_CAPTURE")
+
+    engine = create_engine(f"sqlite:///{path}")
+    with Session(engine) as session:
+        session.add(Position(portfolio_id=7, name="fixture", platform="IBKR", asset_class="固收",
+                             broker="snowball", broker_account_id="fixture", currency="USD", quantity=1))
+        session.commit()
+    definition = b"synthetic full instrument statement"
+    raw = b"synthetic SPY statement"
+    kinds = ["EXECUTION", "SECURITY_TRANSFER", "SCOPE_CHANGE", "CORPORATE_ACTION",
+             "DIVIDEND", "INTEREST", "FEE", "TAX"]
+    coverage = {"definition_sha256": sha256(definition).hexdigest(), "complete_kinds": kinds,
+                "instrument_ref": "SPY:US"}
+
+    def ingest(session, proof, events=None):
+        return append_period_evidence(session, 7, "ibkr", "fixture", channel="fixture",
+                                      source_sha256=sha256(raw).hexdigest(), start=start, end=end,
+                                      events=events or [], source_document=raw,
+                                      coverage_proof=proof, definition_document=definition)
+
+    with Session(engine) as session:
+        with pytest.raises(ValueError, match="PERIOD_COVERAGE_PROOF_INVALID"):
+            ingest(session, {**coverage, "identity_account_refs": [account]})
+        event = {"kind": "FEE", "economic_id": "fee", "source_event_id": "fee",
+                 "business_date": start.isoformat(), "currency": "CNY", "native_amount": "-1",
+                 "direction": "OUT", "instrument_ref": "QQQ:US"}
+        with pytest.raises(ValueError, match="PERIOD_COVERAGE_PROOF_CONTRADICTS_EVENTS"):
+            ingest(session, coverage, [event])
+        receipt = ingest(session, coverage)
+    engine.dispose()
+
+    with readonly_snapshot(path, contract) as connection:
+        with Session(bind=connection, autoflush=False, join_transaction_mode="rollback_only") as session:
+            inputs = read_period_inputs(session, 7, start, end)
+    ibkr = inputs["sources"][0]
+    instrument_receipt, = ibkr["intervals"]
+    assert instrument_receipt["source_ref"] == receipt
+    assert instrument_receipt["instrument_ref"] == "SPY:US"
+    assert instrument_receipt["complete_kinds"] == sorted(kinds)
+    assert instrument_receipt["source_sha256"] == sha256(raw).hexdigest()
+    assert ibkr["identity_coverage"] == "PARTIAL"
+    scoped_account = next(row for row in ibkr["accounts"] if row["account_ref"] == account)
+    assert scoped_account["principal_coverage"] == scoped_account["attribution_coverage"] == "UNKNOWN"
+
 def test_ibkr_fx_dedup_retains_both_currency_legs_and_zero_commission(database):
     from app.models import Position
     from backend.services.portfolio_history.imports import import_batch
