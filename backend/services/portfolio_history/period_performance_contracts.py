@@ -148,7 +148,32 @@ class BoundaryPayload(EvidenceProjection):
     reference: dict[str, str | None] = Field(default_factory=dict)
 
 
+class SecurityClose(Contract):
+    portfolio_id: int = Field(gt=0, strict=True)
+    source: Literal["IBKR", "TIGER", "GUOJIN"]
+    account_ref: Ref
+    instrument_ref: Ref
+    exchange: Ref
+    currency: Ref
+    native_price: Number = Field(gt=0)
+    price_basis: Literal["RAW_DAILY_CLOSE"]
+    market_date: BusinessDate
+    price_at: str | None = None
+    source_ref: Ref
+    source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class CloseProjection(Contract):
+    component_ref: Ref
+    quote: SecurityClose
+    native_market_value: Number
+    cny_value: Number
+    quality: Literal["ESTIMATE"]
+    reason: Literal["PREVIOUS_SESSION_CLOSE"]
+
+
 class BoundaryState(EvidenceProjection):
+    close_projections: tuple[CloseProjection, ...] = Field(default=(), exclude_if=lambda rows: not rows)
     revision: int = Field(ge=1)
     status: Literal["COMPLETE", "PARTIAL", "UNKNOWN", "KNOWN", "ESTIMATE", "ESTIMATED"]
     evidence_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -285,6 +310,9 @@ class PeriodInputsV1(Contract):
         for boundary in (self.opening_boundary, self.closing_boundary):
             if boundary is None:
                 continue
+            if boundary.close_projections:
+                from .period_close import verify_projections
+                verify_projections(boundary, self.portfolio_id)
             groups = boundary.payload.sources
             if len(groups) != len(SOURCES) or {group.source for group in groups} != set(SOURCES):
                 raise ValueError("PERFORMANCE_SOURCE_SCOPE_INVALID")

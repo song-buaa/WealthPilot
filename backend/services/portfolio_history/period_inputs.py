@@ -13,6 +13,7 @@ from app import asset_views
 from app.models import Position
 from services.broker_sync.models import PositionSnapshotRun
 from . import daily_state as daily
+from .period_close import project_closes
 from .imports import owner_scope
 from .models import HistoryEvent, HistoryImport, PERIOD_NAMESPACE
 from .period_events import KINDS, PRINCIPAL_KINDS, TRANSFERS, boundary_valuation_proof, economic_revision, valuation_owner_binding
@@ -219,6 +220,8 @@ def _spot_opening_run(session, portfolio_id, record, account):
 def _qualify_boundary(record, identities, *, session=None, portfolio_id=None, reviewed=None):
     payload = record["payload"]
     # The reader verifies that a wealth-only revision preserved the investment facts.
+    prices = {(x["quote"]["account_ref"], x["component_ref"]): x
+              for x in record.get("close_projections", ())}
     anchor = payload["reference"].get("investment_anchor_sha256")
     proof_revision = int(payload["reference"].get("investment_anchor_revision", "1")) if anchor else record["revision"]
     proof_digest = anchor or record["evidence_sha256"]
@@ -244,7 +247,11 @@ def _qualify_boundary(record, identities, *, session=None, portfolio_id=None, re
                                  and other.get("cny_value") is not None for other in account["components"]):
                         issues.add("BOUNDARY_COMPONENT_REFERENCE_UNPROVEN")
                     continue
-                amount, quality = item.get("cny_value"), item.get("quality")
+                price = prices.get((account["account_ref"], item["component_ref"]))
+                if price:
+                    refs.add(price["quote"]["source_sha256"])
+                value = price or item
+                amount, quality = value.get("cny_value"), value.get("quality")
                 if amount is None or quality not in {"FACT", "ESTIMATE"}:
                     issues.add("BOUNDARY_VALUE_UNVERIFIED")
                     continue
@@ -452,7 +459,7 @@ def _coverage(ref, receipts, events, start_utc, end_utc):
     return results
 
 
-def read_period_inputs(session, portfolio_id, start, end):
+def read_period_inputs(session, portfolio_id, start, end, *, security_closes=()):
     """Read exact BJT [start,end) in the caller's already pinned read transaction."""
     if type(start) is not date or type(end) is not date or not 0 < (end - start).days <= 3660:
         raise ValueError("PERIOD_INPUTS_RANGE_INVALID")
@@ -460,6 +467,9 @@ def read_period_inputs(session, portfolio_id, start, end):
     tables = set(inspect(connection).get_table_names())
     start_utc, end_utc = daily.boundary(start).isoformat(), daily.boundary(end).isoformat()
     opening, closing = _boundary_rows(connection, portfolio_id, start, end) if daily.TABLE in tables else (None, None)
+    quotes = tuple(security_closes)
+    opening = project_closes(opening, portfolio_id, quotes)
+    closing = project_closes(closing, portfolio_id, quotes)
     scopes = _endpoint_accounts(opening, closing)
     facts, transfer_candidates = [], []
     reasons = {source: {"FLOW_COVERAGE_UNPROVEN"} for source in daily.SOURCES}

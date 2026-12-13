@@ -91,7 +91,16 @@ def _component_value(component):
 def _boundary_accounts(boundary):
     if boundary is None:
         return {}
-    return {account.account_ref: account for group in boundary.payload.sources for account in group.accounts}
+    accounts = {account.account_ref: account for group in boundary.payload.sources for account in group.accounts}
+    for projection in boundary.close_projections:
+        ref = projection.quote.account_ref
+        account = accounts[ref]
+        components = tuple(
+            row.model_copy(update=projection.model_dump(exclude={"quote", "component_ref"}))
+            if row.component_ref == projection.component_ref else row for row in account.components
+        )
+        accounts[ref] = account.model_copy(update={"components": components})
+    return accounts
 
 
 def _owned_components(account):
