@@ -55,7 +55,11 @@ def latest_business_date(session, portfolio_id, start, through):
     connection = _connection(session, portfolio_id)
     if type(start) is not date or type(through) is not date or through < start:
         raise ValueError("PERIOD_INPUTS_RANGE_INVALID")
-    if not inspect(connection).has_table(daily.TABLE):
+    # Reflecting table metadata issues a PRAGMA blocked by the product reader's authorizer.
+    exists = connection.execute(text(
+        "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = :name"
+    ), {"name": daily.TABLE}).scalar()
+    if exists is None:
         return None
     day = connection.execute(text(f"""SELECT MAX(business_date) FROM {daily.TABLE}
         WHERE portfolio_id=:pid AND business_date>=:start AND business_date<=:through"""),
