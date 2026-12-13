@@ -592,3 +592,72 @@ def test_broker_reference_opt_in_preserves_formal_result_and_digest():
     opted_in = result(opened, closed, request={**DEFAULT, "include_broker_reference": True}).model_dump(mode="json")
     assert default == opted_in
     assert "broker_reference" not in default
+
+
+@pytest.mark.parametrize("gap", [None, "portfolio", "account", "late", "missing_fx", "wrong_quantity",
+                                 "wrong_currency", "duplicate", "failed", "wrong_symbol", "wrong_source"])
+def test_pinned_observation_readonly_display_never_becomes_gain(monkeypatch, gap):
+    data = inputs({"a": [stock(0, 1)]}, {"a": [stock(0, 1)]},
+                  [event("deposit", "EXTERNAL_CASH", 6), event("fee", "FEE", None)])
+    data["sources"][0]["accounts"][0]["principal_coverage"] = "PARTIAL"
+    engine = create_engine("sqlite://")
+    with Session(engine) as s:
+        sql = s.connection().exec_driver_sql
+        sql("CREATE TEMP TABLE position_snapshot_runs(id,portfolio_id,broker,account_id,status,finished_at,position_count)")
+        sql("CREATE TEMP TABLE position_snapshots(run_id,broker,account_id,symbol,currency,quantity,current_price,"
+            "snapshot_time,vehicle_type)")
+        for i, side in enumerate(("opening_boundary", "closing_boundary"), 1):
+            day = "2026-11-30" if i == 1 else "2026-12-10"
+            clock = day + " 14:00:00"
+            ref = f"position-sync-run:{i}"
+            account = data[side]["payload"]["sources"][0]["accounts"][0]
+            account.update(quality="UNKNOWN", coverage="PARTIAL", account_synced_at=clock, source_ref=ref)
+            row = account["components"][0]
+            row.update(quantity=None, cny_value=None, quality="UNKNOWN", source_ref=ref, currency="USD",
+                       fx_quote_to_cny={"rate": "7", "rate_date": day})
+            if i == 2 and gap == "missing_fx":
+                row["fx_quote_to_cny"] = None
+            if i == 2 and gap == "wrong_quantity":
+                row["quantity"] = "2"
+            sql("INSERT INTO position_snapshot_runs VALUES (?,?,?,?,?,?,?)",
+                (i, 2 if i == 2 and gap == "portfolio" else 1,
+                 "tiger" if i == 2 and gap == "wrong_source" else "snowball", "owner",
+                 "failed" if i == 2 and gap == "failed" else "success", clock, 1))
+            for _ in range(2 if i == 2 and gap == "duplicate" else 1):
+                sql("INSERT INTO position_snapshots VALUES (?,?,?,?,?,?,?,?,?)",
+                    (i, "snowball", "other" if i == 2 and gap == "account" else "owner",
+                     "DEF:US" if i == 2 and gap == "wrong_symbol" else "ABC:US",
+                     "EUR" if i == 2 and gap == "wrong_currency" else "USD", 1, 10 + i,
+                     day + " 18:00:00" if i == 2 and gap == "late" else clock, "COMMON_STOCK"))
+        monkeypatch.setattr(service._period_source(), "read_period_inputs", lambda *args: data)
+        sql("PRAGMA query_only=ON")
+        before = s.connection().connection.driver_connection.total_changes
+        out = service.query_performance(s, 1, DEFAULT, at=READ)
+        assert s.connection().connection.driver_connection.total_changes == before
+        assert out.instruments[0].opening_value.value == 77
+        assert out.instruments[0].opening_value.status == "ESTIMATED"
+        assert out.instruments[0].closing_value.value == (None if gap else 84)
+        assert out.instruments[0].contribution.value is None and out.subset is None
+        assert out.categories[1].contribution.value is None
+        for perf in (out.portfolio, out.sources[0].accounts[0].performance):
+            assert perf.net_investment_gain.value is None and perf.modified_dietz.value is None
+            assert perf.net_external_flow.status == "PARTIAL" and perf.net_external_flow.value == 6
+            assert perf.net_value_change.value == (None if gap else 7)
+            assert perf.net_value_change.status == ("UNKNOWN" if gap else "PARTIAL")
+        assert calculate(data).portfolio.net_value_change.value is None
+
+
+def test_observation_cursor_is_bound_to_prices_and_preserves_qualified_gain():
+    data = inputs({"a": [stock(10, 1), stock(20, 1, "XYZ:US")]},
+                  {"a": [stock(15, 1), stock(20, 1, "XYZ:US")]})
+    period = Period(start=START, end=END)
+    args = PeriodInputsV1.model_validate(data), PerformanceRequest.model_validate({**DEFAULT, "limit": 1})
+    samples = {("opening_boundary", "a", "ABC:US"): (Decimal("999"), "source", "time", "1", "999")}
+    first = service.calculate_period_performance(*args, period, period, _samples=samples)
+    assert first.instruments[0].opening_value.value == 10
+    assert first.portfolio == calculate(data).portfolio
+    request = args[1].model_copy(update={"cursor": first.next_cursor})
+    page = service.calculate_period_performance(args[0], request, period, period, _samples=samples)
+    assert page.evidence_digest == first.evidence_digest and page.next_cursor is None
+    with pytest.raises(ValueError, match="PERFORMANCE_RESULT_CHANGED"):
+        service.calculate_period_performance(args[0], request, period, period, _samples={})

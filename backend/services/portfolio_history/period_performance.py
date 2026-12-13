@@ -451,7 +451,61 @@ def _local_coverage(sources, period, events):
     return verified
 
 
-def _contributions(opened, closed, refs, events, coverage, bank_refs, local):
+def _display_value(samples, side, ref, component, metric):
+    observation = samples.get((side, ref, component.component_ref))
+    if metric.value is not None or not observation or "INCLUDED_COMPONENT_UNVERIFIED" in metric.reasons:
+        return metric
+    fx = component.fx_quote_to_cny
+    return _metric(observation[0], "ESTIMATED", "PINNED_SNAPSHOT_ESTIMATE", observation[1],
+                   "OBSERVED_UTC=" + observation[2],
+                   "PRICE_AT=" + component.price_at if component.price_at else "PRICE_CLOCK_UNVERIFIED",
+                   *(("FX_DATE=" + fx.rate_date,) if fx and fx.rate_date else ()))
+
+
+def _display_performance(performance, refs, totals, events):
+    # Never feed a subtotal back into _returns, the qualified subset or residual.
+    changes = {}
+    paired = sorted(refs & totals.keys())
+    if paired and performance.net_value_change.value is None:
+        endpoints = [sum((totals[ref][i] for ref in paired), ZERO) for i in range(2)]
+        original = (performance.opening_value, performance.closing_value)
+        reasons = ("OBSERVED_ASSETS_ESTIMATED_NOT_NAV", *paired)
+        for field, old, amount in zip(("opening_value", "closing_value"), original, endpoints):
+            if old.value is None:
+                changes[field] = _metric(amount, "PARTIAL", *reasons, *old.reasons)
+        if all(old.value is None or old.value == amount for old, amount in zip(original, endpoints)):
+            changes["net_value_change"] = _metric(endpoints[1] - endpoints[0], "PARTIAL",
+                                                   "VALUE_CHANGE_NOT_GAIN", *reasons)
+    if performance.net_external_flow.value is None:
+        known = [_event_value(e) for e in events if e.account_ref in refs and e.kind == "EXTERNAL_CASH"
+                 and not e.included_in_event_ref and e.business_date and e.cny_amount is not None
+                 and e.quality != "UNKNOWN"]
+        if known:
+            amount = _sum(known)
+            changes["net_external_flow"] = _metric(amount.value, "PARTIAL", "OBSERVED_EXTERNAL_CASH_ONLY",
+                *performance.net_external_flow.reasons, *amount.reasons,
+                *(("ESTIMATED_FX",) if amount.status == "ESTIMATED" else ()))
+    return performance.model_copy(update=changes)
+
+
+def _observed_totals(opened, closed, samples):
+    totals = {}
+    for ref in opened.keys() & closed.keys():
+        pair = []
+        for side, account in (("opening_boundary", opened[ref]), ("closing_boundary", closed[ref])):
+            rows = list(_owned_components(account))
+            if not rows or not all((side, ref, c.component_ref) in samples for c, _ in rows):
+                break
+            amount = _sum(_display_value(samples, side, ref, c, m) for c, m in rows)
+            if amount.value is None:
+                break
+            pair.append(amount.value)
+        if len(pair) == 2:
+            totals[ref] = pair
+    return totals
+
+
+def _contributions(opened, closed, refs, events, coverage, bank_refs, local, samples):
     initial, terminal = _security_rows(opened, refs), _security_rows(closed, refs)
     event_map = defaultdict(list)
     for event in events:
@@ -461,16 +515,21 @@ def _contributions(opened, closed, refs, events, coverage, bank_refs, local):
     for account_ref, key in sorted(set(initial) | set(terminal) | set(event_map), key=lambda item: (item[0], item[1] or "")):
         identity = (account_ref, key)
         left, right = initial.get(identity, ()), terminal.get(identity, ())
-        for dest, rows in ((category_open, left), (category_close, right)):
-            for component, metric in rows:
+        display = {}
+        for side, dest, rows, field in (("opening_boundary", category_open, left, "opening_value"),
+                                        ("closing_boundary", category_close, right, "closing_value")):
+            metrics = [_display_value(samples, side, account_ref, c, m) for c, m in rows]
+            for (component, _), metric in zip(rows, metrics):
                 dest[_class_name(component)].append(metric)
+            if rows:
+                display[field] = _sum(metrics)
         items = event_map.get(identity, ())
         covered = coverage[account_ref].attribution_coverage == "COMPLETE" or identity in local
         if key is None:
             category_gains[UNCLASSIFIED].append(_metric(None, "UNKNOWN", "INSTRUMENT_IDENTITY_UNVERIFIED"))
             continue
         row = _instrument_row(key, left, right, opened.get(account_ref), closed.get(account_ref), items, covered)
-        positions[key].append(row)
+        positions[key].append(row.model_copy(update=display))
         categories = {_class_name(component) for component, _ in (*left, *right)}
         categories.update(event.category for event in items if event.category)
         if len(categories) == 1:
@@ -502,7 +561,9 @@ def _contributions(opened, closed, refs, events, coverage, bank_refs, local):
         for ref in refs:
             account = endpoints.get(ref)
             if account:
-                dest[CASH].extend(metric for component, metric in _owned_components(account) if component.kind == "CASH")
+                side = "opening_boundary" if endpoints is opened else "closing_boundary"
+                dest[CASH].extend(_display_value(samples, side, ref, c, m)
+                                  for c, m in _owned_components(account) if c.kind == "CASH")
     for event in events:
         if (event.account_ref in refs and event.instrument_ref is None
                 and event.account_ref not in bank_refs
@@ -599,20 +660,23 @@ def _endpoint_scope(inputs, proofs=({}, {}), source=None):
     ) for boundary, groups in zip((inputs.opening_boundary, inputs.closing_boundary), proofs, strict=True))
 
 
-def calculate_period_performance(inputs, request, requested, effective, *, in_progress=False):
+def calculate_period_performance(inputs, request, requested, effective, *, in_progress=False, _samples=None):
     """Pure computation. Input is bound and versioned by the 4.1 reader."""
     with localcontext() as context:
         context.prec = 60
-        return _calculate(inputs, request, requested, effective, in_progress)
+        return _calculate(inputs, request, requested, effective, in_progress, _samples or {})
 
 
-def _calculate(inputs, request, requested, effective, in_progress):
+def _calculate(inputs, request, requested, effective, in_progress, samples):
     if effective.end <= effective.start:
         raise ValueError("PERFORMANCE_RANGE_INVALID")
     for state, day in ((inputs.opening_boundary, effective.start), (inputs.closing_boundary, effective.end)):
         if state and state.payload.business_date != day:
             raise ValueError("PERFORMANCE_BOUNDARY_DATE_MISMATCH")
     digest = _digest(inputs, requested, effective, request)
+    if samples:
+        encoded = json.dumps(sorted(samples.items()), default=str, separators=(",", ":"))
+        digest = sha256((digest + encoded).encode()).hexdigest()
     offset = 0
     if request.cursor:
         raw_offset, expected_digest = request.cursor.split(".")
@@ -685,7 +749,7 @@ def _calculate(inputs, request, requested, effective, in_progress):
     bank_refs = {account.account_ref for key in ("CMB_CHAOCHAOBAO", "HSBC_ONE")
                  for account in sources[key].accounts} & detail_refs
     local = _local_coverage(inputs.sources, effective, events)
-    positions, left, right, gains = _contributions(opened, closed, detail_refs, events, cover, bank_refs, local)
+    positions, left, right, gains = _contributions(opened, closed, detail_refs, events, cover, bank_refs, local, samples)
     instruments = tuple(_compose_instruments(positions))
     if request.instrument_ref:
         instruments = tuple(item for item in instruments if item.instrument_ref == request.instrument_ref)
@@ -698,6 +762,17 @@ def _calculate(inputs, request, requested, effective, in_progress):
                        and all(_balance(endpoint.get(ref)).value is not None
                                for endpoint in (opened, closed) for ref in detail_refs))
     categories = tuple(_category_results(left, right, gains, complete_values))
+    if samples or any(e.kind == "EXTERNAL_CASH" for e in events):
+        totals = _observed_totals(opened, closed, samples)
+        def shown(performance, refs):
+            return _display_performance(performance, refs, totals, events)
+        portfolio = shown(portfolio, accounts)
+        for ref, account in account_results.items():
+            account_results[ref] = account.model_copy(update={"performance": shown(account.performance, {ref})})
+        source_results = [source.model_copy(update={
+            "performance": shown(source.performance, {a.account_ref for a in source.accounts}),
+            "accounts": tuple(account_results[a.account_ref] for a in source.accounts),
+        }) for source in source_results]
     selected = account_results.get(request.account_ref)
     target = selected.performance if selected else portfolio
     assigned = sum((row.contribution.value for row in categories if row.contribution.value is not None), ZERO)
@@ -767,10 +842,13 @@ def query_performance(session, portfolio_id, request, *, at=None):
     elif end > today + DAY:
         raise ValueError("PERFORMANCE_RANGE_IN_FUTURE")
     effective = Period(start=requested.start, end=end)
-    inputs = PeriodInputsV1.model_validate(provider.read_period_inputs(session, portfolio_id, effective.start, effective.end))
+    from .period_observations import observations
+    raw = provider.read_period_inputs(session, portfolio_id, effective.start, effective.end)
+    inputs = PeriodInputsV1.model_validate(raw)
     if inputs.portfolio_id != portfolio_id:
         raise ValueError("PERFORMANCE_PORTFOLIO_MISMATCH")
-    return calculate_period_performance(inputs, request, requested, effective, in_progress=in_progress)
+    return calculate_period_performance(inputs, request, requested, effective, in_progress=in_progress,
+                                        _samples=observations(session, raw, inputs, BJT))
 
 
 def _unavailable(requested, at, portfolio_id, request):
