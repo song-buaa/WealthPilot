@@ -1,5 +1,5 @@
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import sqlite3
 from hashlib import sha256
 from types import SimpleNamespace
@@ -15,6 +15,49 @@ from backend.services.portfolio_history.period_inputs import latest_business_dat
 from backend.services.portfolio_history.query import query
 from tests.test_daily_asset_state import database, _view  # noqa: F401
 
+
+
+def test_latest_business_date_without_daily_table_through_readonly_authorizer(tmp_path):
+    from pocs.poc02_wealth_mcp.reader import readonly_snapshot
+
+    path = tmp_path / "unmigrated.db"
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute("CREATE TABLE portfolios (id INTEGER PRIMARY KEY)")
+    with readonly_snapshot(path) as connection:
+        with Session(bind=connection, autoflush=False, join_transaction_mode="rollback_only") as session:
+            day = date(2026, 12, 13)
+            assert latest_business_date(session, 7, day, day) is None
+
+
+@pytest.mark.parametrize(("kind", "selection", "start", "end", "effective_end"), [
+    ("week", "current", date(2037, 12, 7), date(2037, 12, 14), date(2037, 12, 12)),
+    ("week", "previous", date(2037, 11, 30), date(2037, 12, 7), date(2037, 12, 7)),
+    ("month", "current", date(2037, 12, 1), date(2038, 1, 1), date(2037, 12, 12)),
+    ("month", "previous", date(2037, 11, 1), date(2037, 12, 1), date(2037, 12, 1)),
+    ("quarter", "current", date(2037, 10, 1), date(2038, 1, 1), date(2037, 12, 12)),
+    ("quarter", "previous", date(2037, 7, 1), date(2037, 10, 1), date(2037, 10, 1)),
+    ("ytd", "current", date(2037, 1, 1), date(2037, 12, 13), date(2037, 12, 12)),
+    ("year", "previous", date(2036, 1, 1), date(2037, 1, 1), date(2037, 1, 1)),
+])
+def test_presets_resolve_through_production_readonly_authorizer(database, kind, selection, start, end, effective_end):
+    from backend.services.portfolio_history.period_performance import query_performance
+    from pocs.poc02_wealth_mcp.reader import readonly_snapshot
+
+    path, contract, _ = database
+    opening, latest = date(2037, 12, 1), date(2037, 12, 12)
+    for day in (opening, latest, date(2037, 12, 14)):
+        daily.publish(path, contract, 7, daily.project(day, _view(day)), reason="DAILY_CAPTURE")
+
+    request = {"period": {"preset": {"kind": kind, "selection": selection}}, "dimension": "portfolio"}
+    with readonly_snapshot(path, contract) as connection:
+        with Session(bind=connection, autoflush=False, join_transaction_mode="rollback_only") as session:
+            result = query_performance(session, 7, request, at=datetime(2037, 12, 13, tzinfo=timezone.utc))
+
+    assert (result.requested_period.start, result.requested_period.end) == (start, end)
+    assert (result.effective_period.start, result.effective_period.end) == (start, effective_end)
+    assert (result.opening_boundary is not None) == (start == opening)
+    assert (result.closing_boundary is not None) == (effective_end in (opening, latest))
+    assert result.portfolio.net_investment_gain.status == "UNKNOWN"
 
 def test_namespaced_events_shared_read_and_revision(database):
     path, contract, _ = database
