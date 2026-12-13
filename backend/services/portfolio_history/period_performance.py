@@ -91,7 +91,16 @@ def _component_value(component):
 def _boundary_accounts(boundary):
     if boundary is None:
         return {}
-    return {account.account_ref: account for group in boundary.payload.sources for account in group.accounts}
+    accounts = {account.account_ref: account for group in boundary.payload.sources for account in group.accounts}
+    for projection in boundary.close_projections:
+        ref = projection.quote.account_ref
+        account = accounts[ref]
+        components = tuple(
+            row.model_copy(update=projection.model_dump(exclude={"quote", "component_ref"}))
+            if row.component_ref == projection.component_ref else row for row in account.components
+        )
+        accounts[ref] = account.model_copy(update={"components": components})
+    return accounts
 
 
 def _owned_components(account):
@@ -550,6 +559,14 @@ def _digest(inputs, requested, period, request):
     # An observation timestamp alone does not invalidate a page. Input values,
     # source coverage, revisions and the effective scope do.
     payload = inputs.model_dump(mode="json", exclude={"read_at"})
+    # Legacy cursors predate the quantity attestation. Bind it only when used.
+    for side in ("opening_boundary", "closing_boundary"):
+        boundary = payload[side]
+        if boundary and not boundary.get("close_projections"):
+            for source in boundary["payload"]["sources"]:
+                for account in source["accounts"]:
+                    for component in account["components"]:
+                        component.pop("observed_fact_quality", None)
     selection = request.model_dump(mode="json", exclude={"cursor", "limit", "include_broker_reference"})
     encoded = json.dumps((payload, requested.model_dump(mode="json"), period.model_dump(mode="json"), selection),
                          sort_keys=True, separators=(",", ":"))
