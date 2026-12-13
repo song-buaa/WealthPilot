@@ -163,6 +163,7 @@ class AccountCoverage(Contract):
 
 class CoverageInterval(EvidenceProjection):
     account_ref: Ref
+    instrument_ref: Ref | None = None
     source_ref: Ref
     start_at: AwareDatetime
     end_at: AwareDatetime

@@ -6,6 +6,7 @@ from decimal import Decimal, ROUND_HALF_UP, localcontext
 from hashlib import sha256
 from importlib import import_module
 import json
+import re
 from zoneinfo import ZoneInfo
 
 from .period_performance_contracts import (
@@ -262,14 +263,33 @@ def _quantity(rows, account):
     return ZERO if _balance(account).value is not None else None
 
 
+def _base_fee(event):
+    """Base-asset fees leave inventory, not a second cash debit."""
+    if (event.kind == "EXECUTION" and event.commission_currency
+            and event.instrument_ref == f"{event.commission_currency}:CRYPTO"):
+        return event.commission
+    return ZERO
+
+
 def _quantity_delta(event):
+    # An explicit delta is already net. A trade quantity is gross.
     if event.quantity_delta is not None or event.quantity is None:
         return event.quantity_delta
-    amount = event.cny_amount
-    if amount is None or not amount:
+    execution = event.kind == "EXECUTION"
+    directions = {"BUY": 1, "SELL": -1} if execution else {"IN": 1, "OUT": -1}
+    sign = directions.get(event.direction)
+    if event.direction is not None and sign is None:
         return None
-    is_addition = amount < 0 if event.kind == "EXECUTION" else amount > 0
-    return abs(event.quantity) if is_addition else -abs(event.quantity)
+    for amount in (event.native_amount, event.cny_amount):
+        if amount:
+            implied = 1 if (amount < ZERO) == execution else -1
+            if sign is not None and sign != implied:
+                return None
+            sign = implied
+    fee = _base_fee(event)
+    if sign is None or fee is None or fee < ZERO or (sign > 0 and fee > abs(event.quantity)):
+        return None
+    return sign * abs(event.quantity) - fee
 
 
 def _anchored_price_gains(events, opening, closing, units, final_units, complete):
@@ -317,7 +337,9 @@ def _execution_charges(event):
     converted = []
     native_fx = (Decimal(1) if event.currency == "CNY"
                  else event.fx_ref.rate if isinstance(event.fx_ref, FXQuote) else None)
-    if event.commission_cny is not None:
+    if _base_fee(event):
+        converted.append(ZERO)
+    elif event.commission_cny is not None:
         converted.append(-event.commission_cny)
     elif event.commission is not None:
         fee_fx = (Decimal(1) if event.commission_currency == "CNY"
@@ -375,7 +397,52 @@ def _class_name(row):
     return category if category and category.upper() != "UNKNOWN" else UNCLASSIFIED
 
 
-def _contributions(opened, closed, refs, events, coverage, bank_refs):
+_POSITION_KINDS = {"EXECUTION", "SECURITY_TRANSFER", "SCOPE_CHANGE", "CORPORATE_ACTION",
+                   "DIVIDEND", "INTEREST", "FEE", "TAX"}
+
+
+def _consistent_with_receipt(event, proof, by_ref):
+    if event.account_ref != proof.account_ref:
+        return True
+    if event.instrument_ref is None:
+        # An unresolved position event might belong to the selected instrument.
+        return event.kind not in _POSITION_KINDS
+    if event.instrument_ref != proof.instrument_ref:
+        return True
+    if (event.quality != "FACT" or event.business_date is None or event.issues
+            or event.kind in proof.no_activity_kinds or event.kind not in proof.complete_kinds):
+        return False
+    if event.kind != "SECURITY_TRANSFER" or event.transfer_scope == "EXTERNAL":
+        return True
+    other = by_ref.get(event.matched_transfer_leg_ref)
+    return bool(event.transfer_scope == "INTERNAL" and other and event.transfer_ref
+                and other.transfer_ref == event.transfer_ref and other.account_ref != event.account_ref
+                and other.kind == event.kind and other.instrument_ref == event.instrument_ref
+                and other.matched_transfer_leg_ref == event.event_ref and other.quality == "FACT"
+                and other.quantity == event.quantity and {other.direction, event.direction} == {"IN", "OUT"})
+
+
+def _local_coverage(sources, period, events):
+    """A scoped receipt cannot promote account coverage or any sibling position."""
+    start = datetime.combine(period.start, datetime.min.time(), BJT)
+    end = datetime.combine(period.end, datetime.min.time(), BJT)
+    by_ref = {event.event_ref: event for event in events}
+    verified = defaultdict(set)
+    for source in sources:
+        owners = {a.account_ref for a in source.accounts}
+        for proof in source.intervals:
+            if (not proof.instrument_ref or proof.account_ref not in owners
+                    or proof.coverage != "COMPLETE" or proof.reason
+                    or proof.start_at > start or proof.end_at < end
+                    or not _POSITION_KINDS.issubset(proof.complete_kinds)
+                    or not re.fullmatch(r"[0-9a-f]{64}", proof.source_sha256 or "")):
+                continue
+            if all(_consistent_with_receipt(e, proof, by_ref) for e in events):
+                verified[proof.account_ref, proof.instrument_ref].add(proof.source_ref)
+    return verified
+
+
+def _contributions(opened, closed, refs, events, coverage, bank_refs, local):
     initial, terminal = _security_rows(opened, refs), _security_rows(closed, refs)
     event_map = defaultdict(list)
     for event in events:
@@ -389,7 +456,7 @@ def _contributions(opened, closed, refs, events, coverage, bank_refs):
             for component, metric in rows:
                 dest[_class_name(component)].append(metric)
         items = event_map.get(identity, ())
-        covered = coverage[account_ref].attribution_coverage == "COMPLETE"
+        covered = coverage[account_ref].attribution_coverage == "COMPLETE" or identity in local
         if key is None:
             category_gains[UNCLASSIFIED].append(_metric(None, "UNKNOWN", "INSTRUMENT_IDENTITY_UNVERIFIED"))
             continue
@@ -600,7 +667,8 @@ def _calculate(inputs, request, requested, effective, in_progress):
     detail_refs = {request.account_ref} if request.account_ref else accounts
     bank_refs = {account.account_ref for key in ("CMB_CHAOCHAOBAO", "HSBC_ONE")
                  for account in sources[key].accounts} & detail_refs
-    positions, left, right, gains = _contributions(opened, closed, detail_refs, events, cover, bank_refs)
+    local = _local_coverage(inputs.sources, effective, events)
+    positions, left, right, gains = _contributions(opened, closed, detail_refs, events, cover, bank_refs, local)
     instruments = tuple(_compose_instruments(positions))
     if request.instrument_ref:
         instruments = tuple(item for item in instruments if item.instrument_ref == request.instrument_ref)
@@ -624,6 +692,9 @@ def _calculate(inputs, request, requested, effective, in_progress):
     unallocated = (_metric(total.value - assigned, residual_quality, *total.reasons)
                    if total.value is not None else _metric(None, "UNKNOWN", "NET_GAIN_UNVERIFIED"))
     value_evidence = {ref for proofs in value_proofs for proof in proofs.values() for ref in proof.evidence_refs}
+    for (account, key), receipts in local.items():
+        if account in detail_refs and key in positions:
+            value_evidence.update(receipts)
     page = instruments[offset:offset + request.limit] if request.dimension in ("all", "instrument") else ()
     next_offset = offset + len(page)
     return PerformanceResult(
