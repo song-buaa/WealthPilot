@@ -25,6 +25,7 @@ import { useInvestmentPolicy } from '@/lib/investment-policy'
 import DataTip from '@/components/shared/DataTip'
 import { dataManagementBarStyle, dataManagementExportButtonStyle } from '@/components/shared/dataManagementStyles'
 import DonutDistributionCard from '@/components/shared/DonutDistributionCard'
+import { displayPlatform } from '@/lib/investment-account-display'
 import { RESTRICTED_WEB } from '@/lib/restricted-web'
 
 // ── 杠杆分级 ──────────────────────────────────────────────────
@@ -45,13 +46,6 @@ function getPct(concentration: Record<string, number>, id: number): number {
     if (k.startsWith(prefix)) return v
   }
   return 0
-}
-
-// ── 平台显示名映射（内部标识不变，仅改用户可见文案）──
-// 持仓通道 snowball 与下单通道 ibkr 对用户统一显示为"盈透证券"
-const PLATFORM_DISPLAY: Record<string, string> = { '雪盈证券': '盈透证券' }
-function displayPlatform(platform: string): string {
-  return PLATFORM_DISPLAY[platform] ?? platform
 }
 
 // ── 主组件 ────────────────────────────────────────────────────

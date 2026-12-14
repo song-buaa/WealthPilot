@@ -9,6 +9,7 @@ import DonutDistributionChart from '@/components/shared/DonutDistributionChart'
 import { getSyncStatus } from '@/lib/broker-sync-api'
 import { fmtCny, fmtCnySigned, fmtPct } from '@/lib/fmt'
 import { wealthApi, type WealthItem, type WealthItemWrite, type WealthSummary } from '@/lib/api'
+import { displayWealthItem } from '@/lib/investment-account-display'
 import { RESTRICTED_WEB } from '@/lib/restricted-web'
 
 const ASSET_TYPES = [['bank_cash', '银行现金 / 活期'], ['time_deposit', '定期存款 / 大额存单'], ['housing_fund', '住房公积金'], ['enterprise_annuity', '企业年金'], ['personal_pension', '个人养老金'], ['pension_insurance', '养老保险'], ['basic_pension', '基本养老保险权益'], ['other_asset', '其他资产']] as const
@@ -122,14 +123,14 @@ export default function WealthOverview() {
     already_investment_accounted: item.already_investment_accounted, source_type: item.source_type, notes: item.notes ?? '',
   })
   const remove = async (item: WealthItem) => {
-    if (!window.confirm(`删除“${item.name}”？历史快照也会一并删除。`)) return
+    if (!window.confirm(`删除“${displayWealthItem(item)}”？历史快照也会一并删除。`)) return
     try { await wealthApi.deleteItem(item.id); refresh() } catch (e) { setError(e instanceof Error ? e.message : '删除失败') }
   }
   const exportDetails = () => {
     const headers = ['类型', '名称', '分类', '原币金额', '币种', '折合人民币', '是否计入核心资产', '数据日期', '最后更新时间', '数据来源', '备注']
     const rows = filteredDetails.map(item => item.kind === 'portfolio_summary'
       ? ['资产', item.name, '投资资产', '—', 'CNY', item.current_value, '计入', item.updated_at ?? '', item.updated_at ?? '', 'portfolio_summary', '来自投资账户汇总']
-      : [item.kind === 'asset' ? '资产' : '负债', item.name, itemTypeLabel(item.item_type), item.original_value ?? item.current_value, item.currency, item.current_value, item.effective_included_in_net_worth ? '计入' : '仅展示', item.value_as_of, item.updated_at, item.source_type, item.notes])
+      : [item.kind === 'asset' ? '资产' : '负债', displayWealthItem(item), itemTypeLabel(item.item_type), item.original_value ?? item.current_value, item.currency, item.current_value, item.effective_included_in_net_worth ? '计入' : '仅展示', item.value_as_of, item.updated_at, item.source_type, item.notes])
     const csv = '\uFEFF' + [headers, ...rows].map(row => row.map(csvCell).join(',')).join('\r\n')
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }))
     const link = document.createElement('a')
@@ -241,15 +242,16 @@ function DetailTable({ items, onEdit, onDelete }: { items: DetailRow[]; onEdit: 
       <thead><tr>{['类型', '名称', '分类', '原币金额', '折合人民币', '核心资产状态', '更新时间', ''].map((heading, index) => <th key={`${heading}-${index}`} style={{ ...detailTh, textAlign: index >= 3 ? 'right' : 'left' }}>{heading}</th>)}</tr></thead>
       <tbody>{items.map(item => {
         const isPortfolioSummary = item.kind === 'portfolio_summary'
+        const name = isPortfolioSummary ? item.name : displayWealthItem(item)
         return <tr key={isPortfolioSummary ? item.kind : `${item.kind}-${item.id}`} onMouseEnter={event => { event.currentTarget.style.background = '#F9FAFB' }} onMouseLeave={event => { event.currentTarget.style.background = '' }}>
           <td style={{ ...detailTd, color: '#6B7280', fontSize: 12 }}>{isPortfolioSummary || item.kind === 'asset' ? '资产' : '负债'}</td>
-          <td style={{ ...detailTd, color: '#1B2A4A', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.name}>{isPortfolioSummary ? <a href="#/dashboard" style={{ color: 'inherit', textDecoration: 'none' }} title="查看投资账户总览">{item.name}</a> : item.name}</td>
+          <td style={{ ...detailTd, color: '#1B2A4A', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={name}>{isPortfolioSummary ? <a href="#/dashboard" style={{ color: 'inherit', textDecoration: 'none' }} title="查看投资账户总览">{name}</a> : name}</td>
           <td style={detailTd}><span style={tag('#F3F4F6', '#4B5563')}>{isPortfolioSummary ? '投资资产' : itemTypeLabel(item.item_type)}</span></td>
           <td style={{ ...detailTd, textAlign: 'right', color: '#4B5563', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>{isPortfolioSummary ? '—' : fmtOriginalAmount(item)}</td>
           <td style={{ ...detailTd, textAlign: 'right', fontWeight: 600, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>{fmtCny(item.current_value)}</td>
           <td style={{ ...detailTd, textAlign: 'right', fontSize: 12 }}>{isPortfolioSummary || item.effective_included_in_net_worth ? <span style={{ color: '#16A34A', fontWeight: 500 }}>● 计入</span> : <span style={{ color: '#9CA3AF' }}>仅展示</span>}</td>
           <td style={{ ...detailTd, textAlign: 'right', color: isPortfolioSummary || item.freshness === 'latest' ? '#9CA3AF' : '#D97706', fontSize: 11, whiteSpace: 'nowrap' }}>{isPortfolioSummary ? portfolioSyncText(item.updated_at) : freshnessText(item)}</td>
-          <td style={{ ...detailTd, textAlign: 'right' }}>{isPortfolioSummary || RESTRICTED_WEB ? null : <details style={{ position: 'relative', display: 'inline-block' }}><summary aria-label={`${item.name}更多操作`} style={moreButton}><Ellipsis size={17} /></summary><div style={moreMenu}><button type="button" onClick={() => onEdit(item)} style={menuButton}><Edit3 size={14} /> 编辑</button><button type="button" onClick={() => onDelete(item)} style={{ ...menuButton, color: '#DC2626' }}><Trash2 size={14} /> 删除</button></div></details>}</td>
+          <td style={{ ...detailTd, textAlign: 'right' }}>{isPortfolioSummary || RESTRICTED_WEB ? null : <details style={{ position: 'relative', display: 'inline-block' }}><summary aria-label={`${name}更多操作`} style={moreButton}><Ellipsis size={17} /></summary><div style={moreMenu}><button type="button" onClick={() => onEdit(item)} style={menuButton}><Edit3 size={14} /> 编辑</button><button type="button" onClick={() => onDelete(item)} style={{ ...menuButton, color: '#DC2626' }}><Trash2 size={14} /> 删除</button></div></details>}</td>
         </tr>
       })}</tbody>
     </table>

@@ -2,6 +2,8 @@
 
 4.5 产品与技术 Owner，4.0 公共 MCP 合同复核，PM7 协调 L2 发布。PO 批准 2026-12-12 的交接方案。运行记录、报告和确认材料仅存于私人数据域。
 
+新报告使用[统一投资账户展示名称](PROJECT_GOVERNANCE.md#投资账户业务展示名称)，底层账户引用及既有报告、SOP 和模板版本保持原样。
+
 ## 入口及资格
 
 - `get_weekly_investment_records`（只读）默认按明确的北京 ISO 年/周读取此前四个连续周的最新正式复盘，按时间升序返回。返回 [SOP](../backend/services/weekly_investment/assets/SOP.md)、[计划模板](../backend/services/weekly_investment/assets/plan-template.md)及[复盘模板](../backend/services/weekly_investment/assets/review-template.md)，版本均为 1.0。另用返回的 `previous_plan` 取得上周计划。查历史版本用 `view=record` 加年份、合法周、类型和可选 `version`；省略版本为最新。

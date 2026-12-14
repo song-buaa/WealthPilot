@@ -20,6 +20,15 @@ test.beforeAll(async () => {
 test.afterAll(() => backend?.kill('SIGTERM'))
 
 test('real service + SQLite: A minus B minus C, before and after committed sync', async ({ page, request }) => {
+  await page.route('**/api/wealth/items?kind=asset', async route => {
+    const response = await route.fetch()
+    const body = await response.json()
+    await route.fulfill({ response, json: { ...body, items: [...body.items,
+      { id: 101, kind: 'asset', item_type: 'bank_cash', name: '招行朝朝宝', current_value: 900, currency: 'CNY', freshness: 'latest' },
+      { id: 102, kind: 'asset', item_type: 'bank_cash', name: 'HSBC One', current_value: 100, currency: 'CNY', freshness: 'latest' },
+      { id: 103, kind: 'asset', item_type: 'time_deposit', name: '汇丰 One', current_value: 50, currency: 'CNY', freshness: 'latest' },
+    ] } })
+  })
   await page.goto(`${base}/#/wealth`)
   await expect(page.getByRole('region', { name: '财富核心概览' })).toContainText('-¥450')
   await page.getByRole('link', { name: '投资账户总览', exact: true }).click()
@@ -31,6 +40,9 @@ test('real service + SQLite: A minus B minus C, before and after committed sync'
   await expect(page.getByRole('region', { name: '财富核心概览' })).toContainText('-¥50')
   await expect(page.getByRole('region', { name: '资产与负债结构' }).getByText('¥1,250', { exact: true })).toBeVisible()
   const details = page.getByRole('region', { name: '资产与负债明细' })
+  await expect(details.getByRole('row').filter({ hasText: '招商银行' })).toContainText('¥900')
+  await expect(details.getByRole('row').filter({ hasText: '汇丰银行' })).toContainText('¥100')
+  await expect(details.getByRole('row').filter({ hasText: '汇丰 One' })).toContainText('¥50')
   await expect(details.locator('tbody tr').first()).toContainText('投资资产汇总')
   await expect(details.locator('tbody tr').first()).toContainText('¥1,250')
   await expect(details.getByRole('link', { name: '投资资产汇总' })).toHaveAttribute('href', '#/dashboard')
