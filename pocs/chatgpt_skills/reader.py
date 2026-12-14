@@ -60,7 +60,8 @@ def read_investment_performance(path, portfolio_id, arguments, *, database_contr
             if getattr(request, "include_broker_reference", False) and broker_reference_path:
                 from backend.services.portfolio_history.broker_reference import load_broker_reference
                 references = load_broker_reference(broker_reference_path, portfolio_id, request, result)
-                result = result.model_copy(update={"broker_reference": references})
+                from backend.services.portfolio_history.period_estimates import supplement
+                result = supplement(broker_reference_path, portfolio_id, request, result, references)
             return result.model_dump(mode="json")
 
 

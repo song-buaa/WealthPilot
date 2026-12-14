@@ -158,7 +158,11 @@ class TigerSyncService:
 
     def sync_and_persist(self, db_session, triggered_by="manual"):
         from services.broker_sync.repository import PositionSnapshotRepository
-        return PositionSnapshotRepository(db_session).synchronize(
+        run_id = PositionSnapshotRepository(db_session).synchronize(
             "tiger", self.account_id, self.fetch_positions, triggered_by=triggered_by,
             metadata=lambda:getattr(self, "_source_metadata", {}),
             retries=self.MAX_RETRIES, retry_delay=self.RETRY_DELAY_SECONDS)
+        if triggered_by == "cron":
+            from backend.services.portfolio_history.estimate_archive import refresh
+            refresh(db_session, "TIGER", self.account_id, self._trade_client)
+        return run_id
