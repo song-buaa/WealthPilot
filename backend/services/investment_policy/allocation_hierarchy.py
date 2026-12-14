@@ -7,6 +7,7 @@ import re
 from backend.services.execution_batch.trusted_instruments import TRUSTED_INSTRUMENTS
 from backend.services.instruments.etf_listings import US_EQUITY_ETF_SOURCES
 from backend.services.instruments.issuers import IDENTITIES, ISSUERS, extended_common_issuer, policy_target_identity
+from backend.services.instruments.verified_classifications import RESEARCH_GOLD_LISTINGS
 from backend.utils.symbol import parse_symbol
 
 from .contracts import PolicyReference, Snapshot, SnapshotV2, digest
@@ -95,6 +96,14 @@ def _identity(ref, row, economic, coverage, direct_symbols, listings, etf_listin
         return None
     if symbol != f'{ticker}:{market}' or not re.fullmatch(r'[A-Z0-9][A-Z0-9.-]*', ticker):
         return None
+
+    # Only server-generated purchase rows may use public product evidence
+    # here. Frozen position and wealth rows keep the original scope evidence.
+    if ref.startswith('action:') and claim is None and currency == 'USD':
+        gold_listing = RESEARCH_GOLD_LISTINGS.get(symbol)
+        if (gold_listing and economic == gold_listing.economic_asset_class
+                and vehicle == gold_listing.vehicle_type and row.get('isin') == gold_listing.isin):
+            return 'gold', ticker, [gold_listing.verification_source]
 
     if vehicle == 'ETF' and currency == 'USD':
         if economic == 'EQUITY' and market == 'US':

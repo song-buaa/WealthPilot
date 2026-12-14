@@ -466,7 +466,10 @@ def create_server(settings):
             annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False),
             description=("Deterministic A/B simulation on one current registered portfolio and ACTIVE bundle. Omit all technical references for current analysis; supply all three original references only for explicit historical U1. Pass the returned analysis_ref to decision preview. "
                          "Amounts and fees use source currency (external salary is CNY). Transfer rate is destination "
-                         "units per source unit. Preserve scenario and uncertainty labels. No model, sync, orders or policy writes."))
+                         "units per source unit. Refer to scenario cash as action:<prior action_id>. Settle an unsettled sale with "
+                         "an APPLIED transfer of its full net lot to the same account/currency, rate 1 and fee 0. "
+                         "For cross-account transfer, use IN_FLIGHT then an APPLIED arrival against that lot before buying. "
+                         "Use market-qualified symbols. All proceeds and arrivals are assumptions. No model, sync, orders or policy writes."))
         def simulate_portfolio_transition(request: TransitionRequest) -> dict:
             return client.call("simulate_portfolio_transition", request.model_dump(mode="json"))
     write = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)

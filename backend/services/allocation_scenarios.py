@@ -508,7 +508,11 @@ TRANSITION_REJECTION_CODES = {
     "SCENARIO_ASSUMED_LOAN_NOT_FOUND",
     "SCENARIO_ASSUMPTIONS_REQUIRE_UNQUALIFIED_BASELINE",
     "SCENARIO_BASELINE_NOT_CLOSED",
-    "SCENARIO_BUY_IDENTITY_OR_CASH_INVALID",
+    "SCENARIO_BUY_CASH_SCOPE_UNVERIFIED",
+    "SCENARIO_BUY_CATALOG_CONFLICT",
+    "SCENARIO_BUY_CURRENCY_UNSUPPORTED",
+    "SCENARIO_BUY_INSTRUMENT_UNVERIFIED",
+    "SCENARIO_BUY_OUTCOME_UNSUPPORTED",
     "SCENARIO_INSUFFICIENT_CASH",
     "SCENARIO_INVESTMENT_CONSERVATION_FAILED",
     "SCENARIO_LOAN_TOTAL_NOT_CLOSED",
@@ -521,6 +525,7 @@ TRANSITION_REJECTION_CODES = {
     "SCENARIO_SAME_CURRENCY_FX_INVALID",
     "SCENARIO_SNAPSHOT_BINDING_MISMATCH",
     "SCENARIO_TRANSFER_DESTINATION_OR_FX_INVALID",
+    "SCENARIO_TRANSFER_SCOPE_UNVERIFIED",
     "SCENARIO_TRANSFER_SOURCE_INVALID",
 }
 
@@ -665,9 +670,15 @@ def _transition_action(action, securities, balances, debts, rates, accounts, ins
     if research_accounts is not None and lot and lot.availability_basis == "SCENARIO_ACTION_OUTCOME":
         action_accounts = accounts | research_accounts
     if isinstance(action, Buy):
+        if action.outcome != "APPLIED":
+            raise TransitionRejected("SCENARIO_BUY_OUTCOME_UNSUPPORTED")
+        if lot.currency != "USD":
+            raise TransitionRejected("SCENARIO_BUY_CURRENCY_UNSUPPORTED")
+        if not lot.included or lot.account not in action_accounts:
+            raise TransitionRejected("SCENARIO_BUY_CASH_SCOPE_UNVERIFIED")
         instrument = instruments.get(action.symbol)
-        if action.outcome != "APPLIED" or lot.currency != "USD" or not lot.included or lot.account not in action_accounts or instrument is None:
-            raise TransitionRejected("SCENARIO_BUY_IDENTITY_OR_CASH_INVALID")
+        if instrument is None:
+            raise TransitionRejected("SCENARIO_BUY_INSTRUMENT_UNVERIFIED")
         row, economic, evidence = instrument
         securities[cash_id] = ScenarioHolding(cash_id, amount * rate, lot.account, lot.currency,
                                                row, economic, evidence)

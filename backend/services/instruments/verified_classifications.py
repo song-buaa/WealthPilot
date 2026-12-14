@@ -90,6 +90,17 @@ BY_ISIN = {
 }
 
 
+# Public issuer evidence for a hypothetical listed gold holding. This is not
+# a broker contract, an account attestation, or a mapping for stored positions.
+RESEARCH_GOLD_LISTINGS = {
+    "GLDM:US": VerifiedAssetClassification(
+        None, "US98149E3036", "OTHER", "COMMODITY", "GOLD_EXPOSURE",
+        "https://www.ssga.com/us/en/intermediary/etfs/spdr-gold-minishares-gldm",
+        "2026-12-14",
+    ),
+}
+
+
 _USD_LISTINGS = {
     "QQQ:US": VerifiedAssetClassification(
         None, "US46090E1038", "ETF", "EQUITY", "EQUITY_LARGE_CAP",
