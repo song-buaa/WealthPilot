@@ -148,7 +148,7 @@ def report_summary(result):
     return '\n'.join(lines)
 
 
-def project(bundle, verification):
+def project(bundle, verification, *, inputs=None):
     from backend.services import quality_valuation_research as store
     payload = bundle['payload']; result = payload['result']
     provenance = payload.get('entry_provenance', {})
@@ -162,6 +162,15 @@ def project(bundle, verification):
         from backend.services.s3_relative_value import product_view
         summary, relative = product_view(result, policy)
         presented['relative_value'] = relative
+        from backend.services.s3_qualification_view import explain
+        child = provenance.get('operation') == 'price_revaluation'
+        view = explain(result, child=child, root=inputs if verification.get('verified') else None)
+        presented['qualification_view'] = view
+        summary += '\n\n## 逐股资格与复核条件'
+        if child:
+            summary += '\n无原情景的标的沿用父件拒绝，不能视为本次重新核验。'
+        for row in view['rows']:
+            summary += f"\n- {row['symbol']} · {row['scope']} · " + ' '.join(row['recovery'])
     prices = {symbol: [{k: record.get('values', {}).get('provenance', {}).get(k, record.get(k))
         for k in ('record_id', 'source_url', 'raw_sha256', 'data_as_of', 'fetched_at', 'price_basis')}
         for record in assessment.get('records', []) if record.get('kind') == 'technical']
@@ -198,8 +207,9 @@ def run_company_pool(request, *, archive_root, source_root=None, reuse_sources=N
         from backend.services.s3_phase2.entry import start
         if frozen_at is not None or (source_root is not None and not synthetic):
             raise ValueError('S3_PHASE2_LIVE_CLOCK_OVERRIDE_FORBIDDEN')
-        return start(request,root,portfolio_id,synthetic=synthetic,
-                     frozen_inputs=Path(source_root)/'phase2-inputs.json' if source_root else None)
+        from backend.services.s3_qualification_view import phase2_view
+        return phase2_view(start(request,root,portfolio_id,synthetic=synthetic,
+                     frozen_inputs=Path(source_root)/'phase2-inputs.json' if source_root else None))
     if request.method == 'v1.1':
         from backend.services.s3_v11_entry import start
         return start(request, root)
@@ -252,7 +262,7 @@ def run_company_pool(request, *, archive_root, source_root=None, reuse_sources=N
         target=store.save_bundle(root,bundle,files)
         verification=professional_replay(target/'bundle.json')
     else:verification = engine.replay(target / 'bundle.json')
-    return project(bundle, verification)
+    return project(bundle, verification, inputs=target / 'sources/baseline/sources/inputs')
 
 
 def read_company_pool(artifact_id, *, archive_root, synthetic=False):
@@ -268,7 +278,8 @@ def read_company_pool(artifact_id, *, archive_root, synthetic=False):
         raise ValueError('S3_ARTIFACT_INVALID')
     if bundle['payload']['result']['method_version'] == 's3-phase2.cross-asset.v1':
         from backend.services.s3_phase2.entry import read
-        return read(bundle,synthetic=synthetic)
+        from backend.services.s3_qualification_view import phase2_view
+        return phase2_view(read(bundle,synthetic=synthetic))
     if bundle['payload']['result']['method_version'] == 's3-v1.1.signed-dual-channel.v1':
         from backend.services.s3_v11_entry import read
         return read(path.parent.parent, artifact_id, bundle)
@@ -285,4 +296,4 @@ def read_company_pool(artifact_id, *, archive_root, synthetic=False):
             raise
         verification = dict(verified=False, integrity_verified=True,
             reason='METHOD_DRIFT_REPLAY_REQUIRES_ORIGINAL_VERSION')
-    return project(bundle, verification)
+    return project(bundle, verification, inputs=path.parent / 'sources/baseline/sources/inputs')

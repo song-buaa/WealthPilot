@@ -412,3 +412,5 @@ C 风险、D 模拟、E 预览和 F 复核默认消费原 Allocation 的当前�
 - `review_portfolio`、`start_position_analysis` 及兼容 `analyze_position` 可将相同可选字段传入原 request；仅附着在已授权的分析中。未提供时沿旧请求及幂等指纹。PEER/L1 使用按场景投影的短指引，优先保留必要证据。新报告保留当次方法，v1.0/v1.1 历史报告按原内容读取。
 - 执行问题主动补适用 DD252/RS20、同窗复用收盘序列，按需查 CNN，保留总回报、PIT 与价格参考的区别。事件和宏观问题先核对官方事实，按需由 Chat 联网获取 Polymarket 或 CME FedWatch。缺定义、可比性或时效时正确降级。普通行情、持仓、余额和历史报告读取不附加方法取证。
 - 复用 [MCP 协议](../pocs/chatgpt_skills/test_policy_protocol.py)和[定向回归](../tests/test_execution_timing_method.py)，生产真实跨 Chat 消费按 [#175](https://github.com/song-buaa/WealthPilot/pull/175) 验证。无新工具、Provider、调度或交易授权。
+
+4.4 T2 [逐股资格投影与离线试点](v4.3/S3_RELATIVE_VALUE_CAPITAL_ALLOCATION.md)复用已有研究读回及经营模型。试点不具生产重签权限。

@@ -173,3 +173,9 @@ and reuses the fixed terminal bridge and its cash schedule.
 ### SEC 主附件的生产证据校验（#159）
 
 ANT 424B4 与 META 424B5 的同一发行人、accession、主附件在冻结和生产捕获中返回不同的文末 SEC 脚本路径。原始响应继续以实际 SHA-256 和抓取时钟归档。仅对这两份已有核准正文哈希的主附件，在原始哈希不同时检查去掉固定形态的文末传输脚本后的完整字节哈希。正文、表格、SGML 包络、SEC 文件身份及发布时钟继续按原门禁核验。有任何披露正文变化仍拒绝自动消费，等待研究复核。该规则仅用于 S3 的审阅证据绑定，未向共享财务字段授予资格。
+
+### T2 逐标解释与离线复核
+
+政策池 Professional 的 qualification_view 为独立阅读投影。区分结果拒绝、原始来源、质量缺证、正式 EPS 与多字段缺期。索引事件仅为提示，不证明实质变化。无新情景的固定终点卡可继承父件拒绝。跨资产 native_qualification_view 仅解释原 Professional 引用，不填充共同五年结果。读取不刷新来源，不修改原工件、报告摘要哈希或计算版本。
+
+隔离使用 `python -m scripts.s3_requalification_pilot PRIVATE_INPUTS ASSESSMENT_UTC`。目录为原 SEC、IR、价格与公司行动输入及 manifest，另需逐笔核实的三份 SEC 完整申报（accession.txt）。仅接受已逐笔复核的 AAPL 二级市场出售，匹配原经营档案、CIK、申报编号、表种、日期、接受时刻及完整正文 SHA256。原30日限制不变。审查时点不得早于补证，输入观察截止单列。未知、遗漏、重复、修订和新申报均拒绝。新标的需要独立证据与裁决，不能按表种授权。运行仅输出独立研究候选，不修改原档案，不纳入生产排序或自动续期。
