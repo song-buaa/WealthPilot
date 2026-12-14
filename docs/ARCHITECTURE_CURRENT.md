@@ -459,3 +459,9 @@ Web 与 MCP worker 沿用同一用户的原私有分析缓存目录。缓存丢�
 统一发布先验收关闭态。启用 READ 后对照同一现存 U1、ACTIVE PolicyReference、旧单标 Thesis/Review 和 Web/MCP/PEER，确认 UNKNOWN 及历史一致。随后按发布授权开放预览与私有 Web 确认。确认真实写入需有独立的用户实际选择。故障时优先撤回配置，新增表可留存。若需恢复库，按原 [SQLite 快照备份恢复](../pocs/poc03_mac_mini/snapshot.py) 停止客户端、校验备份及保留当前库，再恢复；恢复后按 E1 原 Owner 权限设 0600。恢复前核对备份后产生的记录，避免遗失真实决定。
 
 S3 4.5 policy-scoped company research uses the read-only ACTIVE Policy Owner and the existing Company Pool Worker. The price revaluation child references the prior professional artifact and preserves its terminal date. See the [Phase 1 contract](v4.3/S3_RELATIVE_VALUE_CAPITAL_ALLOCATION.md).
+
+### 公开行情与资产分类边界
+
+S3 Phase 2 的实时采集按 ACTIVE 范围向原常规行情 Worker 请求一次公开报价。内部通道仅接受标的列表，不能选择其他业务操作。配置和认证留在原 Worker。报价回执按真实来源、日期精度和获取时钟冻结。旧研究方法文件不变。
+
+IBKR 持仓分类在原 instrument 目录核对合约与发行人双重身份、上市地、原币和产品类型。当前库存投影可重核原未验证的 API 持仓，保持历史固定视图、登记金额、分母和风险证据门禁不变。

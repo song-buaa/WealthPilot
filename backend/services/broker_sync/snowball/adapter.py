@@ -7,6 +7,7 @@
 - symbol 是裸代码(LI),exchange=USEX 推断市场和币种
 - SDK 数据通过私有属性 _data 访问
 """
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -259,7 +260,7 @@ class IBKRPortfolioAdapter:
         cost_basis = quantity * avg_cost
         pnl_pct = unrealized_pnl / cost_basis if cost_basis else Decimal("0")
         name = str(raw.get("long_name") or raw_symbol)
-        evidence = self.classification_evidence(raw)
+        evidence = replace(self.classification_evidence(raw), listing_symbol=symbol, listing_market=market)
         classification = classify_instrument(evidence)
 
         return Position(

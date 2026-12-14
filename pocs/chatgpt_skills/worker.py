@@ -144,6 +144,16 @@ def checked_mock(path):
     return path
 
 
+def _pool_quotes(channel, symbols):
+    print(json.dumps({"type": "phase2_quotes", "symbols": symbols}), file=channel, flush=True)
+    result = json.loads(sys.stdin.readline())
+    if not isinstance(result, dict) or not isinstance(result.get("quotes"), list) or (
+            [row.get("symbol") for row in result["quotes"] if isinstance(row, dict)] != symbols
+            or len(result["quotes"]) != len(symbols) or type(result.get("elapsed_ms")) is not int):
+        raise ValueError("QUOTE_OWNER_UNAVAILABLE")
+    return result
+
+
 def pool_worker(args):
     """Single public research request, before any business DB/config setup."""
     try:
@@ -159,6 +169,7 @@ def pool_worker(args):
             DEMO_ACCESS_PASSWORD='synthetic-only', DEMO_ALLOW_MARKET_DATA='false',
             PYTHON_DOTENV_DISABLED='1', BROKER_MODE='mock', IBKR_READ_ONLY_MODE='true',
             ENABLE_IBKR_LIVE_TRADING='false', ENABLE_TIGER_LIVE_TRADING='false', FUTU_READ_ONLY_MODE='true')
+        channel = sys.stdout
         with contextlib.redirect_stdout(io.StringIO()):
             if live:
                 if args.analysis_env_file:
@@ -184,10 +195,18 @@ def pool_worker(args):
                     synthetic=args.synthetic_input)
             else:
                 from backend.services.decision_service_v3 import run_company_pool_research
-                result = run_company_pool_research(arguments, archive_root=args.s3_archive_root,
-                    source_root=args.s3_source_root, reuse_sources=args.s3_reuse_sources,
-                    synthetic=args.synthetic_input, **({'portfolio_id': args.portfolio_id}
-                        if arguments.get('scope') in ('active_us_direct','active_cross_asset') else {}))
+                token = None
+                if live and arguments.get('method') == 'phase2' and envelope.get('market_reader') is True:
+                    from backend.services.market_data.quote_service import regular_quote_reader
+                    token = regular_quote_reader.set(lambda symbols: _pool_quotes(channel, symbols))
+                try:
+                    result = run_company_pool_research(arguments, archive_root=args.s3_archive_root,
+                        source_root=args.s3_source_root, reuse_sources=args.s3_reuse_sources,
+                        synthetic=args.synthetic_input, **({'portfolio_id': args.portfolio_id}
+                            if arguments.get('scope') in ('active_us_direct','active_cross_asset') else {}))
+                finally:
+                    if token is not None:
+                        regular_quote_reader.reset(token)
         response = dict(ok=True, result=result)
     except Exception as error:
         code = str(error) if str(error) in SAFE_ERRORS else (

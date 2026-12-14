@@ -321,6 +321,41 @@ def classify_instrument(evidence: AssetClassificationEvidence) -> AssetClassific
     )
 
 
+def inventory_classification(row):
+    """Project current inventory only. Never rewrite stored or frozen evidence."""
+    fields = {key: getattr(row, key) for key in (
+        "economic_asset_class", "classification_source",
+        "classification_verification_status", "classification_version")}
+    if (row.broker != "snowball" or row.vehicle_type != "ETF"
+            or row.classification_verification_status != "UNVERIFIED"
+            or row.classification_source != "UNRESOLVED"
+            or row.economic_asset_class != "UNKNOWN" or row.classification_version != CLASSIFICATION_VERSION
+            or row.sync_source != "api" or not row.broker_account_id):
+        return fields
+    try:
+        evidence = AssetClassificationEvidence(**json.loads(row.classification_evidence_json))
+    except (TypeError, ValueError):
+        return fields
+    if (evidence.broker != row.broker or evidence.currency != row.currency
+            or row.original_currency not in (None, evidence.currency)
+            or evidence.listing_symbol not in (None, row.symbol)
+            or evidence.explicit_source or evidence.explicit_economic_asset_class
+            or not isinstance(row.symbol, str)):
+        return fields
+    from dataclasses import replace
+    market = row.symbol.rpartition(":")[2]
+    if evidence.listing_market not in (None, market):
+        return fields
+    evidence = replace(evidence, listing_symbol=row.symbol, listing_market=market)
+    listing, conflict = find_verified_listing(evidence)
+    if not conflict and listing and listing.vehicle_type == row.vehicle_type:
+        result = classify_instrument(evidence)
+        if result.verification_status == "VERIFIED":
+            verified = business_position_classification_fields(result)
+            return {key: verified[key] for key in fields}
+    return fields
+
+
 def business_position_classification_fields(
     classification: AssetClassification,
     *,
