@@ -1,0 +1,284 @@
+"""Build one private seven-section report. No broker calls, LLM, or archive writes."""
+from collections import Counter, defaultdict
+from decimal import Decimal as D, localcontext
+from functools import lru_cache
+from hashlib import sha256
+import logging
+import re
+
+from .period_inputs import _account_aliases
+from .period_performance import _metric
+from .period_performance_contracts import Period
+from .weekly_returns import (
+    DAY, INVALID, NAMES, bound_books, contributions, endpoint, fx,
+    period_data, periods, returns,
+)
+
+LOG = logging.getLogger(__name__)
+LABELS = ("本周", "本月以来", "最近30天", "本年以来", "最近365天", "上周", "最近四周")
+HEADINGS = ("投资绩效总览", "本周组合整体收益", "本周账户收益分析", "本周资产类别及标的收益贡献",
+            "本周收益与投资策略的关系", "其他周期收益简评", "关键绩效发现及数据说明")
+CLASSES = dict(EQUITY="股票及权益基金", FIXED_INCOME="固收", GOLD="黄金", BTC="BTC", CASH="现金", OTHER="其他")
+DASH = "—"
+
+
+def money(x):
+    return f"{D(_metric(x).display):,.2f}" if x is not None else DASH
+
+
+def pct(x):
+    return _metric(x, rate=True).display if x is not None else DASH
+
+
+def metric_row(net):
+    if not net:
+        return [DASH]*5
+    return [money(v.value) for v in (net.opening_value, net.closing_value,
+                                     net.net_external_flow, net.net_investment_gain)] + [net.modified_dietz.display or DASH]
+
+
+def join(cells):
+    return "| " + " | ".join(map(str, cells)) + " |"
+
+
+def scope(rows):
+    return "、".join(NAMES[r.source] for r in rows)
+
+
+def priced(session, pid, folder, period, data, owners, rows, r0, r1):
+    from .estimate_archive import read_tiger_sales
+    output, refs, missing = [], [], []
+    for row in rows:
+        src = row.source
+        native, book = owners[src]
+        try:
+            a, first = endpoint(session, pid, folder, src, (native, book), period.start)
+            b, last = endpoint(session, pid, folder, src, (native, book), period.end)
+            trades = [e for e in data.events if e.account_ref == book.account_ref]
+            sales = ()
+            if src == "TIGER":
+                sales = read_tiger_sales(folder, pid, book.account_ref, _account_aliases(session, pid),
+                                         period.start, period.end)
+            part = contributions(a, b, trades, sales, r0, r1)
+            if len(part) < len(a.keys() | b.keys()):
+                missing.append(NAMES[src]+"部分持仓缺价款或数量桥")
+            output.extend(part)
+            refs.extend([first, last, *[x["source_sha256"] for x in sales]])
+        except INVALID:
+            missing.append(NAMES[src]+"缺两端证券凭证")
+    return output, refs, missing
+
+
+def amounts(parts):
+    values = defaultdict(D)
+    for key, _, _, _, gain, _, _ in parts:
+        values[key] += gain
+    return sorted(values.items(), key=lambda x: (-x[1], x[0]))
+
+
+def attribution(parts, total, r0, r1):
+    lines = ["按期末参考汇率折算期末市值减期初市值，加卖出收入、减买入价款。"
+             "这是有据持仓的毛价格贡献，未扣费用或拆分已实现利润。占比以对应小计净值为分母。",
+             "", "| 类别 | 期初 | 占比 | 期末 | 占比 | 价格贡献 |", "|---|---:|---:|---:|---:|---:|"]
+    buckets = defaultdict(list)
+    for _, category, x, y, g, _, _ in parts:
+        buckets[category if category in CLASSES else "OTHER"].append((x, y, g))
+    opening, closing = total.opening_value.value, total.closing_value.value
+    for category, label in CLASSES.items():
+        cells = [DASH]*5
+        if buckets[category]:
+            x, y, g = map(sum, zip(*buckets[category]))
+            cells = [money(x), pct(x/opening if opening else None), money(y), pct(y/closing if closing else None), money(g)]
+        lines.append(join([label, *cells]))
+    lines += ["", f"现金、应计和未覆盖资产合计余值 {money(opening-sum(x[2] for x in parts))} → "
+              f"{money(closing-sum(x[3] for x in parts))} 元，不能单独认作现金收益。", ""]
+    ranked = amounts(parts)
+    for label, chosen in (("正贡献前五", [(k, v) for k, v in ranked if v > 0][:5]),
+                          ("负贡献前五", [(k, v) for k, v in reversed(ranked) if v < 0][:5])):
+        lines.append(f"**{label}**　" + ("、".join(f"{k} {money(v)}" for k, v in chosen) or "无合格标的"))
+        lines.append("")
+    lines += ["| 标的 | 价格贡献 | 依据 |", "|---|---:|---|"]
+    for key, value in ranked:
+        lines.append(join([key, money(value), "、".join(sorted({x[-1] for x in parts if x[0] == key}))]))
+    gross = sum(v for _, v in ranked)
+    currency = opening / r0 * (r1-r0)
+    rest = total.net_investment_gain.value - gross - currency
+    lines += ["", f"标的合计 {money(gross)} 元，期初美元等值汇率影响约 {money(currency)} 元，"
+              f"未分配 {money(rest)} 元。差额含现金收益、费用、资金折算差及未覆盖持仓，未强制分摊。"]
+    return lines
+
+
+def activities(data, rows, owners, plan, parts):
+    lines = []
+    if plan["status"] == "OK":
+        digest = sha256(plan["markdown"].encode()).hexdigest()
+        if digest != plan["sha256"]:
+            raise ValueError("WEEKLY_PLAN_CHANGED")
+        lines.append(f"已读同周确认计划（{digest[:12]}）。以下仅对照实际成交，不推断计划完成或策略优劣。")
+    else:
+        lines.append("同周未取得可核对的正式计划。旧 ISO 周和后续计划不替代本周计划。")
+    for row in rows:
+        for day, value in row.flows:
+            lines.append(f"- {day} {NAMES[row.source]} 有据本金 {money(value)} 元。")
+    names = {a.account_ref: NAMES[s.source] for s in data.sources for a in s.accounts}
+    trades = [e for e in data.events if e.kind == "EXECUTION"]
+    for e in trades[:30]:
+        if not e.instrument_ref or not re.fullmatch(r"[A-Z0-9.:-]+", e.instrument_ref):
+            continue
+        verb = {"BUY": "买入", "SELL": "卖出"}.get(e.direction, "成交")
+        matched = ""
+        if plan["status"] == "OK" and re.search(
+                r"(?<![A-Z0-9])"+re.escape(e.instrument_ref.split(":")[0])+r"(?![A-Z0-9])", plan["markdown"]):
+            matched = "，周计划提及该标的"
+        fee = "" if e.commission is None else f"，佣金 {e.commission} {e.commission_currency or ''}"
+        lines.append(f"- {e.business_date} {names.get(e.account_ref, '已登记账户')} {verb} {e.instrument_ref} "
+                     f"{e.quantity if e.quantity is not None else DASH}，价款 {money(e.native_amount)} "
+                     f"{e.currency or DASH}{fee}{matched}。")
+    if len(trades) > 30:
+        lines.append(f"共 {len(trades)} 笔，仅展示前 30 笔。")
+    for key, _, _, _, _, buys, how in parts:
+        if buys:
+            lines.append(f"- {key} 新买部分按期末价计约 {money(buys)} 元毛贡献。")
+        if "减持" in how:
+            lines.append(f"- {key} {how}，收入不等于利润。")
+    counts = Counter(e.kind for e in data.events)
+    details = "、".join(f"{label} {counts[k]} 笔" for k, label in
+                 (("EXECUTION", "成交"), ("FX_CONVERSION", "换汇"), ("FEE", "独立费用"),
+                  ("DIVIDEND", "股息"), ("INTEREST", "利息"), ("CASH_TRANSFER", "划转"),
+                  ("SECURITY_TRANSFER", "转仓")) if counts[k])
+    lines.append("期间事件表已见" + (details or "记录不足") + "。未见记录不代表没有发生。")
+    lines.append("交易和换汇不计外部本金。净值已含费用、税息和股息时不重复调整。")
+    return lines
+
+def overview(result, rows):
+    if result.portfolio.net_investment_gain.value is not None:
+        return result.portfolio, "六来源 · " + result.portfolio.net_investment_gain.status
+    for estimate in result.conditional_estimates:
+        if estimate.scope == "FOUR_ACCOUNT_SUBTOTAL" and estimate.period == result.effective_period:
+            return estimate.performance, "四户条件估算（不含银行）"
+    if rows:
+        return returns(rows, result.effective_period), scope(rows)+" · 条件估算"
+    return None, "区间起点或本金记录不足"
+
+
+def build(session, pid, folder, end, plan):
+    with localcontext() as ctx:
+        ctx.prec = 60
+        return _build(session, pid, folder, end, plan)
+
+
+def _build(session, pid, folder, end, plan):
+    from .period_estimates import supplement
+    from .period_performance_contracts import PerformanceRequest
+
+    connection = session.connection()
+    if not connection.exec_driver_sql("PRAGMA query_only").scalar() or not connection.connection.driver_connection.in_transaction:
+        raise ValueError("WEEKLY_READ_ONLY_REQUIRED")
+    windows = periods(end)
+    week = windows[0]
+    windows += [Period(start=week.start-7*DAY, end=week.start), Period(start=end-28*DAY, end=end)]
+    owners = bound_books(session, pid, folder)
+    aliases = _account_aliases(session, pid)
+    rates = lru_cache(None)(lambda day: fx(session, pid, owners, day))
+    summaries, results = [], {}
+    for period in windows:
+        if period not in results:
+            try:
+                data, result, rows, notes = period_data(session, pid, folder, owners, period, rates)
+            except ValueError as exc:
+                if period == week or str(exc) != "PERIOD_INPUTS_LIMIT":
+                    raise
+                summaries.append((None, "超过单次事件读取上限，未截取部分期间"))
+                continue
+            request = PerformanceRequest(period={"dates": {"start_date": period.start,
+                                                          "end_date_inclusive": period.end-DAY}},
+                                         include_broker_reference=True)
+            result = supplement(folder/"references.json", pid, request, result, (), aliases=aliases)
+            results[period] = data, result, rows, notes
+        _, res, selected, _ = results[period]
+        summaries.append(overview(res, selected))
+    data, result, rows, notes = results[week]
+    if not rows:
+        raise ValueError("NO_COMPARABLE_ACCOUNTS")
+    total = returns(rows, week)
+    rate0, rate1 = rates(week.start-DAY), rates(end-DAY)
+    parts, refs, gaps = priced(session, pid, folder, week, data, owners, rows, rate0[2], rate1[2])
+    ranked = amounts(parts)
+    if (not any(v for _, v in ranked) or total.modified_dietz.value is None
+            or not any(r.source in ("TIGER", "IBKR") for r in rows)):
+        raise ValueError("WEEKLY_INSUFFICIENT_EVIDENCE")
+    gain = total.net_investment_gain.value
+    if abs(gain-sum(r.closing-r.opening-sum(v for _, v in r.flows) for r in rows)) > D("0.0001"):
+        raise ValueError("WEEKLY_RECONCILIATION")
+    lines = ["金额为人民币元，收益率按日初本金加权 Modified Dietz。破折号表示未取得完整期间证据。",
+             "", "| 统计周期 | 实际请求日期（含） | 投资净收益 | 收益率 | 净本金流 | 覆盖及质量 |",
+             "|---|---|---:|---:|---:|---|"]
+    for label, (net, label_scope), p in zip(LABELS, summaries[:5], windows):
+        _, _, cash, profit, ratio = metric_row(net)
+        lines.append(join([label, f"{p.start} 至 {p.end-DAY}", profit, ratio, cash, label_scope]))
+    chapters = [lines]
+    x, y, cash, profit, ratio = metric_row(total)
+    lines = [f"**{scope(rows)}** 条件估算净收益 **{profit} 元（{ratio}）**。期初 {x} 元，期末 {y} 元，"
+             f"净值变化 {money(total.net_value_change.value)} 元，净本金流 {cash} 元。",
+             "按已见方向计入各户本金，未凭相近金额认定跨户身份。小计假定没有遗漏重大本金、在途或范围变动。"
+             "账户间本金不可再加一次。不同范围不可直接相减。"]
+    for label, (net, desc) in zip(LABELS[-2:], summaries[-2:]):
+        lines.append(f"{label}（{desc}）  " + ("，".join(metric_row(net)[3:]) if net else "缺可比全段，不推算趋势。"))
+    chapters.append(lines)
+    lines = ["| 账户 | 期初净值 | 期末净值 | 净本金流 | 净收益 | 收益率 | 口径 |", "|---|---:|---:|---:|---:|---:|---|"]
+    by_source = {r.source: r for r in rows}
+    for src, name in NAMES.items():
+        group = next(s for s in result.sources if s.source == src)
+        formal = group.accounts[0].performance if len(group.accounts) == 1 else None
+        if formal and formal.net_investment_gain.value is not None:
+            lines.append(join([name, *metric_row(formal), "原计算器 "+formal.net_investment_gain.status]))
+        if src in by_source:
+            row = by_source[src]
+            cells = metric_row(returns([row], week))
+            if src == "BINANCE_SPOT":
+                cells[2] = "情景假设无净流"
+            lines.append(join([name, *cells, "估算 · "+row.observed]))
+        elif not formal or formal.net_investment_gain.value is None:
+            lines.append(join([name, *metric_row(formal), notes.get(src, "缺两端净值或完整本金")]))
+    lines.append(join(["有据小计", *metric_row(total), scope(rows)+" 条件估算"]))
+    for item in result.conditional_estimates:
+        if item.currency == "USD":
+            lines.append(f"\n{NAMES[item.sources[0]]} 纽约日结估算至 {item.closing_dates[0]}，"
+                         f"{money(item.performance.net_investment_gain.value)} 美元（{pct(item.performance.modified_dietz.value)}）。")
+    for item in result.broker_reference:
+        lines.append(f"\n老虎证券原生参考 {item.start_date} 至 {item.end_date_inclusive}（纽约），"
+                     f"{money(item.pnl)} 美元，{item.pnl_percentage}%。原生报告独立列示。")
+    chapters.append(lines)
+    chapters.append(attribution(parts, total, rate0[2], rate1[2]))
+    chapters.append(activities(data, rows, owners, plan, parts))
+    lines = []
+    for label, (net, desc), p in zip(LABELS[1:5], summaries[1:5], windows[1:5]):
+        if not net:
+            lines.append(f"**{label}**　{p.start} 起没有完整可比结果，正负来源不外推。")
+            continue
+        _, res, selected, _ = results[p]
+        values = [(r.source, returns([r], p).net_investment_gain.value) for r in selected]
+        if desc.startswith("四户"):
+            values = [(e.sources[0], e.performance.net_investment_gain.value) for e in res.conditional_estimates
+                      if e.scope == "ACCOUNT" and e.currency == "CNY" and e.period == p]
+        winners = [f"{NAMES[s]} {money(g)} 元" for s, g in sorted(values, key=lambda t: -t[1]) if g > 0]
+        losers = [f"{NAMES[s]} {money(g)} 元" for s, g in sorted(values, key=lambda t: t[1]) if g < 0]
+        lines.append(f"**{label}**　{desc} {money(net.net_investment_gain.value)} 元（{pct(net.modified_dietz.value)}）。"
+                     f"已估账户最大正贡献 {next(iter(winners), DASH)}，最大负贡献 {next(iter(losers), DASH)}。")
+    chapters.append(lines)
+    best = max(ranked, key=lambda x: abs(x[1]))
+    largest = max(rows, key=lambda r: abs(returns([r], week).net_investment_gain.value))
+    lines = [f"1. 有据标的中 {best[0]} 的价格影响最大，约 {money(best[1])} 元，可对照原有配置检查集中度。",
+             f"2. 账户净收益绝对值最大的是 {NAMES[largest.source]}，"
+             f"约 {money(returns([largest], week).net_investment_gain.value)} 元，已剔除已识别本金。",
+             f"3. 价格按最近历史收盘或库存观察。美元折算从 {rate0[0]} 的 {rate0[2]} 至 {rate1[0]} 的 {rate1[2]}。"
+             "纽约日结近似北京时间边界，休市期间沿用最近日结。仅代表已列账户。",
+             "4. " + ("；".join(gaps) or "期内未另拆已实现和未实现损益，价格贡献不等同账户净收益。")]
+    chapters.append(lines)
+    if len(chapters) != 7 or not all(chapters):
+        raise ValueError("WEEKLY_SECTIONS")
+    body = "\n\n".join(f"## 第{n}章｜{title}\n\n"+"\n".join(section)
+                         for n, title, section in zip("一二三四五六七", HEADINGS, chapters))
+    body += f"\n\n期间凭证 {result.evidence_digest[:16]} · 计划 {plan['status']} · " + " / ".join(
+        x if x.startswith("Run ") else x[:12] for x in sorted(set(refs)))
+    return body, data.read_at, tuple(sorted(by_source))
