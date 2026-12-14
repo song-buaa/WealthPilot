@@ -1,5 +1,8 @@
 """Compare existing MCP contracts and run the new flow with synthetic Markdown."""
 import asyncio
+from contextlib import closing
+from datetime import timedelta
+from hashlib import sha256
 import json
 import os
 from types import SimpleNamespace
@@ -81,6 +84,102 @@ def test_protocol_registration_permissions_and_real_calls(tmp_path, monkeypatch)
             assert await call(client, COMMIT, args) == saved
 
     asyncio.run(run())
+
+
+def test_period_and_planning_read_exact_archive_slots(tmp_path, monkeypatch):
+    from backend.services.weekly_investment.archive import Archive, SCHEMA, Slot, performance_bounds
+
+    root = tmp_path.resolve() / "weekly"
+    root.mkdir(mode=0o700)
+    config = tmp_path.resolve() / "weekly-investment.json"
+    config.write_text(json.dumps(dict(root=str(root), portfolio_id=7, enable_writes=True)))
+    config.chmod(0o600)
+    settings = SimpleNamespace(real_config=str(config.with_name("wealth.json")), mock_database=None,
+                               business_python=os.environ["WP_BUSINESS_PYTHON"], portfolio_id=7, web_base_url="")
+    generated = "2026-12-13T00:30:00+08:00"
+    match = "| 统计周期（北京时间） | 2026-12-06 至 2026-12-12 |\n"
+    wrong = "| 统计周期（北京时间） | 2026-12-07 至 2026-12-13 |\n"
+    performance = ("# 合成周报\n" + "逐字核对\n" * 2600).encode()
+
+    def publish(archive, week, kind, body, **extra):
+        slot = Slot(2026, week, kind)
+        metadata = dict(schema=SCHEMA, portfolio_id=7, year=2026, week=week, record_type=kind,
+                        record_id=slot.record_id(1), version=1, parent_version=None,
+                        archived_at=generated, sha256=sha256(body).hexdigest(), bytes=len(body), **extra)
+        with archive.files.locked():
+            archive.publish(slot, 1, metadata, body)
+
+    with closing(Archive(root, 7)) as archive:
+        approval = dict(confirmation_source="PO_APPROVED_ORIGINAL_IMPORT", confirmed_on="2026-12-13")
+        publish(archive, 50, "plan", wrong.encode(), **approval)
+        publish(archive, 46, "review", b"# Older; outside the planning window\n", **approval)
+        for week in range(47, 51):
+            start, end = performance_bounds(Slot(2026, week, "performance"))
+            window = f"| 统计周期（北京时间） | {start} 至 {end - timedelta(days=1)} |\n"
+            cutoff = f"{end}T00:00:00+08:00"
+            publish(archive, week, "review", window.encode(), **approval)
+            publish(archive, week, "performance", performance if week == 50 else window.encode(),
+                    archive_source="WEEKLY_PERFORMANCE_ENGINE", week_basis="ASIA_SHANGHAI_SUNDAY",
+                    week_start=start.isoformat(), end_exclusive=end.isoformat(), cutoff=cutoff,
+                    observed_at=cutoff, generated_at=generated, input_digest="a" * 64, quality="PARTIAL", sop_version="1.0")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("archive discovery/read must not launch a Worker")
+
+    monkeypatch.setattr(BusinessClient, "call", forbidden)
+    before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    async def run():
+        async with Client(create_server(settings), mode="legacy") as client:
+            async def read(**args):
+                result = await client.call_tool(GET, args)
+                assert not result.is_error, result.content
+                return result.structured_content or json.loads(result.content[0].text)
+
+            scope = dict(year=2026, week=50)
+            period = await read(view="period", **scope)
+            assert period["target_period"] == {"start_date": "2026-12-06", "end_date_inclusive": "2026-12-12"}
+            assert period["plan"]["status"] == "MISSING"
+            assert period["plan"]["historical_reference"]["sha256"] == sha256(wrong.encode()).hexdigest()
+            assert "markdown" not in period["plan"]
+            assert period["review"]["markdown"] == match
+            async def full_body(row):
+                expected = row["metadata"]["sha256"]
+                parts = [row["markdown"]]
+                while continuation := row["continuation"]:
+                    assert continuation["record_type"] == "performance"
+                    assert continuation["version"] == 1
+                    assert continuation["expected_sha256"] == expected
+                    row = await read(**continuation)
+                    parts.append(row["markdown"])
+                raw = "".join(parts).encode()
+                assert sha256(raw).hexdigest() == expected
+                return raw
+
+            assert period["performance"]["metadata"]["quality"] == "PARTIAL"
+            assert period["performance"]["continuation"] is not None
+            assert await full_body(period["performance"]) == performance
+
+            history = await read(year=2026, week=51)
+            assert [r["week"] for r in history["reviews"]] == [47, 48, 49, 50]
+            assert [r["week"] for r in history["performances"]] == [47, 48, 49, 50]
+            bodies = [await full_body(row) for row in history["reviews"] + history["performances"]]
+            assert len(bodies) == 8 and bodies[3] == match.encode() and bodies[-1] == performance
+            incomplete = await read(year=2026, week=52)
+            for key in ("reviews", "performances"):
+                assert [r["week"] for r in incomplete[key]] == [48, 49, 50, 51]
+                assert incomplete[key][-1]["status"] == "MISSING"
+            listed = await read(view="list", record_type="performance", **scope)
+            assert [r["record_id"] for r in listed["records"]] == ["2026-W50-performance-v000001"]
+
+            forbidden_preview = await client.call_tool(PREVIEW, {**scope, "record_type": "performance", "markdown": "fake"})
+            assert forbidden_preview.is_error
+            forbidden_commit = await client.call_tool(COMMIT, {"preview_token": "2026-W50-performance-v000002." + "a" * 43,
+                "preview_fingerprint": "b" * 64, "confirmed": True, "confirmation": "synthetic"})
+            assert forbidden_commit.is_error and "INVALID_RECORD_TYPE" in str(forbidden_commit.content)
+
+    asyncio.run(run())
+    assert {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
 
 
 def test_wrong_portfolio_or_non_private_config_cannot_register(tmp_path):

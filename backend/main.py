@@ -181,6 +181,8 @@ async def lifespan(app: FastAPI):
     from app.database import DB_PATH
     if daily_state_contract := _os.environ.get("WEALTHPILOT_SQLITE_CONTRACT"):
         register_daily_asset_state(scheduler, DB_PATH, daily_state_contract)
+        from backend.services.portfolio_history.weekly_job import register_scheduler as register_weekly
+        register_weekly(scheduler, DB_PATH, daily_state_contract)
         print("[scheduler] daily_portfolio_asset_state registered (00:10 Asia/Shanghai, gated)", flush=True)
     scheduler.start()
     print("[scheduler] 定时同步(22:00) + 触发评估(每15分钟) 已启动")

@@ -1,13 +1,14 @@
 """Append verified observations after a normal successful sync, never on an MCP read."""
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
+import json
 import logging
 import os
 from pathlib import Path
 import tempfile
 
-from .broker_reference import NEW_YORK, _instant
+from .broker_reference import NEW_YORK, SALE_FEES, SYMBOL, _instant, _ledger_day, _read
 from .period_estimates import owner_digest, Daily, Evidence, load, location
 from .period_performance_contracts import BrokerReference
 from .sources import dumps, number
@@ -17,13 +18,17 @@ def publish(folder, book):
     """Replace one private reference atomically. Validate before touching the previous copy."""
     payload = Evidence.model_validate_json(book.model_dump_json()).model_dump_json()
     data = dumps({"payload": payload, "sha256": sha256(payload.encode()).hexdigest()})
-    fd, temp = tempfile.mkstemp(dir=folder)
+    _replace(location(folder, book.source), data)
+
+
+def _replace(path, data):
+    fd, temp = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf8") as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(temp, location(folder, book.source))
+        os.replace(temp, path)
     finally:
         Path(temp).unlink(missing_ok=True)
 
@@ -107,9 +112,17 @@ def refresh(session, source, account, provider):
         if source == "TIGER":
             end = datetime.now(NEW_YORK).date() - timedelta(days=1)
             start = end.replace(day=1) - timedelta(days=1)
-            analytics = provider.get_analytics_asset(account=account, start_date=start.isoformat(),
-                                                     end_date=end.isoformat(), seg_type="SEC", currency="USD")
-            updated = tiger_days(book, analytics, start, end)
+            try:
+                analytics = provider.get_analytics_asset(account=account, start_date=start.isoformat(),
+                                                         end_date=end.isoformat(), seg_type="SEC", currency="USD")
+                updated = tiger_days(book, analytics, start, end)
+                if updated != book:
+                    publish(folder, updated)
+            except Exception:
+                logging.getLogger(__name__).warning("OPTIONAL_ESTIMATE_REFRESH_FAILED TIGER")
+            # Late NAV does not invalidate a separate complete ledger page, or vice versa.
+            _archive_tiger_ledger(folder, book, account, provider, end)
+            return
         elif source == "IBKR" and provider and provider.receipt.get("committed") and provider.report:
             updated = flex_days(book, provider.report.body, account)
         else:
@@ -119,3 +132,109 @@ def refresh(session, source, account, provider):
     except Exception:
         # The holdings transaction is already committed. Never retry it over a reference failure.
         logging.getLogger(__name__).warning("OPTIONAL_ESTIMATE_REFRESH_FAILED %s", source)
+
+
+def _ledger_path(folder, digest, day):
+    return Path(folder) / f"tiger-sec-{digest}-{day.isoformat()}.json"
+
+
+def _check_page(rows, end):
+    # An empty SDK DataFrame has no pagination evidence. Never certify zero activity.
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 100:
+        raise ValueError("TIGER_PAGE_UNVERIFIED")
+    seen = set()
+    for r in rows:
+        key = r["id"]
+        if (not isinstance(key, str) or not key.strip() or key in seen
+                or r["seg_type"] != "SEC" or r["page"] != 1 or r["page_count"] != 1
+                or r["item_count"] != len(rows)
+                or not end - timedelta(days=13) <= _ledger_day(r["business_date"]) <= end):
+            raise ValueError("TIGER_LEDGER_UNVERIFIED")
+        seen.add(key)
+
+
+def _archive_tiger_ledger(folder, book, account, provider, end):
+    path = _ledger_path(folder, book.owner_digest, end)
+    if path.exists():
+        return
+    frame = provider.get_fund_details(seg_types=["SEC"], account=account, start=0, limit=100,
+                                      start_date=(end - timedelta(days=13)).isoformat(),
+                                      end_date=end.isoformat())
+    rows = frame.astype(object).where(frame.notna(), None).to_dict(orient="records")
+    _check_page(rows, end)
+    if any(str(r[k]) != str(account) for r in rows for k in ("account", "account_id") if k in r):
+        raise ValueError("TIGER_LEDGER_ACCOUNT")
+    payload = dumps(dict(owner=book.owner_digest, end=end.isoformat(), rows=rows,
+                         fetched_at=datetime.now(timezone.utc).isoformat()))
+    _replace(path, dumps(dict(payload=payload, sha256=sha256(payload.encode()).hexdigest())))
+
+
+def _sale_rows(rows, digest, owner, start, end):
+    for sale in rows:
+        day = _ledger_day(sale["business_date"])
+        match = SYMBOL.fullmatch(sale["desc"] or "")
+        if (not start <= day < end or not match or sale["type"] != "交易"
+                or sale["currency"] != "USD" or not sale.get("contract_name")):
+            continue
+        gross = Decimal(number(sale["amount"], positive=True))
+        # Ledger update is a grouping key only, never the execution clock.
+        batch = [r for r in rows if all(r.get(k) == sale.get(k) for k in
+                 ("business_date", "contract_name", "desc", "updated_at", "currency"))]
+        fees = None
+        if sale.get("updated_at") and sorted(r["type"] for r in batch) == sorted(SALE_FEES | {"交易"}):
+            charges = [-Decimal(number(r["amount"])) for r in batch if r["type"] in SALE_FEES]
+            if min(charges) >= 0 and sum(charges) < gross:
+                fees = sum(charges)
+        yield dict(symbol=match[1], business_date=day.isoformat(), gross_usd=gross, fee_usd=fees,
+                   source_sha256=digest, event_ref=sha256(dumps([owner, sale["id"]]).encode()).hexdigest())
+
+
+def read_tiger_sales(folder, portfolio_id, account_ref, aliases, start, end, *, require_full_page=False):
+    """Known USD sale credits only, [start, end). Absence is not evidence of zero."""
+    if not account_ref or not 0 < (end - start).days <= 366:
+        return ()
+    owners = [native for (src, native), refs in aliases.items()
+              if src == "TIGER" and refs == {account_ref}]
+    if len(owners) != 1:
+        return ()
+    owner = owner_digest(portfolio_id, "TIGER", owners[0], account_ref)
+    found, conflicts = {}, set()
+    spanning = []
+    # Each dated observation can attest to the preceding 13 days as well.
+    for offset in range((end - start).days + 13):
+        day = start + timedelta(days=offset)
+        try:
+            data = json.loads(_read(_ledger_path(folder, owner, day)))
+            digest = sha256(data["payload"].encode()).hexdigest()
+            if digest != data["sha256"]:
+                continue
+            raw = json.loads(data["payload"])
+            if raw["owner"] != owner or raw["end"] != day.isoformat():
+                continue
+            rows = raw["rows"]
+            _check_page(rows, day)
+            sales = tuple(_sale_rows(rows, digest, owner, start, end))
+        except (OSError, KeyError, ValueError, AttributeError, TypeError, ArithmeticError, OverflowError):
+            continue
+        if require_full_page and day >= end - timedelta(days=1) and day - timedelta(days=13) <= start:
+            spanning.append({s["event_ref"]: s for s in sales})
+        for sale in sales:
+            key = sale["event_ref"]
+            prior = found.setdefault(key, sale)
+            if any(prior[k] != sale[k] for k in ("symbol", "business_date", "gross_usd")):
+                conflicts.add(key)
+            elif prior["fee_usd"] is None:
+                found[key] = sale
+            elif sale["fee_usd"] not in (None, prior["fee_usd"]):
+                conflicts.add(key)
+    if require_full_page:
+        # Require one complete window attesting to all observed IDs. Never splice
+        # partial pages or let a conflicting credit understate total proceeds.
+        if conflicts or not spanning or spanning[-1].keys() != found.keys():
+            return ()
+        # Cite the first identical full observation to avoid clock-only revisions.
+        for page in spanning:
+            if page.keys() == found.keys():
+                return tuple(page[k] for k in sorted(page))
+        return ()
+    return tuple(found[k] for k in sorted(found.keys() - conflicts))
