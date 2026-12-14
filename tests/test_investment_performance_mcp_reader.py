@@ -158,7 +158,19 @@ def seed_period_contract(tmp_path, *, qualified_account):
                 VALUES (6,7,'ASSET','fixture','bank_cash','bank','MANUAL','MANUAL',100,'CNY',
                 1,1,0,'2025-12-28','2025-12-28','2025-12-28','2025-12-28')"""))
     for day, amount in ((start, "100"), (end, "211.123456")):
+        from app.models import Position
+        from backend.services.action.ownership import stored_account_ref
+        position = Position(portfolio_id=7, broker="snowball", broker_account_id="test",
+                            platform="IBKR", asset_class="Equity", name="fixture")
+        ref = stored_account_ref(7, position)
+        if day == start:
+            with Session(engine) as db:
+                db.add(position)
+                db.commit()
         view = _view(day)
+        view["data_quality"]["accounts"][0]["account_ref"] = ref
+        for asset in view["data_quality"]["security_inputs"]:
+            asset["account_ref"] = ref
         other = dict(view["data_quality"]["security_inputs"][1], id=3, symbol="QQQ:US")
         view["data_quality"]["security_inputs"].append(other)
         view["views"]["get_manual_wealth_items"]["items"][0]["current_value"] = amount

@@ -241,7 +241,11 @@ class SnowballSyncService:
             if performance:
                 performance.publish(session, run_id)
 
-        return repo.synchronize(
+        run_id = repo.synchronize(
             "snowball", self.account_id, fetch, triggered_by=triggered_by,
             metadata=lambda:self._source_metadata, after_upsert=publish,
             retries=self.MAX_RETRIES, retry_delay=self.RETRY_DELAY_SECONDS)
+        if triggered_by == "cron":
+            from backend.services.portfolio_history.estimate_archive import refresh
+            refresh(db_session, "IBKR", self.account_id, performance)
+        return run_id

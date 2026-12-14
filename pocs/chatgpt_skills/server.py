@@ -261,9 +261,9 @@ def _register_investment_performance(server, client, security_meta):
             "Dates are Asia/Shanghai business days. Use dimensions to select portfolio, account, asset category "
             "or instrument views. Use only returned account and instrument references. Reuse the same filters for "
             "continued instrument pages. Preserve the effective period, source coverage, missing values, estimates "
-            "and supplied amount and Modified Dietz return exactly. Set include_broker_reference=true for "
+            "and supplied amount and Modified Dietz return exactly. For profit, loss or return questions ALWAYS set include_broker_reference=true to show conditional_estimates separately from formal results and "
             "available broker-native figures on their original report dates and independently reconciled "
-            "cash postings. These references do not change formal returns or coverage. "
+            "cash postings. State actual dates (end exclusive), currency and assumptions. Never call a subtotal the whole portfolio. These references do not change formal returns or coverage. "
             "No sync, snapshot preparation, network prices, "
             "model research, trade or write."
         ))

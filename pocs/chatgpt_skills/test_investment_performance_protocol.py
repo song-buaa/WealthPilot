@@ -74,6 +74,25 @@ def test_real_private_protocol_with_a_and_c(request_model, tmp_path, qualified_a
 import sys
 from tests.test_investment_performance_mcp_reader import seed_period_contract
 seed_period_contract(Path(sys.argv[1]), qualified_account=sys.argv[2] == "yes")
+from backend.services.portfolio_history.estimate_archive import publish
+from backend.services.portfolio_history.period_estimates import Evidence
+import json
+folder = Path(sys.argv[1])
+cfg = folder / "config.json"
+catalog = folder / "references.json"
+catalog.write_text(json.dumps(dict(portfolio_id=7,version=1,references=[])))
+catalog.chmod(0o600)
+cfg.write_text(json.dumps({**json.loads(cfg.read_text()),"broker_reference_path":str(catalog)}))
+from backend.services.action.ownership import stored_account_ref
+from backend.services.portfolio_history.period_estimates import owner_digest
+from types import SimpleNamespace
+ref = stored_account_ref(7, SimpleNamespace(broker="snowball",broker_account_id="test",platform="IBKR"))
+publish(folder, Evidence(version=1, portfolio_id=7, source="IBKR", account_ref=ref,
+    owner_digest=owner_digest(7, "IBKR", "test", ref),
+    reviewed=[dict(period=dict(start="2026-01-01",end="2026-01-11"),
+        opening_date="2025-12-31",closing_date="2026-01-10",opening="100",closing="131.567891",
+        flows=[dict(day="2026-01-01",amount="20",key="b"*64)], evidence=["c"*64],
+        assumptions=["SYNTHETIC_CASH_ONLY"])]))
 """
     python = os.environ["WP_BUSINESS_PYTHON"]
     root = Path(__file__).resolve().parents[2]
@@ -107,6 +126,14 @@ seed_period_contract(Path(sys.argv[1]), qualified_account=sys.argv[2] == "yes")
 
             first = await read(limit=1)
             assert tuple(row["source"] for row in first["sources"]) == SOURCES
+            assert "conditional_estimates" not in first
+            assert await read(limit=1, include_broker_reference=False) == first
+            enriched = await read(limit=1, include_broker_reference=True)
+            estimate, = enriched.pop("conditional_estimates")
+            assert enriched == first
+            assert estimate["performance"]["net_investment_gain"]["value"] == "11.567891"
+            assert estimate["performance"]["net_investment_gain"]["status"] == "ESTIMATED"
+            assert "conditional_estimates" not in await read(account_ref="wealth:6", include_broker_reference=True)
             assert first["portfolio"]["net_investment_gain"]["status"] == "UNKNOWN"
             assert first["portfolio"]["net_investment_gain"]["value"] is None
             if qualified_account:

@@ -446,6 +446,21 @@ class BrokerReference(Contract):
     cash_paths: tuple[BrokerCashPath, ...] = ()
 
 
+class ConditionalEstimate(Contract):
+    qualification: Literal["CONDITIONAL_ESTIMATE"] = "CONDITIONAL_ESTIMATE"
+    scope: Literal["ACCOUNT", "FOUR_ACCOUNT_SUBTOTAL"]
+    sources: tuple[Source, ...]
+    account_refs: tuple[Ref, ...]
+    currency: Literal["CNY", "USD"]
+    period: Period
+    basis: Literal["BJT_REVIEWED", "NEW_YORK_DAILY"]
+    opening_dates: tuple[BusinessDate, ...]
+    closing_dates: tuple[BusinessDate, ...]
+    performance: NetPerformance
+    assumptions: tuple[str, ...]
+    evidence_sha256: tuple[Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")], ...]
+
+
 class PerformanceResult(Contract):
     schema_version: Literal["wealthpilot.investment-performance.v1"] = "wealthpilot.investment-performance.v1"
     method_version: Literal["modified-dietz-bjt-day-open.v1"] = "modified-dietz-bjt-day-open.v1"
@@ -469,4 +484,5 @@ class PerformanceResult(Contract):
     selected_account: AccountResult | None = None
     unallocated: Metric
     issues: tuple[str, ...] = ()
+    conditional_estimates: tuple[ConditionalEstimate, ...] = Field(default=(), exclude_if=lambda rows: not rows)
     broker_reference: tuple[BrokerReference, ...] = Field(default=(), exclude_if=lambda refs: not refs)
