@@ -35,6 +35,10 @@ def test_existing_tools_plus_policy_read_and_transition_without_writes(active,tm
                 original={t.name for t in (await c.list_tools()).tools}
         server = create_server(settings(e1.path, config))
         assert 'Follow the returned evidence_workflow' in server.instructions
+        assert 'CMB_CHAOCHAOBAO (招商银行朝朝宝, 招行朝朝宝, 朝朝宝) → 招商银行' in server.instructions
+        assert 'HSBC_ONE (汇丰 One, 汇丰One, HSBC One) → 汇丰银行' in server.instructions
+        assert 'BINANCE_SPOT (Binance Spot) → Binance' in server.instructions
+        assert 'Binance remains Spot only' in server.instructions
         assert 'count=300' not in server.instructions
         async with Client(server, mode='legacy') as c:
             tools={t.name:t for t in (await c.list_tools()).tools}

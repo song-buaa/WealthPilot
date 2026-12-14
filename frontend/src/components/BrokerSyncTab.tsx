@@ -5,11 +5,8 @@
 import { useState, useEffect, useRef } from 'react'
 import { RefreshCw, CheckCircle, XCircle, Clock, Loader2 } from 'lucide-react'
 import { getSyncStatus, triggerSync, type SyncStatusItem } from '@/lib/broker-sync-api'
+import { displayPlatform } from '@/lib/investment-account-display'
 import { RESTRICTED_WEB } from '@/lib/restricted-web'
-
-// 平台显示名映射（与 Dashboard.tsx 一致）
-const PLATFORM_DISPLAY: Record<string, string> = { '雪盈证券': '盈透证券' }
-function displayPlatform(p: string): string { return PLATFORM_DISPLAY[p] ?? p }
 
 interface Props {
   onRefresh: () => void
