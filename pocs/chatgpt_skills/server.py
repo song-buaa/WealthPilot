@@ -41,7 +41,19 @@ from pocs.chatgpt_skills.diagnostics import (ANALYSIS_OPERATIONS, request_run, d
 class BusinessClient:
     def __init__(self, settings):
         self.settings, self.process = settings, None
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+
+    def phase2_quotes(self, symbols, deadline):
+        # No nested operation selector, retry, session override or deadline reset.
+        remaining = min(45.0, deadline - time.monotonic())
+        if remaining <= 0 or not self.lock.acquire(timeout=remaining):
+            return None
+        try:
+            return self.call("get_market_quote", {"symbols": symbols}, _deadline=deadline)
+        except ToolError:
+            return None
+        finally:
+            self.lock.release()
 
     def close(self):
         if self.process:
@@ -63,7 +75,7 @@ class BusinessClient:
                     self.process.wait(timeout=5)
             self.process = None
 
-    def call(self, operation, arguments):
+    def call(self, operation, arguments, *, _deadline=None):
         with self.lock:
             identifier = (request_run.get() or run_id()) if operation in ANALYSIS_OPERATIONS else None
             started = time.monotonic()
@@ -125,6 +137,11 @@ class BusinessClient:
                         cwd=getattr(self.settings, "worker_cwd", None))
                 stage = "request_send"
                 envelope = {"operation": operation, "arguments": arguments}
+                market = getattr(self.settings, "phase2_market_client", None)
+                if (operation == "compare_company_pool" and arguments.get("method") == "phase2"
+                        and arguments.get("scope") == "active_cross_asset" and self.settings.real_config
+                        and not getattr(self.settings, "s3_source_root", None) and market is not None):
+                    envelope["market_reader"] = True
                 if async_l1:
                     envelope["analysis_deadline_monotonic"] = started + time_policy.total_seconds
                 if identifier:
@@ -136,6 +153,8 @@ class BusinessClient:
                 record(diagnostic(identifier, stage)) if identifier else None
                 # One absolute deadline, including progress frames; no timeout extension or replay.
                 deadline = started + time_policy.ipc_seconds if async_l1 else time.monotonic() + (270 if identifier else 45)
+                if _deadline is not None:
+                    deadline = min(deadline, _deadline)
                 pending = b""
                 while True:
                     if time.monotonic() >= deadline:
@@ -159,6 +178,18 @@ class BusinessClient:
                     response = json.loads(line)
                     if not isinstance(response, dict):
                         raise TypeError()
+                    if response.get("type") == "phase2_quotes":
+                        symbols = response.get("symbols")
+                        if (not envelope.pop("market_reader", False) or not isinstance(symbols, list)
+                                or not 1 <= len(symbols) <= 20
+                                or not all(isinstance(x, str) and 1 <= len(x) <= 24 for x in symbols)):
+                            raise ValueError("INVALID_PHASE2_QUOTE_REQUEST")
+                        if set(response) != {"type", "symbols"}:
+                            raise ValueError("INVALID_PHASE2_QUOTE_REQUEST")
+                        batch = market.phase2_quotes(symbols, min(deadline, time.monotonic() + 45))
+                        self.process.stdin.write(json.dumps(batch, allow_nan=False) + "\n")
+                        self.process.stdin.flush()
+                        continue
                     if response.get("type") != "analysis_diagnostic":
                         break
                     value = safe_diagnostic(response.get("diagnostic"), identifier)
@@ -727,7 +758,8 @@ def create_server(settings):
 
     if getattr(settings, 's3_archive_root', None):
         from pocs.chatgpt_skills.company_pool import register_pool_tools
-        register_pool_tools(server, analysis_settings, analysis_lock, security_meta, BusinessClient)
+        pool_settings = SimpleNamespace(**vars(analysis_settings), phase2_market_client=client)
+        register_pool_tools(server, pool_settings, analysis_lock, security_meta, BusinessClient)
 
     # Real production: P1 + pure P2 URL + three analysis reads.
     # The original Mock workflow stays available to isolated automated tests.

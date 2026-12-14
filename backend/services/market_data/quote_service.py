@@ -703,6 +703,11 @@ def _unavailable(symbol, market, reasons):
     return row
 
 
+# The isolated research process may delegate regular public prices to the
+# existing market worker. Never pass the worker's private configuration back.
+regular_quote_reader = ContextVar("regular_quote_reader", default=None)
+
+
 def market_quotes(raw_symbols, *, allow_network, session="regular"):
     if (not isinstance(raw_symbols, list) or not 1 <= len(raw_symbols) <= 20
             or any(not isinstance(raw, str) or not 1 <= len(raw) <= 24 for raw in raw_symbols)):
@@ -711,6 +716,9 @@ def market_quotes(raw_symbols, *, allow_network, session="regular"):
         return _current_market_quotes(raw_symbols, allow_network)
     if session != "regular":
         raise ValueError("MARKET_QUOTE_SESSION_INVALID")
+    reader = regular_quote_reader.get()
+    if allow_network and reader is not None:
+        return reader(raw_symbols)
     started = time.monotonic()
     deadline = started + BATCH_SECONDS
     rows, pending, invalid, last_good = {}, {}, {}, {}

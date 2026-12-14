@@ -221,3 +221,32 @@ def test_bank_fund_category_is_vehicle_not_equity_exposure():
     assert position["vehicle_type"] == "FUND"
     assert position["economic_asset_class"] == "UNKNOWN"
     assert position["asset_class"] == "未分类"
+
+
+def test_ibkr_dual_identity_survives_adapter_and_unresolved_inventory():
+    import json
+    from backend.services.instruments.classification import inventory_classification
+    from backend.services.broker_sync.snowball.adapter import IBKRPortfolioAdapter
+    raw = dict(symbol="QQQ", sec_type="STK", stock_type="ETF", con_id=320227571,
+               isin="US46090E1038", primary_exchange="NASDAQ", currency="USD",
+               exchange="SMART", quantity=1, current_price=10, market_value=10)
+    position = IBKRPortfolioAdapter("fixture").security_to_position(raw, datetime.now(timezone.utc))
+    assert position.classification_verification_status == "VERIFIED"
+    assert position.vehicle_type == "ETF" and position.economic_asset_class == "EQUITY"
+    evidence = dict(position.classification_evidence, listing_symbol=None, listing_market=None,
+                    vehicle_type_hint="ETF")
+    row = SimpleNamespace(broker="snowball", broker_account_id="fixture", sync_source="api",
+        symbol="QQQ:US", currency="USD", original_currency="USD", vehicle_type="ETF",
+        classification_evidence_json=json.dumps(evidence), classification_source="UNRESOLVED",
+        classification_version="canonical-v1", classification_verification_status="UNVERIFIED",
+        economic_asset_class="UNKNOWN")
+    assert inventory_classification(row)["economic_asset_class"] == "EQUITY"
+    assert row.economic_asset_class == "UNKNOWN"
+    for field, wrong in (("con_id", 1), ("isin", None), ("stock_type","COMMON"),
+                         ("primary_exchange","LSE"), ("listing_symbol","SPY:US"),
+                         ("broker","tiger"), ("currency","HKD")):
+        row.classification_evidence_json = json.dumps({**evidence, field:wrong})
+        assert inventory_classification(row)["economic_asset_class"] == "UNKNOWN"
+    row.classification_evidence_json = json.dumps(evidence)
+    row.symbol = "SPY:US"
+    assert inventory_classification(row)["economic_asset_class"] == "UNKNOWN"

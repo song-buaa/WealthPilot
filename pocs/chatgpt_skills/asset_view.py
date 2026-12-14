@@ -24,6 +24,7 @@ def capture(path, portfolio_id, internal, *, synthetic=False):
     from pocs.chatgpt_skills.reader import read_details, account_ref
     from pocs.poc02_wealth_mcp.reader import read_overview
     from backend.services.instruments.issuers import exposure
+    from backend.services.instruments.classification import inventory_classification
     from backend.services import wealth_service, portfolio_service
     from app.database import get_session
     from app.models import Position, WealthItem
@@ -158,8 +159,7 @@ def capture(path, portfolio_id, internal, *, synthetic=False):
         original_inputs = {p['id']:p for p in security_inputs}
         inventory = []
         for row in all_rows:
-            verified_class = {k:getattr(row,k) for k in ('economic_asset_class', 'classification_source',
-                'classification_verification_status','classification_version')}
+            verified_class = inventory_classification(row)
             if row.id in original_inputs:
                 inventory.append({**original_inputs[row.id], **verified_class})
                 continue

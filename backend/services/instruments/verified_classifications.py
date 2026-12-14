@@ -90,7 +90,7 @@ BY_ISIN = {
 }
 
 
-_TIGER_USD_LISTINGS = {
+_USD_LISTINGS = {
     "QQQ:US": VerifiedAssetClassification(
         None, "US46090E1038", "ETF", "EQUITY", "EQUITY_LARGE_CAP",
         "https://www.invesco.com/us/en/financial-products/etfs/invesco-qqq-trust-series-1.html",
@@ -110,10 +110,24 @@ _TIGER_USD_LISTINGS = {
 
 
 def find_verified_listing(evidence):
-    """Resolve official Tiger USD listings, preserving conflicting stable IDs."""
+    """Resolve broker-qualified USD listings, preserving conflicting stable IDs."""
+    if evidence.broker == "snowball":
+        # IBKR STK is a trading wrapper. Require the full catalog binding,
+        # including the publisher ISIN and the actual primary listing.
+        product = _USD_LISTINGS["QQQ:US"]
+        con_id = str(evidence.con_id)
+        if con_id != "320227571" and evidence.isin != product.isin:
+            return None, False
+        if (con_id != "320227571" or evidence.isin != product.isin
+                or evidence.listing_symbol != "QQQ:US" or evidence.listing_market != "US"
+                or evidence.primary_exchange != "NASDAQ" or evidence.currency != "USD"
+                or evidence.broker_security_type != "STK" or evidence.stock_type != "ETF"
+                or evidence.vehicle_type_hint not in (None, "ETF")):
+            return None, True
+        return product, False
     if (evidence.broker, evidence.currency) != ("tiger", "USD"):
         return None, False
-    listing = _TIGER_USD_LISTINGS.get(evidence.listing_symbol)
+    listing = _USD_LISTINGS.get(evidence.listing_symbol)
     if listing is None:
         return None, False
 
