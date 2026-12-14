@@ -371,7 +371,9 @@ def test_frozen_dynamic_etf_buy_rejects_unqualified_identity(dynamic_etf_oracle,
     if reason in {"frozen_conflict", "expired"}:
         from backend.services.investment_policy.contracts import parse_snapshot
         session.context["policy_reference"]["structured_sha256"] = digest(parse_snapshot(frozen))
-    with pytest.raises(TransitionRejected, match="SCENARIO_BUY_IDENTITY_OR_CASH_INVALID"):
+    code = ("SCENARIO_BUY_INSTRUMENT_UNVERIFIED" if reason in {"unadmitted", "expired"}
+            else "SCENARIO_BUY_CATALOG_CONFLICT")
+    with pytest.raises(TransitionRejected, match=code):
         run(dynamic_etf_oracle)
 
 
@@ -493,3 +495,102 @@ def test_current_liquid_unknown_opening_cash_does_not_fund_transfer(liquid_tesla
     assert s0["cash"]["position:1"]["state"] == "UNKNOWN"
     assert s1["actions"][0]["blocked_reason"] == "SCENARIO_CASH_NOT_AVAILABLE"
     assert s1["investment_assets_cny"] == s0["investment_assets_cny"]
+
+
+def test_current_replacement_settles_and_reinvests_across_accounts(dynamic_etf_oracle):
+    from backend.services.investment_policy.contracts import REGISTERED_LIQUID_ASSETS, parse_snapshot
+
+    source, session, _ = dynamic_etf_oracle
+    source["snapshot_id"] = "current-observation"
+    quality = source["data_quality"]
+    origin, destination = quality["accounts"]
+    origin.update(broker="tiger", last_good_run_id=1)
+    destination.update(broker="snowball", last_good_run_id=2)
+    for row in quality["security_inputs"]:
+        row.update(broker="tiger", segment="投资")
+    # Known destination scope with stored holdings but no opening USD cash.
+    for ticker in ("QQQ:US", "NVDA:US"):
+        row = position(source, ticker, "100", vehicle="ETF" if ticker == "QQQ:US" else "COMMON_STOCK")
+        row.update(account_ref=destination["account_ref"], broker="snowball", segment="投资", fx_rate_to_cny="1")
+    # Use the two existing USD fixtures as independent funding lots.
+    li = next(row for row in quality["security_inputs"] if row["symbol"] == "2015:HK")
+    li.update(symbol="LI:US", currency="USD", vehicle_type="ADR")
+    portfolio_before = deepcopy(source)
+    snapshot = deepcopy(session.context["snapshot"])
+    snapshot["allocation"]["denominator"] = REGISTERED_LIQUID_ASSETS
+    policy = parse_snapshot(snapshot)
+    session.context["snapshot"] = policy.model_dump(mode="json")
+    session.context["policy_reference"]["structured_sha256"] = digest(policy)
+    policy_before = deepcopy(session.context)
+    same_currency = dict(destination_currency="USD", destination_per_source="1")
+
+    def move(ident, amount, source_id, account, *, outcome="APPLIED", fee="0"):
+        return action("TRANSFER_CASH", ident, amount, cash_ref=f"action:{source_id}",
+                      destination_account=account["account_ref"], outcome=outcome, fee=fee, **same_currency)
+
+    common = [
+        stage("Sale", action("SELL_TO_CASH", "pdd", 100, position_ref="position:2", outcome="UNSETTLED", fee="2"),
+              action("SELL_TO_CASH", "li", 80, position_ref=f"position:{li['id']}", outcome="UNSETTLED", fee="2"),
+              action("BUY_WITH_CASH", "early", 1, cash_ref="action:pdd", symbol="QQQ:US")),
+        stage("Settlement", move("pdd_settled", 98, "pdd", origin), move("li_settled", 78, "li", origin)),
+        stage("In flight", move("pdd_sent", 97, "pdd_settled", destination, outcome="IN_FLIGHT", fee="1"),
+              move("li_sent", 77, "li_settled", destination, outcome="IN_FLIGHT", fee="1"),
+              action("BUY_WITH_CASH", "in_flight_buy", 1, cash_ref="action:pdd_sent", symbol="GLDM:US")),
+        stage("Arrival", move("pdd_arrived", 97, "pdd_sent", destination),
+              move("li_arrived", 77, "li_sent", destination)),
+    ]
+
+    def buy(first, second):
+        return stage("Invest", action("BUY_WITH_CASH", "first", 96, cash_ref="action:pdd_arrived", symbol=first, fee="1"),
+                     action("BUY_WITH_CASH", "second", 76, cash_ref="action:li_arrived", symbol=second, fee="1"))
+
+    request = TransitionRequest.model_validate({"paths": {
+        "A": [*common, buy("QQQ:US", "NVDA:US")],
+        "B": [*common, buy("VOO:US", "GLDM:US")],
+    }}).model_copy(update={"snapshot_id": source["snapshot_id"], "snapshot_sha256": digest(source),
+                           "policy_bundle_sha256": "a"*64})
+    result = project_frozen_transition(7, source, request, session=session, at=AT,
+                                       freeze_evidence=True, etf_inputs=({}, {}, None, {}, {}))
+    a, b = result["paths"]["A"], result["paths"]["B"]
+    assert result["basis"] == "QUALIFIED_BASELINE_SCENARIO"
+    assert a[:-1] == b[:-1]
+    assert a[1]["actions"][-1]["blocked_reason"] == "SCENARIO_CASH_NOT_AVAILABLE"
+    assert a[3]["actions"][-1]["blocked_reason"] == "SCENARIO_CASH_NOT_AVAILABLE"
+    assert a[3]["cash"]["action:pdd_sent"]["state"] == "TRANSFER_IN_FLIGHT"
+    assert a[4]["cash"]["action:pdd_arrived"]["account"] == destination["account_ref"]
+    assert a[4]["cash"]["action:pdd_arrived"]["availability_basis"] == "SCENARIO_ACTION_OUTCOME"
+    for path in (a, b):
+        assert all(row["cash_flow_conservation_verified"] for row in path)
+        assert D(path[-1]["investment_assets_cny"]) == D(path[0]["investment_assets_cny"]) - 8
+        assert not path[-1]["cash"]
+        assert {row["account_ref"] for row in path[-1]["scenario_holdings"]
+                if row["source_ref"] in {"action:first", "action:second"}} == {destination["account_ref"]}
+    assert b[-1]["allocation"]["classified_assets"]["action:first"]["product"] == "VOO"
+    gold = b[-1]["allocation"]["classified_assets"]["action:second"]
+    assert (gold["bucket"], gold["product"], D(gold["amount_cny"])) == ("gold", "GLDM", D(76))
+    assert "action:second" not in b[-1]["concentration"]["etfs"]
+    assert all(not issuer["policy_hits"] for issuer in b[-1]["concentration"]["issuers"].values())
+    assert not result["execution_authorized"] and not result["order_created"]
+    assert source == portfolio_before and session.context == policy_before
+
+
+@pytest.mark.parametrize("symbol,state,currency,included,account,outcome,amount,issue", [
+    ("UNKNOWN:US", "AVAILABLE", "USD", True, "registered", "APPLIED", 1, "SCENARIO_BUY_INSTRUMENT_UNVERIFIED"),
+    ("GLDM:US", "AVAILABLE", "CNY", True, "registered", "APPLIED", 1, "SCENARIO_BUY_CURRENCY_UNSUPPORTED"),
+    ("GLDM:US", "AVAILABLE", "USD", False, "registered", "APPLIED", 1, "SCENARIO_BUY_CASH_SCOPE_UNVERIFIED"),
+    ("GLDM:US", "AVAILABLE", "USD", True, "unregistered", "APPLIED", 1, "SCENARIO_BUY_CASH_SCOPE_UNVERIFIED"),
+    ("GLDM:US", "AVAILABLE", "USD", True, "registered", "IN_FLIGHT", 1, "SCENARIO_BUY_OUTCOME_UNSUPPORTED"),
+    ("GLDM:US", "AVAILABLE", "USD", True, "registered", "APPLIED", 2, "SCENARIO_INSUFFICIENT_CASH"),
+])
+def test_buy_reports_distinct_domain_rejections(symbol, state, currency, included, account, outcome, amount, issue):
+    from backend.services.allocation_scenarios import Buy, CashLot, _transition_action
+    from pocs.chatgpt_skills.worker import SAFE_ERRORS
+
+    buy = Buy.model_validate(action("BUY_WITH_CASH", "buy", amount, cash_ref="cash", symbol=symbol, outcome=outcome))
+    securities = {}
+    balances = {"cash": CashLot(account, currency, D(1), D(1), included, state)}
+    instruments = {"GLDM:US": ({}, "COMMODITY", ())}
+    with pytest.raises(TransitionRejected, match=f"^{issue}$"):
+        _transition_action(buy, securities, balances, {}, {}, {"registered"}, instruments)
+    assert issue in SAFE_ERRORS
+    assert not securities and balances["cash"].amount == D(1)

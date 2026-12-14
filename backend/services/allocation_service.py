@@ -772,6 +772,7 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
     from backend.services.allocation_scenarios import CashLot, ScenarioHolding, TransitionRejected, simulate_transition
     from backend.services.instruments.etf_listings import US_EQUITY_ETF_SOURCES, owner_etf_listings
     from backend.services.instruments.issuers import IDENTITIES, ISSUERS
+    from backend.services.instruments.verified_classifications import RESEARCH_GOLD_LISTINGS
     from backend.services.execution_batch.trusted_instruments import TRUSTED_INSTRUMENTS
     from backend.services.investable_assets import ScopeEvidence, _amount, manual_quality_issues, _source_current, project_investable_assets
     from backend.services.investment_policy.allocation_hierarchy import _identity, build_hierarchy, formal_strategic_review
@@ -987,10 +988,10 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
             (listing for listing in frozen_etfs.values() if listing.valid_from <= at.date() <= listing.valid_until),
             at.date(), verify_owner=True)
     except ValueError as exc:
-        raise TransitionRejected("SCENARIO_BUY_IDENTITY_OR_CASH_INVALID") from exc
+        raise TransitionRejected("SCENARIO_BUY_CATALOG_CONFLICT") from exc
     if (any(key != listing.symbol for key, listing in frozen_etfs.items())
             or instruments.keys() & effective_etfs.keys()):
-        raise TransitionRejected("SCENARIO_BUY_IDENTITY_OR_CASH_INVALID")
+        raise TransitionRejected("SCENARIO_BUY_CATALOG_CONFLICT")
     for ticker, url in US_EQUITY_ETF_SOURCES.items():
         symbol = f"{ticker}:US"
         instruments[symbol] = ({"symbol": symbol, "currency": "USD", "vehicle_type": "ETF",
@@ -1000,6 +1001,14 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
             {"symbol": symbol, "currency": listing.currency, "vehicle_type": listing.vehicle,
              "economic_asset_class": "EQUITY", "cusip": listing.cusip, "isin": listing.isin},
             "EQUITY", (listing.evidence_url, listing.identity_filing_url, listing.evidence_sha256)))
+    if current_research:
+        for symbol, listing in RESEARCH_GOLD_LISTINGS.items():
+            if symbol in instruments or symbol in frozen_etfs:
+                raise TransitionRejected("SCENARIO_BUY_CATALOG_CONFLICT")
+            economic = listing.economic_asset_class
+            instruments[symbol] = ({"symbol": symbol, "currency": "USD", "vehicle_type": listing.vehicle_type,
+                                    "economic_asset_class": economic, "isin": listing.isin},
+                                   economic, (listing.verification_source,))
     for ticker in ("IB01", "CBU3"):
         product = TRUSTED_INSTRUMENTS[ticker]
         symbol = f"{product.local_symbol}:LSE"
@@ -1072,7 +1081,8 @@ def project_frozen_transition(portfolio_id, view, request, *, session, at=None, 
                    "investment_policy/allocation_hierarchy.py", "investment_policy/concentration.py",
                    "investment_policy/etf_observation.py", "investment_policy/etf_release.py",
                    "investment_policy/concentration_adapter.py", "instruments/issuers.py",
-                   "instruments/classification.py", "instruments/etf_holdings.py", "instruments/etf_listings.py")
+                   "instruments/classification.py", "instruments/etf_holdings.py", "instruments/etf_listings.py",
+                   "instruments/verified_classifications.py")
         archive = {"evidence_archive": {
             "normalized_input": request.model_dump(mode="json"),
             "method": "wealthpilot.portfolio-transition.v1",
