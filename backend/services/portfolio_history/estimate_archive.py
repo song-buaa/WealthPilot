@@ -8,13 +8,9 @@ from pathlib import Path
 import tempfile
 
 from .broker_reference import NEW_YORK, _instant
-from .period_estimates import Daily, Evidence, load, location
+from .period_estimates import owner_digest, Daily, Evidence, load, location
 from .period_performance_contracts import BrokerReference
 from .sources import dumps, number
-
-
-def owner_digest(pid, source, account):
-    return sha256(dumps([pid, source, str(account)]).encode()).hexdigest()
 
 
 def publish(folder, book):
@@ -101,9 +97,12 @@ def refresh(session, source, account, provider):
         folder = Path(db).resolve().parents[1] / "config"
         if not location(folder, source).is_file():
             return
+        from .period_inputs import _account_aliases
         book = load(folder, source)
+        refs = _account_aliases(session, pid).get((source, account))
         if (book.source != source or book.portfolio_id != pid
-                or book.owner_digest != owner_digest(pid, source, account)):
+                or refs != {book.account_ref}
+                or book.owner_digest != owner_digest(pid, source, account, book.account_ref)):
             return
         if source == "TIGER":
             end = datetime.now(NEW_YORK).date() - timedelta(days=1)

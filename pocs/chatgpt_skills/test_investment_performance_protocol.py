@@ -83,7 +83,12 @@ catalog = folder / "references.json"
 catalog.write_text(json.dumps(dict(portfolio_id=7,version=1,references=[])))
 catalog.chmod(0o600)
 cfg.write_text(json.dumps({**json.loads(cfg.read_text()),"broker_reference_path":str(catalog)}))
-publish(folder, Evidence(version=1, portfolio_id=7, source="IBKR", account_ref="a", owner_digest="a"*64,
+from backend.services.action.ownership import stored_account_ref
+from backend.services.portfolio_history.period_estimates import owner_digest
+from types import SimpleNamespace
+ref = stored_account_ref(7, SimpleNamespace(broker="snowball",broker_account_id="test",platform="IBKR"))
+publish(folder, Evidence(version=1, portfolio_id=7, source="IBKR", account_ref=ref,
+    owner_digest=owner_digest(7, "IBKR", "test", ref),
     reviewed=[dict(period=dict(start="2026-01-01",end="2026-01-11"),
         opening_date="2025-12-31",closing_date="2026-01-10",opening="100",closing="131.567891",
         flows=[dict(day="2026-01-01",amount="20",key="b"*64)], evidence=["c"*64],

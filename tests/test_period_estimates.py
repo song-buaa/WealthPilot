@@ -25,7 +25,7 @@ def book(source="IBKR", ref="a", **extra):
                   flows=[dict(key="a"*64, day=START, amount="25")], comparable_group="same",
                   assumptions=["DOCUMENTED_CASH_ONLY"], evidence=["f"*64])
     return Evidence(version=1, portfolio_id=1, source=source, account_ref=ref,
-                    owner_digest=owner_digest(1, source, "test"), reviewed=[window], **extra)
+                    owner_digest=owner_digest(1, source, "test", ref), reviewed=[window], **extra)
 
 
 def formal():
@@ -35,7 +35,8 @@ def formal():
 
 def read(folder, *, pid=1, **args):
     request = PerformanceRequest.model_validate({**DEFAULT, "include_broker_reference": True, **args})
-    return supplement(folder / "existing.json", pid, request, formal(), ())
+    return supplement(folder / "existing.json", pid, request, formal(), (),
+                      aliases={(src, "test"): {key} for src, key in zip(FOUR, "abcd")})
 
 
 def test_separation_aggregate_and_cursor(tmp_path):
@@ -92,6 +93,13 @@ def test_dynamic_daily_and_missing_opening_boundary(tmp_path):
     assert row.currency == "USD" and row.performance.net_investment_gain.display == "9.00"
     assert row.performance.net_external_flow.value == 1
     assert out.broker_reference[0].pnl == 8
+    old = b.native[0].model_copy(update={"end_date_inclusive": START, "source_sha256": ("a"*64, "b"*64)})
+    request = PerformanceRequest.model_validate({**DEFAULT, "include_broker_reference": True})
+    for refs, expected in [({"b"}, (b.native[0], old)), ({"other"}, (old,)), (set(), (old,))]:
+        output = supplement(tmp_path/"old.json", 1, request, formal(), (old,),
+                            aliases={("TIGER", "test"): refs})
+        assert output.broker_reference == expected
+        assert bool(output.conditional_estimates) == (refs == {"b"})
     assert row.period == out.effective_period
     assert not read(tmp_path, account_ref="a").broker_reference
     data["history"][2]["asset"] = 0
@@ -131,6 +139,13 @@ def test_enrolled_refresh_and_errors(tmp_path, monkeypatch):
     client = SimpleNamespace(get_analytics_asset=fetch)
     refresh(session, "TIGER", "test", client)
     publish(folder, book("TIGER", "b"))
+    aliases = {}
+    monkeypatch.setattr("backend.services.portfolio_history.period_inputs._account_aliases",
+                        lambda *args: aliases)
+    refresh(session, "TIGER", "test", client)
+    aliases[("TIGER", "test")] = {"other"}
+    refresh(session, "TIGER", "test", client)
+    aliases[("TIGER", "test")] = {"b"}
     refresh(session, "TIGER", "another", client)
     assert not requests
     refresh(session, "TIGER", "test", client)

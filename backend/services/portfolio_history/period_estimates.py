@@ -152,7 +152,12 @@ def estimate(entries, currency, requested):
         evidence_sha256=sorted({h for w in windows for h in w.evidence}))
 
 
-def supplement(path, portfolio_id, request, result, references):
+def owner_digest(pid, source, account, ref):
+    from .sources import dumps
+    return sha256(dumps([pid, source, str(account), ref]).encode()).hexdigest()
+
+
+def supplement(path, portfolio_id, request, result, references, *, aliases):
     period = result.effective_period
     updates = {"broker_reference": references}
     if not request.include_broker_reference:
@@ -168,15 +173,20 @@ def supplement(path, portfolio_id, request, result, references):
             if (book.portfolio_id != portfolio_id or book.source != source
                     or (source, book.account_ref) not in allowed):
                 continue
+            owners = [native for (src, native), refs in aliases.items()
+                      if src == source and refs == {book.account_ref}]
+            if len(owners) != 1 or book.owner_digest != owner_digest(
+                    portfolio_id, source, owners[0], book.account_ref):
+                continue
             if source == "TIGER":
                 native = [r for r in book.native if period.start - DAY <= r.start_date < period.end
                           and period.start <= r.end_date_inclusive < period.end]
                 if native:
                     ref = max(native, key=lambda r: (r.end_date_inclusive, -r.start_date.toordinal()))
-                    paths = [p for old in references if old.account_ref == ref.account_ref for p in old.cash_paths
-                             if ref.start_date <= p.sale_ledger_date <= p.withdrawal_date <= ref.end_date_inclusive]
-                    updates["broker_reference"] = tuple(r for r in references if r.account_ref != ref.account_ref) + (
-                        ref.model_copy(update={"cash_paths": tuple(paths)}),)
+                    # Preserve the original ledger, cash paths and hashes as one report.
+                    if not any((r.account_ref, r.start_date, r.end_date_inclusive) ==
+                               (ref.account_ref, ref.start_date, ref.end_date_inclusive) for r in references):
+                        updates["broker_reference"] = (ref, *references)
             reviewed = [w for w in book.reviewed if w.period.start == period.start and w.period.end <= period.end]
             fixed = max(reviewed, key=lambda w: w.period.end, default=None)
             daily = daily_window(book, period) if not fixed or fixed.period != period else None
