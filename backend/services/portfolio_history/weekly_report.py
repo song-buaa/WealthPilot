@@ -204,7 +204,7 @@ def _build(session, pid, folder, end, plan):
     rate0, rate1 = rates(week.start-DAY), rates(end-DAY)
     parts, refs, gaps = priced(session, pid, folder, week, data, owners, rows, rate0[2], rate1[2])
     ranked = amounts(parts)
-    if (not any(v for _, v in ranked) or total.modified_dietz.value is None
+    if (not ranked or total.modified_dietz.value is None
             or not any(r.source in ("TIGER", "IBKR") for r in rows)):
         raise ValueError("WEEKLY_INSUFFICIENT_EVIDENCE")
     gain = total.net_investment_gain.value

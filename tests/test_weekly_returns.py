@@ -132,6 +132,16 @@ def test_sunday_render_and_archive_with_late_evidence(tmp_path, monkeypatch):
                 return wr.boundary(END)+timedelta(hours=1)
         monkeypatch.setattr(job, "datetime", Clock)
         monkeypatch.setattr(wr, "read_period_inputs", lambda *a: dict(raw(*a), read_at=wr.boundary(END)))
+        with monkeypatch.context() as flat:
+            write(100)
+            flat.setattr(report, "endpoint", lambda *a: endpoint(START))
+            text, _ = job.render(*args)
+            assert "| TEST:US | 0.00 |" in text and "0.00 元（0.00%）" in text
+            flat.setattr(report, "endpoint", lambda *a: ({}, "Run empty"))
+            with pytest.raises(ValueError, match="WEEKLY_INSUFFICIENT_EVIDENCE"):
+                job.render(*args)
+            write(110)
+
         def generate():
             markdown, meta = job.render(*args)
             assert markdown.count("## 第") == 7 and "TEST:US" in markdown
