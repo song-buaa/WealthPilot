@@ -77,6 +77,41 @@ def test_window_continuation_and_corruption(store):
     assert store.get(view="recent_reviews", year=2027, week=1)["reviews"][-1]["status"] == "CORRUPT"
 
 
+def test_sunday_periods_keep_iso_slots_and_distinguish_legacy_reports(store):
+    slot = Slot(2026, 50, "review")
+    legacy = "# Historical review\n| 复盘周期 | 2026-12-07 至 2026-12-13 |\n"
+    saved = add(store, slot, legacy)
+    wrong_dates = "# Other period\n| 统计周期（北京时间） | 2026-12-07 至 2026-12-13 |\n"
+    wrong_slot = Slot(2026, 51, "review")
+    with pytest.raises(WeeklyError, match="WEEKLY_REPORT_PERIOD_MISMATCH"):
+        store.preview(wrong_slot, wrong_dates)
+    # A previous release may already have saved such a body. Seed a synthetic
+    # immutable version at the archive boundary to test historical readability.
+    metadata = add(store, Slot(2026, 49, "review"))
+    persisted = store.archive.read(Slot(2026, 49, "review"), 1)[0]
+    body = wrong_dates.encode()
+    record = dict(persisted, week=wrong_slot.week, record_id=wrong_slot.record_id(1),
+                  sha256=sha256(body).hexdigest(), bytes=len(body))
+    with store.archive.files.locked():
+        store.archive.publish(wrong_slot, metadata["version"], record, body)
+    current = "# Current review\r\n| 统计周期（北京时间） | 2026-12-20 至 2026-12-26 |\r\n"
+    add(store, Slot(2026, 52, "review"), current)
+
+    result = store.get(view="recent_reviews", year=2027, week=1)
+    assert result["sop_version"] == result["template_version"] == "1.1"
+    assert result["target_period"] == {"start_date": "2027-01-03", "end_date_inclusive": "2027-01-09"}
+    assert [(r["week"], r["expected_period"]["start_date"], r.get("period_match")) for r in result["reviews"]] == [
+        (50, "2026-12-06", "UNVERIFIED"), (51, "2026-12-13", "MISMATCH"),
+        (52, "2026-12-20", "MATCH"), (53, "2026-12-27", None),
+    ]
+    assert result["reviews"][-1]["status"] == "MISSING"
+    assert result["reviews"][0]["markdown"] == legacy
+    archived = store.get(view="record", year=2026, week=50, record_type="review", version=1)
+    assert archived["metadata"]["sha256"] == saved["sha256"]
+    assert archived["metadata"]["record_id"] == "2026-W50-review-v000001"
+    assert archived["expected_period"] == {"start_date": "2026-12-06", "end_date_inclusive": "2026-12-12"}
+
+
 def test_iso_scope_history_paging_and_pending_files(store):
     slot = Slot(2026, 51, "plan")
     add(store, slot, "# Original plan")

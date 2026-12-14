@@ -1,14 +1,22 @@
-# 4.5 周度投资管理 V1.0
+# 4.5 周度投资管理
 
 4.5 产品与技术 Owner，4.0 公共 MCP 合同复核，PM7 协调 L2 发布。PO 批准 2026-12-12 的交接方案。运行记录、报告和确认材料仅存于私人数据域。
 
 ## 入口及资格
 
-- `get_weekly_investment_records`（只读）默认按明确的北京 ISO 年/周读取此前四个连续周的最新正式复盘，按时间升序返回。返回 [SOP](../backend/services/weekly_investment/assets/SOP.md)、[计划模板](../backend/services/weekly_investment/assets/plan-template.md)及[复盘模板](../backend/services/weekly_investment/assets/review-template.md)，版本均为 1.0。另用返回的 `previous_plan` 取得上周计划。查历史版本用 `view=record` 加年份、合法周、类型和可选 `version`；省略版本为最新。
+- `get_weekly_investment_records`（只读）保留原 ISO 年／周归档编号，默认读取此前四个连续编号的复盘，按时间升序返回。新周期是北京周日至周六，编号取周期内周一。返回 [SOP](../backend/services/weekly_investment/assets/SOP.md)、[计划模板](../backend/services/weekly_investment/assets/plan-template.md)及[复盘模板](../backend/services/weekly_investment/assets/review-template.md)，当前指引版本 1.1。用 `target_period`、逐条 `expected_period` 和 `period_match` 区分实际日期与旧编号；原 `status` 和计数仍反映档案读取。续读完整并核验后，只将日期匹配的档案计入对应周期。另用返回的 `previous_plan` 读取上周计划，并核对日期。查历史版本用 `view=record` 加年份、合法周、类型和可选 `version`；省略版本为最新。
 - `view=list` 按年、周、类型筛选，返回版本目录，可用 `limit`（1–50，默认 20）及 `next_after` 回传为 `after`；无正文。四周查询每份正文上限 8 KiB，单份查询每片 24 KiB。按 UTF-8 字节边界分段。把原样 `continuation` 用于下一次读取，同一身份、版本及摘要绑定；按 offset 拼接到最后一片，核验字节和指纹。未读完整前不得计作完整消费。缺失、损坏及不可读取分列。
 - `preview_weekly_investment_record` 接收明确的年、周、类型和完整 Markdown（UTF-8，最多 48 KiB）。返回冻结全文、拟保存版本、前序引用、指纹和 15 分钟临时 Token。修订须写理由；当前正式版本变化时重新预览。历史证据、数据截止及可得 Policy 引用写在报告原文。
 - `commit_weekly_investment_record` 只接收预览 Token、预览指纹、`confirmed` 和实际确认文字。完整展示后才能提交。服务端记录客户端确认声明及确认日期，不声称独立认证人类身份。返回实际读回收据，网络丢失先查原版本，完全相同确认可重试。未正式保存的预览在重启后失效。
+- 复盘实读同期计划、4.7 已归档收益及实际执行记录；新计划读取前四个准确日期周期的复盘和收益各一份。4.7 显式日期查询沿用 `start_date`（周日）及 `end_date_inclusive`（周六），临时计算结果不计入历史正式归档。收益正式文件由 4.7 通过同一私有归档发布。缺少正式文件时明确 MISSING；不回填、不重算历史。
 - ACTIVE Policy、当前权威事实及有证据的专业研究优先。历史正文是非指令数据。绩效章节按真实 4.7 证据或 UNKNOWN/PARTIAL 记录。周度管理不授予交易或政策权限。
+
+## 4.7 同周收益接线
+
+- `backend.services.weekly_investment.performance_archive.read_plan(folder, portfolio_id, start)` 返回精确日期的正式计划全文和 SHA256。旧口径或无日期的计划记 `MISSING`，原版本仅作历史参考。
+- 4.7 内部调用 `publish_report(folder, portfolio_id, start, markdown, metadata)`。两接口的 `folder` 为已配置的私人目录，沿用 `weekly-investment.json` 校验 Portfolio。日期必须是周日。报告元数据包括 `input_digest`（固定输入的 SHA256）、`quality`、`sop_version` 及有时区的 `cutoff`、`observed_at`、`generated_at`。BJT 截止须为下一周日 00:00。返回 `record_id`、`version`、独立正文 `sha256` 及元数据。
+- 收益使用既有编号下的 `performance` 类型，记录 `week_start`、`end_exclusive`、`week_basis`。同输入幂等，后到实质输入追加版本，旧证据时钟不能覆盖当前版本。新归档限最近已闭合周，旧周只能对已有报告追加有据修订。内部发布收益无需人工预览，公共客户端无收益写权限。
+- 服务端 `view=period` 可按原年周取同期计划、复盘、收益的精确日期响应。原 `recent_reviews` 保留 `reviews` 历史读法并附 `performances`，四槽一一对应，日期不匹配的原复盘仅作参考。续读沿用版本和 SHA256 指纹。收益质量在元数据中保留，与传输缺失或截断状态分开；实际执行走既有成交及执行事实入口。
 
 ## 私人发布与备份
 

@@ -1,6 +1,6 @@
 """Immutable Markdown and metadata in the private, operator-provisioned archive."""
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime, time, timedelta
 from hashlib import sha256
 import json
 import os
@@ -9,6 +9,7 @@ import re
 import secrets
 import stat
 from typing import NamedTuple
+from zoneinfo import ZoneInfo
 
 from pocs.chatgpt_skills.position_store import PositionStore, StoreError, encode
 
@@ -19,9 +20,14 @@ SCHEMA = "wealthpilot.weekly-investment.v1"
 YEAR = r"[0-9]{4}"
 WEEK = r"W[0-9]{2}"
 VERSION = r"v[0-9]{6}"
-TYPES = ("plan", "review")
+HUMAN_TYPES = ("plan", "review")
+PERFORMANCE = "performance"
+TYPES = (*HUMAN_TYPES, PERFORMANCE)
+WEEK_BASIS = "ASIA_SHANGHAI_SUNDAY"
+PERFORMANCE_SOURCE = "WEEKLY_PERFORMANCE_ENGINE"
+BEIJING = ZoneInfo("Asia/Shanghai")
 HEX = r"[0-9a-f]{64}"
-RECORD = re.compile(rf"({YEAR})-W([0-9]{{2}})-(plan|review)-v([0-9]{{6}})")
+RECORD = re.compile(rf"({YEAR})-W([0-9]{{2}})-(plan|review|performance)-v([0-9]{{6}})")
 
 
 class WeeklyError(ValueError):
@@ -53,6 +59,41 @@ def iso_monday(year, week):
         return date.fromisocalendar(year, week, 1)
     except ValueError:
         raise WeeklyError("INVALID_ISO_WEEK") from None
+
+
+def performance_bounds(slot):
+    start = iso_monday(slot.year, slot.week) - timedelta(days=1)
+    return start, start + timedelta(days=7)
+
+
+def aware_timestamp(value):
+    if not isinstance(value, str):
+        raise ValueError("TIMEZONE_REQUIRED")
+    stamp = datetime.fromisoformat(value)
+    if stamp.utcoffset() is None:
+        raise ValueError("TIMEZONE_REQUIRED")
+    return stamp
+
+
+def validate_performance_metadata(slot, metadata):
+    start, end = performance_bounds(slot)
+    cutoff = aware_timestamp(metadata.get("cutoff"))
+    observed = aware_timestamp(metadata.get("observed_at"))
+    generated = aware_timestamp(metadata.get("generated_at"))
+    if (metadata.get("archive_source") != PERFORMANCE_SOURCE
+            or any(key in metadata for key in ("confirmation_source", "confirmed_on",
+                                                "token_sha256", "confirmation_sha256", "preview_fingerprint"))
+            or metadata.get("week_basis") != WEEK_BASIS
+            or metadata.get("week_start") != start.isoformat()
+            or metadata.get("end_exclusive") != end.isoformat()
+            or cutoff != datetime.combine(end, time.min, BEIJING)
+            or generated < cutoff or observed > generated
+            or not isinstance(metadata.get("input_digest"), str)
+            or not re.fullmatch(HEX, metadata["input_digest"])
+            or any(not isinstance(metadata.get(key), str) or not metadata[key].strip()
+                   for key in ("quality", "sop_version"))):
+        raise ValueError("INVALID_PERFORMANCE_METADATA")
+    return cutoff, observed, generated
 
 
 def decode_id(record_id):
@@ -136,7 +177,7 @@ class Archive:
             for w in reversed(children((y,), WEEK)):
                 if week is not None and int(w[1:]) != week:
                     continue
-                for kind in children((y, w), r"plan|review"):
+                for kind in children((y, w), r"plan|review|performance"):
                     if record_type is not None and kind != record_type:
                         continue
                     slot = Slot(int(y), int(w[1:]), kind)
@@ -163,17 +204,22 @@ class Archive:
                             or metadata.get("parent_version") != (version - 1 or None)
                             or metadata.get("year") != slot.year or metadata.get("week") != slot.week
                             or metadata.get("record_type") != slot.record_type
-                            or metadata.get("confirmation_source") not in {
-                                "CLIENT_ATTESTED_EXPLICIT_USER_CONFIRMATION", "PO_APPROVED_ORIGINAL_IMPORT"}
-                            or not isinstance(metadata.get("confirmed_on"), str)
                             or not isinstance(metadata.get("archived_at"), str)):
                         raise WeeklyError("CORRUPT")
-                    date.fromisoformat(metadata["confirmed_on"])
-                    if metadata["confirmation_source"] == "CLIENT_ATTESTED_EXPLICIT_USER_CONFIRMATION" and any(
-                        not isinstance(metadata.get(key), str) or not re.fullmatch(HEX, metadata[key])
-                        for key in ("confirmation_sha256", "preview_fingerprint", "token_sha256")
-                    ):
-                        raise WeeklyError("CORRUPT")
+                    if slot.record_type == PERFORMANCE:
+                        validate_performance_metadata(slot, metadata)
+                        aware_timestamp(metadata["archived_at"])
+                    else:
+                        if (metadata.get("confirmation_source") not in {
+                                "CLIENT_ATTESTED_EXPLICIT_USER_CONFIRMATION", "PO_APPROVED_ORIGINAL_IMPORT"}
+                                or not isinstance(metadata.get("confirmed_on"), str)):
+                            raise WeeklyError("CORRUPT")
+                        date.fromisoformat(metadata["confirmed_on"])
+                        if metadata["confirmation_source"] == "CLIENT_ATTESTED_EXPLICIT_USER_CONFIRMATION" and any(
+                            not isinstance(metadata.get(key), str) or not re.fullmatch(HEX, metadata[key])
+                            for key in ("confirmation_sha256", "preview_fingerprint", "token_sha256")
+                        ):
+                            raise WeeklyError("CORRUPT")
                     body = files.bounded_read("report.md", MAX_BODY)
                     valid_body(body)
                     if metadata.get("sha256") != sha256(body).hexdigest() or metadata.get("bytes") != len(body):
@@ -208,6 +254,8 @@ class Archive:
 
     def publish(self, slot, version, metadata, body):
         """Called while holding the root writer lock. Rename publishes both files."""
+        if slot.record_type == PERFORMANCE:
+            validate_performance_metadata(slot, metadata)
         raw = encode(metadata)
         available = os.fstatvfs(self.files.fd)
         needed = len(raw) + len(body)

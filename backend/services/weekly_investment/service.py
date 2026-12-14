@@ -10,15 +10,22 @@ from threading import Lock
 import time
 from zoneinfo import ZoneInfo
 
-from .archive import (Archive, HEX, MAX_BODY, SCHEMA, Slot, WeeklyError, decode_id,
-                      iso_monday, valid_body)
+from .archive import (Archive, HEX, HUMAN_TYPES, MAX_BODY, PERFORMANCE, SCHEMA, Slot,
+                      WeeklyError, decode_id, iso_monday, valid_body)
 from pocs.chatgpt_skills.position_store import StoreError, encode
 
 TTL = 900
 CAPACITY = 32
 PAGE_BYTES = 24 * 1024
 RECENT_BYTES = 8 * 1024
+PERIOD_BYTES = 4 * 1024
 BEIJING = ZoneInfo("Asia/Shanghai")
+GUIDANCE_VERSION = "1.1"
+PERIOD_ROW = re.compile(
+    r"^[ 	]*\|[ 	]*统计周期（北京时间）[ 	]*\|[ 	]*"
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2})[ 	]+至[ 	]+([0-9]{4}-[0-9]{2}-[0-9]{2})[ 	]*\|[ 	]*\r?$",
+    re.MULTILINE,
+)
 
 
 @lru_cache(maxsize=1)
@@ -26,6 +33,20 @@ def _guidance():
     assets = Path(__file__).with_name("assets")
     return {key: (assets / name).read_text(encoding="utf-8") for key, name in
             (("sop", "SOP.md"), ("plan", "plan-template.md"), ("review", "review-template.md"))}
+
+
+def _business_period(iso_week_monday):
+    return {
+        "start_date": (iso_week_monday - timedelta(days=1)).isoformat(),
+        "end_date_inclusive": (iso_week_monday + timedelta(days=5)).isoformat(),
+    }
+
+
+def _period_match(body, expected):
+    ranges = PERIOD_ROW.findall(body.decode("utf-8"))
+    if len(ranges) != 1:
+        return "UNVERIFIED"
+    return "MATCH" if ranges[0] == (expected["start_date"], expected["end_date_inclusive"]) else "MISMATCH"
 
 
 def _sha(raw):
@@ -78,13 +99,31 @@ class WeeklyInvestment:
             return None, "UNAVAILABLE"
         return pair, "OK" if pair is not None else "MISSING"
 
+    def read_period_record(self, slot, *, full=False):
+        """Return an exact-period slot. An older calendar remains a reference."""
+        expected = _business_period(iso_monday(slot.year, slot.week))
+        result = dict(year=slot.year, week=slot.week, record_type=slot.record_type,
+                      expected_period=expected)
+        saved, status = self._read(slot)
+        if not saved:
+            return dict(**result, status=status)
+        metadata, body = saved
+        alignment = "MATCH" if slot.record_type == PERFORMANCE else _period_match(body, expected)
+        if alignment != "MATCH":
+            return dict(**result, status="MISSING", period_match=alignment,
+                        historical_reference=_public(metadata))
+        if full:
+            return dict(**result, status="OK", period_match=alignment,
+                        metadata=_public(metadata), markdown=body.decode("utf-8"), full_body=True)
+        return dict(**result, period_match=alignment, **_chunk(metadata, body, size=PERIOD_BYTES))
+
     def get(self, *, view, year=None, week=None, record_type=None, version=None, limit=None,
             after=None, offset=None, expected_sha256=None):
         if year is not None:
             iso_monday(year, week if week is not None else 1)
         guidance = _guidance()
-        response = dict(sop_version="1.0", sop_markdown=guidance["sop"],
-                        template_version="1.0",
+        response = dict(sop_version=GUIDANCE_VERSION, sop_markdown=guidance["sop"],
+                        template_version=GUIDANCE_VERSION,
                         templates={"plan": guidance["plan"], "review": guidance["review"]},
                         archive_authority="HISTORICAL_REFERENCE_ONLY")
         if view == "list":
@@ -93,18 +132,30 @@ class WeeklyInvestment:
             return _result(**response, **self._list(year, week, record_type, limit or 20, after))
         if limit is not None or after is not None or year is None or week is None:
             raise WeeklyError("INVALID_QUERY_FIELDS")
+        if view in {"recent_reviews", "period"} and any(
+                v is not None for v in (record_type, version, offset, expected_sha256)):
+            raise WeeklyError("INVALID_QUERY_FIELDS")
+        if view == "period":
+            return _result(**response, target_year=year, target_week=week,
+                           target_period=_business_period(iso_monday(year, week)),
+                           **{kind: self.read_period_record(Slot(year, week, kind))
+                              for kind in (*HUMAN_TYPES, PERFORMANCE)})
         if view == "recent_reviews":
-            if any(v is not None for v in (record_type, version, offset, expected_sha256)):
-                raise WeeklyError("INVALID_QUERY_FIELDS")
-            reviews = []
+            reviews, performances = [], []
             target = iso_monday(year, week)
             for weeks_ago in (4, 3, 2, 1):
-                iso = (target - timedelta(weeks=weeks_ago)).isocalendar()
+                monday = target - timedelta(weeks=weeks_ago)
+                iso = monday.isocalendar()
                 slot = Slot(iso.year, iso.week, "review")
                 saved, status = self._read(slot)
+                expected = _business_period(monday)
                 row = _chunk(*saved, size=RECENT_BYTES) if saved else {"status": status}
-                reviews.append(dict(year=iso.year, week=iso.week, **row))
-            return _result(**response, target_year=year, target_week=week, reviews=reviews,
+                if saved:
+                    row["period_match"] = _period_match(saved[1], expected)
+                reviews.append(dict(year=iso.year, week=iso.week, expected_period=expected, **row))
+                performances.append(self.read_period_record(Slot(iso.year, iso.week, PERFORMANCE)))
+            return _result(**response, target_year=year, target_week=week,
+                           target_period=_business_period(target), reviews=reviews, performances=performances,
                            reports_available=sum("metadata" in row for row in reviews),
                            full_reports_returned=sum(bool(row.get("full_body")) for row in reviews),
                            previous_plan=dict(view="record", year=reviews[-1]["year"],
@@ -115,11 +166,13 @@ class WeeklyInvestment:
             raise WeeklyError("BOUND_CONTINUATION_REQUIRED")
         slot = Slot(year, week, record_type)
         saved, status = self._read(slot, version)
+        expected = _business_period(iso_monday(year, week))
         if not saved:
-            return _result(**response, status=status)
+            return _result(**response, status=status, expected_period=expected)
         if expected_sha256 is not None and expected_sha256 != saved[0]["sha256"]:
             raise WeeklyError("CONTINUATION_MISMATCH")
-        return _result(**response, **_chunk(*saved, offset=offset or 0))
+        return _result(**response, expected_period=expected, period_match="MATCH" if record_type == PERFORMANCE else _period_match(saved[1], expected),
+                       **_chunk(*saved, offset=offset or 0))
 
     def _list(self, year, week, kind, limit, after):
         try:
@@ -142,6 +195,8 @@ class WeeklyInvestment:
         return dict(status="OK", records=rows, next_after=rows[-1]["record_id"] if len(page) > limit else None)
 
     def preview(self, slot, markdown, revision_reason=None):
+        if slot.record_type not in HUMAN_TYPES:
+            raise WeeklyError("INVALID_RECORD_TYPE")
         try:
             body = markdown.encode("utf-8")
         except UnicodeError:
@@ -150,6 +205,12 @@ class WeeklyInvestment:
         baseline, status = self._read(slot)
         if status not in {"OK", "MISSING"}:
             raise WeeklyError("BASELINE_" + status)
+        expected = _business_period(iso_monday(slot.year, slot.week))
+        alignment = _period_match(body, expected)
+        if alignment == "MISMATCH":
+            raise WeeklyError("WEEKLY_REPORT_PERIOD_MISMATCH")
+        if baseline and alignment != _period_match(baseline[1], expected):
+            raise WeeklyError("WEEKLY_HISTORICAL_PERIOD_CONFLICT")
         head = baseline[0] if baseline else None
         version = head["version"] + 1 if head else 1
         if (head is not None) != bool(revision_reason and revision_reason.strip()):
@@ -182,6 +243,8 @@ class WeeklyInvestment:
         if not dot or not re.fullmatch(r"[A-Za-z0-9_-]{43}", nonce) or not re.fullmatch(HEX, fingerprint):
             raise WeeklyError("INVALID_PREVIEW_REFERENCE")
         slot, version = decode_id(record_id)
+        if slot.record_type not in HUMAN_TYPES:
+            raise WeeklyError("INVALID_RECORD_TYPE")
         confirmation_hash = _sha(confirmation.encode("utf-8"))
         with self.lock, self.archive.files.locked():
             self._sweep()
