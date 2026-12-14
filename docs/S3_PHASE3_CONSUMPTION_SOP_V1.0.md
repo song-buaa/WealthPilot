@@ -1,11 +1,11 @@
 # S3 Phase 3｜研究成果消费与组合管理融合 SOP V1.0
 
-> **归属：** 资产配置 Project（应用层业务SOP）  
-> **产品Owner：** WealthPilot 4.5 组合评估  
-> **版本：** V1.0  
-> **状态：** PO已批准产品方案；本文待应用层配置及实际使用验证  
-> **定位：** `APPLICATION_ORCHESTRATION_ONLY`  
-> **适用对象：** 资产配置 Project 内的组合评估及相关投资管理 Chat  
+> **归属：** 资产配置 Project（应用层业务SOP）\
+> **产品Owner：** WealthPilot 4.5 组合评估\
+> **版本：** V1.0\
+> **状态：** PO已批准产品方案；本文待应用层配置及实际使用验证\
+> **定位：** `APPLICATION_ORCHESTRATION_ONLY`\
+> **适用对象：** 资产配置 Project 内的组合评估及相关投资管理 Chat\
 > **不属于：** ACTIVE Policy、MCP合同、交易授权或Codex研发指令
 
 ------------------------------------------------------------------------
