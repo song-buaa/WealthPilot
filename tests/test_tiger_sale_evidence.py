@@ -132,3 +132,26 @@ def test_committed_flex_only_and_keep_last_good(tmp_path, monkeypatch):
         archive.refresh(session, "IBKR", "test", flex)
         assert archive.load(folder, "IBKR") == previous
     assert len(list(folder.iterdir())) == 1
+
+
+def test_weekly_attribution_requires_one_spanning_page(tmp_path):
+    saturday = END + timedelta(days=1)
+
+    def weekly():
+        return archive.read_tiger_sales(tmp_path, 1, "b", ALIASES, saturday - timedelta(days=6),
+                                        saturday + timedelta(days=1), require_full_page=True)
+
+    store(tmp_path, page())
+    assert len(read(tmp_path)) == 1 and not weekly()
+    additional = [dict(r, id="extra"+r["id"], business_date=saturday.isoformat()) for r in page()]
+    additional[0]["amount"] = 400
+    store(tmp_path, additional, saturday)
+    assert not weekly()
+    all_rows = [dict(r, item_count=10) for r in page()+additional]
+    store(tmp_path, all_rows, saturday + timedelta(days=1))
+    assert sum(s["gross_usd"] for s in weekly()) == 500
+    store(tmp_path, page(), saturday + timedelta(days=2))
+    assert not weekly()
+    all_rows[0]["amount"] = 101
+    store(tmp_path, all_rows, saturday + timedelta(days=3))
+    assert not weekly()

@@ -189,7 +189,7 @@ def _sale_rows(rows, digest, owner, start, end):
                    source_sha256=digest, event_ref=sha256(dumps([owner, sale["id"]]).encode()).hexdigest())
 
 
-def read_tiger_sales(folder, portfolio_id, account_ref, aliases, start, end):
+def read_tiger_sales(folder, portfolio_id, account_ref, aliases, start, end, *, require_full_page=False):
     """Known USD sale credits only, [start, end). Absence is not evidence of zero."""
     if not account_ref or not 0 < (end - start).days <= 366:
         return ()
@@ -199,6 +199,7 @@ def read_tiger_sales(folder, portfolio_id, account_ref, aliases, start, end):
         return ()
     owner = owner_digest(portfolio_id, "TIGER", owners[0], account_ref)
     found, conflicts = {}, set()
+    spanning = []
     # Each dated observation can attest to the preceding 13 days as well.
     for offset in range((end - start).days + 13):
         day = start + timedelta(days=offset)
@@ -215,6 +216,8 @@ def read_tiger_sales(folder, portfolio_id, account_ref, aliases, start, end):
             sales = tuple(_sale_rows(rows, digest, owner, start, end))
         except (OSError, KeyError, ValueError, AttributeError, TypeError, ArithmeticError, OverflowError):
             continue
+        if require_full_page and day >= end - timedelta(days=1) and day - timedelta(days=13) <= start:
+            spanning.append({s["event_ref"]: s for s in sales})
         for sale in sales:
             key = sale["event_ref"]
             prior = found.setdefault(key, sale)
@@ -224,4 +227,14 @@ def read_tiger_sales(folder, portfolio_id, account_ref, aliases, start, end):
                 found[key] = sale
             elif sale["fee_usd"] not in (None, prior["fee_usd"]):
                 conflicts.add(key)
+    if require_full_page:
+        # Require one complete window attesting to all observed IDs. Never splice
+        # partial pages or let a conflicting credit understate total proceeds.
+        if conflicts or not spanning or spanning[-1].keys() != found.keys():
+            return ()
+        # Cite the first identical full observation to avoid clock-only revisions.
+        for page in spanning:
+            if page.keys() == found.keys():
+                return tuple(page[k] for k in sorted(page))
+        return ()
     return tuple(found[k] for k in sorted(found.keys() - conflicts))

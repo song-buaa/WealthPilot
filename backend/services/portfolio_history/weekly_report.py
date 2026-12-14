@@ -58,7 +58,7 @@ def priced(session, pid, folder, period, data, owners, rows, r0, r1):
             sales = ()
             if src == "TIGER":
                 sales = read_tiger_sales(folder, pid, book.account_ref, _account_aliases(session, pid),
-                                         period.start, period.end)
+                                         period.start, period.end, require_full_page=True)
             part = contributions(a, b, trades, sales, r0, r1)
             if len(part) < len(a.keys() | b.keys()):
                 missing.append(NAMES[src]+"部分持仓缺价款或数量桥")
