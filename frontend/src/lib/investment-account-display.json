@@ -1,0 +1,14 @@
+{
+  "CMB_CHAOCHAOBAO": {
+    "label": "招商银行",
+    "aliases": ["招商银行朝朝宝", "招行朝朝宝", "朝朝宝"]
+  },
+  "HSBC_ONE": {
+    "label": "汇丰银行",
+    "aliases": ["汇丰 One", "汇丰One", "HSBC One"]
+  },
+  "BINANCE_SPOT": {
+    "label": "Binance",
+    "aliases": ["Binance Spot"]
+  }
+}

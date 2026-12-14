@@ -327,6 +327,19 @@ def create_server(settings):
             "view is not a live balance. If it cannot support a requested operation, disclose the limitation; "
             "never silently substitute live data or propose precise orders without the required qualification."
         )
+        account_labels = json.loads(
+            (Path(__file__).resolve().parents[2] / "frontend/src/lib/investment-account-display.json").read_text(encoding="utf-8")
+        )
+        names = "; ".join(
+            f"{source} ({', '.join(entry['aliases'])}) → {entry['label']}"
+            for source, entry in account_labels.items()
+        )
+        instructions.insert(1,
+            "For new user-visible investment and wealth reports, use these labels for the identified "
+            f"investment accounts: {names}. Preserve technical source values, account references, "
+            "historical quotations and product scope. Binance remains Spot only. "
+            "Apply the bank labels only to the corresponding investment accounts, not credit cards or payment channels."
+        )
         if period_performance:
             instructions.append(
                 "Use get_investment_performance for historical period returns. Preserve the backend's effective "
