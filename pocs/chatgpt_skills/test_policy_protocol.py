@@ -510,6 +510,15 @@ with pytest.MonkeyPatch.context() as env:
             assert research_sale["actual_availability_verified"] is False
             assert not simulation["execution_authorized"]
             assert simulation["paths"]["B"][1]["actions"][0]["blocked_reason"] == "SCENARIO_ACTION_FAILED"
+            invalid_buy = deepcopy(paths)
+            invalid_buy["A"][0]["actions"].append({
+                "kind": "BUY_WITH_CASH", "action_id": "buy", "cash_ref": "action:sale",
+                "symbol": "GLDM:US", "amount": "1", "fee": "0", "outcome": "APPLIED", "assumption": "TEST_ONLY",
+            })
+            rejected_currency = await client.call_tool(
+                "simulate_portfolio_transition", {"request": {"paths": invalid_buy}})
+            assert rejected_currency.is_error
+            assert "SCENARIO_BUY_CURRENCY_UNSUPPORTED" in str(rejected_currency.content)
             approved = {**proposal, "analysis_ref": simulation["analysis_ref"], "selected_path": "A"}
             await call("preview_portfolio_review_decision", {"request": approved})
             independent = {**proposal, "request_id": "separate",
