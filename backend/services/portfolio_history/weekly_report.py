@@ -143,7 +143,37 @@ def attribution(parts, total):
     return lines
 
 
-def activities(data, rows, owners, plan, parts, week):
+def tiger_reference(ledger):
+    if not ledger:
+        return []
+    lines = ["", "**老虎证券资金账参考（纽约业务日期，DATE）**",
+             f"档案核对 {len(ledger)} 条原币记录。卖出贷记是券商入账价款，实际成交数量、成本和完整收益待证。"]
+    fees = defaultdict(list)
+    for event in ledger:
+        day, kind = event["source_business_date"], event["kind"]
+        symbol = event.get("symbol") or ""
+        value = f"{money(D(event['amount']))} {event['currency']}"
+        if kind == "FEE":
+            fees[day, symbol, event["currency"]].append((event["type"], D(event["amount"])))
+        elif kind == "FX_LEG":
+            if legs := event.get("legs"):
+                amounts = " / ".join(f"{money(D(leg['amount']))} {leg['currency']}" for leg in legs)
+                lines.append(f"- {day} 账户内换汇 {amounts}。")
+            elif not event.get("fx_pair_ref"):
+                lines.append(f"- {day} 换汇单腿 {value}，对应腿待证。")
+        elif kind == "CASH_TRANSFER":
+            lines.append(f"- {day} {event['type']} {value}，仅老虎证券侧，对手方及组合本金归属待证。")
+        else:
+            label = {"SALE_CREDIT": "卖出贷记", "DIVIDEND": "股息", "TAX": "股息税"}.get(kind, "未归类现金记录")
+            lines.append(f"- {day} {symbol} {label} {value}。")
+    for (day, symbol, currency), charges in sorted(fees.items()):
+        total = sum(amount for _, amount in charges)
+        details = "、".join(f"{name} {money(amount)}" for name, amount in charges)
+        lines.append(f"- {day} {symbol} 费用合计 {money(total)} {currency}（{details}）。")
+    return lines
+
+
+def activities(data, rows, owners, plan, parts, week, tiger_ledger=()):
     lines = []
     if plan["status"] == "OK":
         digest = sha256(plan["markdown"].encode()).hexdigest()
@@ -154,7 +184,7 @@ def activities(data, rows, owners, plan, parts, week):
         lines.append("同周未取得可核对的正式计划。旧 ISO 周和后续计划不替代本周计划。")
     for row in rows:
         for day, value in row.flows:
-            lines.append(f"- {day} {NAMES[row.source]} 有据本金 {money(value)} 元。")
+            lines.append(f"- {day} {NAMES[row.source]} 已识别的账户侧本金 {money(value)} 元（诊断口径）。")
     if owner := owners.get("GUOJIN"):
         # Reviewed cash directions can explain activity without proving
         # the other side of a transfer or qualifying the period's net capital.
@@ -179,11 +209,9 @@ def activities(data, rows, owners, plan, parts, week):
                      f"{e.currency or DASH}{fee}{matched}。")
     if len(trades) > 30:
         lines.append(f"共 {len(trades)} 笔，仅展示前 30 笔。")
-    for key, _, _, _, _, buys, how in parts:
+    for key, _, _, _, _, buys, _ in parts:
         if buys:
             lines.append(f"- {key} 新买部分按期末价计约 {money(buys)} 元毛贡献。")
-        if "减持" in how:
-            lines.append(f"- {key} {how}，收入不等于利润。")
     counts = Counter(e.kind for e in data.events)
     details = "、".join(f"{label} {counts[k]} 笔" for k, label in
                  (("EXECUTION", "成交"), ("FX_CONVERSION", "换汇"), ("FEE", "独立费用"),
@@ -191,7 +219,7 @@ def activities(data, rows, owners, plan, parts, week):
                   ("SECURITY_TRANSFER", "转仓")) if counts[k])
     lines.append("期间事件表已见" + (details or "记录不足") + "。未见记录不代表没有发生。")
     lines.append("交易和换汇不计外部本金。净值已含费用、税息和股息时不重复调整。")
-    return lines
+    return lines + tiger_reference(tiger_ledger)
 
 def portfolio_summary(result):
     net = result.portfolio
@@ -221,6 +249,7 @@ def build(session, pid, folder, end, plan):
 def _build(session, pid, folder, end, plan):
     from .period_estimates import supplement
     from .period_performance_contracts import PerformanceRequest
+    from .tiger_ledger import read_tiger_ledger
 
     connection = session.connection()
     if not connection.exec_driver_sql("PRAGMA query_only").scalar() or not connection.connection.driver_connection.in_transaction:
@@ -323,7 +352,12 @@ def _build(session, pid, folder, end, plan):
                      f"{money(item.pnl)} 美元，{item.pnl_percentage}%。原生报告独立列示。")
     chapters.append(lines)
     chapters.append(allocation(opening_marks, closing_marks) + attribution(parts, total))
-    chapters.append(activities(data, rows, owners, plan, parts, week))
+    tiger_ledger = tuple(event for source in data.sources if source.source == "TIGER"
+                         for account in source.accounts
+                         for event in read_tiger_ledger(folder, pid, account.account_ref, aliases,
+                                                        week.start, week.end))
+    refs.extend(event["source_sha256"] for event in tiger_ledger)
+    chapters.append(activities(data, rows, owners, plan, parts, week, tiger_ledger))
     lines = []
     period_accounts = {}
     for label, (net, desc, diagnostic_sources), p in zip(LABELS[1:5], summaries[1:5], windows[1:5]):

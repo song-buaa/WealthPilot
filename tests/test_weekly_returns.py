@@ -85,6 +85,26 @@ def test_price_quantity_bridge_missing_and_sale():
     assert not calculate(lot(2, 12), [event], [credit])
 
 
+def test_tiger_reference_shows_broker_dates_and_paired_exchange_once():
+    base = dict(source_business_date="2026-12-29", currency="USD", amount="100", type="卖出贷记",
+                symbol="TEST", kind="SALE_CREDIT")
+    lines = report.tiger_reference([
+        base,
+        {**base, "kind": "FEE", "amount": "-1", "type": "佣金"},
+        {**base, "kind": "FEE", "amount": "-2", "type": "平台费"},
+        {**base, "kind": "FX_LEG", "amount": "-97", "fx_pair_ref": "pair", "legs": [
+            {"currency": "USD", "amount": "-97"}, {"currency": "HKD", "amount": "754"},
+        ]},
+        {**base, "kind": "FX_LEG", "currency": "HKD", "amount": "754", "fx_pair_ref": "pair"},
+        {**base, "kind": "CASH_TRANSFER", "currency": "HKD", "amount": "-754", "type": "出金"},
+    ])
+    text = "\n".join(lines)
+    assert "纽约业务日期，DATE" in text
+    assert "费用合计 -3.00 USD" in text
+    assert text.count("账户内换汇") == 1
+    assert "对手方及组合本金归属待证" in text
+
+
 def test_sunday_render_and_archive_with_late_evidence(tmp_path, monkeypatch):
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session
