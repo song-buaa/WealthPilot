@@ -7,6 +7,7 @@ import logging
 import re
 
 from .period_inputs import _account_aliases
+from .weekly_assets import marks
 from .period_performance import _metric
 from .period_performance_contracts import Period
 from .weekly_returns import (
@@ -76,22 +77,57 @@ def amounts(parts):
     return sorted(values.items(), key=lambda x: (-x[1], x[0]))
 
 
-def attribution(parts, total, r0, r1):
-    lines = ["按期末参考汇率折算期末市值减期初市值，加卖出收入、减买入价款。"
-             "这是有据持仓的毛价格贡献，未扣费用或拆分已实现利润。占比以对应小计净值为分母。",
-             "", "| 类别 | 期初 | 占比 | 期末 | 占比 | 价格贡献 |", "|---|---:|---:|---:|---:|---:|"]
-    buckets = defaultdict(list)
-    for _, category, x, y, g, _, _ in parts:
-        buckets[category if category in CLASSES else "OTHER"].append((x, y, g))
-    opening, closing = total.opening_value.value, total.closing_value.value
-    for category, label in CLASSES.items():
-        cells = [DASH]*5
-        if buckets[category]:
-            x, y, g = map(sum, zip(*buckets[category]))
-            cells = [money(x), pct(x/opening if opening else None), money(y), pct(y/closing if closing else None), money(g)]
+def asset_sum(marks_by_source):
+    return sum((mark.amount for mark in marks_by_source.values()), D(0)) if marks_by_source else None
+
+
+def asset_label(marks_by_source):
+    if len(marks_by_source) == len(NAMES):
+        return "六户资产估值"
+    known = "、".join(name for source, name in NAMES.items() if source in marks_by_source)
+    return f"有估值小计（{known}）" if known else "无有据估值"
+
+
+def allocation(opening_marks, closing_marks):
+    def split(marks_by_source):
+        assets = asset_sum(marks_by_source)
+        buckets = defaultdict(D)
+        for mark in marks_by_source.values():
+            for kind, value in mark.categories.items():
+                buckets[kind if kind in CLASSES else "OTHER"] += value
+        if assets is not None:
+            buckets["UNSPLIT"] = assets - sum(buckets.values())
+        return assets, buckets
+
+    a, x = split(opening_marks)
+    b, y = split(closing_marks)
+    lines = ["**资产配置**（含估算）", "",
+             f"期初分母为{asset_label(opening_marks)}，期末分母为{asset_label(closing_marks)}。"
+             "分类金额使用各边界有据持仓，不受收益资格或标的归因限制。",
+             "", "| 类别 | 期初资产 | 期初占比 | 期末资产 | 期末占比 |",
+             "|---|---:|---:|---:|---:|"]
+    for kind, label in (*CLASSES.items(), ("UNSPLIT", "未拆分净值")):
+        cells = []
+        for denominator, buckets in ((a, x), (b, y)):
+            amount = buckets.get(kind)
+            cells.extend((money(amount), pct(amount/denominator if denominator and amount is not None else None)))
         lines.append(join([label, *cells]))
-    lines += ["", f"现金、应计和未覆盖资产合计余值 {money(opening-sum(x[2] for x in parts))} → "
-              f"{money(closing-sum(x[3] for x in parts))} 元，不能单独认作现金收益。", ""]
+    lines += ["", "未拆分净值含缺分类的券商余额、应计款及估值口径差；银行登记计入现金配置。", ""]
+    return lines
+
+
+def attribution(parts, total, r0, r1):
+    lines = ["**有据标的价格贡献**", "",
+             "按期末参考汇率折算期末市值减期初市值，加卖出收入、减买入价款。"
+             "以下为毛价格贡献，费用及未覆盖损益保留在差额。", "",
+             "| 类别 | 价格贡献 |", "|---|---:|"]
+    buckets = defaultdict(D)
+    for _, category, _, _, gain, _, _ in parts:
+        buckets[category if category in CLASSES else "OTHER"] += gain
+    for category, label in CLASSES.items():
+        lines.append(join([label, money(buckets.get(category))]))
+    lines.append("")
+    opening = total.opening_value.value
     ranked = amounts(parts)
     for label, chosen in (("正贡献前五", [(k, v) for k, v in ranked if v > 0][:5]),
                           ("负贡献前五", [(k, v) for k, v in reversed(ranked) if v < 0][:5])):
@@ -207,6 +243,8 @@ def _build(session, pid, folder, end, plan):
     if (not ranked or total.modified_dietz.value is None
             or not any(r.source in ("TIGER", "IBKR") for r in rows)):
         raise ValueError("WEEKLY_INSUFFICIENT_EVIDENCE")
+    opening_marks = marks(session, pid, folder, owners, week.start, rates)
+    closing_marks = marks(session, pid, folder, owners, end, rates)
     gain = total.net_investment_gain.value
     if abs(gain-sum(r.closing-r.opening-sum(v for _, v in r.flows) for r in rows)) > D("0.0001"):
         raise ValueError("WEEKLY_RECONCILIATION")
@@ -218,14 +256,25 @@ def _build(session, pid, folder, end, plan):
         lines.append(join([label, f"{p.start} 至 {p.end-DAY}", profit, ratio, cash, label_scope]))
     chapters = [lines]
     x, y, cash, profit, ratio = metric_row(total)
-    lines = [f"**{scope(rows)}** 条件估算净收益 **{profit} 元（{ratio}）**。期初 {x} 元，期末 {y} 元，"
+    lines = [f"期初{asset_label(opening_marks)} **{money(asset_sum(opening_marks))} 元**，"
+             f"期末{asset_label(closing_marks)} **{money(asset_sum(closing_marks))} 元**。",
+             "资产统计范围为六个登记账户。每个边界独立取证，使用估算或较早观察时注明时点。",
+             "",
+             f"**{scope(rows)}** 条件估算净收益 **{profit} 元（{ratio}）**。期初 {x} 元，期末 {y} 元，"
              f"净值变化 {money(total.net_value_change.value)} 元，净本金流 {cash} 元。",
              "按已见方向计入各户本金，未凭相近金额认定跨户身份。小计假定没有遗漏重大本金、在途或范围变动。"
              "账户间本金不可再加一次。不同范围不可直接相减。"]
     for label, (net, desc) in zip(LABELS[-2:], summaries[-2:]):
         lines.append(f"{label}（{desc}）  " + ("，".join(metric_row(net)[3:]) if net else "缺可比全段，不推算趋势。"))
     chapters.append(lines)
-    lines = ["| 账户 | 期初净值 | 期末净值 | 净本金流 | 净收益 | 收益率 | 口径 |", "|---|---:|---:|---:|---:|---:|---|"]
+    lines = ["**六户资产估值（人民币）**", "",
+             "| 账户 | 期初估值 | 期末估值 | 期初凭证 / 期末凭证 |", "|---|---:|---:|---|"]
+    for src, name in NAMES.items():
+        a, b = opening_marks.get(src), closing_marks.get(src)
+        lines.append(join([name, money(a.amount if a else None), money(b.amount if b else None),
+                           f"{a.detail if a else '缺合格期初估值'} / {b.detail if b else '缺合格期末估值'}"]))
+    lines += ["", "**通过收益资格的账户及覆盖限制**", "",
+             "| 账户 | 期初净值 | 期末净值 | 净本金流 | 净收益 | 收益率 | 口径 |", "|---|---:|---:|---:|---:|---:|---|"]
     by_source = {r.source: r for r in rows}
     for src, name in NAMES.items():
         group = next(s for s in result.sources if s.source == src)
@@ -249,7 +298,7 @@ def _build(session, pid, folder, end, plan):
         lines.append(f"\n老虎证券原生参考 {item.start_date} 至 {item.end_date_inclusive}（纽约），"
                      f"{money(item.pnl)} 美元，{item.pnl_percentage}%。原生报告独立列示。")
     chapters.append(lines)
-    chapters.append(attribution(parts, total, rate0[2], rate1[2]))
+    chapters.append(allocation(opening_marks, closing_marks) + attribution(parts, total, rate0[2], rate1[2]))
     chapters.append(activities(data, rows, owners, plan, parts))
     lines = []
     for label, (net, desc), p in zip(LABELS[1:5], summaries[1:5], windows[1:5]):
@@ -272,7 +321,7 @@ def _build(session, pid, folder, end, plan):
              f"2. 账户净收益绝对值最大的是 {NAMES[largest.source]}，"
              f"约 {money(returns([largest], week).net_investment_gain.value)} 元，已剔除已识别本金。",
              f"3. 价格按最近历史收盘或库存观察。美元折算从 {rate0[0]} 的 {rate0[2]} 至 {rate1[0]} 的 {rate1[2]}。"
-             "纽约日结近似北京时间边界，休市期间沿用最近日结。仅代表已列账户。",
+             "纽约日结近似北京时间边界，休市期间沿用最近日结。估值和收益覆盖分别列明。",
              "4. " + ("；".join(gaps) or "期内未另拆已实现和未实现损益，价格贡献不等同账户净收益。")]
     chapters.append(lines)
     if len(chapters) != 7 or not all(chapters):
