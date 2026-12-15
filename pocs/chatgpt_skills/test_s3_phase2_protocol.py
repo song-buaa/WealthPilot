@@ -146,7 +146,7 @@ sources.capture_bond=lambda *args: {}
 standalone.get_market_data=lambda *a, **kw: {"results":[]}
 l1_valuation.read_inputs=lambda *args: {}
 official_disclosures.collect=lambda s: ([],None)
-history.capture=lambda t: {}
+history.capture=lambda t, assets: {}
 professional.acquire=lambda *args: (None,"fixture")
 def capture(*a,**kw):
     return sources.capture(None, research.active_scope(policy()), None, portfolio_id=7, purpose="fixture")
