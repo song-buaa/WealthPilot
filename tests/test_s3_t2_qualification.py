@@ -151,3 +151,43 @@ def test_phase2_diagnostics_follow_only_bound_parent_and_child(tmp_path):
         assert fallback['diagnostic_source']=='NATIVE_SUMMARY_ONLY'
         assert all(not r['original_professional'] and not r['fixed_endpoint'] for r in fallback['rows'])
         assert fallback['rows'][2]['scope']=='UNKNOWN'
+
+
+@pytest.mark.parametrize('link', ['artifact', 'sources', 'baseline', 'inputs', 'nested', 'index.json'])
+def test_optional_event_never_follows_archive_links(tmp_path, link, monkeypatch):
+    from pathlib import Path
+    from backend.services.s3_qualification_view import frozen_event
+    anchor = tmp_path/'private'
+    folder = anchor/'artifact/sources/baseline/sources/inputs'
+    (folder/'nested').mkdir(parents=True)
+    raw = json.dumps(dict(filings=dict(recent=dict(accessionNumber=['one'], form=['4'],
+        filingDate=['2026-12-10'],acceptanceDateTime=['2026-12-10T12:00:00Z'])))).encode()
+    index = folder/'nested/index.json'
+    index.write_bytes(raw)
+    record = dict(path='nested/index.json',sha256=hashlib.sha256(raw).hexdigest(),fetched_at='2026-12-11T00:00:00Z')
+    manifest = json.dumps(dict(companies={'AAPL:US':dict(submissions=record)})).encode()
+    (folder/'manifest.json').write_bytes(manifest)
+    def lookup():
+        return frozen_event(folder,'AAPL:US',REVIEW['operating_review'],'2026-12-14T00:00:00Z',
+                            anchor=anchor,manifest_sha=hashlib.sha256(manifest).hexdigest())
+    assert lookup()['accession']=='one'
+    target = next(p for p in [index,*index.parents] if p.name==link)
+    outside = tmp_path/'elsewhere'
+    target.rename(outside)
+    target.symlink_to(outside)
+    read = Path.read_bytes
+    def guarded(path):
+        assert not path.resolve().is_relative_to(outside)
+        return read(path)
+    monkeypatch.setattr(Path,'read_bytes',guarded)
+    assert lookup() is None
+
+
+def test_archive_read_requires_local_relative_file(tmp_path):
+    from backend.services.s3_qualification_view import _read_json
+    folder = tmp_path/'folder'
+    folder.mkdir()
+    (tmp_path/'outside.json').write_text('{}')
+    for path in ('../outside.json',tmp_path/'outside.json'):
+        with pytest.raises(ValueError):
+            _read_json(tmp_path,folder,path)
