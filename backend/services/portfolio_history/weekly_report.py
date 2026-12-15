@@ -144,7 +144,7 @@ def attribution(parts, total, r0, r1):
     return lines
 
 
-def activities(data, rows, owners, plan, parts):
+def activities(data, rows, owners, plan, parts, week):
     lines = []
     if plan["status"] == "OK":
         digest = sha256(plan["markdown"].encode()).hexdigest()
@@ -156,6 +156,14 @@ def activities(data, rows, owners, plan, parts):
     for row in rows:
         for day, value in row.flows:
             lines.append(f"- {day} {NAMES[row.source]} 有据本金 {money(value)} 元。")
+    if owner := owners.get("GUOJIN"):
+        # Reviewed statement directions can explain activity without proving
+        # the other side of a transfer or qualifying the period's net capital.
+        reviewed = {(flow.day, flow.key, flow.amount) for window in owner[1].reviewed
+                    for flow in window.flows if week.start <= flow.day < week.end}
+        for day, _, value in sorted(reviewed):
+            lines.append(f"- {day} 国金证券对账单资金变动 {money(value)} 元。"
+                         "仅列该账户方向，对腿及完整净本金未核验。")
     names = {a.account_ref: NAMES[s.source] for s in data.sources for a in s.accounts}
     trades = [e for e in data.events if e.kind == "EXECUTION"]
     for e in trades[:30]:
@@ -299,7 +307,7 @@ def _build(session, pid, folder, end, plan):
                      f"{money(item.pnl)} 美元，{item.pnl_percentage}%。原生报告独立列示。")
     chapters.append(lines)
     chapters.append(allocation(opening_marks, closing_marks) + attribution(parts, total, rate0[2], rate1[2]))
-    chapters.append(activities(data, rows, owners, plan, parts))
+    chapters.append(activities(data, rows, owners, plan, parts, week))
     lines = []
     for label, (net, desc), p in zip(LABELS[1:5], summaries[1:5], windows[1:5]):
         if not net:
