@@ -121,9 +121,14 @@ def qualify_price(root, manifest, payload, card, cutoff, *, live):
     parent_at = require_review_clock(reviewed.get('reviewed_at', payload['professional_context']['reviewed_at']),cutoff)
     # Also reject new amendments, registration, proxy and ownership events.
     # Use the raw recent list so a filing unrecognized by discover_filings cannot pass silently.
-    if latest != reviewed['latest_reviewed_filings']:
-        raise ValueError('S3_REPRICE_NEW_FILING_REQUIRES_RESEARCH')
-    check_recent_filings(submissions['filings']['recent'], parent_at)
+    from backend.services.s3_filing_review import adjudicate
+    parent_review = payload['professional_context']['companies'].get(symbol,{}).get('event_review')
+    if parent_review:
+        adjudicate(symbol,reviewed,submissions['filings']['recent'],sub[1],cutoff,latest,parent=parent_review)
+    else:
+        if latest != reviewed['latest_reviewed_filings']:
+            raise ValueError('S3_REPRICE_NEW_FILING_REQUIRES_RESEARCH')
+        check_recent_filings(submissions['filings']['recent'], parent_at)
 
     if reviewed.get('issuer_context_scope') == 'SEC_ONLY':
         return dict(listed_close(root, entry, symbol, card['price_qualification']['eps_interval_start'],
