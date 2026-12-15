@@ -59,13 +59,22 @@ def capture_context(root,symbols,*,relative=False):
         (root/name).write_bytes(body);rec=dict(rec,path=name)
         manifest['requests'].append(rec);return rec
     for symbol in symbols:
-        if symbol not in book['companies']:continue
+        if symbol not in book['companies'] and not (relative and symbol == 'GOOG:US'):
+            continue
         entry=manifest['companies'][symbol]
         try:
             issuer,_,_=identity_projection(symbol,
                 ((root/entry['directory']['path']).read_bytes(),entry['directory']['fetched_at']),
                 ((root/entry['submissions']['path']).read_bytes(),entry['submissions']['fetched_at']))
             submissions=json.loads((root/entry['submissions']['path']).read_text())
+            if relative and symbol == 'GOOG:US':
+                from backend.services import s3_filing_review as events
+                profile = events.alphabet_profile()
+                if issuer['cik'] == profile['cik'] and issuer['sec_ticker'] == 'GOOG':
+                    events.capture(symbol, profile, submissions['filings']['recent'], entry, store, engine.stamp(now()))
+                manifest['finished_at']=now()
+                (root/'manifest.json').write_text(json.dumps(manifest,indent=2))
+                continue
             filings=sec.discover_filings(issuer,submissions)
             required={n['url'] for n in book['companies'][symbol]['sources'] if n['role']!='OFFICIAL_IR_CONTEXT'}
             required.update(f['full_url'] for f in [x for x in filings if x['form']=='10-Q'][:3])
