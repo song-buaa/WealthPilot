@@ -414,6 +414,29 @@ def test_direct_lower_bound_uses_only_qualified_members(frozen, active, amount, 
         assert row["risk_evidence_expires_at"] == AT + timedelta(minutes=5)
     else:
         assert "formal_lower_bound_cny" not in row
+    from backend.services.investment_policy.concentration_adapter import _WIRE, project_issuer_policy_hits
+
+    wire = _WIRE.dump_python(result, mode="json")
+    diagnostic = {"status": "UNKNOWN", "portfolio_compliance": "UNKNOWN",
+                  "unknown": [{"rule_id": "issuer.manual_review", "reason": "MISSING_STALE_OR_UNQUALIFIED_DATA"}],
+                  "issuers": {}, "triggers": [], "auto_trade_allowed": False}
+    context = {"concentration": wire, "policy_reference": active.context["policy_reference"],
+               "risk_diagnostic": diagnostic, "execution_authorized": False}
+    source = {"snapshot_id": frozen["snapshot_id"], "snapshot_sha256": digest(frozen),
+              "as_of": frozen["captured_at"], "expires_at": (AT + timedelta(minutes=5)).isoformat()}
+    project_issuer_policy_hits(context, source, at=STAMP)
+    assert diagnostic["status"] == (expected if row["policy_hits"] else "UNKNOWN")
+    assert diagnostic["portfolio_compliance"] == "UNKNOWN"
+    assert diagnostic["unknown"] and not diagnostic["auto_trade_allowed"] and not context["execution_authorized"]
+    if row["policy_hits"]:
+        assert diagnostic["issuers"][TESLA]["triggers"] == diagnostic["triggers"]
+        assert {D(hit["value"]) for hit in diagnostic["triggers"]} == {D(amount) / 1000}
+        assert all(hit["coverage"] == "LOWER_BOUND_ONLY" and not hit["auto_trade_allowed"]
+                   for hit in diagnostic["triggers"])
+        assert {hit["rule_id"] for hit in diagnostic["triggers"]} == {hit["rule_id"] for hit in row["policy_hits"]}
+    else:
+        assert not diagnostic["triggers"]
+
     if blocker in {"missing_price_time", "missing_position_time"}:
         assert result["denominator_cny"] == 1000
         assert "DIRECT_RISK_EVIDENCE_UNVERIFIED" in result["issues"]

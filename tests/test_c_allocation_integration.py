@@ -88,3 +88,57 @@ def test_original_snapshot_reads_pinned_etf_and_keeps_b3(active, b3, tmp_path, m
     assert Decimal(row["direct_cny"]) == 300
     assert Decimal(row["indirect_known_cny"]) == (15 if manifest_state == "valid" else 0)
     assert not c["execution_authorized"]
+
+
+@pytest.mark.parametrize("case", ["valid", "expired", "conflicting_view", "conflicting_policy", "observation", "symbol"])
+def test_current_risk_context_consumes_only_bound_formal_issuer_hits(monkeypatch, case):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from backend.services import allocation_service
+
+    policy = {"bundle_sha256": "a" * 64}
+    expiry = (AT + timedelta(seconds=30)).isoformat()
+    source = {"snapshot_id": None, "snapshot_sha256": "b" * 64, "as_of": STAMP, "expires_at": expiry}
+    hit = {"rule_id": "issuer.review", "action": "HUMAN_REVIEW", "operator": "gte", "threshold": "0.08"}
+    concentration = {
+        **source, "snapshot_at": STAMP, "evaluated_at": STAMP, "status": "DIAGNOSTIC", "denominator_cny": "1000",
+        "policy_reference": policy,
+        "issuers": {TESLA: {"policy_hits": [hit], "formal_lower_bound_pct": "8", "known_lower_bound_pct": "12",
+                            "risk_evidence_expires_at": expiry, "unknown_coverage": True}},
+        "etf_observation": {"issuers": {TESLA: {"combined_observed_pct": "99"}}},
+    }
+    if case == "expired":
+        concentration["issuers"][TESLA]["risk_evidence_expires_at"] = (AT - timedelta(seconds=1)).isoformat()
+    elif case == "conflicting_view":
+        concentration["snapshot_sha256"] = "c" * 64
+    elif case == "conflicting_policy":
+        concentration["policy_reference"] = {"bundle_sha256": "d" * 64}
+    elif case == "observation":
+        concentration["issuers"][TESLA]["policy_hits"] = []
+
+    diagnostic = {"status": "UNKNOWN", "triggers": [], "issuers": {}, "portfolio_compliance": "UNKNOWN"}
+    session = SimpleNamespace(registered_assets=True, mode="POLICY_ACTIVE", allocation_source=source,
+                              allocation_concentration=concentration)
+
+    def read_current(*args, **kwargs):
+        calls.append(kwargs)
+        return {"snapshot_id": None}
+
+    calls = []
+    monkeypatch.setattr(runtime, "current", lambda *_: session)
+    monkeypatch.setattr(runtime, "context", lambda *_, **__: {
+        "policy_reference": policy, "risk_diagnostic": diagnostic, "execution_authorized": False})
+    monkeypatch.setattr(store, "utc_now", lambda: STAMP)
+    monkeypatch.setattr(allocation_service, "_read_allocation_view", read_current)
+    monkeypatch.setattr(allocation_service, "_assembled_policy_assets", lambda *_, **__: nullcontext(session))
+    result = allocation_service.read_risk_context("private", 7, symbol="AAPL:US" if case == "symbol" else None)
+    assert calls == [{"database": "private", "contract": None, "market_valuation": True}]
+    assert result["concentration"] is concentration and not result["execution_authorized"]
+    assert diagnostic["portfolio_compliance"] == "UNKNOWN"
+    if case == "valid":
+        assert diagnostic["status"] == "HUMAN_REVIEW"
+        assert diagnostic["triggers"] == [
+            {**hit, "issuer": TESLA, "value": "0.08", "coverage": "LOWER_BOUND_ONLY", "auto_trade_allowed": False}]
+    else:
+        assert diagnostic["status"] == "UNKNOWN" and not diagnostic["triggers"]
