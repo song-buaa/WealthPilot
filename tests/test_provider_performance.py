@@ -134,6 +134,22 @@ def test_guojin_sale_uses_date_only_and_native_price_not_cny_settlement():
     assert "GUOJIN_ROW_OWNER_UNVERIFIED" in parsed["issues"]
 
 
+def test_guojin_sale_on_previous_week_is_not_a_second_event_on_settlement():
+    raw = """日期	成交日期	流水号	操作	发生金额	本次金额	交易市场	股东帐户	货币单位	证券代码	成交数量	成交均价
+20261214	20261211	eq05	证券卖出	750	950	沪HK	="APPROVED"	人民币	00001	-150	6
+20261215	20261215	fee06	港股通组合费收取	-1	949	沪HK	="APPROVED"	人民币	00001	0	0
+""".encode("gb18030")
+    start, boundary, end = date(2026, 12, 6), date(2026, 12, 13), date(2026, 12, 20)
+    first, second, both = [parse_guojin_performance(raw, {"APPROVED"}, start=a, end=b)
+                           for a, b in ((start, boundary), (boundary, end), (start, end))]
+    assert first["cash_chain"] == 0
+    assert second["cash_chain"] == both["cash_chain"] == 1
+    assert [e["kind"] for e in first["events"]] == ["EXECUTION"]
+    assert [e["kind"] for e in second["events"]] == ["FEE"]
+    assert both["events"] == first["events"] + second["events"]
+    assert first["events"][0]["business_date"] == "2026-12-11"
+
+
 def test_performance_archive_and_publish_do_not_change_gateway_sync(sync, monkeypatch, tmp_path):
     from datetime import datetime
     import json

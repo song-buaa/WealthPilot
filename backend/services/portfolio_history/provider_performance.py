@@ -173,7 +173,7 @@ def _plain(value):
     return value[2:-1] if value.startswith('="') and value.endswith('"') else value
 
 
-def _guojin_sell(row, ref, market, start, end):
+def _guojin_sell(row, ref, market, trade_day):
     """Project a proved sale using the trade currency, independent of settled cash."""
     listing = {"上海Ａ股": ("SH", "CNY", 6), "深圳Ａ股": ("SZ", "CNY", 6),
                "沪HK": ("HK", "HKD", 5), "深HK": ("HK", "HKD", 5)}.get(market)
@@ -184,15 +184,14 @@ def _guojin_sell(row, ref, market, start, end):
     if re.fullmatch(rf"[0-9]{{{digits}}}", symbol) is None:
         return None
     try:
-        day = date.fromisoformat(row.get("成交日期") or "")
         quantity = -Decimal(number(row.get("成交数量")))
         price = Decimal(number(row.get("成交均价"), positive=True))
     except (ValueError, TypeError, ArithmeticError):
         return None
-    if not start <= day < end or quantity <= 0:
+    if quantity <= 0:
         return None
     return {"economic_id": "funds:" + ref, "source_event_id": ref, "kind": "EXECUTION",
-            "business_date": day.isoformat(), "currency": currency, "direction": "SELL",
+            "business_date": trade_day.isoformat(), "currency": currency, "direction": "SELL",
             "instrument_ref": f"{symbol}:{suffix}", "quantity": number(quantity), "price": number(price),
             "native_amount": number(price * quantity)}
 
@@ -208,14 +207,25 @@ def parse_guojin_performance(data, shareholders, *, start, end):
     settlement = "日期" not in columns and settlement_fields <= columns
     if not settlement and not fields <= columns:
         raise ValueError("PERFORMANCE_REPORT_TYPE_INVALID")
-    rows, events, counts, issues = [], [], Counter(), set()
+    rows, cash_rows, events, counts, issues = [], [], [], Counter(), set()
     ledger_refs = {}
     matched = 0
     for row in reader:
         day = date.fromisoformat(row["成交日期" if settlement else "日期"])
-        if not start <= day < end:
+        operation = _plain(row["操作"])
+        trade_day = None
+        if not settlement and operation == "证券卖出":
+            try:
+                trade_day = date.fromisoformat(row.get("成交日期") or "")
+            except ValueError:
+                pass
+        posted = start <= day < end
+        traded = trade_day is not None and start <= trade_day < end
+        if not posted and not traded:
             continue
-        owner, operation, market = (_plain(row[k]) for k in ("股东帐户", "操作", "交易市场"))
+        if posted:
+            cash_rows.append(row)
+        owner, market = (_plain(row[k]) for k in ("股东帐户", "交易市场"))
         amount = Decimal(number(row["发生金额"]))
         counts[(day.isoformat(), market, operation)] += 1
         rows.append(row)
@@ -236,8 +246,10 @@ def parse_guojin_performance(data, shareholders, *, start, end):
                 raise ValueError("PERFORMANCE_EVENT_CONFLICT")
         kind = {"银行转取": "EXTERNAL_CASH", "银行转存": "EXTERNAL_CASH", "港股通组合费补扣": "FEE",
                 "港股通组合费收取": "FEE", "红利入账": "DIVIDEND", "红利税": "TAX"}.get(operation)
-        if operation == "证券卖出" and amount > 0:
-            if event := _guojin_sell(row, ref, market, start, end):
+        if operation == "证券卖出" and trade_day is not None:
+            if not traded:
+                continue
+            if amount > 0 and (event := _guojin_sell(row, ref, market, trade_day)):
                 events.append(event)
                 continue
         # A bank line with no shareholder belongs to the account cash ledger only
@@ -252,7 +264,7 @@ def parse_guojin_performance(data, shareholders, *, start, end):
         raise ValueError("HISTORY_QUERY_LIMIT")
     cash_chain = (None if settlement else sum(
         Decimal(number(b["本次金额"])) - Decimal(number(a["本次金额"])) == Decimal(number(b["发生金额"]))
-        for a, b in zip(rows, rows[1:])))
+        for a, b in zip(cash_rows, cash_rows[1:])))
     if rows and not matched:
         raise ValueError("HISTORY_OWNER_UNPROVEN")
     return {"source_sha256": hashlib.sha256(data).hexdigest(), "rows": len(rows),
