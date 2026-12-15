@@ -31,9 +31,12 @@ def test_confirmed_spot_deposit_uses_settlement_time_and_never_conveys_complete_
     events, issues = normalize_spot_deposits(json.dumps([row, {**row, "id": "222", "status": 0}]),
                                              *window, usdt_cny_by_day={})
     event, = events
-    assert event["kind"] == "EXTERNAL_CASH" and event["native_amount"] == "8"
+    assert event["kind"] == "CASH_TRANSFER" and event["native_amount"] == "8"
+    assert event["transfer_scope"] == "UNKNOWN"
+    assert event["transfer_ref"] == event["source_event_id"]
     assert event["event_at"] == "2026-12-01T04:00:00+00:00"
-    assert issues == ["BINANCE_DEPOSIT_FX_UNPROVEN", "BINANCE_DEPOSIT_SETTLEMENT_UNPROVEN"]
+    assert issues == ["BINANCE_DEPOSIT_FX_UNPROVEN", "BINANCE_DEPOSIT_SCOPE_REQUIRES_RECONCILIATION",
+                      "BINANCE_DEPOSIT_SETTLEMENT_UNPROVEN"]
 
 
 def test_spot_estimate_uses_pre_boundary_price_and_rejects_changed_inventory():

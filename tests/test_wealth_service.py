@@ -162,7 +162,7 @@ def test_manual_update_keeps_item_history_and_old_value_remains_effective(wealth
     assert wealth_service.get_summary(1)["total_assets"] == 1180
 
 
-def test_monthly_attribution_is_self_consistent_when_baseline_exists(wealth_db):
+def test_monthly_attribution_does_not_use_a_change_in_holding_profit(wealth_db):
     _create("asset", "bank_cash", 100)
     session = wealth_db()
     try:
@@ -180,10 +180,12 @@ def test_monthly_attribution_is_self_consistent_when_baseline_exists(wealth_db):
     summary = wealth_service.get_summary(1)
     attribution = summary["attribution"]
     assert summary["monthly_net_worth_change"] == 0
-    assert attribution["investment_return"] == 5
-    assert attribution["other_adjustment"] == -5
+    assert summary["investment"]["total_profit_loss"] == 10
+    assert attribution["baseline_available"] is True
+    assert attribution["investment_return"] is None
+    assert attribution["investment_return_available"] is False
+    assert attribution["other_adjustment"] is None
     assert attribution["cash_surplus"] is None
-    assert attribution["investment_return"] + attribution["other_adjustment"] == summary["monthly_net_worth_change"]
 
 
 def test_preview_never_creates_an_asset_fact(wealth_db):

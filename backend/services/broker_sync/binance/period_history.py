@@ -1,4 +1,4 @@
-"""Translate confirmed, external Spot crypto deposits without claiming account-wide coverage."""
+"""Preserve confirmed Spot deposits without inferring the portfolio funding boundary."""
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
@@ -45,8 +45,11 @@ def normalize_spot_deposits(document, start, end, *, usdt_cny_by_day):
         if not fx:
             issues.add("BINANCE_DEPOSIT_FX_UNPROVEN")
         event_id = "binance:deposit:" + identity
+        # A Spot deposit can originate from the same investor's wallet.
+        issues.add("BINANCE_DEPOSIT_SCOPE_REQUIRES_RECONCILIATION")
         facts.append({"economic_id": event_id, "source_event_id": event_id,
-                      "kind": "EXTERNAL_CASH", "direction": "IN", "business_date": day,
+                      "kind": "CASH_TRANSFER", "direction": "IN", "business_date": day,
+                      "transfer_ref": event_id, "transfer_scope": "UNKNOWN",
                       "event_at": when.isoformat(), "currency": asset,
                       "native_amount": number(raw.get("amount"), positive=True), "fx_ref": fx})
     return facts, sorted(issues)
