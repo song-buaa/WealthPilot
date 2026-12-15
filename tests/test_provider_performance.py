@@ -116,6 +116,24 @@ def test_guojin_wrong_channel_cannot_contribute_financial_event():
 
 
 
+def test_guojin_sale_uses_date_only_and_native_price_not_cny_settlement():
+    raw = """日期	成交日期	流水号	操作	发生金额	本次金额	交易市场	股东帐户	货币单位	证券代码	成交数量	成交均价
+20261201	20261201	eq01	证券卖出	195	200	上海Ａ股	="APPROVED"	人民币	510300	-100	2
+20261202	20261201	eq02	证券卖出	750	950	沪HK	="APPROVED"	人民币	00001	-150	6
+20261202	20261201	eq03	证券卖出	1000	1950	沪HK	="WRONG"	人民币	00001	-150	6
+20261202	20261201	eq04	证券卖出	1000	2950	沪HK	="APPROVED"	人民币	00001	150	6
+""".encode("gb18030")
+    parsed = parse_guojin_performance(raw, {"APPROVED"}, start=START, end=END)
+    a, b = parsed["events"]
+    assert [(e["kind"], e["instrument_ref"], e["direction"], e["currency"], e["native_amount"]) for e in (a, b)] == [
+        ("EXECUTION", "510300:SH", "SELL", "CNY", "200"),
+        ("EXECUTION", "00001:HK", "SELL", "HKD", "900"),
+    ]
+    assert all(e["business_date"] == "2026-12-01" and "event_at" not in e and
+               "commission" not in e and "taxes" not in e for e in (a, b))
+    assert "GUOJIN_ROW_OWNER_UNVERIFIED" in parsed["issues"]
+
+
 def test_performance_archive_and_publish_do_not_change_gateway_sync(sync, monkeypatch, tmp_path):
     from datetime import datetime
     import json

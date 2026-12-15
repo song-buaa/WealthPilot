@@ -5,6 +5,7 @@ from datetime import date, datetime
 from decimal import Decimal
 import csv
 import hashlib
+import re
 
 from .daily_state import BJT
 from .sources import MAX_EVENTS, MAX_REPORT, number, timestamp
@@ -172,6 +173,30 @@ def _plain(value):
     return value[2:-1] if value.startswith('="') and value.endswith('"') else value
 
 
+def _guojin_sell(row, ref, market, start, end):
+    """Project a proved sale using the trade currency, independent of settled cash."""
+    listing = {"上海Ａ股": ("SH", "CNY", 6), "深圳Ａ股": ("SZ", "CNY", 6),
+               "沪HK": ("HK", "HKD", 5), "深HK": ("HK", "HKD", 5)}.get(market)
+    if listing is None or not ref:
+        return None
+    suffix, currency, digits = listing
+    symbol = _plain(row.get("证券代码") or "")
+    if re.fullmatch(rf"[0-9]{{{digits}}}", symbol) is None:
+        return None
+    try:
+        day = date.fromisoformat(row.get("成交日期") or "")
+        quantity = -Decimal(number(row.get("成交数量")))
+        price = Decimal(number(row.get("成交均价"), positive=True))
+    except (ValueError, TypeError, ArithmeticError):
+        return None
+    if not start <= day < end or quantity <= 0:
+        return None
+    return {"economic_id": "funds:" + ref, "source_event_id": ref, "kind": "EXECUTION",
+            "business_date": day.isoformat(), "currency": currency, "direction": "SELL",
+            "instrument_ref": f"{symbol}:{suffix}", "quantity": number(quantity), "price": number(price),
+            "native_amount": number(price * quantity)}
+
+
 def parse_guojin_performance(data, shareholders, *, start, end):
     """Read a native GB18030 tab export without interpreting spreadsheet formulas."""
     if not data or len(data) > MAX_REPORT or not shareholders or start >= end:
@@ -211,6 +236,10 @@ def parse_guojin_performance(data, shareholders, *, start, end):
                 raise ValueError("PERFORMANCE_EVENT_CONFLICT")
         kind = {"银行转取": "EXTERNAL_CASH", "银行转存": "EXTERNAL_CASH", "港股通组合费补扣": "FEE",
                 "港股通组合费收取": "FEE", "红利入账": "DIVIDEND", "红利税": "TAX"}.get(operation)
+        if operation == "证券卖出" and amount > 0:
+            if event := _guojin_sell(row, ref, market, start, end):
+                events.append(event)
+                continue
         # A bank line with no shareholder belongs to the account cash ledger only
         # after an independent export-owner receipt, not through a guessed owner.
         if kind and ref and owner and amount:
