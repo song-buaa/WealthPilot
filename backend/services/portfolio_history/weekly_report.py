@@ -112,7 +112,8 @@ def allocation(opening_marks, closing_marks):
             amount = buckets.get(kind)
             cells.extend((money(amount), pct(amount/denominator if denominator and amount is not None else None)))
         lines.append(join([label, *cells]))
-    lines += ["", "未拆分净值含缺分类的券商余额、应计款及估值口径差；银行登记计入现金配置。", ""]
+    lines += ["", "未拆分净值含缺分类的券商余额、应计款及估值口径差；银行登记计入现金配置。"
+              "两端分类覆盖不同，配置差异不能直接归因于交易。", ""]
     return lines
 
 
@@ -205,10 +206,10 @@ def portfolio_summary(result):
 def diagnostic_subtotal(result, rows):
     for estimate in result.conditional_estimates:
         if estimate.scope == "FOUR_ACCOUNT_SUBTOTAL" and estimate.period == result.effective_period:
-            return estimate.performance, "四户诊断小计（条件估算）"
+            return estimate.performance, "四户诊断小计（条件估算）", estimate.sources
     if rows:
-        return returns(rows, result.effective_period), scope(rows)+" · 诊断小计（条件估算）"
-    return None, "区间起点或本金记录不足"
+        return returns(rows, result.effective_period), scope(rows)+" · 诊断小计（条件估算）", tuple(r.source for r in rows)
+    return None, "区间起点或本金记录不足", ()
 
 
 def build(session, pid, folder, end, plan):
@@ -238,7 +239,7 @@ def _build(session, pid, folder, end, plan):
             except ValueError as exc:
                 if period == week or str(exc) != "PERIOD_INPUTS_LIMIT":
                     raise
-                summaries.append((None, "超过单次事件读取上限，未截取部分期间"))
+                summaries.append((None, "超过单次事件读取上限，未截取部分期间", ()))
                 continue
             request = PerformanceRequest(period={"dates": {"start_date": period.start,
                                                           "end_date_inclusive": period.end-DAY}},
@@ -265,7 +266,7 @@ def _build(session, pid, folder, end, plan):
     lines = ["金额为人民币元，收益率按日初本金加权 Modified Dietz。破折号表示未取得完整期间证据。",
              "", "| 统计周期 | 实际请求日期（含） | 投资净收益 | 收益率 | 净本金流 | 覆盖及质量 |",
              "|---|---|---:|---:|---:|---|"]
-    for label, (net, label_scope), p in zip(LABELS, summaries[:5], windows):
+    for label, (net, label_scope, _), p in zip(LABELS, summaries[:5], windows):
         dates = f"{p.start} 至 {p.end-DAY}"
         if p not in results:
             lines.append(join([label, dates, DASH, DASH, DASH, "六户 · UNKNOWN（"+label_scope+"）"]))
@@ -287,7 +288,7 @@ def _build(session, pid, folder, end, plan):
              f"净值变化 {money(total.net_value_change.value)} 元，净本金流 {cash} 元。",
              "按已见方向计入各户本金，未凭相近金额认定跨户身份。小计假定没有遗漏重大本金、在途或范围变动。"
              "账户间本金不可再加一次。不同范围不可直接相减。"]
-    for label, (net, desc) in zip(LABELS[-2:], summaries[-2:]):
+    for label, (net, desc, _) in zip(LABELS[-2:], summaries[-2:]):
         lines.append(f"{label}（{desc}）  " + ("，".join(metric_row(net)[3:]) if net else "缺可比全段，不推算趋势。"))
     chapters.append(lines)
     lines = ["**六户资产估值（人民币）**", "",
@@ -324,19 +325,34 @@ def _build(session, pid, folder, end, plan):
     chapters.append(allocation(opening_marks, closing_marks) + attribution(parts, total))
     chapters.append(activities(data, rows, owners, plan, parts, week))
     lines = []
-    for label, (net, desc), p in zip(LABELS[1:5], summaries[1:5], windows[1:5]):
+    period_accounts = {}
+    for label, (net, desc, diagnostic_sources), p in zip(LABELS[1:5], summaries[1:5], windows[1:5]):
+        if p in results:
+            _, res, selected, _ = results[p]
+            conditional = {r.source: returns([r], p) for r in selected}
+            conditional.update({e.sources[0]: e.performance for e in res.conditional_estimates
+                                if e.scope == "ACCOUNT" and e.currency == "CNY" and e.period == p})
+            period_accounts[p] = {}
+            for group in res.sources:
+                formal = group.accounts[0].performance if len(group.accounts) == 1 else group.performance
+                if formal.net_investment_gain.status in {"KNOWN", "ESTIMATED"}:
+                    gain, rate = metric_row(formal)[3:]
+                    period_accounts[p][group.source] = f"{gain} / {rate}（原计算器）"
+                elif group.source in conditional:
+                    gain, rate = metric_row(conditional[group.source])[3:]
+                    period_accounts[p][group.source] = f"{gain} / {rate}（条件估算）"
         if not net:
             lines.append(f"**{label}**　{p.start} 起没有完整可比结果，正负来源不外推。")
             continue
-        _, res, selected, _ = results[p]
-        values = [(r.source, returns([r], p).net_investment_gain.value) for r in selected]
-        if desc.startswith("四户"):
-            values = [(e.sources[0], e.performance.net_investment_gain.value) for e in res.conditional_estimates
-                      if e.scope == "ACCOUNT" and e.currency == "CNY" and e.period == p]
+        values = [(source, account.net_investment_gain.value) for source, account in conditional.items()
+                  if source in diagnostic_sources and account.net_investment_gain.value is not None]
         winners = [f"{NAMES[s]} {money(g)} 元" for s, g in sorted(values, key=lambda t: -t[1]) if g > 0]
         losers = [f"{NAMES[s]} {money(g)} 元" for s, g in sorted(values, key=lambda t: t[1]) if g < 0]
         lines.append(f"**{label}**　{desc} {money(net.net_investment_gain.value)} 元（{pct(net.modified_dietz.value)}）。"
                      f"已估账户最大正贡献 {next(iter(winners), DASH)}，最大负贡献 {next(iter(losers), DASH)}。")
+    lines += ["", "**六户分周期净收益与收益率**", "", join(["账户", *LABELS[1:5]]), "|---|---|---|---|---|"]
+    for source, name in NAMES.items():
+        lines.append(join([name, *(period_accounts.get(p, {}).get(source, "UNKNOWN") for p in windows[1:5])]))
     chapters.append(lines)
     best = max(ranked, key=lambda x: abs(x[1]))
     largest = max(rows, key=lambda r: abs(returns([r], week).net_investment_gain.value))
