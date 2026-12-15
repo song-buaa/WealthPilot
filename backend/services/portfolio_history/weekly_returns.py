@@ -321,7 +321,7 @@ def contributions(start, end, events, sales, rate0, rate1):
                 if traded[key] or before <= b.quantity:
                     continue
                 proceeds = sum(credits[key].values())
-                basis = f"减持期卖出贷记 {proceeds:,.2f} 美元，数量按库存差估计"
+                basis = f"减持期卖出贷记 {proceeds:,.2f} 美元，库存净减少，成交数量及成本未核实"
             elif before + delta != b.quantity:
                 continue
             else:
