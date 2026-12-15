@@ -376,5 +376,84 @@
         "Prior GSU vesting and tax withholding; Class C acquired 1765"
       ]
     }
+  },
+  "TSLA:US": {
+    "cik": "0001318605",
+    "known_at": "2026-12-15T09:28:41.327120+00:00",
+    "profile_digest": "98b12621429473450d4b550d30d3b7411c8a7bb437c1c7d02cb23170ed7524d4",
+    "events": {
+      "0001950047-26-012246": [
+        "144",
+        "2026-12-14",
+        "2026-12-14T22:14:40.000Z",
+        "xsl144X01/primary_doc.xml",
+        "",
+        "236dd926f734226653db05dc33173ad677985c21106469122edd887fadf81b41",
+        "Form 144 proposed common sale 19970; no issuance"
+      ],
+      "0001950047-26-012209": [
+        "144",
+        "2026-12-14",
+        "2026-12-14T21:23:06.000Z",
+        "xsl144X01/primary_doc.xml",
+        "",
+        "b7382054e6cbc9ec3171481c2a72b85fa1ea6994edf80a4b679903360d0302a1",
+        "Form 144 proposed common sale 13000; no issuance"
+      ],
+      "0001104659-26-135696": [
+        "4",
+        "2026-12-08",
+        "2026-12-09T02:42:40.000Z",
+        "xslF345X06/tm2631517-1_4seq1.xml",
+        "",
+        "35549c8acaf2f93be4f79fceb45ad3f937e6560fa961e47746491643c1c460b0",
+        "Existing RSU settlement 6538, common sale 2897.5; do not add notice or derivative leg"
+      ],
+      "0001950047-26-011959": [
+        "144",
+        "2026-12-07",
+        "2026-12-07T21:18:35.000Z",
+        "xsl144X01/primary_doc.xml",
+        "",
+        "b11db9a264eff752ece23f39522157b724d9845a59634583a5fa2aa81d6635b0",
+        "Form 144 proposed sale 2898; not an additional execution"
+      ],
+      "0001628280-26-077532": [
+        "8-K",
+        "2026-12-07",
+        "2026-12-07T11:45:20.000Z",
+        "tsla-20261207.htm",
+        "8.01",
+        "04c98fa9a82f6ffa4181a84547a3bc604400820be91d061a8eae84b55558d16d",
+        "Potential SpaceX combination discussions terminated, committee dissolved; no merger synergies modeled"
+      ],
+      "0001628280-26-077324": [
+        "8-K",
+        "2026-12-04",
+        "2026-12-04T02:36:52.000Z",
+        "tsla-20261203.htm",
+        "5.07",
+        "7a2a3d0faffc4cdc2e4be0f79999a47bf579a6df9277863e084e08051c3aca89",
+        "Director election, advisory nonbinding pay vote and auditor ratification; no new share authorization by these votes"
+      ],
+      "0001104659-26-133875": [
+        "DEFA14A",
+        "2026-12-02",
+        "2026-12-02T22:15:08.000Z",
+        "tm267596d19_defa14a.htm",
+        "",
+        "19dcf19cd9f387531155e861f04738f64990047619a390498e216d39b92c6eb9",
+        "Annual meeting vote reminder, Exhibit 1; no new proposal"
+      ],
+      "0001104659-26-133427": [
+        "DEFA14A",
+        "2026-12-01",
+        "2026-12-01T22:15:38.000Z",
+        "tm267596d18_defa14a.htm",
+        "",
+        "ef07eb72645b37d2e3d2a3704b5382417f9c6804a729391b776d4e12d4f92302",
+        "Annual meeting vote reminder, Exhibit 1; no new proposal"
+      ]
+    }
   }
 }

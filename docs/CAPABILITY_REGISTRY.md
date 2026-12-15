@@ -372,7 +372,7 @@ C 风险、D 模拟、E 预览和 F 复核默认消费原 Allocation 的当前�
 - [启用合同与显式迁移](ARCHITECTURE_CURRENT.md#44-ef-最小生产启用合同) 复用现有私有访问、正式 ACTIVE/U1 及 E1 数据库。默认关闭，按读取、预览、私有 Web 人工确认分权。真实发布、迁移及启用由统一发布批次另行授权。
 
 4.4 量化策略的 S3 Phase 1 沿用原公司池，提供政策范围相对估值与固定终点价格重估。边界、归档及显式选择合同见 [S3 relative value](v4.3/S3_RELATIVE_VALUE_CAPITAL_ALLOCATION.md).
-S3 相对估值仅在新 Professional 父件中按 [逐件复核合同](v4.3/S3_RELATIVE_VALUE_CAPITAL_ALLOCATION.md#逐件复核与财季对齐) 核对 AAPL、MSFT 和 GOOG Class C 的指定原件。NVDA 新输入显式请求 4.1 同次财季证明，独立申报门保留。无新增 MCP 工具。
+S3 相对估值仅在新 Professional 父件中按 [逐件复核合同](v4.3/S3_RELATIVE_VALUE_CAPITAL_ALLOCATION.md#逐件复核与财季对齐) 核对 AAPL、MSFT、GOOG Class C 和 TSLA 的指定原件（TSLA 仍限 BOUNDED）。NVDA 新输入显式请求 4.1 同次财季证明，独立申报门保留。无新增 MCP 工具。
 
 ### 4.2：SEC 月度交付候选
 

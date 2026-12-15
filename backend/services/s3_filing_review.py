@@ -95,9 +95,11 @@ def adjudicate(symbol, profile, recent, fetched, at, latest, *, root=None, entry
             raise ValueError(REJECT)
         return None
     review = reviewed_set(symbol,profile,recent,stamp(fetched),at)
-    for accession,event in review['events'].items():
-        if event[0]=='8-K':
-            expected['8-K']=accession
+    # Match SEC discover_filings order, independent of the review JSON key order.
+    updates = [(event[1], accession) for accession, event in review['events'].items()
+               if event[0] == '8-K']
+    if updates:
+        expected['8-K'] = max(updates)[1]
     if latest != expected:
         raise ValueError(REJECT)
     return bind_review(symbol, review, at, root=root, entry=entry, parent=parent)
