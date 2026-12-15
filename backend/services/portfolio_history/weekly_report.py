@@ -157,12 +157,12 @@ def activities(data, rows, owners, plan, parts, week):
         for day, value in row.flows:
             lines.append(f"- {day} {NAMES[row.source]} 有据本金 {money(value)} 元。")
     if owner := owners.get("GUOJIN"):
-        # Reviewed statement directions can explain activity without proving
+        # Reviewed cash directions can explain activity without proving
         # the other side of a transfer or qualifying the period's net capital.
         reviewed = {(flow.day, flow.key, flow.amount) for window in owner[1].reviewed
                     for flow in window.flows if week.start <= flow.day < week.end}
         for day, _, value in sorted(reviewed):
-            lines.append(f"- {day} 国金证券对账单资金变动 {money(value)} 元。"
+            lines.append(f"- {day} 国金证券已核资金流水 {money(value)} 元。"
                          "仅列该账户方向，对腿及完整净本金未核验。")
     names = {a.account_ref: NAMES[s.source] for s in data.sources for a in s.accounts}
     trades = [e for e in data.events if e.kind == "EXECUTION"]
