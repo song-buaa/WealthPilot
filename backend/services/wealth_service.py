@@ -757,11 +757,6 @@ def get_summary(portfolio_id: int, trend_days: int | None = None, *, record_snap
     # Fixed asset views must not attribute global consumption to this scope.
     cashflow = _cashflow_for_month(portfolio_id, today) if include_cashflow else {
         "income": None, "expense": None, "surplus": None, "available": False}
-    investment_return = None
-    if baseline and baseline.investment_profit_loss is not None and totals["investment_profit_loss"] is not None:
-        investment_return = round(float(totals["investment_profit_loss"]) - float(baseline.investment_profit_loss), 2)
-    known = (cashflow["surplus"] or 0) + (investment_return or 0)
-    other_adjustment = round(monthly_change - known, 2) if monthly_change is not None else None
     investment = totals["investment"]
     assets = [
         {"category": "investment", "label": "投资资产", "value": totals["investment_assets"], "source": "investment_account"},
@@ -798,9 +793,11 @@ def get_summary(portfolio_id: int, trend_days: int | None = None, *, record_snap
             "cashflow_available": cashflow["available"],
             "cashflow_income": cashflow["income"],
             "cashflow_expense": cashflow["expense"],
-            "investment_return": investment_return,
-            "investment_return_available": investment_return is not None,
-            "other_adjustment": other_adjustment,
+            # The wealth observations have no verified binding to the two 4.7
+            # period boundaries. An unaligned gain cannot reconcile this change.
+            "investment_return": None,
+            "investment_return_available": False,
+            "other_adjustment": None,
             "baseline_available": baseline is not None,
         },
         "trend": _trend(portfolio_id, totals, trend_days),
