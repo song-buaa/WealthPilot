@@ -90,13 +90,13 @@ def capture_context(root,symbols,*,relative=False):
                     entry.setdefault('originals',[]).append(rec)
                 else:entry.setdefault('professional_capture_failures',[]).append(dict(kind='SEC',accession=filing['accession'],
                     status='SOURCE_UNAVAILABLE',diagnostics=sec.source_diagnostics()[-1:]))
-            if relative and symbol in ('AAPL:US', 'MSFT:US') and issuer['cik']==book['companies'][symbol]['cik'] and issuer.get('registered_tickers')==[symbol[:-3]]:
+            if relative and symbol in ('AAPL:US', 'MSFT:US', 'TSLA:US') and issuer['cik']==book['companies'][symbol]['cik'] and issuer.get('registered_tickers')==[symbol[:-3]]:
                 from backend.services.s3_filing_review import capture as capture_events
                 capture_events(symbol,book['companies'][symbol],submissions['filings']['recent'],entry,store,engine.stamp(now()))
-            if book['companies'][symbol].get('issuer_context_scope') == 'SEC_ONLY':
-                continue
-            body,rec=official.fetch_current_issuer_context(issuer['cik'])
-            store(body,rec,symbol[:-3]+'-professional-context.html')
+            # SEC-only parents still need their reviewed originals in the manifest.
+            if book['companies'][symbol].get('issuer_context_scope') != 'SEC_ONLY':
+                body,rec=official.fetch_current_issuer_context(issuer['cik'])
+                store(body,rec,symbol[:-3]+'-professional-context.html')
         except (OSError,ValueError,KeyError,TypeError) as exc:
             entry.setdefault('professional_capture_failures',[]).append(dict(kind='RESEARCH_CONTEXT',status='SOURCE_UNAVAILABLE',
                 http_status=getattr(exc,'code',None),error_class=type(exc).__name__))
@@ -178,7 +178,7 @@ def prepare(parent_path):
             event_review=None
             latest={form:next((f['accession'] for f in filings if f['form']==form),None) for form in ['10-K','10-Q','8-K']}
             if relative:
-                if symbol in ('AAPL:US', 'MSFT:US') and issuer.get('registered_tickers') != [symbol[:-3]]:
+                if symbol in ('AAPL:US', 'MSFT:US', 'TSLA:US') and issuer.get('registered_tickers') != [symbol[:-3]]:
                     raise ValueError('S3_REPRICE_LISTED_CLASS_CHANGED')
                 from backend.services.s3_filing_review import adjudicate
                 event_review=adjudicate(symbol,reviewed,submissions['filings']['recent'],submissions_source[1],

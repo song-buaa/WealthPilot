@@ -13,7 +13,7 @@ from scripts.s3_requalification_pilot import REVIEW
 
 def test_review_scope():
     book = json.loads((review.archive.ROOT / review.BOOK).read_text())
-    assert set(book) == {'AAPL:US', 'MSFT:US', 'GOOG:US'}
+    assert set(book) == {'AAPL:US', 'MSFT:US', 'GOOG:US', 'TSLA:US'}
     goog = book['GOOG:US']
     assert goog['profile_digest'] == review.archive.digest(review.alphabet_profile())
     assert sorted(e[0] for e in goog['events'].values()) == ['144'] + ['4'] * 8
@@ -25,7 +25,7 @@ def test_review_scope():
     assert [e[4] for e in ms if e[0] == '8-K'] == ['5.07']
 
 
-@pytest.mark.parametrize('symbol', ['AAPL:US', 'MSFT:US'])
+@pytest.mark.parametrize('symbol', ['AAPL:US', 'MSFT:US', 'TSLA:US'])
 def test_exact_set_and_parent_replay(symbol, tmp_path, monkeypatch):
     profile = registry(True)['companies'][symbol]
     book = json.loads((review.archive.ROOT / review.BOOK).read_text())
@@ -39,6 +39,9 @@ def test_exact_set_and_parent_replay(symbol, tmp_path, monkeypatch):
         if e[0] == '8-K':
             latest['8-K'] = k
         e[5] = sha256(review.url(row['cik'], k).encode()).hexdigest()
+    if symbol == 'TSLA:US':
+        assert sorted(e[4] for e in items.values() if e[0] == '8-K') == ['5.07', '8.01']
+        latest['8-K'] = '0001628280-26-077532'
     monkeypatch.setattr(review, 'BOOK', tmp_path/'book.json')
     review.BOOK.write_text(json.dumps(book))
     entry = {'submissions': {'fetched_at': at.isoformat()}}
@@ -58,6 +61,9 @@ def test_exact_set_and_parent_replay(symbol, tmp_path, monkeypatch):
         settle(parent=dict(parent, review_sha256='changed'))
     with pytest.raises(ValueError):
         settle(pointer=dict(latest, **{'10-Q':'other'}), parent=parent)
+    if symbol == 'TSLA:US':
+        with pytest.raises(ValueError):
+            settle(pointer=dict(latest, **{'8-K':'0001628280-26-077324'}), parent=parent)
     for name in keys:
         with pytest.raises(ValueError):
             settle(dict(recent, **{name: ['other', *recent[name][1:]]}), parent=parent)
@@ -156,3 +162,33 @@ def test_class_c_review_requires_exact_originals_and_replayed_parent(tmp_path, m
     (tmp_path/rec['path']).write_bytes(b'altered')
     with pytest.raises(ValueError, match='SOURCE_CLOCK_OR_IDENTITY'):
         settle()
+
+
+def test_last_sec_only_symbol_persists_review_without_ir(tmp_path, monkeypatch):
+    from backend.services import s3_professional_research as pro
+    symbol = 'TSLA:US'
+    profile = registry(True)['companies'][symbol]
+    row = json.loads((review.archive.ROOT / review.BOOK).read_text())[symbol]
+    at = review.stamp(row['known_at']) + timedelta(minutes=1)
+    keys = ['accessionNumber','form','filingDate','acceptanceDateTime','primaryDocument','items']
+    recent = dict(zip(keys, map(list, zip(*[[k, *e[:5]] for k,e in row['events'].items()]))))
+    for accession, event in row['events'].items():
+        event[5] = sha256(review.url(row['cik'], accession).encode()).hexdigest()
+    monkeypatch.setattr(review, 'BOOK', tmp_path/'book.json')
+    review.BOOK.write_text(json.dumps({symbol: row}))
+    monkeypatch.setattr('backend.services.s3_relative_profiles.capture', lambda *args: None)
+    monkeypatch.setattr('backend.services.s3_pool_capture.now', lambda: at.isoformat())
+    monkeypatch.setattr(pro, 'identity_projection', lambda *a: (
+        dict(cik=profile['cik'], registered_tickers=['TSLA']), None, None))
+    monkeypatch.setattr(pro.sec, 'discover_filings', lambda *a: [])
+    monkeypatch.setattr(pro.sec, '_fetch', lambda url: (url.encode(), at.isoformat()))
+    monkeypatch.setattr(pro.official, 'fetch_current_issuer_context', lambda *a: pytest.fail('IR'))
+    (tmp_path/'sub.json').write_text(json.dumps({'filings':{'recent':recent}}))
+    ref = dict(path='sub.json', fetched_at=at.isoformat())
+    entry = dict(directory=ref, submissions=ref, originals=[dict(url=r['url']) for r in profile['sources']])
+    manifest = tmp_path/'manifest.json'
+    manifest.write_text(json.dumps(dict(companies={symbol:entry}, requests=[])))
+    pro.capture_context(tmp_path, [symbol], relative=True)
+    saved = json.loads(manifest.read_text())
+    assert len(saved['requests']) == 8
+    assert saved['companies'][symbol]['reviewed_events'].keys() == row['events'].keys()
