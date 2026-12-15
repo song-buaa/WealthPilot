@@ -100,7 +100,7 @@ def as_observed(c, *, missing_security=False, zero=False):
 
 
 @pytest.mark.parametrize('mode',['missing','zero'])
-def test_unproven_completeness_never_deletes_or_zeroes_existing_holdings(env,mode):
+def test_missing_retains_but_explicit_hk_zero_retires_only_named_holding(env,mode):
     assert publish(env).status=='success';before=facts(env)
     make_batch(env.root.parent,batch='observed',query=env.query+timedelta(seconds=1))
     env.directory=env.root/'observed'
@@ -111,9 +111,14 @@ def test_unproven_completeness_never_deletes_or_zeroes_existing_holdings(env,mod
     assert 'SOURCE_COMPLETENESS_UNKNOWN' in result.meta['issues']
     from app.models import Position
     with env.sessions() as db:
-        assert db.query(Position).filter_by(symbol='2015.SGT:HK').one().quantity==2
-    assert facts(env)==before
-    repeat=publish(env);assert repeat.status=='success' and facts(env)==before
+        sgt=db.query(Position).filter_by(symbol='2015.SGT:HK').one_or_none()
+        if mode=='missing':
+            assert sgt.quantity==2 and facts(env)==before
+        else:
+            assert sgt is None and len(facts(env))==len(before)-1
+        assert db.query(Position).filter_by(symbol='2015.HGT:HK').one().quantity==10
+    updated=facts(env)
+    repeat=publish(env);assert repeat.status=='success' and facts(env)==updated
 
 
 def test_old_observed_batch_cannot_regress_current_owner(env):

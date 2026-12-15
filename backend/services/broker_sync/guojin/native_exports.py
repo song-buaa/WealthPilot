@@ -136,9 +136,68 @@ def reconcile_assets(securities_value, cash, reported_securities, total_assets):
         max_ratio="0.005", max_absolute_cny="2000", policy="guojin.valuation-difference.v1")
 
 
-def parse_exports(contents):
+def reviewed_scope(config):
+    """Verify the original full GUI observation before omitting any channel."""
+    if "sgt_exit" not in config:
+        return None
+    pin = config["sgt_exit"]
+    require(isinstance(pin, dict) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", pin.get("batch", "")))
+    path = Path(config["inbox"])/pin["batch"]
+    require(path.resolve() == path)
+    raw = batch_bytes(path/"reviewed-exit.json")
+    require(sha(raw) == pin.get("sha256"), "NATIVE_ACCOUNT_UNPROVEN")
+    proof = json.loads(raw)
+    require(proof.get("schema") == "guojin.sgt-exit.v1" and
+            proof.get("portfolio_id") == config["portfolio_id"] and
+            proof.get("account_id") == config["account_id"] and
+            proof.get("batch") == path.name, "NATIVE_ACCOUNT_UNPROVEN")
+    capture = batch_bytes(path/"observations.json")
+    require(sha(capture) == proof["observations_sha256"])
+    obs = json.loads(capture)
+    require(obs.get("schema") == "guojin.gui-observations.v2" and obs.get("status") == "EXPORTED"
+            and obs.get("batch") == path.name and set(obs["markets"]) == set(FILES))
+    times = []
+    for key, filename in FILES.items():
+        e = obs["markets"][key]
+        require(e["account_id"] == config["account_id"] and all(e["query_evidence"][field] is True
+                for field in ("account_verified", "page_verified", "readonly_action_verified")),
+                "NATIVE_ACCOUNT_UNPROVEN")
+        require(sha(batch_bytes(path/filename)) == e["sha256"] and
+                sha(batch_bytes(path/(key+".png"))) == e["evidence_sha256"])
+        times.append(stamp(e["query_action_at"]))
+        require(times[-1] <= stamp(e["observed_at"]) <= stamp(e["exported_at"]) <= times[-1]+timedelta(minutes=15))
+    require(max(times)-min(times) <= timedelta(minutes=15), "NATIVE_BATCH_STALE")
+    rows = _table(batch_bytes(path/FILES["sgt"]).decode("gb18030").splitlines(), HK_COLUMNS)
+    require(rows and len(rows) == len(proof["sgt"]))
+    codes = set()
+    for row in rows:
+        code = row["证券代码"].strip()
+        match = re.fullmatch(r'="(\d{5})"', code)
+        code = match[1] if match else code
+        codes.add(code)
+        require(row["交易市场"] == "深HK" and re.fullmatch(r"\d{5}", code) and
+                code in proof["sgt"] and all(number(row[k]) == 0 for k in
+                ("当前数量","最新市值(人民币)","可用股份","冻结数量","在途买入","在途卖出")))
+    require(codes == set(proof["sgt"]))
+    proof["observed_at"] = max(stamp(e["observed_at"]) for e in obs["markets"].values()).isoformat()
+    proof["digest"] = sha(raw)
+    return proof
+
+
+def newer_batch(new, prior):
+    if set(new) != set(prior):
+        return (set(prior) in (set(FILES), {"stock", "hgt"}) and
+                min(map(stamp, new.values())) > max(prior.values()))
+    return all(stamp(t) > prior[k] for k,t in new.items())
+
+
+def active_files(scope):
+    return FILES if scope is None else {k: FILES[k] for k in ("stock", "hgt")}
+
+
+def parse_exports(contents, *, scope=None):
     """Actual native headers, strict GB18030. No owner/date is invented here."""
-    require(set(contents) == set(FILES), "NATIVE_BATCH_INCOMPLETE")
+    require(set(contents) == set(active_files(scope)), "NATIVE_BATCH_INCOMPLETE")
     try:
         texts = {key:data.decode("gb18030", errors="strict").splitlines() for key,data in contents.items()}
         stock = texts["stock"]
@@ -159,7 +218,9 @@ def parse_exports(contents):
                         fields[k] = number(v)
         require(set(fields) == {"资金余额", "股票市值", "总资产", "可用余额", "冻结金额", "可取金额"})
         tables = {"stock":_table(stock[header:end], STOCK_COLUMNS),
-                  "hgt":_table(texts["hgt"], HK_COLUMNS), "sgt":_table(texts["sgt"], HK_COLUMNS)}
+                  "hgt":_table(texts["hgt"], HK_COLUMNS)}
+        if scope is None:
+            tables["sgt"] = _table(texts["sgt"], HK_COLUMNS)
         rows, seen, shareholders = [], set(), set()
         for channel, table in tables.items():
             for raw in table:
@@ -172,7 +233,8 @@ def parse_exports(contents):
                 if is_hk:
                     require(raw["交易市场"] == {"hgt":"沪HK", "sgt":"深HK"}[channel])
                     qty = number(raw["当前数量"])
-                    require(qty == number(raw["股份数量"]))
+                    shares = number(raw["股份数量"])
+                    require(shares >= 0)
                     value, cost = number(raw["最新市值(人民币)"]), number(raw["持仓成本(人民币)"])
                     pnl, ratio = number(raw["参考盈亏(人民币)"]), number(raw["参考盈亏比例(%)"])/100
                     quote, quote_cost = number(raw["最新价(港币)"]), number(raw["参考成本价(港币)"])
@@ -202,8 +264,31 @@ def parse_exports(contents):
                     quantity=qty, available_quantity=available, market_value=value, cost_basis=cost,
                     unrealized_pnl=pnl, unrealized_pnl_pct=ratio, quote=quote, quote_cost=quote_cost,
                     quote_currency=quote_currency, valuation_currency="CNY"))
+                if is_hk:
+                    rows[-1]["reported_shares"] = shares
         value = sum((row["market_value"] for row in rows), Decimal(0))
-        reconciliation = reconcile_assets(value, fields["资金余额"], fields["股票市值"], fields["总资产"])
+        cash, reported, total = fields["资金余额"], fields["股票市值"], fields["总资产"]
+        gap = total - reported - cash
+        # A reviewed, dated HK availability differential is not settled cash.
+        # No general relaxation of the header or valuation tolerances.
+        if abs(gap) > Decimal("0.02") and scope is not None:
+            bridge = scope.get("funds_bridge", {})
+            require(bridge and saved[0].split()[0] == bridge["date"] ==
+                    stamp(scope["observed_at"]).astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat() and
+                    fields["可用余额"] == number(bridge["available"]) and
+                    fields["冻结金额"] == number(bridge["frozen"]) and
+                    fields["可取金额"] == number(bridge["withdrawable"]) and
+                    cash == number(bridge["cash"]) and gap > 0 and
+                    gap == number(bridge["hk_available"]) - fields["可用余额"] and value == reported,
+                    "NATIVE_RECONCILIATION_FAILED")
+            reconciliation = dict(status="WARNING", currency="CNY", policy="guojin.reviewed-bridge.v1",
+                details_securities_cny=str(value), cash_balance_cny=str(cash), details_total_cny=str(value+cash),
+                reported_securities_cny=str(reported), account_total_assets_cny=str(total),
+                difference_cny=str(-gap), reviewed_gap_cny=str(gap), settlement_status="UNKNOWN")
+        else:
+            reconciliation = reconcile_assets(value, cash, reported, total)
+        reconciliation.update(available_cny=str(fields["可用余额"]), withdrawable_cny=str(fields["可取金额"]),
+                              frozen_cny=str(fields["冻结金额"]))
         return ParsedExports(rows, fields["资金余额"], value, fields["总资产"], fields["可用余额"],
             {k:len(v) for k,v in tables.items()}, frozenset(shareholders), saved[0], reconciliation)
     except (UnicodeError, csv.Error, KeyError, IndexError, StopIteration, TypeError):
@@ -229,9 +314,14 @@ def load_batch(config, *, candidate=None):
     require(observed_source or receipt.get("schema") == "guojin.native-batch.v1")
     require((receipt.get("portfolio_id"),receipt.get("account_id")) ==
             (config["portfolio_id"],config["account_id"]), "NATIVE_ACCOUNT_UNPROVEN")
-    require(set(receipt.get("files", {})) == set(FILES), "NATIVE_BATCH_INCOMPLETE")
+    scope = reviewed_scope(config)
+    files = active_files(scope)
+    if scope:
+        require(observed_source and receipt.get("sgt_exit_sha256") == scope["digest"] and
+                not (directory/FILES["sgt"]).exists(), "NATIVE_ACCOUNT_UNPROVEN")
+    require(set(receipt.get("files", {})) == set(files), "NATIVE_BATCH_INCOMPLETE")
     data, queried, actions = {}, {}, {}
-    for key, filename in FILES.items():
+    for key, filename in files.items():
         evidence = receipt["files"][key]
         require(evidence.get("account_id") == config["account_id"] and
                 evidence.get("account_verified_in_gui") is True and
@@ -257,11 +347,13 @@ def load_batch(config, *, candidate=None):
     clocks = actions if observed_source else queried
     require(max(clocks.values())-min(clocks.values()) <= timedelta(minutes=15))
     require(all(-60 <= (now-t).total_seconds() <= 86400 for t in clocks.values()), "NATIVE_BATCH_STALE")
-    parsed = parse_exports(data)
+    if scope:
+        require(min(actions.values()) > stamp(scope["observed_at"]), "NATIVE_BATCH_STALE")
+    parsed = parse_exports(data, scope=scope)
     exported = datetime.strptime(parsed.saved_at, "%Y-%m-%d  %H:%M:%S").replace(tzinfo=ZoneInfo("Asia/Shanghai"))
     require(-60 <= (exported-clocks["stock"]).total_seconds() <= 900, "NATIVE_BATCH_STALE")
     require(parsed.shareholders <= set(config["shareholder_accounts"]), "NATIVE_ACCOUNT_UNPROVEN")
-    for key in FILES:
+    for key in files:
         require(type(receipt["files"][key].get("row_count")) is int and
                 receipt["files"][key]["row_count"] == parsed.counts[key], "NATIVE_BATCH_INCOMPLETE")
     require(abs(number(receipt.get("account_total_assets_cny"))-parsed.total_assets) <= Decimal("0.02"), "NATIVE_RECONCILIATION_FAILED")
@@ -285,4 +377,9 @@ def load_batch(config, *, candidate=None):
             source_completeness="UNKNOWN", counter_status="UNKNOWN")
         metadata["issues"].extend(["SOURCE_QUERY_TIME_UNKNOWN", "SOURCE_COMPLETENESS_UNKNOWN",
                                    "OBSERVED_ROWS_ONLY_LAST_GOOD_RETAINED"])
+    if scope:
+        metadata["sgt_exit_sha256"] = scope["digest"]
+        metadata["issues"].append("SGT_COLLECTION_SUSPENDED")
+        if "reviewed_gap_cny" in parsed.reconciliation:
+            metadata["issues"].append("HK_SETTLEMENT_UNVERIFIED")
     return parsed, metadata

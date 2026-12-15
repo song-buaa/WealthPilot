@@ -20,7 +20,7 @@ import uuid
 from zoneinfo import ZoneInfo
 
 from services.broker_sync.guojin.native_exports import (
-    FILES, ERRORS, load_batch, parse_exports, private_json, read_config, require, sha, stamp, source_times,
+    FILES, ERRORS, load_batch, parse_exports, private_json, read_config, require, sha, stamp, source_times, active_files, reviewed_scope, newer_batch,
 )
 
 CODES = ERRORS | {"AUTO_DISABLED", "AUTO_BUSY", "AUTO_TIMEOUT", "AUTO_CONFIG_INVALID",
@@ -49,7 +49,7 @@ def scheduled_window(instant):
                  if start <= local_time < end), None)
 
 
-def source_in_window(queries, finished):
+def source_in_window(queries, finished, scope_hash=None):
     """Original source and publication must belong to the same named window."""
     try:
         local = finished.astimezone(SHANGHAI)
@@ -59,7 +59,7 @@ def source_in_window(queries, finished):
         start_time, end_time = SCHEDULE_WINDOWS[window]
         start = local.replace(hour=start_time.hour, minute=start_time.minute, second=0, microsecond=0)
         end = local.replace(hour=end_time.hour, minute=end_time.minute, second=0, microsecond=0)
-        return (start <= local < end and set(queries) == set(FILES) and
+        return (start <= local < end and set(queries) == ({"stock", "hgt"} if scope_hash else set(FILES)) and
                 all(start <= stamp(t).astimezone(SHANGHAI) <= local and
                     finished - stamp(t) <= RECOVERY_MAX_AGE for t in queries.values()))
     except (ValueError, TypeError, KeyError, AttributeError):
@@ -81,7 +81,7 @@ def completed_window(state, now):
         return (receipt.get("run_id") is not None and receipt.get("native_batch_id") and
                 scheduled_window(finished) == window and receipt.get("window", window) == window and
                 finished <= now and finished.astimezone(SHANGHAI).date() == now.astimezone(SHANGHAI).date()
-                and source_in_window(source_times(receipt), finished))
+                and source_in_window(source_times(receipt), finished, receipt.get("sgt_exit_sha256")))
     except (ValueError, TypeError, KeyError, AttributeError):
         return False
 
@@ -90,7 +90,7 @@ def recoverable_source(metadata, now, trigger):
     try:
         queries = source_times(metadata)
         window = scheduled_window(now)
-        return (set(queries) == set(FILES) and all(
+        return (set(queries) == ({"stock", "hgt"} if metadata.get("sgt_exit_sha256") else set(FILES)) and all(
             -timedelta(seconds=60) <= now - stamp(t) <= RECOVERY_MAX_AGE
             and stamp(t).astimezone(SHANGHAI).date() == now.astimezone(SHANGHAI).date()
             for t in queries.values()) and
@@ -240,6 +240,8 @@ def export_windows(config, auto, profile, batch, now):
     request = dict(batch=batch, account_id=config["account_id"], shareholder_accounts=config["shareholder_accounts"], profile=profile,
         directory=str(PureWindowsPath(auto["guest_root"])/batch),
         deadline=(now.timestamp()+600))
+    if reviewed_scope(config):
+        request["sgt_suspended"] = True
     payload = base64.b64encode(json.dumps(request, ensure_ascii=False).encode()).decode()
     original = PS_SCRIPT.read_text()
     helper = "\n".join(line for line in PS_SCRIPT.with_name("native_gui.cs").read_text().splitlines()
@@ -320,9 +322,13 @@ def seal_candidate(config, directory, source, started, finished):
     require(observed.get("schema") in {"guojin.gui-observations.v1", "guojin.gui-observations.v2"} and
             observed.get("batch") == directory.name and observed.get("status") == "EXPORTED",
             "AUTO_EVIDENCE_INVALID")
-    require(set(observed.get("markets", {})) == set(FILES), "NATIVE_BATCH_INCOMPLETE")
+    scope = reviewed_scope(config)
+    active = active_files(scope)
+    if scope:
+        require(observed_source and not (source/FILES["sgt"]).exists(), "AUTO_EVIDENCE_INVALID")
+    require(set(observed.get("markets", {})) == set(active), "NATIVE_BATCH_INCOMPLETE")
     files = {}
-    for key, name in FILES.items():
+    for key, name in active.items():
         item = observed["markets"][key]
         require(item.get("account_id") == config["account_id"] and
                 item.get("complete") is (False if observed_source else True),
@@ -359,8 +365,8 @@ def seal_candidate(config, directory, source, started, finished):
                 counter_status="UNKNOWN", row_count_basis="EXPORTED_ROWS", query_evidence=item.get("query_evidence"))
     atomic_json(directory/"observations.json", observed)
     if observed_source:
-        parsed = parse_exports({k:(directory/name).read_bytes() for k,name in FILES.items()})
-        for key in FILES:
+        parsed = parse_exports({k:(directory/name).read_bytes() for k,name in active.items()}, scope=scope)
+        for key in active:
             require(files[key]["row_count"] in (None, parsed.counts[key]), "NATIVE_BATCH_INCOMPLETE")
             files[key]["row_count"] = parsed.counts[key]
         # This is the broker's funds-header total, independent of row summation;
@@ -369,7 +375,8 @@ def seal_candidate(config, directory, source, started, finished):
         observed["account_total_assets_cny"] = str(parsed.total_assets)
     atomic_json(directory/"batch.json", dict(schema="guojin.native-batch.v2" if observed_source else "guojin.native-batch.v1",
         portfolio_id=config["portfolio_id"], account_id=config["account_id"],
-        account_total_assets_cny=observed["account_total_assets_cny"], files=files))
+        account_total_assets_cny=observed["account_total_assets_cny"], files=files,
+        **({"sgt_exit_sha256": scope["digest"]} if scope else {})))
     return load_batch(config, candidate=directory.name)
 
 
@@ -383,8 +390,8 @@ def advance_ready(config, batch, metadata):
         new = metadata["native_batch"]["queries"]
         # Stale existing ready may be >24h old; compare raw bound source times,
         # not its current eligibility. Never regress ready even before DB fence.
-        require(previous == batch or all(stamp(new[k]) > stamp(old["files"][k].get("query_action_at") or old["files"][k]["queried_at"])
-            for k in FILES), "NATIVE_BATCH_STALE")
+        prior = {k: stamp(e.get("query_action_at") or e["queried_at"]) for k,e in old["files"].items()}
+        require(previous == batch or newer_batch(new, prior), "NATIVE_BATCH_STALE")
     atomic_json(root/"ready.json", {"batch":batch})
 
 
@@ -485,11 +492,13 @@ def run(config_path, *, trigger="manual", database=None, contract=None, retry_ba
                 last_success_day=local.date().isoformat(), last_success_at=finished.isoformat(),
                 native_batch_id=metadata["native_batch_id"], run_id=result.get("run_id"),
                 security_count=metadata["security_count"], account_total_assets_cny=metadata["account_total_assets_cny"])
-            if source_in_window(source_times(metadata), finished):
+            if source_in_window(source_times(metadata), finished, metadata.get("sgt_exit_sha256")):
                 completed = scheduled_window(finished)
                 current["completed_windows"][completed] = dict(window=completed,
                     queried_at=metadata["queried_at"], published_at=finished.isoformat(),
                     native_batch_id=metadata["native_batch_id"], run_id=result.get("run_id"))
+                if metadata.get("sgt_exit_sha256"):
+                    current["completed_windows"][completed]["sgt_exit_sha256"] = metadata["sgt_exit_sha256"]
                 if metadata.get("query_action_at"):
                     current["completed_windows"][completed].update(query_action_at=metadata["query_action_at"],
                         source_time_quality="UNKNOWN", publication_mode="observed_rows", complete=False)

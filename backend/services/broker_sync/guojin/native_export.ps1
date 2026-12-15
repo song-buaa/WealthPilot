@@ -319,7 +319,9 @@ public class WPGuojinNative {
     $observedSource = $guiProfile.schema -ceq 'guojin.gui-profile.v2'
     $schema = if ($observedSource) {'guojin.gui-observations.v2'} else {'guojin.gui-observations.v1'}
     $result = @{schema=$schema;status='EXPORTED';batch=$request.batch;markets=@{}}
-    foreach ($market in @('stock','hgt','sgt')) {
+    $channels = @('stock','hgt','sgt')
+    if ($request.sgt_suspended -eq $true) { $channels = @('stock','hgt') }
+    foreach ($market in $channels) {
         $spec = $guiProfile.markets.$market
         if ($guiProfile.native_readonly_path) { $nativeQueryAction = Native-Query $market }
         else { foreach ($step in $spec.open) { Click-Observed $step } }
