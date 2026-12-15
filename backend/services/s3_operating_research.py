@@ -315,6 +315,8 @@ def make_bundle(parent_path,dossier_raw,*,professional_context=None,entry_proven
         methods+=('backend/services/s3_professional_research.py','research_v2/s3_profiles/p22-v1.json')
         if professional_context.get('relative_policy'):
             from backend.services.s3_relative_profiles import BOOK
+            from backend.services import s3_filing_review
+            methods += (s3_filing_review.CODE, s3_filing_review.BOOK)
             from backend.services.s3_relative_value import METHOD, endpoint, listed_close, qualify_ant_close, qualify_class_c_close, qualify_meta_close, qualify_nvda_eps_close, rank_comparisons, relative_stress
             from backend.services import s3_holder_returns, s3_multimethod, s3_equity_bridges, s3_listed_eps
             from backend.services import s3_ant_research, s3_tesla_optionality
@@ -351,6 +353,9 @@ def make_bundle(parent_path,dossier_raw,*,professional_context=None,entry_proven
                     if symbol == 'NVDA:US':
                         current = professional_context.get('current_financial_qualification',{}).get(symbol,{})
                         bridge = current.get('bridge') or {}
+                        if not bridge.get('start'):
+                            card['listed_eps_blocker'] = 'OPERATING_BRIDGE_OWNER_EPS_REQUIRED'
+                            continue
                         card['independent_eps_quote'] = qualify_nvda_eps_close(root,manifest['companies'][symbol],
                             symbol,dossier_card['reviewed_at'],bridge['start'],at-timedelta(days=2),at)
                     if symbol == 'META:US':
@@ -360,8 +365,9 @@ def make_bundle(parent_path,dossier_raw,*,professional_context=None,entry_proven
                     if symbol == 'GOOG:US':
                         card['class_c_bridge_quote'] = qualify_class_c_close(root,manifest['companies'][symbol],
                             symbol,dossier_card['reviewed_at'],at-timedelta(days=2),at)
-                except (KeyError, ValueError, TypeError, ArithmeticError, OSError, IndexError):
-                    pass
+                except (KeyError, ValueError, TypeError, ArithmeticError, OSError, IndexError) as exc:
+                    if symbol == 'NVDA:US':
+                        card['listed_eps_blocker'] = pool._error_code(exc, 'S3_LISTED_PRICE_OR_DISCLOSURE_UNQUALIFIED')
             s3_multimethod.apply(result['cards'], result['quality_dossier'],
                 professional_context['companies'], at, endpoint(at), current_checks=
                 professional_context.get('current_financial_qualification',{}))

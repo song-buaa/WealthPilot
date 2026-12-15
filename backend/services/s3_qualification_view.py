@@ -1,6 +1,7 @@
 """Read-only explanation of frozen decisions. Never replace a result or a gate."""
 
 RECOVERY = {
+    'S3_REVIEWED_EVENT_ORIGINAL_REQUIRED': '复核逐件裁决的 SEC 正文、哈希和获取时钟，原件不齐不沿用。',
     'S3_REPRICE_NEW_FILING_REQUIRES_RESEARCH':
         '复核新增申报内容、营业窗口及股份影响；新申报不一定是新财报。',
     'PROFESSIONAL_NEW_DISCLOSURE_REQUIRES_REVIEW': '核对最新定期及临时申报与档案差量。',
@@ -26,7 +27,7 @@ def explain(result, *, child=False, root=None):
         owner = (context.get('failures') or {}).get(symbol)
         receipt = (context.get('current_financial_qualification') or {}).get(symbol, {}).get('receipt') or {}
         codes = [] if qualified else list(dict.fromkeys(
-            code for code in (reason, proof, owner, card.get('source_failure')) if code))
+            code for code in (reason, proof, owner, card.get('listed_eps_blocker'), card.get('source_failure')) if code))
         event = None
         if not qualified and not child:
             event = frozen_event(root, symbol, (quality.get(symbol) or {}).get('reviewed_at'), result.get('decision_at'))
