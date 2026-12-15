@@ -192,8 +192,8 @@ def capture(root, policy, directory, *, portfolio_id, purpose):
         except (ValueError, OSError):
             receipt['official'][symbol] = []
 
-    receipt['history_observations'] = history.capture(utcnow())
-    receipt['calls']['history_owner_calls'] = len(receipt['history_observations'])
+    receipt['history_observations'] = history.capture(utcnow(), policy['assets'])
+    receipt['calls']['history_owner_calls'] = sum(row['attempted'] for row in receipt['history_observations'].values())
     value, status = professional.acquire(root, policy['us_direct'], portfolio_id, utcnow(), purpose)
     receipt['fixed_endpoint_professional'] = value
     receipt['fixed_endpoint_status'] = status

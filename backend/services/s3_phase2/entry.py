@@ -104,6 +104,9 @@ def render(result):
     lines += ['', '## 19 张资产卡', '']
     for card in result['cards']:
         lines += [f"### {card['symbol']} · {card['role']}", '']
+        if status := card.get('history_qualification'):
+            lines.append(f"历史日线 {status['quote_symbol']} · {status['status']} · "
+                         f"{status['reason'] or '仅历史周风险'}。")
         observation = card['observation']
         if observation:
             lines.append(f"报价 {observation.get('price')} {observation.get('currency','')}，"

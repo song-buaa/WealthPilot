@@ -218,3 +218,60 @@ def test_professional_archive_discovery_preserves_policy_and_review_cutoff(tmp_p
     monkeypatch.setattr(professional.original,'verified_parent',lambda root,name:inspected.append(name) or parents[name])
     assert professional.parent_option(tmp_path,current,T0,[mismatch,stale,eligible]) == (eligible,eligible)
     assert inspected == [stale,eligible]
+
+
+def test_active_history_priority_dedup_budget_and_local_failures(monkeypatch):
+    import pandas as pd
+    from backend.services.s3_phase2 import history
+    from backend.services.market_data import public_kline as owner
+    scope = research.active_scope(policy())
+    requested = []
+
+    def bars(symbol, period, *, adjusted, full, deadline):
+        requested.append(symbol)
+        assert period == '1d' and full and adjusted == symbol.endswith(':US')
+        if symbol == 'TSLA:US':
+            raise ValueError('AV_RATE_LIMITED')
+        return owner.KlineResult(pd.DataFrame({'date':['2026-12-11']}), 'alphavantage',
+                                 diagnostics={'fetched_at':T0.isoformat()},period=period)
+
+    def observed(data,market,at):
+        return [dict(trading_date='2026-12-11',end_at='2026-12-11T21:00:00Z',
+                     adjusted_close=1,close=1,complete=True)], 'UTC', market
+
+    monkeypatch.setattr(owner,'av_rows',bars)
+    monkeypatch.setattr(owner,'observed_bars',observed)
+    receipts = history.capture(T0,scope['assets']+scope['assets'])
+    assert len(receipts)==19 and len(requested)==len(set(requested))==17
+    assert list(receipts)[:9]==[*history.REFERENCE,'NVDA:US']
+    assert receipts['TSLA:US']['reason']=='AV_RATE_LIMITED'
+    for key in ('BTC:USD','3690:HK'):
+        assert not receipts[key]['attempted'] and key not in requested
+    assert all(receipts[k]['status']=='AVAILABLE' for k in history.REFERENCE)
+    assert history.coverage(receipts['ANT:US'],{})['status']=='UNAVAILABLE'
+    assert history.coverage(receipts['NVDA:US'],{'3Y':{'coverage':'PARTIAL'}})['status']=='PARTIAL'
+    clock=iter([0,21])
+    monkeypatch.setattr(history,'monotonic',lambda:next(clock))
+    assert history.capture(T0,[dict(quote_symbol='NVDA:US')])['NVDA:US']['status']=='NOT_ATTEMPTED'
+
+
+def test_qualified_history_card_does_not_promote_current_return():
+    from datetime import timedelta
+    source=inputs()
+    scoped=research.active_scope(policy())
+    params=json.loads((entry.archive.ROOT/entry.PROFILE).read_bytes())
+    baseline=research.build(REQUEST,scoped,source,params,T0.isoformat())
+    assert all('history_qualification' not in c for c in baseline['cards'])
+    dates=[T0-timedelta(days=7*i+1) for i in range(260)]
+    rows={a['quote_symbol']:dict(attempted=False,status='NOT_ATTEMPTED',reason='HISTORY_BATCH_DEADLINE')
+          for a in scoped['assets']}
+    rows['NVDA:US']=dict(attempted=True,status='AVAILABLE',currency='USD',source='test',
+        price_basis='VENDOR_ADJUSTED_CLOSE',fetched_at=T0.isoformat(),
+        observations=[[t.date().isoformat(),t.isoformat(),100+i] for i,t in enumerate(dates)])
+    result=research.build(REQUEST,scoped,source|dict(history_observations=rows),params,T0.isoformat())
+    assert result['books']==baseline['books']
+    cards={c['symbol']:c for c in result['cards']}
+    assert len(cards)==19 and all('history_qualification' in c for c in cards.values())
+    assert cards['NVDA:US']['history_qualification']['status']=='QUALIFIED'
+    assert not cards['NVDA:US']['current_cases']
+    assert '历史日线 NVDA:US · QUALIFIED' in entry.render(result)

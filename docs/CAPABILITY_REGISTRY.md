@@ -394,6 +394,8 @@ C 风险、D 模拟、E 预览和 F 复核默认消费原 Allocation 的当前�
 
 ### S3 Phase 2 跨资产研究
 
+历史风险由 [history.capture](../backend/services/s3_phase2/history.py) 按政策研究池调用已有日线，卡片单列尝试与覆盖，不影响估值比较。
+
 仅在线 ACTIVE 跨资产研究通过一次内部请求复用 [常规行情 Worker](../pocs/chatgpt_skills/server.py) 的公开报价、缓存及原批次预算。研究侧不取得券商配置，历史读取和冻结重放不发起请求。报价是否可进入条件情景仍由 4.4 校验。
 
 [ACTIVE 跨资产研究合同](v4.3/S3_PHASE2_CROSS_ASSET.md)沿原三个 S3 工具和私有归档，扩展显式 Phase 2 请求。生产、客户端和应用层验收分别记录。策略、政策和交易权限不变。
