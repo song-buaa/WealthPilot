@@ -14,7 +14,7 @@ RECOVERY = {
 }
 
 
-def explain(result, *, child=False, root=None):
+def explain(result, *, child=False, root=None, anchor=None, manifest_sha=None):
     context = result.get('professional_qualification') or {}
     quality = result.get('quality_dossier') or {}
     rows = []
@@ -30,7 +30,8 @@ def explain(result, *, child=False, root=None):
             code for code in (reason, proof, owner, card.get('listed_eps_blocker'), card.get('source_failure')) if code))
         event = None
         if not qualified and not child:
-            event = frozen_event(root, symbol, (quality.get(symbol) or {}).get('reviewed_at'), result.get('decision_at'))
+            event = frozen_event(root, symbol, (quality.get(symbol) or {}).get('reviewed_at'), result.get('decision_at'),
+                                 anchor=anchor, manifest_sha=manifest_sha)
         steps = [RECOVERY[c] for c in codes if c in RECOVERY]
         if qualified:
             steps = [card.get('holder_return_scope_reason') or '保留原经济范围、假设与风险限制。']
@@ -47,16 +48,37 @@ def explain(result, *, child=False, root=None):
     return dict(version='s3.qualification-view.v1', rows=rows)
 
 
-def frozen_event(root, symbol, review_at, decision_at):
-    """Secondary diagnostic only. Never infer economic materiality or change eligibility."""
+def _read_json(anchor, folder, name, expected=None):
+    """Bind every component to the original archive root, never a resolved subroot."""
+    import json
+    from hashlib import sha256
+    from pathlib import Path
     from backend.services import quality_valuation_research as archive
+
+    name = Path(name)
+    relative = folder.relative_to(anchor) / name
+    if name.is_absolute() or '..' in relative.parts or anchor.is_symlink():
+        raise ValueError('S3_ARCHIVE_INVALID')
+    current = anchor
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError('S3_ARCHIVE_INVALID')
+    data = archive.safe_file(anchor, relative).read_bytes()
+    if expected is not None and sha256(data).hexdigest() != expected:
+        raise ValueError('SOURCE_HASH_MISMATCH')
+    return json.loads(data)
+
+
+def frozen_event(root, symbol, review_at, decision_at, *, anchor=None, manifest_sha=None):
+    """Secondary diagnostic only. Never infer economic materiality or change eligibility."""
     from backend.services.s3_relative_value import check_recent_filings, engine
     if not root or not review_at:
         return None
     try:
-        manifest = archive._load(root, 'manifest.json')
+        manifest = _read_json(anchor or root, root, 'manifest.json', manifest_sha)
         rec = manifest['companies'][symbol]['submissions']
-        recent = archive._load(root, rec['path'], rec['sha256'])['filings']['recent']
+        recent = _read_json(anchor or root, root, rec['path'], rec['sha256'])['filings']['recent']
         reviewed = engine.stamp(review_at)
         keys = ('accessionNumber', 'form', 'filingDate', 'acceptanceDateTime')
         for values in zip(*(recent[key] for key in keys), strict=True):
@@ -82,10 +104,7 @@ def _linked(root, identity, response):
 
     if not re.fullmatch('[0-9a-f]{64}', identity):
         raise ValueError
-    directory = root / identity
-    if directory.is_symlink():
-        raise ValueError
-    bundle = store._load(directory, 'bundle.json')
+    bundle = _read_json(root, root / identity, 'bundle.json')
     payload = bundle['payload']
     origin = payload['entry_provenance']
     policy = response['evidence']['policy_reference']
@@ -136,14 +155,9 @@ def _diagnostics(root, response, reference):
 
     def layers(data, fixed=False):
         # Optional index evidence is used only when the original manifest still matches.
-        inputs = None
-        if not fixed:
-            folder = root / (parent or identity) / 'sources/baseline/sources/inputs'
-            expected = original['source_files'].get('baseline/sources/inputs/manifest.json')
-            if expected and (folder/'manifest.json').is_file() and store.file_hash(
-                    store.safe_file(folder, 'manifest.json')) == expected:
-                inputs = folder
-        rows = explain(data, child=fixed, root=inputs)['rows']
+        expected = None if fixed else original['source_files'].get('baseline/sources/inputs/manifest.json')
+        inputs = root / (parent or identity) / 'sources/baseline/sources/inputs' if expected else None
+        rows = explain(data, child=fixed, root=inputs, anchor=root, manifest_sha=expected)['rows']
         financial = (data.get('professional_qualification') or {}).get('current_financial_qualification', {})
         output = {}
         for row, card in zip(rows, data['cards'], strict=True):
