@@ -292,6 +292,8 @@ S3 P1科技覆盖开发候选沿[原SEC与S3 Owner](v4.3/S3_P1_US_TECH_COVERAGE.
 
 ### E1 人工投资假设、复核与本地待办发现
 
+S5 是 4.2 企业投资逻辑与事件复核的业务名称，技术合同沿用 E1。重要单标判断和 4.5 组合决定按需读历史，可执行验收见[日常消费及验收](v4.3/E1_B31_RESEARCH_SAVE.md#s5-日常消费与验收42)。
+
 Owner：WP [investment_thesis](../backend/services/investment_thesis/service.py)；[store/types](../backend/services/investment_thesis/store.py)、[CLI](../backend/services/investment_thesis/cli.py) 实现显式私人研究库、不可覆盖版本/差异、支持/反对claim、原PEER结果副本与Review持久化。[纯敞口](../backend/services/investment_thesis/exposure.py) 复用U1/发行人和已核阶段目标，缺证未知、ETF不穿透；不维护第二套账户或风险规则。
 
 原MCP显式配置E1库时增加 Thesis/Review [两项只读查询](../pocs/chatgpt_skills/investment_thesis.py)；N1候选再增加一项只读待复核任务查询。独立研究写开关另增加预览/确认保存两项。无配置原工具不变；原业务库/Worker边界不变，没有券商/订单或新的模型。B0/B1/B2/B3/N1不作为独立产品版本。B1实现和合成端到端测试见 [4.3开发记录](v4.3/E1_B1_IMPLEMENTATION.md)。
