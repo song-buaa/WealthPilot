@@ -186,6 +186,8 @@ B3 直持明细复用 ACTIVE 条款 3.2 的目标及原 issuer 身份，按 D �
 C 的原 MCP Policy Context `scope=risk` 现在可显式传入既有 `snapshot_id`，复用 Allocation 的只读投影。原 PEER `review_portfolio` 对同一显式冻结 ID 且匹配政策引用的可用结果附加同一投影。正式资格不足时只保留 `CONDITIONAL_RISK`、冻结时点、来源及非执行假设，省略分母百分比及正式命中。此入口不调用准备、同步、行情或模型。历史 ETF 摘录仅作隔离证据。SPY、QQQ、SPMO 的真实 Owner 配置须另行确认规范身份、同日收盘披露、取证时点、独立哈希及有效期后授权安装。
 
 
+当前组合的 MCP Policy Context（`scope=risk`，无标的及历史 ID）在 `risk_diagnostic` 中同时列示 C 已证实的发行人命中。只使用同一资产 SHA、分析时点及 ACTIVE 引用下仍有效的 `concentration.issuers[].policy_hits`，保留 `LOWER_BOUND_ONLY`、未知覆盖及非执行属性。ETF 观察值、情景结果及过期证据不产生正式命中，交易前检查及显式历史读取不变。
+
 ### 登记资产分母（按已生效政策选择）
 
 已签发政策的结构化分母为 `REGISTERED_NON_PENSION_ASSETS` 时，Allocation、组合只读估算及集中度使用同一个 Portfolio/Wealth 投影。以最近成功的券商库存与当前登记的手工资产为范围。独立行情按冻结的 #189 参考值核对，缺参考行情时披露券商估值口径。非养老资产保留在分母内，无法映射的金额单列。已登记养老、负债及负现金分别披露。生活、应急或偿债用途及公积金取用限制继续用于资金规划，纳入分母不授予资金使用或交易权限。

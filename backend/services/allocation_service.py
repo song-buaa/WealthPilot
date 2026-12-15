@@ -469,8 +469,10 @@ def read_frozen_concentration(database, portfolio_id, snapshot_id, contract=None
 
 def read_risk_context(database, portfolio_id, contract=None, *, consumer="mcp", symbol=None):
     """Project risk from the same current registered inventory as Allocation."""
+    from backend.services.investment_policy.concentration_adapter import project_issuer_policy_hits
     from backend.services.investment_policy.parser import PolicyError
     from backend.services.investment_policy.runtime import bind, context, current
+    from backend.services.investment_policy.store import utc_now
 
     pinned = current(portfolio_id)
     with bind(pinned):
@@ -481,7 +483,10 @@ def read_risk_context(database, portfolio_id, contract=None, *, consumer="mcp", 
             try:
                 with _assembled_policy_assets(portfolio_id, view["snapshot_id"], frozen_view=view, strategic=False) as assembled:
                     result = context(portfolio_id, consumer=consumer, view="risk", symbol=symbol)
-                    return {**result, "concentration": assembled.allocation_concentration}
+                    result["concentration"] = assembled.allocation_concentration
+                    if symbol is None:
+                        project_issuer_policy_hits(result, assembled.allocation_source, at=utc_now())
+                    return result
             except PolicyError as error:
                 reason = str(error)
                 if reason not in {"POLICY_FULL_INVESTABLE_DENOMINATOR_UNVERIFIED", "POLICY_BUCKET_CLASSIFICATION_UNVERIFIED"}:
