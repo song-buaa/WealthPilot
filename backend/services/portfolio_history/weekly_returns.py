@@ -70,7 +70,7 @@ def runs(session, pid, source, native, start, end):
     ).order_by(Run.finished_at.desc(), Run.id.desc())
 
 
-def fx(session, pid, owners, day):
+def fx(session, pid, owners, day, *, currency='USD'):
     # Use only existing observations available before that day's close.
     candidates = []
     for src, (native, _) in owners.items():
@@ -78,7 +78,7 @@ def fx(session, pid, owners, day):
         if not run:
             continue
         try:
-            item = json.loads(run.context_json)["fx"]["USD"]
+            item = json.loads(run.context_json)["fx"][currency]
             stamp = datetime.fromisoformat(item["fetched_at"])
             rate_day = date.fromisoformat(item["rate_date"])
             rate = D(str(item["rate"]))
