@@ -299,7 +299,7 @@ PR #24 修复：原 Run context 在原子发布时记录实际 Position 投影�
 
 原GuojinSyncService/Adapter读取GB18030/TAB的stock.txt、hgt.xls、sgt.xls；沪/深港通同代码以通道限定身份保存，数量/成本不混合，人民币市值/成本/参考盈亏不再二次FX。旧MiniQMT退出，22:00不再拉国金，Tiger/IBKR等原任务不变。
 
-已交付的[国金编排](../backend/services/broker_sync/guojin/daily_sync.py)复用Parallels current-user、Windows原生worker、私有profile/批次证据及原验证器，先候选验证再原子ready，再原SyncExecutor→Repository claim/fence→Snapshot/Upsert发布。按需与11:45/17:30共用同一CLI、flock/mutex及有限超时；LaunchAgent `com.wealthpilot.guojin-native-twice-daily`已加载，双窗口11:45–12:15、17:30–18:00分别保存完成收据，恢复上限15分钟。实际自然运行仍按收据观察，不以加载PASS替代。
+国金默认三渠道，深港通有证停采后只取普通账户及沪港通；按当前数量计港股通持仓，具名零数量且零市值才视为已清，清除仅限同户当前投影。[原国金编排](../backend/services/broker_sync/guojin/daily_sync.py)复用Parallels current-user、Windows原生worker、私有profile/批次证据及原验证器，先候选验证再原子ready，再原SyncExecutor→Repository claim/fence→Snapshot/Upsert发布。按需与11:45/17:30共用同一CLI、flock/mutex及有限超时；LaunchAgent `com.wealthpilot.guojin-native-twice-daily`已加载，双窗口11:45–12:15、17:30–18:00分别保存完成收据，恢复上限15分钟。实际自然运行仍按收据观察，不以加载PASS替代。
 
 金额精确PASS；差额同时≤独立总资产0.5%且≤2000元才WARNING允许，超限或身份/文件/来源失败仍阻断。不平账、不修改原金额。v2观察来源的券商查询/估值时间与完整性UNKNOWN，complete=false：仅更新已证实正持仓，缺失行不清仓、来源现金0不覆盖Last-good，不自动认领历史汇总/截图/导入。真实账户与旧行订正沿私有证据及原CAS规则；失败保留Last-good。运维入口、状态/日志及恢复见[原生同步](GUOJIN_NATIVE_SYNC.md#41生产运维现状2026-10-22)。无新Schema、服务或持仓权威。
 
