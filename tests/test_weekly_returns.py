@@ -149,6 +149,10 @@ def test_sunday_render_and_archive_with_late_evidence(tmp_path, monkeypatch):
         def generate():
             markdown, meta = job.render(*args)
             assert markdown.count("## 第") == 7 and "TEST:US" in markdown
+            assert "| 本周 | 2026-12-27 至 2027-01-02 | — | — | — | 六户" in markdown
+            assert "| 本周诊断 | 2026-12-27 至 2027-01-02 |" in markdown
+            assert "期初美元等值汇率影响" not in markdown
+            assert all(markdown.count(f"| {name} |") == 2 for name in wr.NAMES.values())
             return archive.publish_report(folder, 7, START, markdown, meta)
         assert generate()["version"] == 1
         assert generate()["status"] == "ALREADY_ARCHIVED"
