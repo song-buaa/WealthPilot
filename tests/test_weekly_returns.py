@@ -111,12 +111,16 @@ def test_sunday_render_and_archive_with_late_evidence(tmp_path, monkeypatch):
     def endpoint(*args):
         return {"TEST:US": wr.Lot(D(1), D(100 if args[-1] == START else 110), "EQUITY", "K")}, "Run fixture"
     monkeypatch.setattr(report, "endpoint", endpoint)
+    monkeypatch.setattr("backend.services.portfolio_history.weekly_assets.endpoint", endpoint)
     def write(nav):
         days = [Daily(day=START+(i-1)*wr.DAY, nav=str(100 if i<7 else nav), flow="0", sha=E) for i in range(8)]
         publish(folder, Evidence(version=1, portfolio_id=7, source="TIGER", account_ref="test",
                                  owner_digest=owner_digest(7, "TIGER", "owner", "test"), daily=days))
     write(110)
     engine = create_engine("sqlite://")
+    from app.models import WealthItem, WealthItemSnapshot
+    WealthItem.__table__.create(engine)
+    WealthItemSnapshot.__table__.create(engine)
     monkeypatch.setattr(archive, "_now", lambda: wr.boundary(END)+wr.DAY)
     with Session(engine) as s:
         plan = archive.read_plan(folder, 7, START)
