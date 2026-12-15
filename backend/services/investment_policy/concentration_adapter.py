@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+from decimal import Decimal
 from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
@@ -12,6 +13,7 @@ from .concentration import analyze_concentration
 from .contracts import digest
 from .etf_release import MAX_BYTES, OwnerEvidence, consumer_directory, read_observations, read_release
 from .parser import PolicyError
+from .store import clock
 
 _WIRE = TypeAdapter(dict)
 
@@ -73,3 +75,39 @@ def allocation_concentration(view, *, projection, session, at, classified_assets
     if issue:
         result["issues"].append(issue)
     return _WIRE.dump_python(result, mode="json")
+
+def project_issuer_policy_hits(context, source, *, at):
+    """Expose verified C hits in the existing current portfolio risk diagnostic."""
+    result = context["concentration"]
+    if (result["status"] != "DIAGNOSTIC"
+            or result["denominator_cny"] is None
+            or result["snapshot_id"] != source["snapshot_id"]
+            or result["snapshot_sha256"] != source["snapshot_sha256"]
+            or result["snapshot_at"] != source["as_of"]
+            or result["policy_reference"] != context["policy_reference"]):
+        return
+    cutoff = clock(at)
+    if not clock(result["evaluated_at"]) <= cutoff <= min(clock(result["expires_at"]), clock(source["expires_at"])):
+        return
+    diagnostic = context["risk_diagnostic"]
+    triggers = diagnostic["triggers"]
+    existing = {(trigger.get("issuer"), trigger["rule_id"]) for trigger in triggers}
+    for issuer, row in result["issuers"].items():
+        if not row["policy_hits"]:
+            continue
+        if "risk_evidence_expires_at" in row and cutoff > clock(row["risk_evidence_expires_at"]):
+            continue
+        value = Decimal(row.get("formal_lower_bound_pct", row["known_lower_bound_pct"])) / 100
+        issuer_diagnostic = diagnostic["issuers"].setdefault(issuer, {"triggers": [], "unknown": []})
+        for hit in row["policy_hits"]:
+            if (issuer, hit["rule_id"]) in existing:
+                continue
+            trigger = {**hit, "issuer": issuer, "value": str(value),
+                       "coverage": "LOWER_BOUND_ONLY" if row["unknown_coverage"] else "COMPLETE",
+                       "auto_trade_allowed": False}
+            triggers.append(trigger)
+            issuer_diagnostic["triggers"].append(trigger)
+    # Missing coverage remains unknown; it cannot clear an evidenced breach.
+    severity = {"HARD_BLOCK": 3, "HUMAN_REVIEW": 2, "WARNING": 1}
+    diagnostic["status"] = max(
+        [diagnostic["status"], *(trigger["action"] for trigger in triggers)], key=lambda level: severity.get(level, 0))

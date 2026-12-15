@@ -10,16 +10,24 @@ from time import monotonic
 from backend.services.market_data.evidence import stamp
 
 # Representative equity, growth, momentum, sovereign carry and gold vehicle.
-# Other cards preserve an explicit coverage limit. No extra data subscription.
+# Preserve existing request priority, then add the remaining eligible policy quotes.
 REFERENCE = ('QQQ:US','VOO:US','SPMO:US','SPY:US','AAPL:US','GLDM:US','IB01:LSE','CBU3:LSE')
 
 
-def capture(at):
+def capture(at, assets):
     from backend.services.market_data.public_kline import av_rows, observed_bars
 
+    quotes = dict.fromkeys(a['quote_symbol'] for a in assets if a.get('quote_symbol'))
+    first = (*REFERENCE, 'NVDA:US')
+    ordered = [q for q in first if q in quotes] + [q for q in quotes if q not in first]
     deadline = monotonic()+20
     def one(symbol):
         market = symbol.rsplit(':',1)[1]
+        if market != 'US' and symbol not in ('IB01:LSE', 'CBU3:LSE'):
+            reason = 'HKD_HISTORY_FX_NOT_BOUND' if market=='HK' else 'NO_QUALIFIED_DAILY_HISTORY_ROUTE'
+            return symbol,dict(status='NOT_ATTEMPTED',attempted=False,reason=reason)
+        if monotonic() >= deadline:
+            return symbol,dict(status='NOT_ATTEMPTED',attempted=False,reason='HISTORY_BATCH_DEADLINE')
         adjusted = market=='US'
         try:
             data = av_rows(symbol,'1d',adjusted=adjusted,full=True,deadline=deadline)
@@ -30,17 +38,22 @@ def capture(at):
             # Bound large full responses before converting calendar sessions.
             labels = data.bars['date'].astype(str).str[:10]
             data = replace(data,bars=data.bars[(labels>=oldest.isoformat())])
-            rows,zone,calendar = observed_bars(data,market,at=max(at,fetched))
+            rows,zone,calendar = observed_bars(data,market,at=fetched)
             values = [[r['trading_date'],r['end_at'],r['adjusted_close' if adjusted else 'close']]
                       for r in rows if r['complete']]
-            return symbol,dict(status='AVAILABLE' if values else 'UNAVAILABLE',source=data.source,
+            return symbol,dict(attempted=True,status='AVAILABLE' if values else 'UNAVAILABLE',source=data.source,
                 fetched_at=fetched.isoformat(),calendar=calendar,zone=zone,currency='USD',
                 price_basis='VENDOR_ADJUSTED_CLOSE' if adjusted else 'RAW_ACCUMULATING_NAV_MARKET_PROXY',
                 observations=values)
-        except (ValueError,KeyError,TypeError,OSError):
-            return symbol,dict(status='UNAVAILABLE',reason='AV_HISTORY_OWNER_UNAVAILABLE_OR_UNQUALIFIED')
+        except (ValueError,KeyError,TypeError,OSError,AttributeError,OverflowError) as exc:
+            reason = str(exc) if str(exc) in {
+                'AV_PACING_QUEUE_BUDGET_EXHAUSTED','AV_BUDGET_EXHAUSTED','AV_RATE_LIMITED',
+                'AV_BAR_IDENTITY_OR_TIMEZONE_MISMATCH','AV_NETWORK_TIMEOUT','AV_NOT_CONFIGURED',
+                'AV_RAW_DAILY_BASIS_UNVERIFIED','HISTORY_OWNER_FETCH_CLOCK_INVALID'
+            } else 'AV_HISTORY_OWNER_UNAVAILABLE_OR_UNQUALIFIED'
+            return symbol,dict(attempted=True,status='UNAVAILABLE',reason=reason)
     with ThreadPoolExecutor(max_workers=4) as executor:
-        return dict(executor.map(one,REFERENCE))
+        return dict(executor.map(one,ordered))
 
 
 def points(receipt, cutoff):
@@ -113,3 +126,14 @@ def historical_risk(receipts, cutoff):
     return dict(summaries=summaries,pairs=paired, source_issues={
         s:row.get('reason','INSUFFICIENT_QUALIFIED_WEEKS') for s,row in receipts.items()
         if s not in summaries['3Y']})
+
+
+def coverage(receipt, windows):
+    if not receipt['attempted']:
+        return dict(attempted=False,status='NOT_ATTEMPTED',reason=receipt['reason'])
+    if not windows:
+        return dict(attempted=True,status='UNAVAILABLE',reason=receipt.get('reason') or
+                    ('INSUFFICIENT_QUALIFIED_WEEKS' if receipt.get('observations') else 'NO_COMPLETED_BARS'))
+    short = [key for key in ('3Y','5Y') if windows.get(key,{}).get('coverage') != 'OBSERVED_CONSECUTIVE_WEEK_PAIRS']
+    return dict(attempted=True,status='PARTIAL' if short else 'QUALIFIED',
+                reason='LIMITED_WINDOW_'+ '_'.join(short) if short else None)

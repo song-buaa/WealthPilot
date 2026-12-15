@@ -5,7 +5,7 @@ import re
 
 from backend.services import quality_valuation_research as archive, s3_relative_value
 from backend.services.market_data.evidence import stamp
-from backend.services.s3_phase2.history import historical_risk
+from backend.services.s3_phase2.history import historical_risk, coverage
 from backend.services.s3_phase2.economics import CASES, CASH, MODES, REINVEST, attribution, bond, etf, returns
 
 VERSION = 's3-phase2.cross-asset.v1'
@@ -302,4 +302,7 @@ def build(request, policy, inputs, params, decision_at, *, synthetic=False):
             historical_risk=risk_windows, risk_status=('OBSERVED_WEEKLY_PRICE_HISTORY'
                 if risk_windows else risk['source_issues'].get(q,'HISTORICAL_SERIES_NOT_AVAILABLE')),
             profile_observation=inputs['profiles'].get(q)))
+        receipt = inputs.get('history_observations',{}).get(q,{})
+        if 'attempted' in receipt:
+            result['cards'][-1]['history_qualification'] = dict(quote_symbol=q, **coverage(receipt,risk_windows))
     return result

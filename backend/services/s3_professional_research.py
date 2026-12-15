@@ -65,7 +65,8 @@ def capture_context(root,symbols,*,relative=False):
             issuer,_,_=identity_projection(symbol,
                 ((root/entry['directory']['path']).read_bytes(),entry['directory']['fetched_at']),
                 ((root/entry['submissions']['path']).read_bytes(),entry['submissions']['fetched_at']))
-            filings=sec.discover_filings(issuer,json.loads((root/entry['submissions']['path']).read_text()))
+            submissions=json.loads((root/entry['submissions']['path']).read_text())
+            filings=sec.discover_filings(issuer,submissions)
             required={n['url'] for n in book['companies'][symbol]['sources'] if n['role']!='OFFICIAL_IR_CONTEXT'}
             required.update(f['full_url'] for f in [x for x in filings if x['form']=='10-Q'][:3])
             existing={r['url'] for r in entry.get('originals',[])}
@@ -80,6 +81,9 @@ def capture_context(root,symbols,*,relative=False):
                     entry.setdefault('originals',[]).append(rec)
                 else:entry.setdefault('professional_capture_failures',[]).append(dict(kind='SEC',accession=filing['accession'],
                     status='SOURCE_UNAVAILABLE',diagnostics=sec.source_diagnostics()[-1:]))
+            if relative and symbol in ('AAPL:US', 'MSFT:US') and issuer['cik']==book['companies'][symbol]['cik'] and issuer.get('registered_tickers')==[symbol[:-3]]:
+                from backend.services.s3_filing_review import capture as capture_events
+                capture_events(symbol,book['companies'][symbol],submissions['filings']['recent'],entry,store,engine.stamp(now()))
             if book['companies'][symbol].get('issuer_context_scope') == 'SEC_ONLY':
                 continue
             body,rec=official.fetch_current_issuer_context(issuer['cik'])
@@ -147,9 +151,9 @@ def prepare(parent_path):
             if relative and context['quality_dossier'].get(symbol,{}).get('status') != 'EVIDENCE_BOUND_RESEARCH_JUDGMENTS_NOT_VALUATION_QUALIFICATION':
                 raise ValueError('PROFESSIONAL_RELATIVE_REVIEW_NOT_QUALIFIED')
             if relative:
-                from backend.services.s3_relative_value import check_recent_filings, listed_close, require_review_clock, source
+                from backend.services.s3_relative_value import listed_close, require_review_clock, source
                 at = engine.stamp(cutoff)
-                review_clock = require_review_clock(reviewed['reviewed_at'], at)
+                require_review_clock(reviewed['reviewed_at'], at)
                 earliest = at-timedelta(days=2)
                 listed_close(root, entry, symbol, card['price_qualification']['eps_interval_start'], earliest, at)
                 directory_source = source(root, entry['directory'], sec.DIRECTORY, earliest, at)
@@ -162,10 +166,16 @@ def prepare(parent_path):
             if issuer['cik']!=reviewed['cik']:raise ValueError('PROFESSIONAL_ISSUER_CHANGED_REQUIRES_REVIEW')
             submissions=json.loads(submissions_source[0])
             filings=sec.discover_filings(issuer,submissions)
-            if relative:
-                check_recent_filings(submissions['filings']['recent'], review_clock)
+            event_review=None
             latest={form:next((f['accession'] for f in filings if f['form']==form),None) for form in ['10-K','10-Q','8-K']}
-            if latest!=reviewed['latest_reviewed_filings']:raise ValueError('PROFESSIONAL_NEW_DISCLOSURE_REQUIRES_REVIEW')
+            if relative:
+                if symbol in ('AAPL:US', 'MSFT:US') and issuer.get('registered_tickers') != [symbol[:-3]]:
+                    raise ValueError('S3_REPRICE_LISTED_CLASS_CHANGED')
+                from backend.services.s3_filing_review import adjudicate
+                event_review=adjudicate(symbol,reviewed,submissions['filings']['recent'],submissions_source[1],
+                                        at,latest,root=root,entry=entry)
+            elif latest!=reviewed['latest_reviewed_filings']:
+                raise ValueError('PROFESSIONAL_NEW_DISCLOSURE_REQUIRES_REVIEW')
             actual=signature(operating_bridge(assessment))
             if actual!=expected_signature(reviewed['financial_signature']):raise ValueError('PROFESSIONAL_FINANCIAL_WINDOW_REQUIRES_REVIEW')
             profile=deepcopy(reviewed['profile']);notes=[];proofs=[]
@@ -198,6 +208,8 @@ def prepare(parent_path):
             context['annual_eps_snapshots'][symbol]=reviewed['annual_eps_snapshots']
             checks[symbol]=dict(status='REVALIDATED',financial_signature=actual,latest_filings=latest,evidence=proofs,
                                 **({'reviewed_at': reviewed['reviewed_at']} if relative else {}))
+            if event_review:
+                checks[symbol]['event_review']=event_review
         except (ValueError,KeyError,TypeError,OSError,ArithmeticError) as exc:
             reason=str(exc) if type(exc) is ValueError and str(exc).isupper() else 'PROFESSIONAL_EVIDENCE_REQUIRES_REVIEW'
             failures[symbol]=reason;checks[symbol]=dict(status='INSUFFICIENT_EVIDENCE',reason=reason,
