@@ -61,7 +61,9 @@ socket.create_connection=deny
     assert v1['content']['user_original_judgment']==v2['content']['user_original_judgment']
     events.extend([{'revision':1,'sha256':v1['sha256']},{'revision':2,'sha256':v2['sha256']}])
     async def first_read():
-        async with Client(create_server(settings(path)),mode='legacy') as client:
+        server=create_server(settings(path))
+        assert 'falsified' in server.instructions and 'pure simulations' in server.instructions
+        async with Client(server,mode='legacy') as client:
             tools=(await client.list_tools()).tools
             own=[t for t in tools if t.name in (
                 'get_investment_thesis','get_investment_reviews','get_due_investment_reviews')]
@@ -70,6 +72,10 @@ socket.create_connection=deny
             result=await client.call_tool('get_investment_thesis',{'thesis_id':'synthetic-meituan','revision':2})
             assert not result.is_error,result.content
             assert result.structured_content['items'][0]==v2
+            exact=await client.call_tool('get_investment_thesis',{'symbol':'3690:HK'})
+            assert not exact.is_error and exact.structured_content['items']==[v2]
+            alias=await client.call_tool('get_investment_thesis',{'symbol':'3690.HK'})
+            assert not alias.is_error and alias.structured_content['items']==[]
             assert hashlib.sha256(path.read_bytes()).hexdigest()==before
             bad=await client.call_tool('get_investment_thesis',{'thesis_id':'synthetic-meituan','symbol':'3690:HK'})
             assert bad.is_error
@@ -110,7 +116,9 @@ socket.create_connection=deny
 def test_no_configuration_keeps_original_tools_and_bad_store_fails_readonly(tmp_path,monkeypatch):
     monkeypatch.delenv('WEALTHPILOT_E1_DB_PATH',raising=False)
     async def run():
-        async with Client(create_server(settings()),mode='legacy') as client:
+        unconfigured=create_server(settings())
+        assert 'get_investment_thesis' not in unconfigured.instructions
+        async with Client(unconfigured,mode='legacy') as client:
             original=(await client.list_tools()).tools
         async with Client(create_server(settings(tmp_path/'absent'/'new.db')),mode='legacy') as client:
             configured=(await client.list_tools()).tools
