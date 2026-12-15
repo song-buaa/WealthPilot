@@ -1263,6 +1263,82 @@ def _current_window(issuer, rows, filings, submissions, capture, *, at):
                                         for d,e in vendor_releases if e.date().isoformat() in window}), regular, release, new
 
 
+def _nvda_calendar_proof(issuer, rows, submissions, earnings, status, regular, releases, new, at):
+    """Opt-in evidence for an already filed quarter. Never substitute a vendor EPS.
+
+    Use only with the verified rows and original inputs of one frozen capture.
+    Existing collection and replay retain their original pending decision.
+    """
+    from backend.services.market_data.evidence import stamp
+    try:
+        if (issuer['symbol'], issuer['cik'], issuer['sec_ticker'], issuer['issuer_id']) != (
+                'NVDA:US', '0001045810', 'NVDA', 'SEC_CIK_0001045810'):
+            return None
+        if (new or not status['pending_latest_release'] or status['eps_missing_periods']
+                or earnings['payload']['symbol'] != issuer['sec_ticker']):
+            return None
+        report, release = regular[0], releases[0]
+        latest = status['latest_period']
+        if (report['form'] != '10-Q' or report['report_date'] != latest
+                or any(f['publication_clock_basis'] != 'EXACT_SUBMISSIONS_ACCEPTANCE'
+                       for f in (report, release))):
+            return None
+        recent = submissions['filings']['recent']
+        # discover_filings excludes amendments. Do not silently ignore one here.
+        for form, filed, accession, items in zip(recent['form'], recent['filingDate'],
+                                                 recent['accessionNumber'], recent['items'], strict=True):
+            if _day(filed) < _day(release['filed']):
+                continue
+            if form in ('10-Q/A', '10-K/A', '8-K/A'):
+                return None
+            if form in ('10-Q', '10-K') and accession != report['accession']:
+                return None
+            if form == '8-K' and '2.02' in str(items) and accession != release['accession']:
+                return None
+        vendor = earnings['payload']['quarterlyEarnings']
+        alerts = {(_day(r['reportedDate']), _day(r['fiscalDateEnding'])) for r in vendor
+                  if _day(r['fiscalDateEnding']) > _day(latest)}
+        (announced, label), = alerts
+        accepted = stamp(release['accepted_at'])
+        if (not 1 <= (label - _day(latest)).days <= 6 or (label + timedelta(days=1)).day != 1
+                or label.month != _day(latest).month or label > announced
+                or accepted.date() != announced or not accepted < stamp(report['accepted_at']) <= at):
+            return None
+        refs, facts = {}, set()
+        expected = {f['accession']: f for f in (report, release)}
+        for row in rows:
+            ident = row['official_disclosure']
+            for item in row['financial_observations']:
+                if (item['source_field'] != 'dilutedEPSOrdinary' or item['period_basis'] != 'quarterly'
+                        or item['fiscal_period_end'] != latest):
+                    continue
+                f = expected[ident['accession']]
+                digest = row['source_verification']['document_sha256']
+                if (ident['cik'] != issuer['cik'] or ident['form'] != f['form']
+                        or ident['issuer_id'] != issuer['issuer_id'] or row['symbol'] != issuer['symbol']
+                        or item['accounting_basis'] != 'diluted_eps_ordinary' or item['currency'] != 'USD'
+                        or item['unit'] != 'currency_per_ordinary_share' or item['unit_scale'] != 1
+                        or not re.fullmatch('[a-f0-9]{64}', digest)
+                        or row['record_id'] != f"official:sec:{issuer['cik']}:{f['accession']}:{digest}"
+                        or stamp(row['published_at']) != stamp(f['accepted_at'])
+                        or not stamp(row['published_at']) <= stamp(row['fetched_at']) <= at
+                        or (item.get('period_start_source_refs') and not stamp(item['proof_available_at']) <= at)
+                        or (f is release and (item.get('document_type') != 'EX-99.3'
+                                              or not item.get('period_start_source_refs')))):
+                    return None
+                facts.add((item['fiscal_period_start'], Decimal(str(item['value']))))
+                refs[f['form']] = row['record_id']
+        (start, eps), = facts
+        if (len(refs) != 2 or not eps.is_finite() or len(status['window']) != 4
+                or _day(start) != _day(status['window'][1]) + timedelta(days=1)):
+            return None
+        return dict(method='nvda.sec-calendar.v1', fiscal_period_end=latest,
+                    vendor_label=label.isoformat(), reported_date=announced.isoformat(),
+                    release_ref=refs['8-K'], report_ref=refs['10-Q'])
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError, ArithmeticError):
+        return None
+
+
 def _collect_current_originals(rows, issuer, filings, submissions, digest, current):
     attempts = set()
     for _ in range(MAX_FILINGS + 1):
@@ -1286,6 +1362,12 @@ def _collect_current_originals(rows, issuer, filings, submissions, digest, curre
         attempts.add(target['accession'])
         _append_original(rows, issuer, target, digest, current=True, at=current['at'], fetch=current.get('frozen_fetch'))
     current['result']['original_attempts'] = len(attempts)
+    # Only after the original collection loop: same budget, attempts and source set.
+    if current.get('nvda_calendar_v1') is True:
+        proof = _nvda_calendar_proof(issuer, rows, submissions, current['capture'].get('EARNINGS'),
+                                     status, regular, releases, new, at)
+        if proof:
+            status.update(pending_latest_release=False, nvda_calendar_proof=proof)
 
 
 def _current_domestic_issuer(issuer):
