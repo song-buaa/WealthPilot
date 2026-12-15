@@ -405,6 +405,22 @@ def test_direct_lower_bound_uses_only_qualified_members(frozen, active, amount, 
     assert row["risk_status"] == expected
     assert row["proven_upper_bound_pct"] is None and row["unknown_coverage"]
     assert bool(row["policy_hits"]) == (expected in {"HUMAN_REVIEW", "WARNING"})
+    evidence = row["direct_risk_evidence"]
+    proved = blocker in {None, "no_global_issue"}
+    assert evidence["status"] == ("PARTIAL" if proved else "UNKNOWN")
+    assert evidence["lower_bound_cny"] == (D(amount) if proved else None)
+    assert evidence["lower_bound_pct"] == (D(amount) / 10 if proved else None)
+    assert evidence["qualified_members"] == int(proved)
+    assert evidence["observed_members"] == (1 if blocker == "unknown_denominator" else 2)
+    assert evidence["expires_at"] == (AT + timedelta(minutes=5) if proved else None)
+    member = row["direct_members"][0]["risk_evidence"]
+    assert member["status"] == ("QUALIFIED" if proved else "OBSERVATION_ONLY")
+    assert bool(member["blockers"]) == (not proved)
+    if blocker == "stale_position":
+        assert "POSITION_SOURCE_TIME_UNVERIFIED_OR_STALE" in member["blockers"]
+    if blocker == "stale_account":
+        assert "ACCOUNT_INVENTORY_UNVERIFIED_OR_STALE" in member["blockers"]
+    assert row["direct_members"][-1]["risk_evidence"]["status"] == "OBSERVATION_ONLY"
     if row["policy_hits"]:
         assert result["denominator_cny"] == 1000
         assert row["formal_lower_bound_cny"] == D(amount)

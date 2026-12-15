@@ -209,7 +209,7 @@ def run_company_pool(request, *, archive_root, source_root=None, reuse_sources=N
             raise ValueError('S3_PHASE2_LIVE_CLOCK_OVERRIDE_FORBIDDEN')
         from backend.services.s3_qualification_view import phase2_view
         return phase2_view(start(request,root,portfolio_id,synthetic=synthetic,
-                     frozen_inputs=Path(source_root)/'phase2-inputs.json' if source_root else None))
+                     frozen_inputs=Path(source_root)/'phase2-inputs.json' if source_root else None), root=root)
     if request.method == 'v1.1':
         from backend.services.s3_v11_entry import start
         return start(request, root)
@@ -279,7 +279,7 @@ def read_company_pool(artifact_id, *, archive_root, synthetic=False):
     if bundle['payload']['result']['method_version'] == 's3-phase2.cross-asset.v1':
         from backend.services.s3_phase2.entry import read
         from backend.services.s3_qualification_view import phase2_view
-        return phase2_view(read(bundle,synthetic=synthetic))
+        return phase2_view(read(bundle,synthetic=synthetic), root=path.parent.parent)
     if bundle['payload']['result']['method_version'] == 's3-v1.1.signed-dual-channel.v1':
         from backend.services.s3_v11_entry import read
         return read(path.parent.parent, artifact_id, bundle)

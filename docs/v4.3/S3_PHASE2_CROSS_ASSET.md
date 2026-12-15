@@ -33,3 +33,12 @@
 ### V1.2 历史日线资格
 按当次已核政策研究池 quote_symbol 去重，原八序列优先，再 NVDA 及其余可用美国上市单位。沿用原 20 秒请求预算、四线程和 4.1 日线缓存。美国用供应商复权收盘，伦敦仅原两只累积基金 USD 市价代理。GLDM 代表载体，LI 代表美国 ADS。未接合格 HKD 历史汇率与 BTC 日历的路径不尝试。history_owner_calls 计调用尝试，含缓存，不等同网络次数。
 新卡 history_qualification 区分 NOT_ATTEMPTED、UNAVAILABLE、PARTIAL、QUALIFIED。覆盖只指历史周统计，仍需看各窗起止与实际连续周数，未补齐缺失周，不赋予前瞻估值资格。旧工件不补造尝试状态，保留原报告和哈希。方法文件变化时沿用原完整性与方法漂移提示，复算须原版本。
+
+### V1.3 原生资格阅读视图
+
+沿 [#231 统一台账](https://github.com/song-buaa/WealthPilot/issues/231#issuecomment-7726670023)，4.5 牵头消费，4.4 负责专业投影。原生卡片快照只保留部分字段。start 和 read 在原有 native_qualification_view 下增加 s3.native-layers.v1 阅读字段，研究报告、决策时钟、历史工件、方法哈希及计算结果不变。get 沿用同一任务结果。
+
+- 仅从本次已验证引用定位同一私有归档，核对内容地址、结果摘要、方法、时钟、政策及父子关系。FROZEN_PAYLOAD_HASH_MATCH 表示引用内容匹配，不等于重新认证财务原件。可选的 SEC 索引事件按原清单和索引哈希验证，只用作申报线索。
+- original_professional 保存原判断、未决证据、恢复条件、方法限制及财季。missing_flow_or_eps_periods 是原始覆盖提示，不能替代 missing_eps_periods 或最终经营桥状态。同季多个来源不累加 EPS。
+- fixed_endpoint 仅对应实际重估子件。未重估时为 null，原本无情景的标的不可解读为本次重新评估。common_five_year 单列直接美股仍未取得的共同数值比较资格。外层 scope 保持原生摘要值，reasons 和 recovery 汇总相关线索，具体时点及原因以各层为准。
+- 引用缺失、错父件、跨政策、旧版验证不足或时钟冲突时仅返回 NATIVE_SUMMARY_ONLY，未绑定层为 null。不得补跑研究、推定 FULL 或替换历史报告。

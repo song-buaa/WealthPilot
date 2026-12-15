@@ -91,17 +91,21 @@ def _direct_conflict(ref, issuer, coverage, assignment):
             or any(ref in coverage.get(domain, {}).get("asset_refs", []) for domain in ("gold", "btc")))
 
 
-def _direct_position_expiry(row, account, item, at):
+def _direct_position_evidence(row, account, item, at):
     """Prove freshness on this member using the existing strict inventory and price gates."""
     from app.asset_views import _source_current, _stored_fx_current
     from backend.services.execution_plan.market_hours import valuation_quality
     from backend.services.investable_assets import _inventory_current
 
-    if (item.issues or not row.get("broker") or row["broker"] != account.get("broker")
-            or not _inventory_current(account, at, strategic=False)
-            or not _source_current(row.get("positions_as_of"), at)
-            or not _stored_fx_current(row, at)):
-        return None
+    blockers = list(item.issues)
+    if not row.get("broker") or row["broker"] != account.get("broker"):
+        blockers.append("ACCOUNT_SOURCE_IDENTITY_UNVERIFIED")
+    if not _inventory_current(account, at, strategic=False):
+        blockers.append("ACCOUNT_INVENTORY_UNVERIFIED_OR_STALE")
+    if not _source_current(row.get("positions_as_of"), at):
+        blockers.append("POSITION_SOURCE_TIME_UNVERIFIED_OR_STALE")
+    if not _stored_fx_current(row, at):
+        blockers.append("FX_STORED_VALUATION_UNVERIFIED")
     symbol = row.get("security_symbol") or row.get("symbol") or ""
     market = symbol.rpartition(":")[2]
     price_at, basis = row.get("price_as_of"), row.get("price_time_basis")
@@ -111,9 +115,11 @@ def _direct_position_expiry(row, account, item, at):
         basis = "close" if quote["freshness"] == "RECENT_CLOSE" else None
     price = valuation_quality(price_at, market, at=at, basis=basis, for_allocation=True)
     if price["reason_code"] is not None:
-        return None
+        blockers.append(price["reason_code"])
+    if blockers:
+        return None, sorted(set(blockers))
     expiry = min(clock(row["positions_as_of"]), clock(account["account_synced_at"])) + timedelta(minutes=5)
-    return min(expiry, price.get("valid_until") or expiry)
+    return min(expiry, price.get("valid_until") or expiry), []
 
 
 def _issuer_rules(snapshot):
@@ -245,7 +251,8 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
     risk_denominator = (None if registered and source_issues & {
         "STALE_ANALYSIS_VIEW", "PRICE_STALE", "STALE_ACCOUNT_SYNC", "ACCOUNT_LAST_GOOD_OR_INVENTORY_UNVERIFIED"}
         else denominator)
-    qualify_direct = (registered and scenario is None and denominator is not None
+    current_direct_evidence = registered and scenario is None
+    qualify_direct = (current_direct_evidence and denominator is not None
                       and "STALE_ANALYSIS_VIEW" not in source_issues)
     accounts = {a["account_ref"]: a for a in quality.get("investable_accounts", quality.get("accounts", []))}
 
@@ -289,17 +296,22 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
         # a proven breach when B3 cannot assign a bucket, unless facts conflict.
         if issuer and not _direct_conflict(ref, issuer, coverage, assignment):
             direct[issuer] += amount
-            if qualify_direct:
-                expiry = _direct_position_expiry(row, accounts.get(row.get("account_ref"), {}), item, at)
-                if expiry is not None:
-                    fresh_direct[issuer].append((amount, expiry))
-                else:
-                    coverage_issues.add("DIRECT_RISK_EVIDENCE_UNVERIFIED")
-                    unknown_cny += amount
-            members[issuer].append({"source_ref": ref, "symbol": row.get("symbol"),
-                                    "security_symbol": row.get("security_symbol") or row.get("symbol"),
-                                    "currency": row.get("original_currency") or row.get("currency"),
-                                    "account_ref": row.get("account_ref"), "amount_cny": amount})
+            member = {"source_ref": ref, "symbol": row.get("symbol"),
+                      "security_symbol": row.get("security_symbol") or row.get("symbol"),
+                      "currency": row.get("original_currency") or row.get("currency"),
+                      "account_ref": row.get("account_ref"), "amount_cny": amount}
+            if current_direct_evidence:
+                expiry, blockers = None, ["DENOMINATOR_OR_VIEW_UNQUALIFIED"]
+                if qualify_direct:
+                    expiry, blockers = _direct_position_evidence(row, accounts.get(row.get("account_ref"), {}), item, at)
+                    if expiry is not None:
+                        fresh_direct[issuer].append((amount, expiry))
+                    else:
+                        coverage_issues.add("DIRECT_RISK_EVIDENCE_UNVERIFIED")
+                        unknown_cny += amount
+                member["risk_evidence"] = {"status": "QUALIFIED" if expiry is not None else "OBSERVATION_ONLY",
+                                           "expires_at": expiry, "blockers": blockers}
+            members[issuer].append(member)
             continue
         stock_etf = verified and row.get("vehicle_type") == "ETF" and row.get("economic_asset_class") == "EQUITY"
         symbol = row.get("symbol")
@@ -400,6 +412,17 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
                 "risk_evidence_expires_at": expires_at if evidence_expiry is None else min(expires_at, evidence_expiry),
             }
         repayment = _critical(proved_lower, formal_denominator, review.threshold, complete)
+        direct_proof = {}
+        if current_direct_evidence and members[issuer]:
+            direct_proof["direct_risk_evidence"] = {
+                "status": ("UNKNOWN" if not qualified_members else "QUALIFIED"
+                           if len(qualified_members) == len(members[issuer]) else "PARTIAL"),
+                "lower_bound_cny": proved_direct if qualified_members else None,
+                "lower_bound_pct": _percent(proved_direct, denominator) if qualified_members else None,
+                "qualified_members": len(qualified_members),
+                "observed_members": len(members[issuer]),
+                "expires_at": min(evidence_expiry, projection.valid_until) if qualified_members else None,
+            }
         issuer_rows[issuer] = {
             "issuer_name": listing_names.get(issuer) or ISSUERS[issuer][0],
             "direct_cny": direct[issuer], "direct_pct": _percent(direct[issuer], denominator),
@@ -409,7 +432,7 @@ def _analyze(view, projection, session, at, etf_evidence, evidence_pins, classif
             "known_lower_bound_cny": lower, "known_lower_bound_pct": _percent(lower, denominator),
             "proven_upper_bound_pct": _percent(lower, denominator) if complete else None,
             "risk_status": risk, "policy_hits": hits, "unknown_coverage": not complete,
-            "repayment_threshold": repayment, **proof,
+            "repayment_threshold": repayment, **proof, **direct_proof,
         }
     btc_risk, btc_hits = _risk(btc_rules, btc_amount, risk_denominator, btc_complete)
     if scenario is not None:
