@@ -107,7 +107,8 @@ def qualify_price(root, manifest, payload, card, cutoff, *, live):
         return qualify_meta_close(root, entry, symbol, bridge['reviewed_at'],
                                   bridge['definition']['reported']['share_date'], earliest, cutoff)
     if card.get('valuation_method') == ALPHABET_METHOD:
-        return qualify_class_c_close(root,entry,symbol,card['holder_equity_bridge']['reviewed_at'],earliest,cutoff)
+        return qualify_class_c_close(root,entry,symbol,card['holder_equity_bridge']['reviewed_at'],earliest,cutoff,
+                                     refresh=True, parent=card.get('class_c_bridge_quote', {}).get('event_review'))
     reviewed = registry(relative=payload['professional_context'].get('relative_policy',False))['companies'][symbol]
     sub = source(root, entry['submissions'], 'https://data.sec.gov/submissions/CIK'+reviewed['cik']+'.json',
                  earliest, cutoff)
@@ -176,7 +177,7 @@ def qualify_meta_close(root, entry, symbol, reviewed_at, share_date, earliest, c
                 holder_basis='CLASS_A_BEFORE_POTENTIAL_CLASS_C_DISTRIBUTION')
 
 
-def qualify_class_c_close(root, entry, symbol, reviewed_at, earliest, cutoff):
+def qualify_class_c_close(root, entry, symbol, reviewed_at, earliest, cutoff, *, refresh=False, parent=None):
     from backend.services.s3_method_research import identity_projection
     from research_v2 import sec_disclosures as sec
 
@@ -186,9 +187,25 @@ def qualify_class_c_close(root, entry, symbol, reviewed_at, earliest, cutoff):
     issuer, _, _ = identity_projection(symbol,directory,sub)
     if issuer['cik'] != '0001652044' or issuer['sec_ticker'] != 'GOOG':
         raise ValueError('S3_REPRICE_LISTED_CLASS_CHANGED')
-    check_recent_filings(json.loads(sub[0])['filings']['recent'],review)
-    return dict(listed_close(root,entry,symbol,'2026-10-21',earliest,cutoff),
-                holder_basis='CLASS_C_FROM_2026_10_21_SHARE_OBSERVATION_AND_SPLIT_WINDOW')
+    from backend.services import s3_filing_review as events
+    recent = json.loads(sub[0])['filings']['recent']
+    profile = events.alphabet_profile()
+    known = json.loads((archive.ROOT/events.BOOK).read_text())[symbol]
+    receipt = None
+    if cutoff >= engine.stamp(known['known_at']):
+        if (engine.stamp(profile['reviewed_at']) != review
+                or issuer.get('registered_tickers') != known['registered_tickers']):
+            raise ValueError(events.REJECT)
+        verified = events.reviewed_set(symbol,profile,recent,engine.stamp(sub[1]),cutoff)
+        receipt = events.bind_review(symbol,verified,cutoff,root=None if refresh else root,
+                                     entry=entry,parent=parent)
+    else:
+        check_recent_filings(recent,review)
+    quote = dict(listed_close(root,entry,symbol,'2026-10-21',earliest,cutoff),
+                 holder_basis='CLASS_C_FROM_2026_10_21_SHARE_OBSERVATION_AND_SPLIT_WINDOW')
+    if receipt:
+        quote['event_review'] = receipt
+    return quote
 
 
 def qualify_ant_close(root, entry, reviewed_at, earliest, cutoff):

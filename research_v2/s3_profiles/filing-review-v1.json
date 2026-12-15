@@ -282,5 +282,99 @@
         "F Common Stock 449.257"
       ]
     }
+  },
+  "GOOG:US": {
+    "cik": "0001652044",
+    "profile_digest": "93bd0f502b66a10be0e70ecea42cbdfd4bfa24f9638d29ce48aa5ad04a36a0dc",
+    "known_at": "2026-12-15T08:05:28.722388+00:00",
+    "registered_tickers": [
+      "GOOG",
+      "GOOGL",
+      "GOOGM",
+      "GOOGN"
+    ],
+    "events": {
+      "0001193125-26-485643": [
+        "4",
+        "2026-12-02",
+        "2026-12-03T00:18:42.000Z",
+        "xslF345X06/ownership.xml",
+        "",
+        "bf245adc45f032b167a05ca1719d99589bb5d4cf10cc9d60839e74bf409b0219",
+        "Class B converted 58220 to A 1:1; gifts of A and C, no aggregate issuance"
+      ],
+      "0001193125-26-485640": [
+        "4",
+        "2026-12-02",
+        "2026-12-03T00:17:50.000Z",
+        "xslF345X06/ownership.xml",
+        "",
+        "2239916fad770ec09704f47093b0b4462b87fbd5bba974ca42f1327d123e6fe2",
+        "Class C secondary sale 82"
+      ],
+      "0001921094-26-001265": [
+        "144",
+        "2026-12-01",
+        "2026-12-01T21:01:06.000Z",
+        "xsl144X01/primary_doc.xml",
+        "",
+        "07c17b47b43120bc94a2b57784c2efab129795021195773db5981d8645be6d62",
+        "Class C proposed sale 82, not incremental issuance"
+      ],
+      "0001193125-26-482552": [
+        "4",
+        "2026-11-30",
+        "2026-12-01T02:07:42.000Z",
+        "xslF345X06/ownership.xml",
+        "",
+        "65dcc4827559b1b28dbcba7cc7aeed2841ff4505a03d5013fbc3ca8bdca1e935",
+        "Prior GSU vesting and tax withholding; Class C acquired 1998"
+      ],
+      "0001193125-26-482550": [
+        "4",
+        "2026-11-30",
+        "2026-12-01T02:06:56.000Z",
+        "xslF345X06/ownership.xml",
+        "",
+        "88a8fd4075ce8a30568889f9bd3d85802ec6d3f78b04ef0fbfed5276f67743b9",
+        "Prior GSU vesting and tax withholding; Class C acquired 3671"
+      ],
+      "0001193125-26-482548": [
+        "4",
+        "2026-11-30",
+        "2026-12-01T02:06:45.000Z",
+        "xslF345X06/ownership.xml",
+        "",
+        "f1774bd76eb3b774151f4e84b79c8832aeadf083dc450a692a7a2fc7cec9148a",
+        "Prior GSU vesting and tax withholding; Class C acquired 1626"
+      ],
+      "0001193125-26-482547": [
+        "4",
+        "2026-11-30",
+        "2026-12-01T02:06:37.000Z",
+        "xslF345X06/ownership.xml",
+        "",
+        "3d7c24da4c0085258715793294a7df7dba7f48293cf756994005202691af73a8",
+        "Prior GSU vesting and tax withholding; Class C acquired 1626"
+      ],
+      "0001193125-26-482545": [
+        "4",
+        "2026-11-30",
+        "2026-12-01T02:06:29.000Z",
+        "xslF345X06/ownership.xml",
+        "",
+        "e3709db0218a3f682728134cbe5f859ea4cec2bf1541f16898378f710a712807",
+        "Prior GSU vesting and tax withholding; Class C acquired 487"
+      ],
+      "0001193125-26-482544": [
+        "4",
+        "2026-11-30",
+        "2026-12-01T02:06:24.000Z",
+        "xslF345X06/ownership.xml",
+        "",
+        "17f9a92f769c90fbfef58bc35668046f3f459fecf0695dc3d785fac4af5cd400",
+        "Prior GSU vesting and tax withholding; Class C acquired 1765"
+      ]
+    }
   }
 }

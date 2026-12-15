@@ -12,6 +12,14 @@ CODE = 'backend/services/s3_filing_review.py'
 REJECT = 'S3_REPRICE_NEW_FILING_REQUIRES_RESEARCH'
 
 
+def alphabet_profile():
+    # Pin the exact reviewed dossier and Class C economic bridge together.
+    from backend.services import s3_relative_profiles, s3_multimethod
+    dossier = s3_relative_profiles.registry()['companies']['GOOG:US']
+    method = json.loads((archive.ROOT / s3_multimethod.BOOK).read_text())['GOOG:US']
+    return dict(dossier, method_digest=archive.digest(method))
+
+
 def reviewed_set(symbol, profile, recent, fetched, at):
     from backend.services.s3_relative_value import require_review_clock
     original = require_review_clock(profile['reviewed_at'], at)
@@ -73,7 +81,7 @@ def capture(symbol, profile, recent, entry, store, at):
 
 def adjudicate(symbol, profile, recent, fetched, at, latest, *, root=None, entry=None, parent=None):
     """Reprice only against a replayed parent's evidence and exactly the same index events."""
-    from backend.services.s3_relative_value import check_recent_filings, source
+    from backend.services.s3_relative_value import check_recent_filings
     expected = dict(profile['latest_reviewed_filings'])
     try:
         check_recent_filings(recent, stamp(profile['reviewed_at']))
@@ -92,6 +100,11 @@ def adjudicate(symbol, profile, recent, fetched, at, latest, *, root=None, entry
             expected['8-K']=accession
     if latest != expected:
         raise ValueError(REJECT)
+    return bind_review(symbol, review, at, root=root, entry=entry, parent=parent)
+
+
+def bind_review(symbol, review, at, *, root=None, entry=None, parent=None):
+    from backend.services.s3_relative_value import source
     receipt = dict(version='s3.event-review.v1',symbol=symbol,known_at=review['known_at'],
                    review_sha256=archive.digest(review),accessions=sorted(review['events']))
     if root is None:

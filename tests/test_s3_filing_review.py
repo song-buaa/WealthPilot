@@ -13,7 +13,10 @@ from scripts.s3_requalification_pilot import REVIEW
 
 def test_review_scope():
     book = json.loads((review.archive.ROOT / review.BOOK).read_text())
-    assert set(book) == {'AAPL:US', 'MSFT:US'}
+    assert set(book) == {'AAPL:US', 'MSFT:US', 'GOOG:US'}
+    goog = book['GOOG:US']
+    assert goog['profile_digest'] == review.archive.digest(review.alphabet_profile())
+    assert sorted(e[0] for e in goog['events'].values()) == ['144'] + ['4'] * 8
     apple = book['AAPL:US']
     assert all(apple[k] == REVIEW[k] for k in ('cik', 'known_at', 'profile_digest'))
     assert {k: (*e[:3], e[5]) for k, e in apple['events'].items()} == REVIEW['events']
@@ -86,3 +89,70 @@ def test_only_new_nvda_capture_and_explicit_replay():
         current._calendar_options('TSLA:US', opt)
     with pytest.raises(ValueError):
         current._calendar_options('NVDA:US', dict(nvda_calendar_v1='yes'))
+
+
+def test_class_c_review_requires_exact_originals_and_replayed_parent(tmp_path, monkeypatch):
+    from backend.services import s3_method_research as identity, s3_relative_value as rv
+    from research_v2 import sec_disclosures as sec
+
+    symbol = 'GOOG:US'
+    profile = review.alphabet_profile()
+    book = json.loads((review.archive.ROOT / review.BOOK).read_text())
+    row = book[symbol]
+    at = review.stamp(row['known_at']) + timedelta(minutes=2)
+    keys = ['accessionNumber','form','filingDate','acceptanceDateTime','primaryDocument','items']
+    items = row['events']
+    recent = dict(zip(keys, map(list, zip(*[[k, *e[:5]] for k,e in items.items()]))))
+    for accession, event in items.items():
+        event[5] = sha256(review.url(row['cik'], accession).encode()).hexdigest()
+    monkeypatch.setattr(review, 'BOOK', tmp_path/'book.json')
+    review.BOOK.write_text(json.dumps(book))
+    issuer = dict(cik=row['cik'], sec_ticker='GOOG', registered_tickers=row['registered_tickers'])
+    monkeypatch.setattr(identity, 'identity_projection', lambda *args: (issuer, None, None))
+    monkeypatch.setattr(rv, 'listed_close', lambda *args: dict(price='100'))
+
+    def store(body, record, path):
+        (tmp_path/path).write_bytes(body)
+        return dict(record, path=path, sha256=sha256(body).hexdigest(), fetched_at=at.isoformat())
+
+    def index(data):
+        return store(json.dumps({'filings':{'recent':data}}).encode(),
+                     dict(url='https://data.sec.gov/submissions/CIK0001652044.json'), 'sub.json')
+
+    entry = dict(directory=store(b'{}', dict(url=sec.DIRECTORY), 'directory.json'), submissions=index(recent))
+    monkeypatch.setattr(sec, '_fetch', lambda url: (url.encode(), at.isoformat()))
+    review.capture(symbol, profile, recent, entry, store, at)
+    monkeypatch.setattr(sec, '_fetch', lambda url: pytest.fail('network'))
+
+    def settle(time=at, **kwargs):
+        return rv.qualify_class_c_close(tmp_path, entry, symbol, profile['reviewed_at'],
+                                        at-timedelta(hours=1), time, **kwargs)
+
+    parent = settle()['event_review']
+    assert len(parent['accessions']) == 9
+    assert settle(refresh=True, parent=parent)['event_review'] == parent
+    for bad in (None, dict(parent, review_sha256='changed')):
+        with pytest.raises(ValueError):
+            settle(refresh=True, parent=bad)
+    with pytest.raises(ValueError, match='WINDOW_EXPIRED'):
+        settle(time=at+timedelta(days=31))
+    with pytest.raises(ValueError):
+        settle(time=at-timedelta(hours=1))
+    for data in ({k:v[1:] for k,v in recent.items()}, {k:v+v[:1] for k,v in recent.items()},
+                 dict(recent, accessionNumber=['other', *recent['accessionNumber'][1:]])):
+        entry['submissions'] = index(data)
+        with pytest.raises(ValueError):
+            settle(refresh=True, parent=parent)
+    entry['submissions'] = index(recent)
+    for key, value in [('sec_ticker','GOOGL'), ('cik','wrong'), ('registered_tickers',['GOOG'])]:
+        with monkeypatch.context() as patch:
+            patch.setitem(issuer, key, value)
+            with pytest.raises(ValueError):
+                settle()
+    rec = entry['reviewed_events'].pop(next(iter(items)))
+    with pytest.raises(ValueError, match='ORIGINAL_REQUIRED'):
+        settle()
+    entry['reviewed_events'][next(iter(items))] = rec
+    (tmp_path/rec['path']).write_bytes(b'altered')
+    with pytest.raises(ValueError, match='SOURCE_CLOCK_OR_IDENTITY'):
+        settle()
