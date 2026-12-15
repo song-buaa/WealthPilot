@@ -188,6 +188,8 @@ C 的原 MCP Policy Context `scope=risk` 现在可显式传入既有 `snapshot_i
 
 当前组合的 MCP Policy Context（`scope=risk`，无标的及历史 ID）在 `risk_diagnostic` 中同时列示 C 已证实的发行人命中。只使用同一资产 SHA、分析时点及 ACTIVE 引用下仍有效的 `concentration.issuers[].policy_hits`，保留 `LOWER_BOUND_ONLY`、未知覆盖及非执行属性。ETF 观察值、情景结果及过期证据不产生正式命中，交易前检查及显式历史读取不变。
 
+登记资产 C 结果区分观察到的直持金额与已通过原账户、持仓时钟、估值和汇率资格的直持下限。发行人 `direct_risk_evidence` 列示原分母下已证直持下限及成员覆盖，即使下限未命中规则也可解释。仅观察时其下限为 null，成员 `risk_evidence.blockers` 保留实际门禁。已证直持覆盖不等于 ETF 已穿透。正式规则命中仍以原 `policy_hits` 为准，旧观察字段保留兼容。
+
 ### 登记资产分母（按已生效政策选择）
 
 已签发政策的结构化分母为 `REGISTERED_NON_PENSION_ASSETS` 时，Allocation、组合只读估算及集中度使用同一个 Portfolio/Wealth 投影。以最近成功的券商库存与当前登记的手工资产为范围。独立行情按冻结的 #189 参考值核对，缺参考行情时披露券商估值口径。非养老资产保留在分母内，无法映射的金额单列。已登记养老、负债及负现金分别披露。生活、应急或偿债用途及公积金取用限制继续用于资金规划，纳入分母不授予资金使用或交易权限。
