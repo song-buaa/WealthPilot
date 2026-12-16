@@ -93,6 +93,10 @@ ChatGPT 消费原专业结论后再次组织、解释和回答。它没有替代
 
 正常异步单标结果的 `stage_diagnostics` 只记录 Planning、Executing、Expressing、Reviewing 的安全阶段状态及专业结果资格。`missing_stages` 可标识已完成阶段后的结果资格失败。阶段无回执时保留未观测状态，空数组不代表专业分析成功。
 
+### S6 执行计划试算（4.5，候选）
+
+现有 MCP Server 直接将显式输入传入 [S6](S6_EXECUTION_PLAN.md)。客户端按需从已有只读入口取得证据，服务端仅做确定性计算。复用 execution_batch 整单位向下取整，不经过旧 Web 生成、确认或交易链路。D 继续负责组合后果，E/F 继续负责决定与复核。无新服务、状态、依赖或后台调用。
+
 ## 4. 原 PEER 与内部 Skills 保留
 
 | Agent | 职责 | 代码 |
