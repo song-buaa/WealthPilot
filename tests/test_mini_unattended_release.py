@@ -145,3 +145,33 @@ def test_shared_release_stays_stopped_after_ddl_failure(tmp_path, monkeypatch):
     assert steps == ["preflight", "local-preflight", "local-backup", "stop", "stop", "local-restore"]
     with pytest.raises(ValueError, match="SHARED_RELEASE_PENDING_OPERATOR_RECOVERY"):
         mini.cutover("4" * 40)
+
+
+def test_shared_release_copies_contract_with_service_python(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(mini.__file__).parent))
+    from shared_release import SharedRelease
+
+    migration = SharedRelease.__new__(SharedRelease)
+    migration.directory = tmp_path / "diagnostics"
+    migration.directory.mkdir()  # An empty directory may survive a pre-DDL failure.
+    migration.contract = tmp_path / "contract.json"
+    migration.contract.write_bytes(b"private fixture")
+    migration.release = tmp_path
+    migration.deploy = SimpleNamespace(DBS=())
+    migration.verify_closed = lambda: None
+
+    def owner(*args):
+        subprocess.run([sys.executable, *args], check=True, capture_output=True, text=True)
+
+    def migrate(*args):
+        assert args[0] == "plan"
+        assert (migration.directory / "database-contract.before.json").read_bytes() == b"private fixture"
+        raise ValueError("STOP_BEFORE_SYNTHETIC_DDL")
+
+    migration.owner = owner
+    migration.migrate = migrate
+    with pytest.raises(ValueError, match="STOP_BEFORE_SYNTHETIC_DDL"):
+        migration.apply()

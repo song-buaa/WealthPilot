@@ -18,6 +18,11 @@ TOOL = Path("/private/etc/wealthpilot/unattended")
 SUDOERS = Path("/private/etc/sudoers.d/wealthpilot-unattended")
 ORIGINAL = "10a2cafe94db838526a4fd9cc122991afc3c88d5c8082f821a99e32150858cf1"
 PAYLOAD = ("unattended_release.py", "shared_release.py", "manual_wealth_bridge.py")
+V2_ORIGINAL = {
+    "unattended_release.py": "e092b49b9d5b3076761ee8eb4b9a10387072b456a9cf72808a75b3cf318ba092",
+    "shared_release.py": "e9a3a12a98df6b775486349277ac525af9669c334c7c4f04527fbc22038b6287",
+    "manual_wealth_bridge.py": "dbf665b89c64331c1f2d428313562ccdcfb2bd2e733cb1496afb1c440b1af811",
+}
 RULE = b"songbin ALL=(root) NOSETENV: NOPASSWD: /private/etc/wealthpilot/unattended/root probe, /private/etc/wealthpilot/unattended/root apply [0-9a-f]*, /private/etc/wealthpilot/unattended/root migrate [0-9a-f]*\n"
 
 
@@ -68,26 +73,39 @@ def install(payload):
                 if (TOOL / name).read_bytes() != payload[name]:
                     raise ValueError("INSTALLED_PAYLOAD_MISMATCH")
             return
-        if (hashlib.sha256(old_code).hexdigest() != ORIGINAL
-                or any((TOOL / name).exists() or (TOOL / name).is_symlink() for name in PAYLOAD[1:])):
-            raise ValueError("INSTALL_BASELINE_CHANGED")
         old_rule = SUDOERS.read_bytes()
-        if b"unattended/root migrate" in old_rule or (TOOL / "shared-release.pending").exists():
-            raise ValueError("INSTALL_REQUIRES_IDLE_V1")
-        archive = TOOL / "v1-before-v2"
+        if (TOOL / "shared-release.pending").exists():
+            raise ValueError("INSTALL_REQUIRES_IDLE_RELEASE")
+        prior = {PAYLOAD[0]: old_code}
+        if old_rule == RULE:
+            for name, digest in V2_ORIGINAL.items():
+                checked(TOOL / name)
+                data = (TOOL / name).read_bytes()
+                if hashlib.sha256(data).hexdigest() != digest:
+                    raise ValueError("INSTALL_BASELINE_CHANGED")
+                prior[name] = data
+            archive = TOOL / "v2.0-before-v2.0.1"
+        else:
+            if (hashlib.sha256(old_code).hexdigest() != ORIGINAL
+                    or b"unattended/root migrate" in old_rule
+                    or any((TOOL / name).exists() or (TOOL / name).is_symlink() for name in PAYLOAD[1:])):
+                raise ValueError("INSTALL_BASELINE_CHANGED")
+            archive = TOOL / "v1-before-v2"
         archive.mkdir(mode=0o700)
-        for path, raw in ((archive / PAYLOAD[0], old_code), (archive / "sudoers", old_rule)):
-            atomic(path, raw, 0o400)
+        for name, data in {**prior, "sudoers": old_rule}.items():
+            atomic(archive / name, data, 0o400)
         for name in PAYLOAD:
             compile(payload[name], name, "exec")
-        for name in PAYLOAD[1:]:
+        for name in (*PAYLOAD[1:], PAYLOAD[0]):
             path = TOOL / name
-            cleanup.callback(path.unlink, missing_ok=True)
+            if name in prior:
+                cleanup.callback(atomic, path, prior[name], 0o444)
+            else:
+                cleanup.callback(path.unlink, missing_ok=True)
             atomic(path, payload[name], 0o444)
-        cleanup.callback(atomic, existing, old_code, 0o444)
-        atomic(existing, payload[PAYLOAD[0]], 0o444)
-        cleanup.callback(atomic, SUDOERS, old_rule, 0o440, validate_sudoers)
-        atomic(SUDOERS, RULE, 0o440, validate_sudoers)
+        if old_rule != RULE:
+            cleanup.callback(atomic, SUDOERS, old_rule, 0o440, validate_sudoers)
+            atomic(SUDOERS, RULE, 0o440, validate_sudoers)
         validate_sudoers("/private/etc/sudoers")
         cleanup.pop_all()
 
