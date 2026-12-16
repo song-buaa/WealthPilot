@@ -129,3 +129,38 @@ def test_cumulative_reserve_and_late_stage_recalculation():
     assert run(starting_quantity=None)["comparison"] == []
     with pytest.raises(ValueError):
         run(stages=[dict(session=0, cumulative_quantity=60)], due_quantity=40)
+
+
+@pytest.mark.parametrize("limit,planned,cap", [(12, 8, 8), (10, 9, 9), (8, 0, 12)])
+def test_buy_cap_uses_limit_even_when_fill_condition_is_unmet(limit, planned, cap):
+    r = buy(stages=[dict(session=0, limit_price=limit)])
+    flat = r["comparison"][0]
+    assert flat["immediate"]["quantity"] == "9"
+    assert int(flat["staged"]["quantity"]) == planned
+    assert int(r["progress"]["new_quantity_cap"]) == cap
+    assert cap * limit + 1 <= 100 < (cap + 1) * limit + 1
+    assert ("BUY_LIMIT_NOT_MET_RESOURCE_CAP_ONLY" in r["limitations"]) == (limit < 10)
+    assert not r["execution_authorized"]
+
+
+def test_buy_limit_cumulative_budget_net_cash_and_mixed_prices():
+    inputs = dict(stages=[dict(session=0, cumulative_budget=65, limit_price=12),
+                          dict(session=1, cumulative_budget=90),
+                          dict(session=3, cumulative_budget=100, limit_price=25)],
+                  fills=[event(1, side="BUY", cost_including_fees=11)],
+                  orders=[order(1, side="BUY", cost_including_fees=13)])
+    # At T: (65 - 11 - 13 - 1) / 12. Net cash already excludes the freeze.
+    assert buy(**inputs, net_cash=76)["progress"]["new_quantity_cap"] == "3"
+    mixed = buy(**inputs, elapsed_session=1, net_cash=76)
+    assert mixed["progress"]["new_quantity_cap"] == "5"
+    assert "BUY_CAP_AT_HIGHEST_DUE_PRICE" in mixed["limitations"]
+    assert buy(**inputs, elapsed_session=1, net_cash=34)["progress"]["new_quantity_cap"] == "2"
+    assert buy(**inputs, elapsed_session=3, net_cash=76)["progress"]["new_quantity_cap"] == "3"
+    assert buy(**inputs, elapsed_session=3, net_cash=76, lot=2)["progress"]["new_quantity_cap"] == "2"
+
+
+@pytest.mark.parametrize("key", ["price", "as_of", "net_cash", "lot", "fee", "fills", "orders"])
+def test_limit_does_not_replace_missing_evidence(key):
+    r = buy(stages=[dict(session=0, limit_price=12)], **{key: None})
+    assert r["status"] == "PARTIAL"
+    assert r["progress"]["new_quantity_cap"] is None

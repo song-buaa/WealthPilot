@@ -233,7 +233,7 @@ def _sum(rows, field):
     return sum((getattr(row, field) for row in rows), ZERO)
 
 
-def _progress(p, target, due, due_budget, notes):
+def _progress(p, target, due, due_budget, due_stages, notes):
     executions = _evidence(p, p.fills, "FILLS", notes)
     active = _evidence(p, p.orders, "ORDERS", notes)
     filled = _sum(executions, "quantity")
@@ -257,7 +257,14 @@ def _progress(p, target, due, due_budget, notes):
                 if available is not None:
                     available = min(balance, available)
         if None not in (available, p.price, p.fee, p.lot):
-            cap = _units(available - p.fee, p.price, p.lot)
+            # Progress is cumulative. Without per-stage attribution, reserve at
+            # the highest eligible batch price, never at a future checkpoint.
+            prices = {stage.limit_price or p.price for stage in due_stages}
+            if len(prices) > 1:
+                notes.append("BUY_CAP_AT_HIGHEST_DUE_PRICE")
+            if prices and min(prices) < p.price:
+                notes.append("BUY_LIMIT_NOT_MET_RESOURCE_CAP_ONLY")
+            cap = _units(available - p.fee, max(prices), p.lot) if prices else ZERO
     elif p.net_sellable is not None and p.lot and filled is not None and opened is not None:
         cap = _floor(p.net_sellable, p.lot)
         if p.starting_quantity is not None:
@@ -374,7 +381,7 @@ def _evaluate(p):
             if not move and staged["shortfall"]:
                 notes.append("STAGED_TARGET_NOT_REACHED")
     nominal = p.nominal
-    progress = _progress(p, target, due, due_budget, notes)
+    progress = _progress(p, target, due, due_budget, schedule[:count], notes)
     if not sized:
         progress["new_quantity_cap"] = None
     if p.budget is not None and target is None and p.deadline is not None:
