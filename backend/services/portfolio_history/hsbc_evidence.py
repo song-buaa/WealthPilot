@@ -180,17 +180,27 @@ def _insert_only(action, table, field, database, source):
     return sqlite3.SQLITE_DENY
 
 
-def _discover(gmail, since_ms):
+def _discover(gmail, since_ms, *, incremental=False):
     # Seven-day overlap for missed schedules. Never scan earlier than private activation.
-    floor = max(since_ms, int(datetime.now(timezone.utc).timestamp() * 1000) - 7 * 86400000)
+    floor = since_ms if incremental else max(
+        since_ms, int(datetime.now(timezone.utc).timestamp() * 1000) - 7 * 86400000)
     query = (f'from:{SENDER} after:{floor // 1000} '
              '{subject:"Fund transfer credit advice" subject:"Successful payment transfer"}')
-    page = gmail.get("", q=query, maxResults=50)
-    _require(not page.get("nextPageToken"))
-    return [row["id"] for row in page.get("messages", [])]
+    ids, seen = [], set()
+    options = {"q": query, "maxResults": 50}
+    for _ in range(5 if incremental else 1):
+        page = gmail.get("", **options)
+        ids.extend(row["id"] for row in page.get("messages", []))
+        token = page.get("nextPageToken")
+        if not token:
+            return ids
+        _require(token not in seen)
+        seen.add(token)
+        options["pageToken"] = token
+    _require(False)
 
 
-def scheduled_hsbc(gmail, archive, database, contract, config, *, approved_only=False):
+def scheduled_hsbc(gmail, archive, database, contract, config, *, approved_only=False, incremental=False):
     """Independent investment session, no use of the consumption writer or its allowlist."""
     from sqlalchemy import create_engine
     from sqlalchemy.pool import NullPool
@@ -214,7 +224,7 @@ def scheduled_hsbc(gmail, archive, database, contract, config, *, approved_only=
         _require(type(floor) is int and len(str(floor)) == 13)
         if floor <= datetime.now(timezone.utc).timestamp() * 1000:
             try:
-                ids = ids + _discover(gmail, floor)
+                ids = ids + _discover(gmail, floor, incremental=incremental)
             except Exception:
                 rejected += 1
     engine = create_engine("sqlite://", poolclass=NullPool, creator=lambda: writer_connection(database, contract))

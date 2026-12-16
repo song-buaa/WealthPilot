@@ -21,7 +21,7 @@ from sqlalchemy.orm import sessionmaker
 
 from backend.services.consumption.analytics import ConsumptionAnalyticsService
 from backend.services.consumption.contracts import source_file_hash
-from backend.services.consumption.gmail_auth import private_directory
+from backend.services.consumption.gmail_auth import private_directory, write_private
 from backend.services.consumption.gmail_auth import refresh
 from backend.services.consumption.gmail_collector import CCB, CMB, WECHAT, Gmail, GmailRequestError, collect
 from backend.services.consumption.gmail_ingest import CCB_QUALITY_DECISIONS, CCB_REVIEWS, RECEIPTS, ingest_archive
@@ -245,6 +245,65 @@ class SyncRuntime:
             os.close(fd)
             raise
 
+    def hsbc_interval(self):
+        source = self.hsbc_source
+        if not (self.cron and self.contract and isinstance(source, dict)
+                and source.get("enabled") is True):
+            return None
+        minutes = source.get("poll_minutes")
+        floor = source.get("discover_after_ms")
+        if (type(minutes) is int and 5 <= minutes <= 60 and type(floor) is int
+                and len(str(floor)) == 13):
+            return minutes
+        return None
+
+    def poll_hsbc(self):
+        """Use the existing Gmail lock, configuration and investment evidence writer."""
+        from app.shared_sqlite import private_file
+        from backend.services.portfolio_history.hsbc_evidence import scheduled_hsbc
+
+        if self.hsbc_interval() is None:
+            return {"state": "DISABLED"}
+        fd = os.open(self.archive / "gmail-sync.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return {"state": "BUSY"}
+            folder = private_directory(self.archive / "hsbc-evidence")
+            path = folder / "poll-cursor.json"
+            now = int(time.time() * 1000)
+            configured_floor = self.hsbc_source["discover_after_ms"]
+            if now < configured_floor:
+                return {"state": "NOT_YET_ACTIVE"}
+            cursor = json.loads(private_file(path).read_bytes()) if path.exists() else {}
+            if cursor and cursor["activation_ms"] != configured_floor:
+                raise ValueError("HSBC_POLL_ACTIVATION_CHANGED")
+            previous = cursor.get("checked_ms", configured_floor)
+            retry_at = cursor.get("retry_at_ms", 0)
+            if now < retry_at:
+                return {"state": "BACKOFF"}
+            # Do not move the cursor over messages arriving while the query runs.
+            overlap = 2 * 86400000
+            source = dict(self.hsbc_source, discover_after_ms=max(configured_floor, previous - overlap))
+            status = {"state": "PARTIAL"}
+            try:
+                credentials = _retry(lambda: refresh(self.oauth))
+                with AuthorizedSession(credentials) as session:
+                    status = scheduled_hsbc(Gmail(session), self.archive, self.db, self.contract,
+                                            source, incremental=True)
+            except Exception as exc:
+                status["error"] = _error(exc)
+            good = status["state"] == "OK"
+            failures = 0 if good else min(8, cursor.get("failures", 0) + 1)
+            delay = min(3600000, (2 ** failures) * 60000) if failures else 0
+            write_private(path, json.dumps(dict(activation_ms=configured_floor,
+                                                checked_ms=now if good else previous,
+                                                retry_at_ms=now + delay, failures=failures)).encode())
+            return status
+        finally:
+            os.close(fd)
+
     @staticmethod
     def _eligible(session):
         from datetime import date
@@ -294,7 +353,8 @@ class SyncRuntime:
                     for kind, path in self.manual
                 )
             bank_job = (result.get("trigger") == "schedule" and self.cron and self.contract
-                        and isinstance(self.hsbc_source, dict) and self.hsbc_source.get("enabled") is True)
+                        and isinstance(self.hsbc_source, dict) and self.hsbc_source.get("enabled") is True
+                        and self.hsbc_interval() is None)
             if bank_baseline_missing and not self.wechat and not bank_job:
                 result["error"] = "MANUAL_BASELINE_NOT_IMPORTED"
                 return
@@ -408,3 +468,7 @@ def register_scheduler(scheduler, runtime):
             id="daily_consumption_gmail", replace_existing=True, coalesce=True,
             max_instances=1, misfire_grace_time=3600,
         )
+    if minutes := runtime.hsbc_interval():
+        scheduler.add_job(runtime.poll_hsbc, trigger="interval", minutes=minutes,
+                          id="hsbc_notification_poll", replace_existing=True,
+                          coalesce=True, max_instances=1, misfire_grace_time=60)

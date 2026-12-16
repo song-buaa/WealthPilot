@@ -142,7 +142,7 @@ def _read_details(path, portfolio_id, operation, arguments, *, database_contract
                     items = [i for i in items if i["id"] == arguments["item_id"]]
                     if not items:
                         raise ReadError("ITEM_NOT_FOUND")
-                items = [{k: i[k] for k in (*MANUAL_FIELDS, "valuation_fx", "stored_current_value") if k in i} for i in items]
+                items = [{k: i[k] for k in (*MANUAL_FIELDS, "valuation_fx", "stored_current_value", "balance_quality", "bank_balance", "registered_currency") if k in i} for i in items]
                 if live_maintenance:
                     from backend.services.manual_wealth import enrich_items
                     enrich_items(session, portfolio_id, items)
