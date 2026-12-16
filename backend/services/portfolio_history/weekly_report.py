@@ -173,6 +173,53 @@ def tiger_reference(ledger):
     return lines
 
 
+def bank_transfers(data):
+    banks = {a.account_ref: NAMES[source.source] for source in data.sources
+             if source.source in {"CMB_CHAOCHAOBAO", "HSBC_ONE"} for a in source.accounts}
+    transfers = {e.event_ref: e for e in data.events if e.kind == "CASH_TRANSFER"}
+    names = {a.account_ref: NAMES[source.source] for source in data.sources for a in source.accounts}
+    lines, seen = [], set()
+    net = defaultdict(D)
+    for event in transfers.values():
+        if (event.account_ref not in banks or event.quality != "FACT"
+                or event.native_amount is None or not event.currency or not event.business_date):
+            continue
+        amount = event.native_amount
+        if not (event.direction == "IN" and amount > 0 or event.direction == "OUT" and amount < 0):
+            continue
+        bank = banks[event.account_ref]
+        net[bank, event.currency] += amount
+        if event.event_ref in seen:
+            continue
+        other = transfers.get(event.matched_transfer_leg_ref)
+        if (other and other.quality == "FACT" and other.native_amount is not None
+                and other.native_amount * amount < 0 and other.business_date and other.currency
+                and {event.direction, other.direction} == {"IN", "OUT"}
+                and event.transfer_scope == other.transfer_scope == "INTERNAL"
+                and event.transfer_ref and event.transfer_ref == other.transfer_ref
+                and other.matched_transfer_leg_ref == event.event_ref
+                and event.account_ref != other.account_ref and other.account_ref in names):
+            outgoing, incoming = (event, other) if event.direction == "OUT" else (other, event)
+            lines.append(f"- {outgoing.business_date} 转出，{incoming.business_date} 入账。"
+                         f"{names[outgoing.account_ref]} → {names[incoming.account_ref]}，"
+                         f"{money(abs(outgoing.native_amount))} {outgoing.currency} 转出，"
+                         f"{money(abs(incoming.native_amount))} {incoming.currency} 入账（组合内部）。")
+            seen.add(other.event_ref)
+        elif (event.transfer_scope == "INTERNAL" and event.matched_transfer_leg_ref
+              and "TRANSFER_COUNTERLEG_OUTSIDE_PERIOD" in event.issues):
+            lines.append(f"- {event.business_date} {bank} {money(amount)} {event.currency}，"
+                         "已匹配对侧在本期之外，按已知边界处理。")
+        else:
+            lines.append(f"- {event.business_date} {bank} 已证转账 {money(amount)} {event.currency}，"
+                         "对侧逐笔券商流水待核。")
+    if not lines:
+        return []
+    totals = [f"- {bank} 已见转账净额 {money(amount)} {currency}。"
+              "覆盖限于已取得的转账证据，账户余额与期间损益另行核验。"
+              for (bank, currency), amount in sorted(net.items())]
+    return ["", "**银行资金调拨**", *lines, *totals]
+
+
 def activities(data, rows, owners, plan, parts, week, tiger_ledger=()):
     lines = []
     if plan["status"] == "OK":
@@ -219,7 +266,7 @@ def activities(data, rows, owners, plan, parts, week, tiger_ledger=()):
                   ("SECURITY_TRANSFER", "转仓")) if counts[k])
     lines.append("期间事件表已见" + (details or "记录不足") + "。未见记录不代表没有发生。")
     lines.append("交易和换汇不计外部本金。净值已含费用、税息和股息时不重复调整。")
-    return lines + tiger_reference(tiger_ledger)
+    return lines + bank_transfers(data) + tiger_reference(tiger_ledger)
 
 def portfolio_summary(result):
     net = result.portfolio

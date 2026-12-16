@@ -130,7 +130,9 @@ def principal(book, period, window, rates, events):
     for e in events:
         if e.kind not in PRINCIPAL_KINDS:
             continue
-        if e.kind != "EXTERNAL_CASH" or e.business_date not in result:
+        matched = (e.kind == "CASH_TRANSFER" and e.transfer_scope == "INTERNAL"
+                   and e.matched_transfer_leg_ref and e.counterparty_account_ref and e.quality == "FACT")
+        if (e.kind != "EXTERNAL_CASH" and not matched) or e.business_date not in result:
             raise ValueError("TRANSFER_OR_UNMATCHED_PRINCIPAL")
         seen[e.business_date].append(e)
     for day, rows in seen.items():

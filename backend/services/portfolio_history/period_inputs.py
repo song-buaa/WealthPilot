@@ -408,6 +408,35 @@ def _transfer_amounts_agree(legs):
     return amounts["OUT"] < 0 < amounts["IN"] and amounts["OUT"] + amounts["IN"] == 0
 
 
+def _associate_hsbc_transfers(facts):
+    """Only source-attested shared bank references can link these existing cash facts."""
+    groups = {}
+    for item in facts:
+        ref = item.get("transfer_ref")
+        if ref and re.fullmatch(r"hsbc:[0-9a-f]{64}", ref):
+            groups.setdefault(ref, []).append(item)
+    for legs in groups.values():
+        if len(legs) != 2:
+            continue
+        bank = next((e for e in legs if e["source_type"] == "HSBC_ONE"), None)
+        if bank is None or bank["kind"] != "CASH_TRANSFER" or bank.get("transfer_scope") != "UNKNOWN":
+            continue
+        other = next(e for e in legs if e is not bank)
+        route = (bank["direction"], other["source_type"], other["direction"])
+        if (route not in {("IN", "TIGER", "OUT"), ("OUT", "IBKR", "IN")}
+                or other["kind"] != "EXTERNAL_CASH"
+                or bank["account_ref"] == other["account_ref"]
+                or any(e["quality"] != "FACT" or not e["business_date"] for e in legs)
+                or bank["currency"] != other["currency"]
+                or not _transfer_amounts_agree(legs)):
+            continue
+        outgoing, incoming = (bank, other) if bank["direction"] == "OUT" else (other, bank)
+        if incoming["business_date"] < outgoing["business_date"]:
+            continue
+        for item in legs:
+            item.update(kind="CASH_TRANSFER", transfer_scope="INTERNAL")
+
+
 def _matched_transfers(facts, start, end):
     groups = {}
     for entry in facts:
@@ -534,7 +563,7 @@ def read_period_inputs(session, portfolio_id, start, end, *, security_closes=())
             if key in legacy:
                 reasons[key[0]].add("CROSS_CHANNEL_SECURITY_EVENT_REQUIRES_REVIEW")
                 continue
-            if event["kind"] in TRANSFERS:
+            if event["kind"] in TRANSFERS or (event["kind"] == "EXTERNAL_CASH" and event.get("transfer_ref")):
                 transfer_candidates.append(event)
             if start.isoformat() <= event["business_date"] < end.isoformat():
                 facts.append(event)
@@ -590,6 +619,7 @@ def read_period_inputs(session, portfolio_id, start, end, *, security_closes=())
                     fx_facts[key] = event
         facts.extend(fx_facts.values())
 
+    _associate_hsbc_transfers(transfer_candidates)
     _matched_transfers(transfer_candidates, start.isoformat(), end.isoformat())
     _link_embedded_events(facts)
     identities = {}

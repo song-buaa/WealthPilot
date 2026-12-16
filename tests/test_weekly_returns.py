@@ -58,11 +58,40 @@ def test_principal_no_double_count_across_archives():
     posted = N(kind="EXTERNAL_CASH", native_amount=10, cny_amount=D(70), business_date=START)
     rate = lambda d: (d, None, D(7))
     assert wr.principal(book, WEEK, daily, rate, [posted]) == ((START, D(70)),)
-    for ev in ([posted, posted], [N(kind="CASH_TRANSFER")], [N(kind="SECURITY_TRANSFER")]):
+    for ev in ([posted, posted], [N(kind="CASH_TRANSFER", transfer_scope="UNKNOWN")], [N(kind="SECURITY_TRANSFER")]):
         with pytest.raises(ValueError):
             wr.principal(book, WEEK, daily, rate, ev)
     with pytest.raises(ValueError):
         wr.principal(book, WEEK, N(flows=[]), rate, [])
+
+
+def test_bank_cash_notice_lines_and_reciprocal_match():
+    bank = N(source="HSBC_ONE", accounts=[N(account_ref="bank")])
+    tiger = N(source="TIGER", accounts=[N(account_ref="tiger")])
+    incoming = PeriodEvent(event_ref="in", account_ref="bank", kind="CASH_TRANSFER",
+                           transfer_scope="UNKNOWN", business_date=START, cny_amount=None,
+                           quality="FACT", direction="IN", currency="HKD", native_amount="110.54")
+    outgoing = incoming.model_copy(update={"event_ref": "out", "direction": "OUT", "native_amount": D("-110")})
+    data = N(sources=[bank, tiger], events=[incoming, outgoing])
+    lines = report.bank_transfers(data)
+    assert sum("对侧逐笔券商流水待核" in line for line in lines) == 2
+    assert any("0.54 HKD" in line for line in lines)
+    incoming = incoming.model_copy(update={"transfer_scope": "INTERNAL", "transfer_ref": "a",
+                                           "matched_transfer_leg_ref": "t"})
+    other = incoming.model_copy(update={"event_ref": "t", "account_ref": "tiger", "direction": "OUT",
+                                       "native_amount": D("-110.54"), "matched_transfer_leg_ref": "in"})
+    data.events = [incoming, other, outgoing]
+    lines = report.bank_transfers(data)
+    assert sum("老虎证券 → 汇丰银行" in line for line in lines) == 1
+    assert sum("对侧逐笔券商流水待核" in line for line in lines) == 1
+
+    book = N(reviewed=[])
+    window = N(flows=[N(day=START, amount=D(10))])
+    rates = lambda d: (d, None, D(7))
+    matched = incoming.model_copy(update={"counterparty_account_ref": "tiger", "cny_amount": D(70)})
+    assert wr.principal(book, WEEK, window, rates, [matched]) == ((START, D(70)),)
+    with pytest.raises(ValueError, match="TRANSFER_OR_UNMATCHED_PRINCIPAL"):
+        wr.principal(book, WEEK, window, rates, [incoming])
 
 
 def test_price_quantity_bridge_missing_and_sale():
