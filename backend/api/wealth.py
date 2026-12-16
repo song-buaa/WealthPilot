@@ -11,11 +11,13 @@ from pydantic import BaseModel, Field
 
 from app import state as _state
 from backend.api.hsbc_statement import router as hsbc_statement_router
+from backend.api.hang_seng_cn import router as hang_seng_cn_router
 from backend.services import wealth_service as svc
 from pocs.chatgpt_skills.manual_wealth import ERRORS, CommitManualWealthUpdate, PreviewManualWealthUpdate
 
 router = APIRouter()
 router.include_router(hsbc_statement_router)
+router.include_router(hang_seng_cn_router)
 
 
 def _pid() -> int:

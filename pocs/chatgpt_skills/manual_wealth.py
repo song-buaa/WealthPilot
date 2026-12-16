@@ -95,6 +95,8 @@ class ManualWealthProtectedTools:
                 self.request_models[name].model_validate(arguments)
             except ValidationError:
                 code = "HSBC_STATEMENT_INVALID_INPUT" if name.endswith("_hsbc_statement") else "MANUAL_WEALTH_INVALID_ARGUMENTS"
+                if name.endswith("_hang_seng_cn_statement"):
+                    code = "HANG_SENG_STATEMENT_INVALID_INPUT"
                 raise ToolError(code) from None
         return await super().call_tool(name, arguments, context)
 
