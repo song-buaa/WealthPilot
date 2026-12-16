@@ -55,6 +55,20 @@ def _latest(session, pid, key=None):
     return json.loads(result) if result else None
 
 
+def snapshot_basis(session, item, snapshot_id):
+    """Resolve the receipt for this immutable snapshot, never the latest baseline."""
+    if item.id != ITEM or not _available(session):
+        return None
+    result = session.execute(text(
+        "SELECT receipt_json FROM manual_wealth_receipts WHERE portfolio_id=:pid AND preview_id LIKE :prefix "
+        "AND json_extract(receipt_json, '$.snapshot_id')=:snapshot"),
+        {"pid": item.portfolio_id, "prefix": PREFIX + "%", "snapshot": snapshot_id}).scalar_one_or_none()
+    if result:
+        proof = json.loads(result)
+        return proof["projection"]
+    return None
+
+
 def is_managed(session, item):
     return item.id == ITEM and _latest(session, item.portfolio_id) is not None
 
@@ -125,6 +139,24 @@ def _projection(session, pid, statement, today, *, through=None):
     return dict(state, components=amounts, cny_total=total)
 
 
+def _poll_issue():
+    try:
+        cfg_path = Path(os.environ["WEALTHPILOT_CONSUMPTION_SYNC_CONFIG"])
+        cfg = json.loads(private_file(cfg_path).read_bytes())
+        p = Path(cfg["archive"]) / "hsbc-evidence" / "poll-cursor.json"
+        cursor = json.loads(private_file(p).read_bytes())
+        source = cfg["hsbc_source"]
+        if cursor["activation_ms"] != source["discover_after_ms"]:
+            return "HSBC_NOTICE_POLL_UNVERIFIED"
+        if cursor["failures"]:
+            return "HSBC_NOTICE_POLL_FAILED"
+        if int(time.time() * 1000) - cursor["checked_ms"] > 3 * source["poll_minutes"] * 60000:
+            return "HSBC_NOTICE_POLL_STALE"
+    except (KeyError, ValueError, TypeError, OSError):
+        return "HSBC_NOTICE_POLL_UNVERIFIED"
+    return None
+
+
 def current_balance(session, item):
     if item.id != ITEM:
         return None
@@ -136,8 +168,13 @@ def current_balance(session, item):
     try:
         if not configured_daily_path():
             _fail("FX_UNAVAILABLE")
-        return json.loads(_json(_projection(session, item.portfolio_id, Statement.model_validate(base["statement"]),
-                                            datetime.now(BJT).date())))
+        result = _projection(session, item.portfolio_id, Statement.model_validate(base["statement"]),
+                             datetime.now(BJT).date())
+        if issue := _poll_issue():
+            if result["quality"] != "STATEMENT_AT_DATE":
+                result["quality"] = "GAP_OR_STALE"
+            result["issues"].append(issue)
+        return json.loads(_json(result))
     except (ValueError, SQLAlchemyError):
         # Scope, valuation or input failures preserve the last transaction's published total.
         return dict(base["projection"], quality="GAP_OR_STALE",
@@ -250,8 +287,11 @@ def commit_statement(session, portfolio_id, preview_token, fingerprint, confirma
         if _digest(private_file(dest).read_bytes()) != record["raw_sha256"]:
             _fail("ARCHIVE_MISMATCH")
         record.update(fingerprint=fingerprint, token_sha256=token_key, items=[], committed_at=now.isoformat())
-        session.add(WealthItemSnapshot(item_id=ITEM, value=float(state["cny_total"]), value_as_of=now.date(),
-                                      created_at=now.replace(tzinfo=None)))
+        snapshot = WealthItemSnapshot(item_id=ITEM, value=float(state["cny_total"]), value_as_of=now.date(),
+                                      created_at=now.replace(tzinfo=None))
+        session.add(snapshot)
+        session.flush()
+        record["snapshot_id"] = snapshot.id
         session.execute(text("INSERT INTO manual_wealth_receipts "
                              "(portfolio_id,preview_id,fingerprint,committed_at,receipt_json) "
                              "VALUES (:pid,:key,:fp,:at,:body)"),

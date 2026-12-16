@@ -133,7 +133,13 @@ def test_confirmed_baseline_guards_and_replay(tmp_path, monkeypatch):
         assert not result["replayed"]
     with db() as s:
         assert u.commit_statement(s, 2, *args)["replayed"]
-        assert s.query(WealthItemSnapshot).count() == 1
+        saved = s.query(WealthItemSnapshot).one()
+        assert u.snapshot_basis(s, s.get(WealthItem, 7), saved.id)["quality"] == "GAP_OR_STALE"
+    from backend.services.portfolio_history.weekly_assets import bank_mark
+    from datetime import timedelta
+    with db() as s:
+        mark = bank_mark(s, 2, "HSBC_ONE", today + timedelta(days=1), {})
+        assert "GAP_OR_STALE" in mark.detail and "汇丰结单" in mark.detail
     assert json.loads(json.dumps(w.get_item(2, 7)))["current_value"] == 2171
     assert w.get_item(2, 7)["original_value"] is None
     with pytest.raises(ValueError, match="HSBC_STATEMENT_MANAGED"):

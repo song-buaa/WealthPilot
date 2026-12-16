@@ -53,6 +53,21 @@ def bank_mark(session, pid, source, day, owners):
         amount = _number(record.value)
         note = (f"登记余额 {record.value_as_of}（录入 {_bjt(record.created_at):%m-%d %H:%M} BJT），"
                 "沿用登记人民币等值")
+        if source == "HSBC_ONE":
+            from .hsbc_statement_update import snapshot_basis
+            bank = snapshot_basis(session, item, record.id)
+            if bank:
+                when = bank.get("last_observed_at")
+                when = datetime.fromisoformat(when).astimezone(BJT).strftime("%m-%d %H:%M BJT") if when else "无后续通知"
+                note = (f"汇丰结单 {bank['statement_date']}；观察 {when}；"
+                        f"价值状态 {bank['quality']}（录入 {_bjt(record.created_at):%m-%d %H:%M} BJT）")
+                if bank["issues"]:
+                    note += "；" + "、".join(bank["issues"])
+                if any(c["maturity_date"] and c["maturity_date"] < day.isoformat() for c in bank["components"]):
+                    note += "；截止日前定存到期流转未核"
+                total += amount
+                notes.append(note)
+                continue
         if (_bjt(item.updated_at) < cutoff and item.value_as_of == record.value_as_of
                 and _number(item.current_value) == amount and item.original_value is not None):
             native = _number(item.original_value)
