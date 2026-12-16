@@ -119,3 +119,45 @@ def test_download_enforces_byte_limit_even_without_content_length(monkeypatch):
                         lambda *a: SimpleNamespace(open=lambda *x, **k: response(synthetic_pdf())))
     with pytest.raises(HTTPException, match="HSBC_STATEMENT_FILE_TOO_LARGE"):
         hsbc_statement._read_pdf(ChatGPTFile(file_id="fixture", download_url=URL), HOST)
+
+
+def test_authenticated_observation_returns_only_host_without_download_or_commit(tmp_path, monkeypatch):
+    from backend.core import demo_mode
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("observation must not download or open a database session")
+
+    token = tmp_path / "token"
+    token.write_text("t" * 40)
+    token.chmod(0o600)
+    monkeypatch.setattr(demo_mode, "PUBLIC_DEMO_MODE", False)
+    monkeypatch.setattr(wealth, "_pid", lambda: 7)
+    monkeypatch.setenv("WEALTHPILOT_MANUAL_WEALTH_TOKEN_FILE", str(token))
+    monkeypatch.delenv("WEALTHPILOT_ANALYSIS_PREPARE_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("WEALTHPILOT_HSBC_CHATGPT_HOST_OBSERVE", "1")
+    monkeypatch.delenv("WEALTHPILOT_HSBC_CHATGPT_FILE_HOST", raising=False)
+    monkeypatch.setattr(hsbc_statement, "_read_pdf", forbidden)
+    monkeypatch.setattr(database, "get_session", forbidden)
+    app = FastAPI()
+    app.include_router(wealth.router, prefix="/api/wealth")
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer " + "t" * 40, "X-WealthPilot-Portfolio": "7"}
+    args = {"file": {"file_id": "synthetic", "download_url": URL}}
+    assert client.post(PREFIX + "/preview", json=args).status_code == 403
+    assert client.post(PREFIX + "/preview", json=args,
+                       headers={**headers, "X-WealthPilot-Portfolio": "8"}).status_code == 403
+
+    observed = client.post(PREFIX + "/preview", json=args, headers=headers)
+    assert observed.json() == {"status": "HOST_OBSERVED", "host": HOST}
+    # Observation continues to suppress download if an operator has pre-pinned a host.
+    monkeypatch.setenv("WEALTHPILOT_HSBC_CHATGPT_FILE_HOST", HOST)
+    assert client.post(PREFIX + "/preview", json=args, headers=headers).json() == observed.json()
+    confirm = {"preview_token": "fixture", "fingerprint": "abc", "confirmation": "原文确认"}
+    assert client.post(PREFIX + "/commit", json=confirm, headers=headers).status_code == 503
+
+    wrong = client.post(PREFIX + "/preview", headers=headers, json={"file": {
+        "file_id": "synthetic", "download_url": "https://files.oaiusercontent.com.untrusted.invalid/test?private=x"}})
+    assert wrong.status_code == 422 and "private=x" not in wrong.text
+    missing = client.post(PREFIX + "/preview", headers=headers, json={"file": {"download_url": URL}})
+    assert missing.json() == {"detail": "HSBC_STATEMENT_INVALID_INPUT"}
+    assert URL not in missing.text

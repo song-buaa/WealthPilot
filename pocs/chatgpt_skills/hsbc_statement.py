@@ -66,7 +66,8 @@ def register_tools(server, client, security_meta):
         description=(
             "Preview a user-attached original HSBC Hong Kong monthly statement PDF. Use only a file supplied "
             "through ChatGPT attachment handling. Present all proposed changes and the exact confirmation "
-            "phrase. Preview does not change balances."
+            "phrase. Preview does not change balances. HOST_OBSERVED only identifies the attachment host; "
+            "no file was downloaded and no preview or confirmation is available."
         ))
     def preview_hsbc_statement(file: ChatGPTFile) -> dict:
         return invoke(client.preview, PreviewStatement(file=file))

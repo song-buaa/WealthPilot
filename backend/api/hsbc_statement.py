@@ -7,7 +7,9 @@ from http.client import HTTPException as ResponseError
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Request as APIRequest
+from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from pocs.chatgpt_skills.hsbc_statement import STATEMENT_ERRORS, CommitStatement, PreviewStatement
 from pocs.chatgpt_skills.prepare import NoRedirect
@@ -15,26 +17,40 @@ from pocs.chatgpt_skills.prepare import NoRedirect
 router = APIRouter(prefix="/hsbc-statement", include_in_schema=False)
 MAX_PDF_BYTES = 4 * 1024 * 1024
 DOWNLOAD_TIMEOUT = 10
+MAX_PREVIEW_BODY = 65536
+OFFICIAL_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+oaiusercontent\.com")
 
 
 def _file_host():
     # An operator must pin one exact host observed on the official attachment path.
     host = os.environ.get("WEALTHPILOT_HSBC_CHATGPT_FILE_HOST", "")
-    if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+oaiusercontent\.com", host):
+    if len(host) > 253 or not OFFICIAL_HOST.fullmatch(host):
         raise HTTPException(503, "HSBC_STATEMENT_NOT_CONFIGURED")
     return host
 
 
-def _read_pdf(file, host):
+def _host_observation_enabled():
+    return os.environ.get("WEALTHPILOT_HSBC_CHATGPT_HOST_OBSERVE") == "1"
+
+
+def _official_https_host(file):
     url = file.download_url
     try:
         target = urlsplit(url)
     except ValueError:
         raise HTTPException(422, "HSBC_STATEMENT_INVALID_FILE") from None
-    if (not url.isascii() or any(c.isspace() or ord(c) < 32 or c in "\\\x7f" for c in url)
-            or target.scheme != "https" or target.netloc != host or target.fragment
-            or not target.path.startswith("/") or file.mime_type not in ("", "application/pdf")):
+    if (not url.isascii() or any(ord(c) <= 32 or ord(c) == 127 or c == chr(92) for c in url)
+            or target.scheme != "https" or len(target.netloc) > 253 or not OFFICIAL_HOST.fullmatch(target.netloc)
+            or target.fragment or not target.path.startswith("/")
+            or file.mime_type not in ("", "application/pdf")):
         raise HTTPException(422, "HSBC_STATEMENT_INVALID_FILE")
+    return target.netloc
+
+
+def _read_pdf(file, host):
+    if _official_https_host(file) != host:
+        raise HTTPException(422, "HSBC_STATEMENT_INVALID_FILE")
+    url = file.download_url
 
     deadline = time.monotonic() + DOWNLOAD_TIMEOUT
     opener = build_opener(ProxyHandler({}), NoRedirect(), HTTPSHandler(context=ssl.create_default_context()))
@@ -65,11 +81,14 @@ def _read_pdf(file, host):
     raise HTTPException(502, "HSBC_STATEMENT_DOWNLOAD_UNAVAILABLE")
 
 
-def _statement(operation, request, authorization, requested_portfolio):
-    from app.database import get_session
-    from backend.api.wealth import _manual_update_portfolio
+def _statement(operation, request, portfolio):
+    if _host_observation_enabled():
+        if operation != "preview":
+            raise HTTPException(503, "HSBC_STATEMENT_NOT_CONFIGURED")
+        return {"status": "HOST_OBSERVED", "host": _official_https_host(request.file)}
 
-    portfolio = _manual_update_portfolio(authorization, requested_portfolio)
+    from app.database import get_session
+
     host = _file_host()
     try:
         from backend.services.portfolio_history import hsbc_statement_update
@@ -91,12 +110,28 @@ def _statement(operation, request, authorization, requested_portfolio):
 
 
 @router.post("/preview")
-def preview_statement(request: PreviewStatement, authorization: str | None = Header(default=None),
-                      x_wealthpilot_portfolio: str | None = Header(default=None)):
-    return _statement("preview", request, authorization, x_wealthpilot_portfolio)
+async def preview_statement(request: APIRequest, authorization: str | None = Header(default=None),
+                            x_wealthpilot_portfolio: str | None = Header(default=None)):
+    from backend.api.wealth import _manual_update_portfolio
+
+    portfolio = await run_in_threadpool(_manual_update_portfolio, authorization, x_wealthpilot_portfolio)
+    # A validation response must not reflect the signed URL or another attachment field.
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_PREVIEW_BODY:
+            raise HTTPException(413, "HSBC_STATEMENT_FILE_TOO_LARGE")
+        body.extend(chunk)
+    try:
+        payload = PreviewStatement.model_validate_json(body)
+    except ValidationError:
+        raise HTTPException(422, "HSBC_STATEMENT_INVALID_INPUT") from None
+    return await run_in_threadpool(_statement, "preview", payload, portfolio)
 
 
 @router.post("/commit")
 def commit_statement(request: CommitStatement, authorization: str | None = Header(default=None),
                      x_wealthpilot_portfolio: str | None = Header(default=None)):
-    return _statement("commit", request, authorization, x_wealthpilot_portfolio)
+    from backend.api.wealth import _manual_update_portfolio
+
+    portfolio = _manual_update_portfolio(authorization, x_wealthpilot_portfolio)
+    return _statement("commit", request, portfolio)
