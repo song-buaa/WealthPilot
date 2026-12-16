@@ -27,3 +27,33 @@ def register(server, security_meta):
             return evaluate(request)
         except ValueError:
             raise ToolError("EXECUTION_PLAN_INVALID") from None
+
+
+def register_rebalance(server, security_meta, portfolio_id):
+    from backend.services.execution_plan.rebalance import RebalanceRequest, evaluate_rebalance
+    from backend.services.investment_policy.parser import PolicyError
+
+    @server.tool(meta=security_meta,
+        annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False,
+                                    idempotent_hint=True, open_world_hint=False),
+        description=(
+            "Compare allocations of one all-in USD budget earmarked for the US equity ETF sleeve only. "
+            "Use QQQ, VOO, SPMO USD market values at one basis including fills. Supply null for unknowns. "
+            "Server reads ACTIVE targets. Use decimal fractions for proportional fee_rate and optional "
+            "user band, never infer a band. Default buy only. Compare sales only on explicit request with "
+            "band or deadline. A=target split, E=positive deficits, G=midpoint, F=full return. "
+            "Allocation is original inclusive subcaps, locked unless adjustable. Quotes specify reference "
+            "price, lot and flat fee per nonempty leg instead of proportional fees. limit_price caps buys, "
+            "sell_floor constrains sales. Optional stress_price reprices buy-only scenarios. "
+            "Funding is settled USD net of freezes. Supply verified same-task BUY fills and active remainders "
+            "as SYMBOL:US with separate fee-inclusive costs, [] only for confirmed absence. No funding means "
+            "hypothetical only. Preserve missing coverage. Check post-rounding gaps, not just residual cash. "
+            "All inputs conditional. No sync, execution, research, persistence or actual sale proceeds."
+        ))
+    def evaluate_rebalance_budget(request: RebalanceRequest) -> dict:
+        try:
+            return evaluate_rebalance(request, portfolio_id=portfolio_id)
+        except PolicyError:
+            raise ToolError("ACTIVE_ETF_POLICY_UNAVAILABLE_OR_UNSUPPORTED") from None
+        except (ArithmeticError, ValueError):
+            raise ToolError("REBALANCE_BUDGET_INVALID") from None
