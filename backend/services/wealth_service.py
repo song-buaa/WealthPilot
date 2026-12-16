@@ -12,7 +12,7 @@ from math import isfinite
 import re
 from typing import Any
 
-from sqlalchemy import inspect
+from sqlalchemy import inspect, text
 
 from app.fx_service import fx_service, projected_valuation, use_stored_valuation
 from app.models import Position, WealthItem, WealthItemSnapshot, WealthSnapshot, get_session
@@ -56,8 +56,8 @@ def investable_inventory_identity(view, *, include_liabilities=False):
         'positions': sorted([{k:r.get(k) for k in ('id', 'account_ref', 'symbol', 'security_symbol',
             'vehicle_type', 'currency', 'economic_asset_class', 'segment', 'classification_source',
             'classification_verification_status','classification_version')} for r in rows], key=lambda r:r['id']),
-        'manual': sorted([{k:r.get(k) for k in ('id', 'kind', 'item_type', 'currency',
-            'already_investment_accounted')} for r in manual if r.get('kind') == 'asset'
+        'manual': sorted([{**{k:r.get(k) for k in ('id', 'kind', 'item_type', 'currency',
+            'already_investment_accounted')}, 'currency': r.get('registered_currency', r.get('currency'))} for r in manual if r.get('kind') == 'asset'
             or (include_liabilities and r.get('kind') == 'liability')], key=lambda r:r['id'])})
 
 
@@ -220,7 +220,14 @@ def _now() -> datetime:
     return datetime.now()
 
 
-def _item_to_dict(item: WealthItem) -> dict[str, Any]:
+def _hsbc_balance(session, item):
+    if session is not None and item.id == 7:
+        from backend.services.portfolio_history.hsbc_statement_update import current_balance
+        return current_balance(session, item)
+    return None
+
+
+def _item_to_dict(item: WealthItem, session=None) -> dict[str, Any]:
     today = date.today()
     # Editing a label today must not rejuvenate a previously confirmed balance.
     age_days = max((today - item.value_as_of).days, (today-item.last_verified_at.date()).days,
@@ -238,7 +245,7 @@ def _item_to_dict(item: WealthItem) -> dict[str, Any]:
     if item.already_investment_accounted:
         quality_issues.append("PENSION_HOLDING_LINK_UNVERIFIED")
     effective_included = bool(item.included_in_net_worth)
-    return {
+    result = {
         "id": item.id,
         "kind": item.kind.lower(),
         "name": item.name,
@@ -266,6 +273,16 @@ def _item_to_dict(item: WealthItem) -> dict[str, Any]:
         "notes": item.notes,
     }
 
+    if bank := _hsbc_balance(session, item):
+        result.update(current_value=round(float(bank["cny_total"]), 2), original_value=None,
+                      currency="MULTI", registered_currency=item.currency, fx_rate_to_cny=None, fx_rate_date=None,
+                      balance_quality=bank["quality"], bank_balance=bank,
+                      value_as_of=str(bank["statement_date"]), review_required=True,
+                      quality_issues=["HSBC_MULTI_CURRENCY", *bank["issues"]])
+        result.pop("stored_current_value", None)
+        result.pop("valuation_fx", None)
+    return result
+
 
 def list_items(portfolio_id: int, kind: str | None = None) -> list[dict[str, Any]]:
     session = get_session()
@@ -273,7 +290,7 @@ def list_items(portfolio_id: int, kind: str | None = None) -> list[dict[str, Any
         query = session.query(WealthItem).filter_by(portfolio_id=portfolio_id)
         if kind:
             query = query.filter_by(kind=kind.upper())
-        return [_item_to_dict(item) for item in query.order_by(WealthItem.kind, WealthItem.category, WealthItem.name)]
+        return [_item_to_dict(item, session) for item in query.order_by(WealthItem.kind, WealthItem.category, WealthItem.name)]
     finally:
         session.close()
 
@@ -485,7 +502,7 @@ def get_item(portfolio_id: int, item_id: int) -> dict[str, Any]:
         item = session.query(WealthItem).filter_by(id=item_id, portfolio_id=portfolio_id).first()
         if not item:
             raise LookupError("财富项目不存在")
-        return _item_to_dict(item)
+        return _item_to_dict(item, session)
     finally:
         session.close()
 
@@ -493,9 +510,16 @@ def get_item(portfolio_id: int, item_id: int) -> dict[str, Any]:
 def update_item(portfolio_id: int, item_id: int, payload: dict[str, Any]) -> dict[str, Any]:
     session = get_session()
     try:
+        if item_id == 7:
+            session.execute(text("BEGIN IMMEDIATE"))
         item = session.query(WealthItem).filter_by(id=item_id, portfolio_id=portfolio_id).first()
         if not item:
             raise LookupError("财富项目不存在")
+        if item_id == 7:
+            from backend.services.portfolio_history.hsbc_statement_update import is_managed
+            if is_managed(session, item):
+                raise ValueError("HSBC_STATEMENT_MANAGED")
+
         merged = {key: getattr(item, key) for key in ("kind", "name", "item_type", "current_value")}
         merged.update(payload)
         kind, item_type, category, _ = _validate_payload(merged)
@@ -530,9 +554,16 @@ def update_item(portfolio_id: int, item_id: int, payload: dict[str, Any]) -> dic
 def delete_item(portfolio_id: int, item_id: int) -> None:
     session = get_session()
     try:
+        if item_id == 7:
+            session.execute(text("BEGIN IMMEDIATE"))
         item = session.query(WealthItem).filter_by(id=item_id, portfolio_id=portfolio_id).first()
         if not item:
             raise LookupError("财富项目不存在")
+        if item_id == 7:
+            from backend.services.portfolio_history.hsbc_statement_update import is_managed
+            if is_managed(session, item):
+                raise ValueError("HSBC_STATEMENT_MANAGED")
+
         # SQLite does not necessarily enforce ON DELETE CASCADE in older local DBs.
         session.query(WealthItemSnapshot).filter_by(item_id=item.id).delete()
         session.delete(item)
@@ -564,11 +595,15 @@ def _manual_totals(portfolio_id: int) -> dict[str, float]:
         liabilities = 0.0
         by_category: dict[str, float] = {}
         liability_categories: dict[str, float] = {}
+        bank_quality = None
         for item in items:
             effective = item.included_in_net_worth and not item.already_investment_accounted
             value = item.current_value
             if not item.already_investment_accounted:
                 value, _ = projected_valuation(value, item.original_value, item.currency, item.fx_rate_to_cny)
+            if bank := _hsbc_balance(session, item):
+                value = bank["cny_total"]
+                bank_quality = {k: bank[k] for k in ("quality", "statement_date", "issues")}
             value = float(value or 0)
             if item.kind == "ASSET":
                 if item.already_investment_accounted:
@@ -607,6 +642,7 @@ def _manual_totals(portfolio_id: int) -> dict[str, float]:
             "liabilities": liabilities,
             "asset_categories": by_category,
             "liability_categories": liability_categories,
+            **({"hsbc_wealth_quality": bank_quality} if bank_quality else {}),
         }
     finally:
         session.close()
@@ -647,6 +683,7 @@ def _current_totals(portfolio_id: int) -> dict[str, Any]:
         "net_worth": total_assets - total_liabilities,
         "asset_categories": manual["asset_categories"],
         "liability_categories": manual["liability_categories"],
+        **({"hsbc_wealth_quality": manual["hsbc_wealth_quality"]} if "hsbc_wealth_quality" in manual else {}),
     }
 
 
@@ -766,6 +803,7 @@ def get_summary(portfolio_id: int, trend_days: int | None = None, *, record_snap
         ],
     ]
     return {
+        **({"hsbc_wealth_quality": totals["hsbc_wealth_quality"]} if "hsbc_wealth_quality" in totals else {}),
         "net_worth": round(totals["net_worth"], 2),
         "total_assets": round(totals["total_assets"], 2),
         "total_liabilities": round(totals["total_liabilities"], 2),

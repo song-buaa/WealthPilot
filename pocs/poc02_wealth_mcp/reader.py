@@ -170,6 +170,10 @@ def read_overview(path, portfolio_id, *, cash_configured=False, now=None, databa
                     issues.append("TIGER_CASH_NOT_SYNCED")
                 if any(p.currency != "CNY" and not fx_observation_date_valid(p.fx_rate_date, now.date()) for p in positions):
                     issues.append("FX_STORED_VALUATION_UNVERIFIED")
+                if bank := totals.get("hsbc_wealth_quality"):
+                    if bank["quality"] != "STATEMENT_AT_DATE":
+                        issues.append("HSBC_REFERENCE_BALANCE")
+                    issues.extend(bank["issues"])
                 amounts = {f"{name}_minor": _minor(totals[name])
                            for name in ("total_assets", "total_liabilities", "net_worth")}
                 missing_cash = "TIGER_CASH_NOT_SYNCED" in issues

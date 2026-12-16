@@ -62,6 +62,8 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 | `start_account_sync` | 按用户请求刷新一个配置账户 | Broker Sync（4.1） | [原 Executor](../backend/services/restricted_sync.py) | 私有桥、已启用账户范围、请求 ID、外部只读请求与本地持久化 | 候选 · 待生产授权与验收 |
 | `preview_manual_wealth_update` | 预览现有合格手工财富记录的估值变更 | Wealth Data（4.1） | [手工估值 MCP 合同](../pocs/chatgpt_skills/manual_wealth.py) | 当前 Portfolio、版本及原币绑定，仅经独立鉴权的本机桥生成预览 | 候选 · 默认关闭，待联合验收 |
 | `commit_manual_wealth_update` | 提交用户明确确认的手工估值变更 | Wealth Data（4.1） | [手工估值桥](../backend/api/wealth.py) | 原预览令牌、指纹和当次用户确认原文，限制在当前 Portfolio；不改历史快照 | 候选 · 默认关闭，待联合验收 |
+| `preview_hsbc_statement` | 按用户上传的 HSBC 香港原月结单 PDF 生成完整更新预览 | Wealth Data（4.1） | [月结单 MCP 合同](../pocs/chatgpt_skills/hsbc_statement.py) | ChatGPT 文件引用、独立启用、固定官方 HTTPS 宿主，预览不更新余额 | 候选 · 待真实附件字节级验收 |
+| `commit_hsbc_statement` | 提交用户逐字确认的 HSBC 月结单更新 | Wealth Data（4.1） | [月结单私有桥](../backend/api/hsbc_statement.py) | 同一 Portfolio、原预览令牌及指纹；复用原私有桥；4.1 负责 15 分钟有效期和幂等回执 | 候选 · 默认关闭，待联合验收 |
 | `get_open_orders` | 按需查当前活动委托，默认查已接入券商，可按券商及标准证券代码筛选 | Trade / Sync（4.1） | [活动委托投影](../backend/services/action/open_orders.py)、[受保护 Loopback 桥](../pocs/chatgpt_skills/prepare.py) | 私有外部只读，账户绑定；IBKR、Tiger 账户范围，Binance 限 BTCUSDT Spot，国金未接入。按券商区分空、失败及部分覆盖；无订单或同步写入 | 候选，需真实配置与 `--prepare-config`，生产 tools/list、ChatGPT 发现及真实读取待验收 |
 | `get_trade_history` | 已入库成交事实和确定性成本归因 | Portfolio History（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[历史事实](../backend/services/portfolio_history) | 私有只读，无导入或刷新 | 生产 · KEEP |
 | `get_instrument_tradability` | 账户与标的的可交易证据 | Instruments（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[Tradability](../backend/services/instruments/tradability.py) | 只读；可经受保护 prepare 桥查询券商合约元数据；证据不足保留 UNKNOWN | 生产 · IMPROVE |

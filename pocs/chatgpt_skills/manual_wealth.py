@@ -77,22 +77,25 @@ _REQUESTS = {"preview_manual_wealth_update": PreviewManualWealthUpdate,
 
 
 class ManualWealthProtectedTools:
+    request_models = _REQUESTS
+
     async def list_tools(self):
         tools = await super().list_tools()
         return [
-            tool.model_copy(update={"input_schema": _REQUESTS[tool.name].model_json_schema()})
-            if tool.name in _REQUESTS else tool
+            tool.model_copy(update={"input_schema": self.request_models[tool.name].model_json_schema()})
+            if tool.name in self.request_models else tool
             for tool in tools
         ]
 
     async def call_tool(self, name, arguments, context=None):
-        if name in _REQUESTS:
+        if name in self.request_models:
             from mcp.server.mcpserver.exceptions import ToolError
 
             try:
-                _REQUESTS[name].model_validate(arguments)
+                self.request_models[name].model_validate(arguments)
             except ValidationError:
-                raise ToolError("MANUAL_WEALTH_INVALID_ARGUMENTS") from None
+                code = "HSBC_STATEMENT_INVALID_INPUT" if name.endswith("_hsbc_statement") else "MANUAL_WEALTH_INVALID_ARGUMENTS"
+                raise ToolError(code) from None
         return await super().call_tool(name, arguments, context)
 
 

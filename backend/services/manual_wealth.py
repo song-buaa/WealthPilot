@@ -107,7 +107,12 @@ def _inventory(session, pid):
     result = {}
     for item in items:
         ref = f"wealth:{item.id}"
-        result[ref] = item, _reason(item, ref, names, investments, owner)
+        reason = _reason(item, ref, names, investments, owner)
+        if item.id == 7:
+            from backend.services.portfolio_history.hsbc_statement_update import is_managed
+            if is_managed(session, item):
+                reason = "HSBC_STATEMENT_MANAGED"
+        result[ref] = item, reason
     return result
 
 

@@ -15,9 +15,14 @@ from backend.services.consumption.gmail_collector import CCB, GmailRequestError
 def test_shanghai_schedule_includes_weekends():
     jobs = []
     scheduler = SimpleNamespace(add_job=lambda func, **kw: jobs.append(kw))
-    gmail_sync.register_scheduler(scheduler, SimpleNamespace(cron=False))
+    runtime = object.__new__(gmail_sync.SyncRuntime)
+    runtime.contract = None
+    runtime.hsbc_source = None
+    runtime.cron = False
+    gmail_sync.register_scheduler(scheduler, runtime)
     assert not jobs
-    gmail_sync.register_scheduler(scheduler, SimpleNamespace(cron=True))
+    runtime.cron = True
+    gmail_sync.register_scheduler(scheduler, runtime)
     trigger = jobs[0]["trigger"]
     zone = gmail_sync.SHANGHAI
     saturday = trigger.get_next_fire_time(None, datetime(2026, 11, 27, 10, tzinfo=zone))
