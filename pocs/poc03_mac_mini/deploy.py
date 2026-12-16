@@ -304,6 +304,8 @@ def main():
         install_release(root, args.package, args.revision, args.python); result = {"installed": True}
     elif args.command == "install-github":
         from github_release import install_github
+        official_root = Path("/Users/songbin/Library/Application Support/WealthPilotProd")
+        require(root.resolve() != official_root.resolve(), "USE_PROTECTED_PRODUCTION_STAGE")
         install_github(root, args.revision, args.python); result = {"installed": True, "source": "GitHub", "activated": False}
     elif args.command == "configure":
         configure(root, args.revision, args.expected_hostname, args.wealth_input, args.tunnel_id_file); result = {"configured": True, "mode": "synthetic"}

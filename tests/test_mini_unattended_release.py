@@ -24,15 +24,17 @@ def test_only_exact_operation_and_full_hash_accepted():
 
 
 def test_github_fetch_rejects_alternate_host_and_repo(monkeypatch):
-    def must_not_run(*args, **kwargs):
-        pytest.fail("unexpected subprocess")
+    monkeypatch.syspath_prepend(str(Path(mini.__file__).parent))
+    import release_api
 
-    monkeypatch.setattr(mini, "run", must_not_run)
+    monkeypatch.setattr(release_api, "credential", lambda _: "synthetic")
+    client = release_api.GitHub(Path("/unused"))
+    monkeypatch.setattr(client.opener, "open", lambda *_args, **_kwargs: pytest.fail("unexpected request"))
     for url in ("http://api.github.com/repos/song-buaa/WealthPilot/commits/x",
                 "https://api.github.com.evil.test/repos/song-buaa/WealthPilot/commits/x",
                 "https://api.github.com/repos/other/WealthPilot/commits/x"):
         with pytest.raises(ValueError, match="GITHUB_ENDPOINT_REFUSED"):
-            mini.fetch(url)
+            client.fetch(url)
 
 
 def test_user_commands_drop_privileges_before_python(monkeypatch):
@@ -114,7 +116,7 @@ def test_shared_release_stays_stopped_after_ddl_failure(tmp_path, monkeypatch):
         ddl_started = False
         receipt = tmp_path / "receipt"
 
-        def __init__(self, *_args):
+        def __init__(self, *_args, **_kwargs):
             pass
 
         def preflight(self):
@@ -132,7 +134,11 @@ def test_shared_release_stays_stopped_after_ddl_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(mini, "live_locks", nullcontext)
     monkeypatch.setattr(mini, "current", lambda: old)
     monkeypatch.setattr(mini, "trusted", lambda _path: None)
-    monkeypatch.setattr(mini, "verify_github", lambda _revision: {"tree": "3" * 40})
+    from types import SimpleNamespace
+    monkeypatch.setattr(mini, "github_client", lambda: SimpleNamespace(fetch=None))
+    monkeypatch.setattr(mini, "verify_github", lambda *_: {"tree": "3" * 40})
+    monkeypatch.setattr(shared_release, "manifest", lambda *_: {})
+    monkeypatch.setattr(shared_release, "check_window", lambda *_: None)
     monkeypatch.setattr(mini, "user_run", lambda action, *_args: steps.append(action))
     monkeypatch.setattr(mini, "ensure_idle", lambda: None)
     monkeypatch.setattr(mini, "apply_plists", lambda *_args: ({}, {}))
@@ -175,3 +181,27 @@ def test_shared_release_copies_contract_with_service_python(tmp_path, monkeypatc
     migration.migrate = migrate
     with pytest.raises(ValueError, match="STOP_BEFORE_SYNTHETIC_DDL"):
         migration.apply()
+
+
+def test_verify_github_reuses_tree_from_live_ancestry(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(mini.__file__).parent))
+    import github_release
+
+    revision, tree = "a" * 40, "b" * 40
+    calls = []
+
+    def fetch(url):
+        calls.append(url)
+        return {"status": "ahead", "merge_base_commit": {"sha": revision, "commit": {"tree": {"sha": tree}}}}
+
+    def evidence(sha, observed_tree, *, fetch):
+        assert sha == revision and observed_tree == tree
+        return {"revision": sha, "tree": observed_tree}
+
+    monkeypatch.setattr(github_release, "release_validation_evidence", evidence)
+    assert mini.verify_github(revision, fetch)["tree"] == tree
+    assert len(calls) == 1 and "/compare/" in calls[0]
+    assert mini.verify_github(revision, fetch, staged_tree=tree)["tree"] == tree
+    assert len(calls) == 1
+    with pytest.raises(ValueError, match="RELEASE_NOT_MAIN_ANCESTOR"):
+        mini.verify_github("c" * 40, fetch)

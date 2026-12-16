@@ -96,7 +96,7 @@ def test_install_verifies_checkout_and_reuses_unchanged_environments(tmp_path, m
 
     def validate(sha, tree):
         assert tree == trees[sha]
-        return {"revision": sha, "tree": tree}
+        return {"revision": sha, "tree": tree, "conclusion": "success"}
 
     def stage(code, directory, *, cache, prior_wheels):
         directory.mkdir()
@@ -191,3 +191,94 @@ def test_requires_associated_merged_main_pull_request(field, value):
     pr[field] = value
     with pytest.raises(ValueError, match="UNIQUE_MERGED_RELEASE_PR_REQUIRED"):
         release.release_validation_evidence(SHA, TREE, fetch)
+
+
+def test_protected_api_revalidates_exact_jobs_and_ignores_untrusted_cache(tmp_path, monkeypatch):
+    from io import BytesIO
+    from types import SimpleNamespace
+    from urllib.error import HTTPError
+
+    import release_api as api
+
+    monkeypatch.setattr(api, "credential", lambda _: "synthetic-secret")
+    client = api.GitHub(tmp_path)
+    url = api.API + "/actions/runs/101/attempts/1/jobs?per_page=100"
+    next_attempt = url.replace("/attempts/1/", "/attempts/2/")
+    quota = {"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4996", "ETag": '"abcd"'}
+    observed = []
+
+    def reply(request, **_kwargs):
+        assert request.get_header("Authorization") == "Bearer synthetic-secret"
+        etag = request.get_header("If-none-match")
+        observed.append(etag)
+        if etag:
+            raise HTTPError(request.full_url, 304, "", quota, BytesIO())
+        response = BytesIO(b'{"jobs":[{"id":1}]}')
+        response.headers = quota
+        return response
+
+    client.opener = SimpleNamespace(open=reply)
+    assert client.fetch(url) == client.fetch(url)
+    assert client.revalidated == 1
+    assert client.fetch(next_attempt) == {"jobs": [{"id": 1}]}
+    client.cache_path(url).write_text('{"body":"invalid"}')
+    assert client.fetch(url) == {"jobs": [{"id": 1}]}
+    monkeypatch.setattr(api, "CACHE_TTL", 0)
+    assert client.fetch(url) == {"jobs": [{"id": 1}]}
+    assert observed == [None, '"abcd"', None, None, None]
+    with pytest.raises(ValueError, match="GITHUB_ENDPOINT_REFUSED"):
+        client.fetch("https://api.github.com.example/repos/song-buaa/WealthPilot/x")
+
+
+def test_release_limit_recovery_rechecks_and_stops_when_predecessor_changes(monkeypatch):
+    import release_api as api
+
+    assert api.classify(403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "121",
+                              "Retry-After": "30"}, b"", 100).seconds == 30
+    assert api.classify(429, {}, b"", 100).seconds == 60
+    assert api.classify(403, {}, b"Secondary rate limit", 100).seconds == 60
+    assert str(api.classify(401, {}, b"", 100)) == "GITHUB_CREDENTIAL_REJECTED"
+    assert str(api.classify(403, {}, b"", 100)) == "GITHUB_PERMISSION_DENIED"
+    calls = []
+    monkeypatch.setattr(api.time, "sleep", lambda seconds: calls.append(seconds))
+
+    def operation():
+        calls.append("fetch")
+        if calls.count("fetch") < 2:
+            raise api.Retryable("GITHUB_NETWORK_UNAVAILABLE", 3)
+        return "success"
+
+    assert api.recover(operation, still_valid=lambda: calls.append("preflight")) == "success"
+    assert calls == ["preflight", "fetch", 3, "preflight", "fetch"]
+    calls.clear()
+
+    def predecessor():
+        if calls:
+            raise ValueError("ACTIVE_PREDECESSOR_CHANGED")
+
+    with pytest.raises(ValueError, match="ACTIVE_PREDECESSOR_CHANGED"):
+        api.recover(operation, still_valid=predecessor)
+    assert calls == ["fetch", 3]
+
+
+def test_shared_rate_cooldown_blocks_second_request(tmp_path, monkeypatch):
+    from io import BytesIO
+    from types import SimpleNamespace
+    from urllib.error import HTTPError
+    import release_api as api
+
+    monkeypatch.setattr(api, "credential", lambda _: "synthetic")
+    client = api.GitHub(tmp_path)
+    monkeypatch.setattr(api.time, "time", lambda: 100)
+
+    def limited(request, **_kwargs):
+        raise HTTPError(request.full_url, 403, "", {"X-RateLimit-Remaining": "0",
+                        "X-RateLimit-Reset": "200"}, BytesIO())
+
+    client.opener = SimpleNamespace(open=limited)
+    with pytest.raises(api.Retryable, match="GITHUB_PRIMARY_RATE_LIMIT"):
+        client.fetch(api.API + "/commits/one")
+    second = api.GitHub(tmp_path)
+    with pytest.raises(api.Retryable, match="GITHUB_RATE_COOLDOWN"):
+        second.fetch(api.API + "/commits/two")
+    assert second.requests == 0

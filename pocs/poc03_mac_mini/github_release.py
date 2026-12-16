@@ -170,7 +170,7 @@ def cached_environment(cache, role, python, wheels, lock, python_identity):
     return environment, reused
 
 
-def install_github(root, revision, python):
+def install_github(root, revision, python, *, evidence_reader=None):
     require(re.fullmatch(r"[0-9a-f]{40}", revision) is not None, "FULL_GIT_SHA_REQUIRED")
     check_install_host(root, python)
     with tempfile.TemporaryDirectory(prefix="github-install-", dir=root / "run") as temporary:
@@ -187,7 +187,9 @@ def install_github(root, revision, python):
         run([GIT, "checkout", "--detach", revision], cwd=code)
         check_revision(code, revision)
         tree = run([GIT, "rev-parse", "HEAD^{tree}"], cwd=code).stdout.strip()
-        evidence = release_validation_evidence(revision, tree)
+        evidence = (evidence_reader or release_validation_evidence)(revision, tree)
+        require(evidence.get("revision") == revision and evidence.get("tree") == tree
+                and evidence.get("conclusion") == "success", "RELEASE_VALIDATED_TREE_MISMATCH")
 
         cache = owned_private_dir(root / "release-dependencies")
         with cache_lock(cache):
