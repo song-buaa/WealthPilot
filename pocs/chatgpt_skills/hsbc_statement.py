@@ -27,6 +27,10 @@ STATEMENT_ERRORS = ERRORS | {
     "HSBC_STATEMENT_NOT_CONFIGURED", "HSBC_STATEMENT_INVALID_FILE",
     "HSBC_STATEMENT_DOWNLOAD_UNAVAILABLE", "HSBC_STATEMENT_FILE_TOO_LARGE",
     "HSBC_STATEMENT_UNAVAILABLE", "HSBC_STATEMENT_INVALID_INPUT",
+    "HSBC_STATEMENT_INVALID_ATTACHMENT_URL", "HSBC_STATEMENT_ATTACHMENT_HOST_MISMATCH",
+    "HSBC_STATEMENT_ATTACHMENT_MIME_UNSUPPORTED", "HSBC_STATEMENT_RESPONSE_MIME_UNSUPPORTED",
+    "HSBC_STATEMENT_RESPONSE_ENCODING_UNSUPPORTED", "HSBC_STATEMENT_RESPONSE_LENGTH_MISMATCH",
+    "HSBC_STATEMENT_PDF_SIGNATURE_MISMATCH",
     "HSBC_STATEMENT_PREVIEW_EXPIRED", "HSBC_STATEMENT_CONTENT_CHANGED",
     "HSBC_STATEMENT_CONFIRMATION_REQUIRED", "HSBC_STATEMENT_STORAGE_UNAVAILABLE",
     "HSBC_STATEMENT_INELIGIBLE", "HSBC_STATEMENT_IDENTITY_UNVERIFIED",
@@ -67,7 +71,9 @@ def register_tools(server, client, security_meta):
             "Preview a user-attached original HSBC Hong Kong monthly statement PDF. Use only a file supplied "
             "through ChatGPT attachment handling. Present all proposed changes and the exact confirmation "
             "phrase. Preview does not change balances. HOST_OBSERVED only identifies the attachment host; "
-            "no file was downloaded and no preview or confirmation is available."
+            "no file was downloaded and no preview or confirmation is available. "
+            "ATTACHMENT_HOST_NOT_PINNED means validation stopped before download. "
+            "Report only the returned host and status, and do not retry automatically."
         ))
     def preview_hsbc_statement(file: ChatGPTFile) -> dict:
         return invoke(client.preview, PreviewStatement(file=file))

@@ -109,7 +109,7 @@ def test_download_rejects_unpinned_url_before_open(monkeypatch, url):
         pytest.fail("must reject URL before opening")
 
     monkeypatch.setattr(hsbc_statement, "build_opener", forbidden)
-    with pytest.raises(HTTPException, match="HSBC_STATEMENT_INVALID_FILE"):
+    with pytest.raises(HTTPException, match="HSBC_STATEMENT_INVALID_ATTACHMENT_URL"):
         hsbc_statement._read_pdf(ChatGPTFile(file_id="fixture", download_url=url), HOST)
 
 
@@ -161,3 +161,43 @@ def test_authenticated_observation_returns_only_host_without_download_or_commit(
     missing = client.post(PREFIX + "/preview", headers=headers, json={"file": {"download_url": URL}})
     assert missing.json() == {"detail": "HSBC_STATEMENT_INVALID_INPUT"}
     assert URL not in missing.text
+
+
+def test_alternate_official_host_distinct_from_malformed_url(monkeypatch):
+    def forbidden(*args):
+        pytest.fail("must reject unpinned host before opening")
+
+    monkeypatch.setattr(hsbc_statement, "build_opener", forbidden)
+    file = ChatGPTFile(file_id="fixture", download_url="https://another.oaiusercontent.com/file?no-log=yes")
+    with pytest.raises(HTTPException, match="HSBC_STATEMENT_ATTACHMENT_HOST_MISMATCH") as exc:
+        hsbc_statement._read_pdf(file, HOST)
+    assert "no-log" not in str(exc.value)
+
+
+@pytest.mark.parametrize("mime,content_type,contents,error", [
+    ("image/png", "application/pdf", b"%PDF-fixture", "ATTACHMENT_MIME_UNSUPPORTED"),
+    ("application/pdf", "text/html", b"%PDF-fixture", "RESPONSE_MIME_UNSUPPORTED"),
+    ("application/pdf", "application/octet-stream", b"not-pdf", "PDF_SIGNATURE_MISMATCH"),
+])
+def test_only_expected_pdf_media_and_magic(monkeypatch, mime, content_type, contents, error):
+    monkeypatch.setattr(hsbc_statement, "build_opener",
+                        lambda *a: SimpleNamespace(open=lambda *x, **k: response(contents, content_type)))
+    with pytest.raises(HTTPException, match="HSBC_STATEMENT_" + error):
+        hsbc_statement._read_pdf(ChatGPTFile(file_id="fixture", download_url=URL, mime_type=mime), HOST)
+
+
+def test_new_official_host_report_does_not_fetch_or_leak_signed_inputs(monkeypatch):
+    monkeypatch.setenv("WEALTHPILOT_HSBC_CHATGPT_FILE_HOST", HOST)
+    monkeypatch.delenv("WEALTHPILOT_HSBC_CHATGPT_HOST_OBSERVE", raising=False)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("untrusted official hostname must not be fetched or parsed")
+
+    monkeypatch.setattr(hsbc_statement, "_read_pdf", forbidden)
+    monkeypatch.setattr(database, "get_session", forbidden)
+    file = ChatGPTFile(file_id="fixture-private", mime_type="application/pdf",
+                       download_url="https://another.oaiusercontent.com/private.pdf?secret=masked")
+    from pocs.chatgpt_skills.hsbc_statement import PreviewStatement
+
+    out = hsbc_statement._statement("preview", PreviewStatement(file=file), 7)
+    assert out == {"status": "ATTACHMENT_HOST_NOT_PINNED", "host": "another.oaiusercontent.com"}
