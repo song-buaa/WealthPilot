@@ -220,3 +220,13 @@ def test_negative_daily_net_is_not_applied_or_repaired_by_future_credit():
     assert replay["balances"]["cash-hkd"] == Decimal("320")
     assert not replay["applied"]
     assert "NOTICE_NEGATIVE_SAVINGS_UNVERIFIED" in replay["issues"]
+
+
+def test_read_projection_imports_without_optional_pdf_package(monkeypatch):
+    import importlib
+    import sys
+
+    monkeypatch.setitem(sys.modules, "pypdf", None)
+    monkeypatch.delitem(sys.modules, "backend.services.portfolio_history.hsbc_statement", raising=False)
+    imported = importlib.import_module("backend.services.portfolio_history.hsbc_statement")
+    assert callable(imported.parse_one_statement)

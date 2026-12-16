@@ -18,7 +18,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 HOME = Path("/Users/songbin")
@@ -76,26 +75,61 @@ def trusted(path):
                 "UNTRUSTED_PRIVILEGED_PATH")
 
 
-def fetch(url):
-    u = urlsplit(url)
-    require(u.scheme == "https" and u.netloc == "api.github.com" and
-            u.path.startswith("/repos/song-buaa/WealthPilot/"), "GITHUB_ENDPOINT_REFUSED")
-    return json.loads(run("/usr/bin/curl", "-qfsS", "--proto", "=https", "--noproxy", "*",
-                          "--connect-timeout", "6", "--max-time", "14",
-                          "-H", "Accept: application/vnd.github+json", url).stdout)
+def github_client():
+    trusted(TOOL / "release_api.py")
+    from release_api import GitHub
+    return GitHub(TOOL)
 
 
-def verify_github(revision):
-    # Installed alongside this module from the protected, reviewed bootstrap.
+def verify_github(revision, fetch, *, staged_tree=None):
     from github_release import release_validation_evidence
+    from release_api import API
 
-    api = "https://api.github.com/repos/song-buaa/WealthPilot"
-    comparison = fetch(f"{api}/compare/{revision}...main?per_page=1")
-    require(comparison["status"] in {"ahead", "identical"} and
-            comparison["merge_base_commit"]["sha"] == revision, "RELEASE_NOT_MAIN_ANCESTOR")
-    commit = fetch(f"{api}/git/commits/{revision}")
-    require(commit["sha"] == revision, "RELEASE_IDENTITY_MISMATCH")
-    return release_validation_evidence(revision, commit["tree"]["sha"], fetch=fetch)
+    tree = staged_tree
+    if tree is None:
+        comparison = fetch(f"{API}/compare/{revision}...main?per_page=1")
+        base = comparison["merge_base_commit"]
+        require(comparison["status"] in {"ahead", "identical"} and
+                base["sha"] == revision, "RELEASE_NOT_MAIN_ANCESTOR")
+        # Reuse the SHA-bound tree returned in the live ancestry response.
+        tree = base["commit"]["tree"]["sha"]
+    return release_validation_evidence(revision, tree, fetch=fetch)
+
+
+def root_call(action, *args, intent=None):
+    return subprocess.run(("/usr/bin/sudo", "-kn", str(ENTRY), action, *args), env=ENV,
+                          input=intent or "", capture_output=True, text=True, check=True,
+                          timeout=5500).stdout.strip()
+
+
+def stage_evidence(revision, tree):
+    return json.loads(root_call("probe", intent=f"stage {revision} {tree}\n"))
+
+
+def probe(intent):
+    from release_api import recover
+
+    if intent:
+        match = re.fullmatch(r"stage ([0-9a-f]{40}) ([0-9a-f]{40})\n", intent)
+        require(match, "INVALID_PROBE_INTENT")
+        revision, tree = match.groups()
+        client = github_client()
+        proof = recover(lambda: verify_github(revision, client.fetch, staged_tree=tree))
+        print(json.dumps(proof))
+        return
+    client = github_client()
+    old = current()
+
+    def check_predecessor():
+        require(current() == old, "ACTIVE_PREDECESSOR_CHANGED")
+
+    recover(lambda: verify_github(old, client.fetch), still_valid=check_predecessor)
+    with locked():
+        check_predecessor()
+        apply_plists(old, old)
+    print("ROOT_PROBE_PASS")
+    print(json.dumps({"github_auth": "fine_grained_pat", "requests": client.requests,
+                      "revalidated": client.revalidated, "quota": client.quota}))
 
 
 def bytes_for(path, owner):
@@ -193,7 +227,7 @@ def stage(revision):
     os.environ.update(GIT_TERMINAL_PROMPT="0", PIP_NO_INPUT="1", PYTHON_DOTENV_DISABLED="1")
     release = ROOT / "releases" / revision
     if not release.exists():
-        install_github(ROOT, revision, SERVICE_PYTHON)
+        install_github(ROOT, revision, SERVICE_PYTHON, evidence_reader=stage_evidence)
     if not (release / "web-dist").is_dir():
         build_web(release)
     verify_dist(release)
@@ -210,6 +244,8 @@ def preflight_local(old, new, tree):
     got = run("/usr/bin/git", "-C", str(release / "code"), "rev-parse", "HEAD^{tree}",
               env=dict(ENV, HOME=str(HOME))).stdout.strip()
     require(got == tree, "INSTALLED_TREE_MISMATCH")
+    run("/usr/bin/git", "-C", str(release / "code"), "merge-base", "--is-ancestor", old, new,
+        env=dict(ENV, HOME=str(HOME)))
     verify_dist(release)
     require((release / "code/frontend/node_modules/vite/dist/node/index.js").is_file() and
             (release / "code/frontend/dist/index.html").read_bytes() ==
@@ -323,25 +359,44 @@ def start_missing():
 
 
 def cutover(revision, *, with_migration=False):
-    with locked(), live_locks():
-        old = current()
-        # Any interrupted migration must be reconciled before publishing another release.
-        pending = TOOL / "shared-release.pending"
-        require(not pending.exists(), "SHARED_RELEASE_PENDING_OPERATOR_RECOVERY")
-        saved = TOOL / ("rollback-" + revision)
-        if with_migration and old == revision and (saved / "result.json").is_file():
+    from release_api import recover
+
+    trusted(TOOL / "shared_release.py")
+    from shared_release import BOOTSTRAP_TARGET, SharedRelease, check_window, manifest
+
+    old = current()
+    pending = TOOL / "shared-release.pending"
+    saved = TOOL / ("rollback-" + revision)
+    require(not pending.exists(), "SHARED_RELEASE_PENDING_OPERATOR_RECOVERY")
+    if with_migration and old == revision and (saved / "result.json").is_file():
+        with locked(), live_locks():
+            require(current() == old and not pending.exists(), "ACTIVE_PREDECESSOR_CHANGED")
             trusted(saved / "result.json")
             result = json.loads((saved / "result.json").read_text())
             require(result.get("revision") == revision and result.get("migration"), "MIGRATION_RECEIPT_REQUIRED")
             healthy(revision)
             print(json.dumps({**result, "replayed": True}))
             return
-        require(old != revision, "RELEASE_ALREADY_ACTIVE")
-        trusted(TOOL / "shared_release.py")
-        from shared_release import BOOTSTRAP_TARGET, SharedRelease
-        require(with_migration or revision != BOOTSTRAP_TARGET, "EXPLICIT_SHARED_RELEASE_REQUIRED")
-        proof = verify_github(revision)
-        migration = SharedRelease(sys.modules[__name__], revision, proof, old) if with_migration else None
+    require(old != revision, "RELEASE_ALREADY_ACTIVE")
+    require(with_migration or revision != BOOTSTRAP_TARGET, "EXPLICIT_SHARED_RELEASE_REQUIRED")
+
+    def check_predecessor():
+        require(current() == old, "ACTIVE_PREDECESSOR_CHANGED")
+        require(not pending.exists(), "SHARED_RELEASE_PENDING_OPERATOR_RECOVERY")
+        if with_migration:
+            check_window(require)
+
+    client = github_client()
+
+    def read_evidence():
+        proof = verify_github(revision, client.fetch)
+        profile = manifest(sys.modules[__name__], revision, proof["tree"], client.fetch) if with_migration else None
+        return proof, profile
+
+    proof, profile = recover(read_evidence, still_valid=check_predecessor)
+    with locked(), live_locks():
+        check_predecessor()
+        migration = SharedRelease(sys.modules[__name__], revision, proof, old, profile=profile) if with_migration else None
         if migration:
             migration.preflight()
         user_run("local-preflight", old, revision, proof["tree"])
@@ -413,7 +468,9 @@ def cutover(revision, *, with_migration=False):
             if migration and migration.ddl_started:
                 raise ValueError("SHARED_RELEASE_STOPPED_FOR_RECOVERY")
             raise ValueError("CUTOVER_FAILED_ROLLED_BACK")
-        result = {"status": "PASS", **proof, "previous": old}
+        result = {"status": "PASS", **proof, "previous": old,
+                  "github_requests": client.requests, "github_quota": client.quota,
+                  "github_revalidated": client.revalidated}
         if migration:
             result["migration"] = migration.summary()
         (saved / "result.json").write_text(json.dumps(result))
@@ -452,11 +509,7 @@ def main():
     if os.geteuid() == 0:
         action, revision = request(" ".join(sys.argv[1:]), {"probe", "apply", "migrate"})
         if action == "probe":
-            with locked():
-                old = current()
-                apply_plists(old, old)
-                verify_github(old)
-                print("ROOT_PROBE_PASS")
+            probe(sys.stdin.read(89) if not sys.stdin.isatty() else "")
         else:
             cutover(revision, with_migration=action == "migrate")
         return
@@ -471,7 +524,7 @@ def main():
         else:
             args = (revision,) if revision else ()
             # Ignore existing timestamps and never allow a password prompt.
-            print(run("/usr/bin/sudo", "-kn", str(ENTRY), action, *args, timeout=1800 if action == "migrate" else 850).stdout.strip())
+            print(root_call(action, *args))
         return
     command, *args = sys.argv[1:]
     if command == "local-preflight":

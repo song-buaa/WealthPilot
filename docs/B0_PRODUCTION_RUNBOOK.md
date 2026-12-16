@@ -113,3 +113,13 @@ v2 使用 macOS 卷 UUID、inode 和文件创建时间保持同一文件跨重�
 在准确同树制品通过发布门禁且串行窗口获授权后，停写并重新生成计划。校验备份和独立恢复，执行 `apply` 及 `verify`，记录 `mark-writers-enabled` 后才启动写者。仍处于停写且没有新事实时按原规程核准恢复。开放写入后只考虑保留回执的兼容代码回退或前向修复。
 
 V2 安装验收后，已签收的增表或增索引发布可用 `wealthpilot-mini-deploy migrate <完整合并SHA>`。先 stage，再完成候选、前序和 profile 核对。复用原 SQLite Backup API、旧库存核对、正式绑定和停写标记。遇到 `SHARED_RELEASE_PENDING_OPERATOR_RECOVERY` 先查受保护待办和服务用户迁移收据，依本指南原断点恢复条款处理。DDL 开始后若失败，保留停写和现库，禁止自动覆盖旧备份。
+
+### Mini 发布认证与限流续办
+
+V2.1 在原受限 SSH 和 sudo 入口中统一读取 GitHub 发布证据。使用仅授权 WealthPilot 仓库的 fine-grained PAT，权限为 Metadata、Contents、Pull requests、Actions 只读。Git 仓库下载及依赖安装沿原公开通道。仓库候选、服务用户、构建进程均不接收 GitHub 凭据。凭据仅存于 Mini 受保护部署目录的 root 专用文件，权限 `0600`。任何失效或权限错误均停止，凭据不得降级为匿名请求。
+
+初装与轮换使用从准确 PR Tree 制成的本机受保护安装材料。GitHub 账户所有者在官方授权页设置有效期和仅该仓库的只读权限。向本机隐藏输入提示配置专用 token，切勿经过聊天、命令参数、日志或 Git。轮换后运行原 `wealthpilot-mini-deploy probe` 验证并撤销旧凭据。一次性管理员安装不改服务运行版本或 sudo 规则。
+
+stage 将本机 Git 对象的准确 Tree 与受保护的 GitHub 证据比对。probe 和 apply 直接复用实时 GitHub ancestry 响应中与完整 Commit SHA 绑定的 Tree。PR 关联、最新 workflow run 与 attempt 一律实时读取。仅允许对精确 run/attempt 的 jobs 响应发送条件请求，GitHub 实时返回 304 后才可消费已验完整性的本机副本。缓存过期、候选或 attempt 变化，以及摘要不符均按新响应验证。
+
+Primary 额度归零按 reset 恢复，secondary 按 Retry-After 或至少一分钟退避，网络和上游错误有限重试。所有等待在生产锁及停写之前完成，恢复时重新核对前序、最新 main 归属及准确 CI。迁移同时重查维护窗口及原 profile。生产前序改变或迁移窗口关闭时停止本次执行。GitHub 账号的额度通常为 5,000 次每小时，以 `probe` 的实际读回为准。正常部署通过下一次真实有业务需求的生产发布补证。

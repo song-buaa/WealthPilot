@@ -24,12 +24,12 @@ PROFILE = "pocs/poc03_mac_mini/shared-release.json"
 API = "https://api.github.com/repos/song-buaa/WealthPilot"
 
 
-def manifest(deploy, revision, tree):
+def manifest(deploy, revision, tree, fetch=None):
     if revision == BOOTSTRAP_TARGET:
         deploy.require(tree == BOOTSTRAP_TREE, "BOOTSTRAP_TREE_MISMATCH")
         profile = BOOTSTRAP
     else:
-        remote = deploy.fetch(f"{API}/contents/{PROFILE}?ref={revision}")
+        remote = (fetch or deploy.fetch)(f"{API}/contents/{PROFILE}?ref={revision}")
         deploy.require(remote.get("path") == PROFILE and remote.get("encoding") == "base64",
                        "INVALID_SHARED_RELEASE_PROFILE")
         encoded = "".join(remote["content"].splitlines())
@@ -72,9 +72,9 @@ def validate_plan(require, plan, profile):
 
 
 class SharedRelease:
-    def __init__(self, deploy, revision, proof, old):
+    def __init__(self, deploy, revision, proof, old, *, profile=None):
         self.deploy = deploy
-        self.profile = manifest(deploy, revision, proof["tree"])
+        self.profile = profile if profile is not None else manifest(deploy, revision, proof["tree"])
         deploy.require(old == self.profile["predecessor"], "PRODUCTION_PREDECESSOR_CHANGED")
         check_window(deploy.require)
         self.revision = revision
