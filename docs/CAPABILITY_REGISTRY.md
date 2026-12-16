@@ -33,6 +33,7 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 
 - 权威入口：[Backend query_performance](../backend/services/portfolio_history/period_performance.py)、[期间输入/输出合同](../backend/services/portfolio_history/period_performance_contracts.py)。由 4.7 维护计算，复用 4.1 同一只读事务的日边界和期间经济事实，4.0 直接消费结果。[C 合同及隔离验收](PERIOD_PERFORMANCE_C.md)。
 - 覆盖：CNY 净收益、自然日初权重 Modified Dietz（组合/账户）、类别/标的贡献和已证清仓。六来源显式质量；缺资金流、FX 或边界保持部分或未知。当前盈亏与原成交成本合同不变。
+- 已绑定老虎证券→汇丰银行的港元出金可由原定时归档的证券资金明细、已完成出金记录及银行原通知唯一互证。周报第五章标明条件匹配，组合本金按已证双腿抵销，歧义保留待核。
 
 ### 4.1 每日投资资产状态（4.7 B-1）
 

@@ -18,6 +18,7 @@ from .imports import owner_scope
 from .models import HistoryEvent, HistoryImport, PERIOD_NAMESPACE
 from .period_events import KINDS, PRINCIPAL_KINDS, TRANSFERS, boundary_valuation_proof, economic_revision, valuation_owner_binding
 from .sources import MAX_EVENTS, dumps, event_bounds, number, window_membership
+from .tiger_hsbc import CHANNEL, ISSUE, PREFIX
 
 SCHEMA = "wealthpilot.period-inputs.v1"
 SECURITY_KINDS = {"EXECUTION", "DIVIDEND", "INCOME_TAX", "INTEREST", "FEE"}
@@ -437,6 +438,35 @@ def _associate_hsbc_transfers(facts):
             item.update(kind="CASH_TRANSFER", transfer_scope="INTERNAL")
 
 
+def _associate_conditional_tiger_hsbc(facts):
+    banks, brokers = {}, {}
+    for event in facts:
+        reference = event.get("transfer_ref") or ""
+        if (event["source_type"] == "HSBC_ONE" and event["kind"] == "CASH_TRANSFER"
+                and event["direction"] == "IN" and event.get("transfer_scope") == "UNKNOWN"
+                and re.fullmatch(r"hsbc:[0-9a-f]{64}", reference)):
+            banks.setdefault(reference.split(":", 1)[1], []).append(event)
+        if ISSUE in event["issues"]:
+            brokers.setdefault(reference.removeprefix(PREFIX), []).append(event)
+    for key, legs in brokers.items():
+        if len(legs) != 1 or len(banks.get(key, ())) != 1:
+            continue
+        broker, bank = legs[0], banks[key][0]
+        if (bank["business_date"] != broker["business_date"] or bank["account_ref"] == broker["account_ref"]
+                or bank["quality"] != broker["quality"] or bank["quality"] != "FACT"
+                or bank["currency"] != "HKD" or broker["currency"] != "HKD"
+                or not _transfer_amounts_agree((broker, bank))):
+            continue
+        # A later same-day bank candidate invalidates an earlier unique match.
+        if sum(other["business_date"] == bank["business_date"] and other["currency"] == "HKD"
+               and other["native_amount"] == bank["native_amount"]
+               for alternatives in banks.values() for other in alternatives) != 1:
+            continue
+        bank["transfer_ref"] = broker["transfer_ref"]
+        bank["issues"].append(ISSUE)
+        bank["transfer_scope"] = broker["transfer_scope"] = "INTERNAL"
+
+
 def _matched_transfers(facts, start, end):
     groups = {}
     for entry in facts:
@@ -552,7 +582,13 @@ def read_period_inputs(session, portfolio_id, start, end, *, security_closes=())
                 key = (source, account, raw["kind"], raw["economic_id"])
                 if key not in selected:
                     selected.add(key)
-                    additional.append((key, _period_projection(row, raw, account, source)))
+                    event = _period_projection(row, raw, account, source)
+                    if (receipt.source == PERIOD_NAMESPACE + CHANNEL and source == "TIGER"
+                            and event["kind"] == "CASH_TRANSFER" and event["direction"] == "OUT"
+                            and event["transfer_scope"] == "UNKNOWN"
+                            and re.fullmatch(PREFIX + "[0-9a-f]{64}", event["transfer_ref"] or "")):
+                        event["issues"].append(ISSUE)
+                    additional.append((key, event))
             elif row.kind in SECURITY_KINDS and not receipt.source.startswith(PERIOD_NAMESPACE):
                 key = (source, account, "TAX" if row.kind == "INCOME_TAX" else row.kind, row.external_id)
                 legacy.add(key)
@@ -620,7 +656,9 @@ def read_period_inputs(session, portfolio_id, start, end, *, security_closes=())
         facts.extend(fx_facts.values())
 
     _associate_hsbc_transfers(transfer_candidates)
+    _associate_conditional_tiger_hsbc(transfer_candidates)
     _matched_transfers(transfer_candidates, start.isoformat(), end.isoformat())
+    facts = [event for event in facts if ISSUE not in event["issues"] or event.get("matched_transfer_leg_ref")]
     _link_embedded_events(facts)
     identities = {}
     for event in facts:

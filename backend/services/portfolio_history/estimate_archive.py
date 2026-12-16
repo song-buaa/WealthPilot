@@ -122,6 +122,8 @@ def refresh(session, source, account, provider):
                 logging.getLogger(__name__).warning("OPTIONAL_ESTIMATE_REFRESH_FAILED TIGER")
             # Late NAV does not invalidate a separate complete ledger page, or vice versa.
             _archive_tiger_ledger(folder, book, account, provider, end)
+            from .tiger_hsbc import refresh as refresh_tiger_hsbc
+            refresh_tiger_hsbc(session, folder, book, account, provider, end)
             return
         elif source == "IBKR" and provider and provider.receipt.get("committed") and provider.report:
             updated = flex_days(book, provider.report.body, account)
