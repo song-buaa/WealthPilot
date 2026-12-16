@@ -23,7 +23,7 @@ WealthPilot 是 AI 驱动的个人全生命周期财富管理平台（Personal W
 
 ## 实施规则
 
-- **Reuse First / Minimal Diff**：优先扩展能力索引中的权威实现；只改需求必需路径。PR 写明复用了什么、为什么已有入口不足。
+- **Reuse First & Buy Before Build / Minimal Diff**：优先扩展能力索引中的权威实现，只改需求必需路径。新增研究、能力或实质扩展在正式设计、实施及大规模回测前按[复用优先与外部成熟能力评估](docs/PROJECT_GOVERNANCE.md#复用优先与外部成熟能力评估)比较路线，自研须说明 ROI。PR 写明复用及缺口，普通 Bug 修复和低风险维护免重复外部调研。
 - **Single Source of Truth / Clear Ownership**：按当前架构的数据权威表选来源，写明币种、单位、账户归属、时间、去重和状态 owner；前端、MCP 不复制业务计算。
 - **Thin MCP**：按外部 Agent 的实际任务设计工具，先查 [Registry](docs/CAPABILITY_REGISTRY.md#mcp-工具清单) 和代码。协议适配复用原 Skill、PEER、Service 或 Provider。描述标明何时使用、不适用场景和副作用。保留原权限与确认边界，读取不得隐含同步、写入、付费研究或交易。工具新增、变更或退役随原 PR 更新 Registry，具体见 [MCP 轻量治理](docs/PROJECT_GOVERNANCE.md#mcp-轻量治理)。
 - **Capability Consumption / Real Business Acceptance**：新增或实质变更的能力按类型明确消费方、触发/排除条件、发现与复用、成本/权限及验收；面向用户的生产能力须完成适用的真实自然语言业务消费验收，底层能力由实际消费者验证。研究探索/离线工具不强制生产化；不将所有能力无差别接入或另建 Runtime。详细规则见[能力消费与真实业务验收](docs/PROJECT_GOVERNANCE.md#能力消费与真实业务验收)。
