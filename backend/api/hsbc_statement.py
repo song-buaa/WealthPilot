@@ -18,6 +18,7 @@ router = APIRouter(prefix="/hsbc-statement", include_in_schema=False)
 MAX_PDF_BYTES = 4 * 1024 * 1024
 DOWNLOAD_TIMEOUT = 10
 MAX_PREVIEW_BODY = 65536
+PDF_MEDIA_TYPES = {"application/pdf", "application/octet-stream"}
 OFFICIAL_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+oaiusercontent\.com")
 
 
@@ -38,18 +39,19 @@ def _official_https_host(file):
     try:
         target = urlsplit(url)
     except ValueError:
-        raise HTTPException(422, "HSBC_STATEMENT_INVALID_FILE") from None
+        raise HTTPException(422, "HSBC_STATEMENT_INVALID_ATTACHMENT_URL") from None
     if (not url.isascii() or any(ord(c) <= 32 or ord(c) == 127 or c == chr(92) for c in url)
             or target.scheme != "https" or len(target.netloc) > 253 or not OFFICIAL_HOST.fullmatch(target.netloc)
-            or target.fragment or not target.path.startswith("/")
-            or file.mime_type not in ("", "application/pdf")):
-        raise HTTPException(422, "HSBC_STATEMENT_INVALID_FILE")
+            or target.fragment or not target.path.startswith("/")):
+        raise HTTPException(422, "HSBC_STATEMENT_INVALID_ATTACHMENT_URL")
+    if file.mime_type not in ("", "application/pdf"):
+        raise HTTPException(422, "HSBC_STATEMENT_ATTACHMENT_MIME_UNSUPPORTED")
     return target.netloc
 
 
 def _read_pdf(file, host):
     if _official_https_host(file) != host:
-        raise HTTPException(422, "HSBC_STATEMENT_INVALID_FILE")
+        raise HTTPException(422, "HSBC_STATEMENT_ATTACHMENT_HOST_MISMATCH")
     url = file.download_url
 
     deadline = time.monotonic() + DOWNLOAD_TIMEOUT
@@ -60,9 +62,10 @@ def _read_pdf(file, host):
         with opener.open(request, timeout=DOWNLOAD_TIMEOUT) as response:
             if response.status != 200:
                 raise HTTPException(502, "HSBC_STATEMENT_DOWNLOAD_UNAVAILABLE")
-            if (response.headers.get_content_type() not in ("application/pdf", "application/octet-stream")
-                    or response.headers.get("Content-Encoding", "identity").lower() != "identity"):
-                raise HTTPException(422, "HSBC_STATEMENT_INVALID_FILE")
+            if response.headers.get_content_type() not in PDF_MEDIA_TYPES:
+                raise HTTPException(422, "HSBC_STATEMENT_RESPONSE_MIME_UNSUPPORTED")
+            if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                raise HTTPException(422, "HSBC_STATEMENT_RESPONSE_ENCODING_UNSUPPORTED")
             length = response.headers.get("Content-Length")
             if length is not None and int(length) > MAX_PDF_BYTES:
                 raise HTTPException(413, "HSBC_STATEMENT_FILE_TOO_LARGE")
@@ -72,8 +75,10 @@ def _read_pdf(file, host):
                 if len(pdf) + len(chunk) > MAX_PDF_BYTES:
                     raise HTTPException(413, "HSBC_STATEMENT_FILE_TOO_LARGE")
                 if not chunk:
-                    if (length is not None and len(pdf) != int(length)) or not pdf.startswith(b"%PDF-"):
-                        raise HTTPException(422, "HSBC_STATEMENT_INVALID_FILE")
+                    if length is not None and len(pdf) != int(length):
+                        raise HTTPException(422, "HSBC_STATEMENT_RESPONSE_LENGTH_MISMATCH")
+                    if not pdf.startswith(b"%PDF-"):
+                        raise HTTPException(422, "HSBC_STATEMENT_PDF_SIGNATURE_MISMATCH")
                     return bytes(pdf)
                 pdf.extend(chunk)
     except (OSError, ValueError, ResponseError):
@@ -90,6 +95,12 @@ def _statement(operation, request, portfolio):
     from app.database import get_session
 
     host = _file_host()
+    if operation == "preview":
+        candidate = _official_https_host(request.file)
+        if candidate != host:
+            # Only an authenticated caller receives this validated hostname.
+            # A different host is never fetched or automatically trusted.
+            return {"status": "ATTACHMENT_HOST_NOT_PINNED", "host": candidate}
     try:
         from backend.services.portfolio_history import hsbc_statement_update
     except ImportError:
