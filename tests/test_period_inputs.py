@@ -235,6 +235,17 @@ def test_hsbc_association_needs_shared_reference_and_exact_authoritative_legs():
     assert bank["matched_transfer_leg_ref"] == "broker-leg"
     assert bank["issues"] == ["TRANSFER_COUNTERLEG_OUTSIDE_PERIOD"]
 
+    from backend.services.portfolio_history.period_performance import _principal_flows
+    from backend.services.portfolio_history.period_performance_contracts import PeriodEvent
+
+    bank["cny_amount"] = broker["cny_amount"] = None
+    legs = tuple(PeriodEvent.model_validate(item) for item in legs)
+    scope = {"bank", "ibkr"}
+    assert _principal_flows(legs, scope, scope, set(), False) == ([], ())
+    assert _principal_flows(legs[:1], scope, scope, set(), False)[1] == ("TRANSFER_RECONCILIATION_UNVERIFIED",)
+    flows, issues = _principal_flows(legs[:1], {"bank"}, scope, set(), True)
+    assert flows == [legs[0]] and issues == ()
+
 
 def test_transfer_counterleg_across_period_is_evidence_not_a_second_event():
     from backend.services.portfolio_history.period_inputs import _matched_transfers
