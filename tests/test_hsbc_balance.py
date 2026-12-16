@@ -174,3 +174,25 @@ def test_matured_deposit_does_not_double_count_its_possible_redemption():
     assert not replay["applied"]
     assert {"TIME_DEPOSIT_MATURITY_UNVERIFIED", "NOTICE_AFTER_UNVERIFIED_MATURITY"} <= set(replay["issues"])
     assert replay["balances"] == {"cash-hkd": 320, "cash-usd": 45, "term-hkd": 2000}
+
+
+def test_poll_health_uses_only_bound_database_path(tmp_path):
+    import json
+    import time
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from backend.services.portfolio_history.hsbc_balance import poll_health_path
+    from backend.services.portfolio_history.hsbc_statement_update import _poll_issue
+
+    root = tmp_path.resolve()
+    (root / "data").mkdir()
+    (root / "run").mkdir()
+    db = root / "data" / "fixture.db"
+    status = poll_health_path(db)
+    with Session(create_engine("sqlite:///" + str(db))) as s:
+        assert _poll_issue(s) == "HSBC_NOTICE_POLL_UNVERIFIED"
+        status.write_text(json.dumps(dict(state="OK", valid_until_ms=int(time.time() * 1000) + 10000)))
+        status.chmod(0o600)
+        assert _poll_issue(s) is None
+        status.write_text(json.dumps(dict(state="PARTIAL", valid_until_ms=0)))
+        assert _poll_issue(s) == "HSBC_NOTICE_POLL_FAILED"

@@ -18,7 +18,7 @@ from app.models import WealthItem, WealthItemSnapshot
 from app.shared_sqlite import private_file
 from backend.services.manual_wealth import BJT, _available, _version
 from backend.services.wealth_service import registered_bank_identity
-from .hsbc_balance import Notice, Statement, reconcile_notices
+from .hsbc_balance import Notice, Statement, poll_health_path, reconcile_notices
 from .hsbc_statement import parse_one_statement
 from .models import HistoryEvent, HistoryImport, PERIOD_NAMESPACE
 
@@ -139,20 +139,16 @@ def _projection(session, pid, statement, today, *, through=None):
     return dict(state, components=amounts, cny_total=total)
 
 
-def _poll_issue():
+def _poll_issue(session):
     try:
-        cfg_path = Path(os.environ["WEALTHPILOT_CONSUMPTION_SYNC_CONFIG"])
-        cfg = json.loads(private_file(cfg_path).read_bytes())
-        p = Path(cfg["archive"]) / "hsbc-evidence" / "poll-cursor.json"
-        cursor = json.loads(private_file(p).read_bytes())
-        source = cfg["hsbc_source"]
-        if cursor["activation_ms"] != source["discover_after_ms"]:
-            return "HSBC_NOTICE_POLL_UNVERIFIED"
-        if cursor["failures"]:
+        paths = session.execute(text("PRAGMA database_list")).all()
+        main, = [entry[2] for entry in paths if entry[1] == "main" and entry[2]]
+        status = json.loads(private_file(poll_health_path(main)).read_bytes())
+        if status["state"] != "OK":
             return "HSBC_NOTICE_POLL_FAILED"
-        if int(time.time() * 1000) - cursor["checked_ms"] > 3 * source["poll_minutes"] * 60000:
+        if int(time.time() * 1000) >= status["valid_until_ms"]:
             return "HSBC_NOTICE_POLL_STALE"
-    except (KeyError, ValueError, TypeError, OSError):
+    except (KeyError, ValueError, TypeError, OSError, SQLAlchemyError):
         return "HSBC_NOTICE_POLL_UNVERIFIED"
     return None
 
@@ -170,7 +166,7 @@ def current_balance(session, item):
             _fail("FX_UNAVAILABLE")
         result = _projection(session, item.portfolio_id, Statement.model_validate(base["statement"]),
                              datetime.now(BJT).date())
-        if issue := _poll_issue():
+        if issue := _poll_issue(session):
             if result["quality"] != "STATEMENT_AT_DATE":
                 result["quality"] = "GAP_OR_STALE"
             result["issues"].append(issue)

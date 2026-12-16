@@ -6,6 +6,7 @@ balances, authorize a transfer, or qualify a portfolio return.
 from collections import Counter
 from datetime import date, datetime
 from decimal import Decimal, localcontext
+from pathlib import Path
 from typing import Annotated, Literal
 import re
 
@@ -100,6 +101,14 @@ class Notice(Input):
         if self.observed_at.utcoffset() is None or not self.amount:
             raise ValueError("NOTICE_EVIDENCE_INVALID")
         return self
+
+
+def poll_health_path(database):
+    """Shared read-only consumer status. Contains no account, email or OAuth data."""
+    path = Path(database)
+    if not path.is_absolute() or path.parent.name != "data":
+        raise ValueError("HSBC_POLL_DATABASE_BINDING_UNVERIFIED")
+    return path.parent.parent / "run" / "hsbc-poll-health.json"
 
 
 def reconcile_notices(statement, notices, *, as_of, maximum_baseline_age_days=45):

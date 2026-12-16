@@ -300,6 +300,11 @@ class SyncRuntime:
             write_private(path, json.dumps(dict(activation_ms=configured_floor,
                                                 checked_ms=now if good else previous,
                                                 retry_at_ms=now + delay, failures=failures)).encode())
+            from backend.services.portfolio_history.hsbc_balance import poll_health_path
+            health = poll_health_path(self.db)
+            private_directory(health.parent)
+            write_private(health, json.dumps(dict(state="OK" if good else "PARTIAL",
+                                                  valid_until_ms=now + 3 * self.hsbc_interval() * 60000)).encode())
             return status
         finally:
             os.close(fd)
