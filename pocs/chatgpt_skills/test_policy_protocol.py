@@ -677,13 +677,13 @@ def test_s7_readonly_actual_mcp(request, monkeypatch):
             assert value["policy_reference"] == context(7)["policy_reference"]
             light = req | dict(values=dict(QQQ=52000, VOO=29000, SPMO=19000))
             small = await c.call_tool(name, {"request": light})
-            assert small.structured_content["exact"]["required"] == "4002"
+            assert (small.structured_content or json.loads(small.content[0].text))["exact"]["required"] == "4002"
             lots = req | dict(values=dict(QQQ=0, VOO=0, SPMO=0), consider_sales=False,
                               quotes=dict(VOO=dict(price=250, fee=1, lot=1), SPMO=dict(price=120, fee=1, lot=1)))
             for split, remainder in [(520, "138"), (501, "18")]:
                 case = lots | dict(allocation=dict(VOO=split, SPMO=1000-split))
                 res = await c.call_tool(name, {"request": case})
-                assert res.structured_content["fixed_fee_units"]["user"]["remaining"] == remainder
+                assert (res.structured_content or json.loads(res.content[0].text))["fixed_fee_units"]["user"]["remaining"] == remainder
             for spoof in (dict(targets={}), dict(portfolio_id=8), dict(scope="portfolio")):
                 assert (await c.call_tool(name, {"request": req | spoof})).is_error
 
