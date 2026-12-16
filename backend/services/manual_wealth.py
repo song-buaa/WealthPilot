@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.fx_service import fx_date_is_current
+from app.fx_service import configured_daily_path, fx_date_is_current
 from app.models import Position, WealthItem, WealthItemSnapshot
 from app.shared_sqlite import private_file
 from backend.services import wealth_service as wealth
@@ -159,6 +159,8 @@ def _change(item, update, today):
             or not re.fullmatch(r"(?:0|[1-9][0-9]{0,12})(?:\.[0-9]{1,2})?", update["original_value"])):
         _fail("INVALID_INPUT")
     amount = Decimal(update["original_value"])
+    if item.currency != "CNY" and configured_daily_path() is None:
+        _fail("FX_UNAVAILABLE")
     try:
         cny, rate, day = wealth._base_currency_value(float(amount), item.currency)
     except Exception:
@@ -168,6 +170,7 @@ def _change(item, update, today):
         _fail("FX_UNAVAILABLE")
     return dict(update, name=item.name, item_type=item.item_type, category=item.category,
                 included_in_net_worth=item.included_in_net_worth, source_type=item.source_type,
+                previous_amount_basis="UNKNOWN" if item.item_type == "pension_insurance" else "REGISTERED_VALUE",
                 amount_basis="CUMULATIVE_PREMIUM_PAID" if item.item_type == "pension_insurance" else "REGISTERED_VALUE",
                 previous_value_as_of=item.value_as_of.isoformat(), previous_original_value=str(item.original_value),
                 previous_cny=item.current_value, previous_fx_rate=item.fx_rate_to_cny,
@@ -176,8 +179,9 @@ def _change(item, update, today):
                 fx_rate_to_cny=rate, fx_rate_date=day)
 
 
-def _confirmation(fingerprint):
-    return "确认更新 " + fingerprint[:12]
+def _confirmation(fingerprint, items=()):
+    premium = any(r["item_type"] == "pension_insurance" for r in items)
+    return "确认更新 " + fingerprint[:12] + (" 养老险按累计实缴保费" if premium else "")
 
 
 def preview(session, portfolio_id, updates):
@@ -211,7 +215,7 @@ def preview(session, portfolio_id, updates):
             _fail("STORAGE_UNAVAILABLE")
         _pending[key] = tick + 900, frozen
     return dict(json.loads(frozen), preview_token=token, fingerprint=fingerprint,
-                required_confirmation=_confirmation(fingerprint))
+                required_confirmation=_confirmation(fingerprint, changes))
 
 
 def _apply(session, pid, key, fingerprint, confirmation):
@@ -220,7 +224,10 @@ def _apply(session, pid, key, fingerprint, confirmation):
     if prior:
         if prior[0] != fingerprint:
             _fail("CONTENT_CHANGED")
-        return dict(json.loads(prior[1]), replayed=True)
+        saved = json.loads(prior[1])
+        if saved["confirmation_sha256"] != _hash(confirmation):
+            _fail("CONFIRMATION_REQUIRED")
+        return dict(saved, replayed=True)
     with _lock:
         expiry, frozen = _pending.get(key, (0, None))
     if frozen is None or time.monotonic() >= expiry:
@@ -228,6 +235,8 @@ def _apply(session, pid, key, fingerprint, confirmation):
     batch = json.loads(frozen)
     if batch["portfolio_id"] != pid or _hash(frozen) != fingerprint:
         _fail("CONTENT_CHANGED")
+    if confirmation != _confirmation(fingerprint, batch["items"]):
+        _fail("CONFIRMATION_REQUIRED")
     inventory = _inventory(session, pid)
     pairs = [(_check(inventory, r), r) for r in batch["items"]]
     verified = datetime.now(BJT)
@@ -268,7 +277,7 @@ def _apply(session, pid, key, fingerprint, confirmation):
 def commit(session, portfolio_id, preview_token, fingerprint, confirmation):
     if not all(isinstance(x, str) and re.fullmatch("[a-f0-9]{64}", x) for x in (preview_token, fingerprint)):
         _fail("INVALID_INPUT")
-    if not isinstance(confirmation, str) or confirmation != _confirmation(fingerprint):
+    if not isinstance(confirmation, str) or not confirmation:
         _fail("CONFIRMATION_REQUIRED")
     key = _hash(preview_token)
     if session.in_transaction():

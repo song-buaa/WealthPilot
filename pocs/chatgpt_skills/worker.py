@@ -483,7 +483,8 @@ def main():
                         result = read_details(config["database_path"] if config else path,
                             config["portfolio_id"] if config else args.portfolio_id, operation, a,
                             database_contract=config.get("database_contract_path") if config else None,
-                            synthetic=config is None, cash_configured=bool(config and config.get("tiger_cash")))
+                            synthetic=config is None, cash_configured=bool(config and config.get("tiger_cash")),
+                            live_maintenance=config is not None and not a.get("snapshot_id"))
                     elif workflow is None:
                         raise ValueError("MOCK_TRADE_FIXTURE_NOT_ENABLED")
                     elif operation == "create_trade_draft":

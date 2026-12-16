@@ -40,6 +40,7 @@ def db(tmp_path, monkeypatch):
     path.write_text(json.dumps(owner))
     path.chmod(0o600)
     monkeypatch.setenv("WEALTHPILOT_INVESTABLE_EVIDENCE_FILE", str(path))
+    monkeypatch.setenv("WEALTHPILOT_FX_DAILY_CACHE", str(tmp_path / "daily.json"))
     monkeypatch.setattr(w.fx_service, "convert", lambda amount, *args:
                         (amount * .9, .9, datetime.now(m.BJT).date().isoformat()))
     monkeypatch.setattr(m, "_pending", {})
@@ -207,7 +208,7 @@ def test_authorized_backend_real_service_and_read_only_reader(db, monkeypatch, t
     before = pension()
     totals = w._manual_totals(1)
     body = updates(db, [1, 2, 3])
-    live = _read_details(path, 1, "get_manual_wealth_items", {"item_id": 1})["items"][0]
+    live = _read_details(path, 1, "get_manual_wealth_items", {"item_id": 1}, live_maintenance=True)["items"][0]
     assert live["record_version"] == body[0]["record_version"] and live["update_eligible"]
     p = api.post(url + "preview", json={"updates": body}).json()
     assert counts(db) == (0, 0, 0)
@@ -215,9 +216,29 @@ def test_authorized_backend_real_service_and_read_only_reader(db, monkeypatch, t
     assert api.post(url + "commit", json=dict(args, original_value="0")).status_code == 422
     receipt = api.post(url + "commit", json=args).json()
     assert not receipt["replayed"] and api.post(url + "commit", json=args).json()["replayed"]
-    row = _read_details(path, 1, "get_manual_wealth_items", {"item_id": 1})["items"][0]
+    row = _read_details(path, 1, "get_manual_wealth_items", {"item_id": 1}, live_maintenance=True)["items"][0]
     assert row["audit_ref"] == receipt["audit_ref"] and row["current_value"] == 12.5
     after = pension()
     assert after["record_count"] == before["record_count"]
     assert after["registered_amount_cny_minor"] - before["registered_amount_cny_minor"] == 1350
     assert w._manual_totals(1)["non_investment_assets"] == totals["non_investment_assets"]
+
+
+def test_premium_basis_must_be_confirmed_and_replayed_exactly(db):
+    p = show(db, 7)
+    assert p["items"][0]["previous_amount_basis"] == "UNKNOWN"
+    assert "累计实缴保费" in p["required_confirmation"]
+    wrong = dict(p, required_confirmation=m._confirmation(p["fingerprint"]))
+    with pytest.raises(ValueError, match="CONFIRMATION_REQUIRED"):
+        save(db, wrong)
+    save(db, p)
+    with pytest.raises(ValueError, match="CONFIRMATION_REQUIRED"):
+        save(db, wrong)
+
+
+def test_no_provider_fallback(db, monkeypatch):
+    monkeypatch.delenv("WEALTHPILOT_FX_DAILY_CACHE")
+    monkeypatch.delenv("WEALTHPILOT_SQLITE_CONTRACT", raising=False)
+    monkeypatch.setattr(w.fx_service, "convert", lambda *a: pytest.fail("no provider"))
+    with pytest.raises(ValueError, match="FX_UNAVAILABLE"):
+        show(db, 4)
