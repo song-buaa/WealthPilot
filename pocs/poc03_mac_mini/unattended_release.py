@@ -322,17 +322,33 @@ def start_missing():
             job(name, "bootstrap")
 
 
-def cutover(revision):
+def cutover(revision, *, with_migration=False):
     with locked(), live_locks():
         old = current()
+        # Any interrupted migration must be reconciled before publishing another release.
+        pending = TOOL / "shared-release.pending"
+        require(not pending.exists(), "SHARED_RELEASE_PENDING_OPERATOR_RECOVERY")
+        saved = TOOL / ("rollback-" + revision)
+        if with_migration and old == revision and (saved / "result.json").is_file():
+            trusted(saved / "result.json")
+            result = json.loads((saved / "result.json").read_text())
+            require(result.get("revision") == revision and result.get("migration"), "MIGRATION_RECEIPT_REQUIRED")
+            healthy(revision)
+            print(json.dumps({**result, "replayed": True}))
+            return
         require(old != revision, "RELEASE_ALREADY_ACTIVE")
+        trusted(TOOL / "shared_release.py")
+        from shared_release import BOOTSTRAP_TARGET, SharedRelease
+        require(with_migration or revision != BOOTSTRAP_TARGET, "EXPLICIT_SHARED_RELEASE_REQUIRED")
         proof = verify_github(revision)
+        migration = SharedRelease(sys.modules[__name__], revision, proof, old) if with_migration else None
+        if migration:
+            migration.preflight()
         user_run("local-preflight", old, revision, proof["tree"])
         ensure_idle()
         originals, updates = apply_plists(old, revision)
         fingerprints = {path: bytes_for(path, 0) for path in originals}
         user_run("local-backup", old, revision)
-        saved = TOOL / ("rollback-" + revision)
         saved.mkdir(mode=0o700)
         for path, raw in originals.items():
             (saved / path.name).write_bytes(raw)
@@ -349,10 +365,22 @@ def cutover(revision):
                 raise ValueError("UNLOAD_RECOVERY_NEEDS_OPERATOR") from exc
             raise ValueError("UNLOAD_FAILED_PREVIOUS_RELEASE_HEALTHY")
         try:
+            if migration:
+                # Write the marker before the first possible database change.
+                with pending.open("x") as journal:
+                    journal.write(json.dumps({"revision": revision, "previous": old, "tree": proof["tree"],
+                                              "receipt": str(migration.receipt)}))
+                    journal.flush()
+                    os.fsync(journal.fileno())
+                migration.apply()
             user_run("local-switch", old, revision)
+            if migration:
+                migration.bridge("install")
             for path, raw in updates.items():
                 require(bytes_for(path, 0) == fingerprints[path], "PRIVILEGED_PIN_CHANGED")
                 atomic(path, raw)
+            if migration:
+                migration.allow_writers()
             start_missing()
             healthy(revision)
             require(current() == revision, "ACTIVE_RELEASE_MISMATCH")
@@ -360,15 +388,26 @@ def cutover(revision):
             try:
                 stop()
                 user_run("local-restore", old, revision)
+                if migration and migration.bridge_installed:
+                    migration.bridge("rollback")
                 for path, raw in originals.items():
                     atomic(path, raw)
-                start_missing()
-                healthy(old)
+                if not migration or not migration.ddl_started:
+                    start_missing()
+                    healthy(old)
+                    if migration:
+                        pending.unlink(missing_ok=True)
             except Exception as exc:
                 raise ValueError("CUTOVER_ROLLBACK_NEEDS_OPERATOR") from exc
+            if migration and migration.ddl_started:
+                raise ValueError("SHARED_RELEASE_STOPPED_FOR_RECOVERY")
             raise ValueError("CUTOVER_FAILED_ROLLED_BACK")
         result = {"status": "PASS", **proof, "previous": old}
+        if migration:
+            result["migration"] = migration.summary()
         (saved / "result.json").write_text(json.dumps(result))
+        if migration:
+            pending.unlink()
         print(json.dumps(result))
 
 
@@ -400,7 +439,7 @@ def main():
     sys.path.insert(0, str(TOOL))
     require(socket.gethostname() == HOST, "HOSTNAME_CONFIRMATION_MISMATCH")
     if os.geteuid() == 0:
-        action, revision = request(" ".join(sys.argv[1:]), {"probe", "apply"})
+        action, revision = request(" ".join(sys.argv[1:]), {"probe", "apply", "migrate"})
         if action == "probe":
             with locked():
                 old = current()
@@ -408,11 +447,11 @@ def main():
                 verify_github(old)
                 print("ROOT_PROBE_PASS")
         else:
-            cutover(revision)
+            cutover(revision, with_migration=action == "migrate")
         return
     require(os.getuid() == pwd.getpwnam(USER).pw_uid, "DEPLOY_SERVICE_USER_REQUIRED")
     if sys.argv[1:] == ["ssh"]:
-        action, revision = request(os.environ.get("SSH_ORIGINAL_COMMAND", ""), {"probe", "status", "stage", "apply"})
+        action, revision = request(os.environ.get("SSH_ORIGINAL_COMMAND", ""), {"probe", "status", "stage", "apply", "migrate"})
         if action == "status":
             print("ACTIVE_REVISION=" + current())
         elif action == "stage":
@@ -421,7 +460,7 @@ def main():
         else:
             args = (revision,) if revision else ()
             # Ignore existing timestamps and never allow a password prompt.
-            print(run("/usr/bin/sudo", "-kn", str(ENTRY), action, *args, timeout=850).stdout.strip())
+            print(run("/usr/bin/sudo", "-kn", str(ENTRY), action, *args, timeout=1800 if action == "migrate" else 850).stdout.strip())
         return
     command, *args = sys.argv[1:]
     if command == "local-preflight":
