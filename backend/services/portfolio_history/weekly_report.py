@@ -10,6 +10,7 @@ from .period_inputs import _account_aliases
 from .weekly_assets import marks
 from .period_performance import _metric
 from .period_performance_contracts import Period
+from .tiger_hsbc import ISSUE
 from .weekly_returns import (
     DAY, INVALID, NAMES, bound_books, contributions, endpoint, fx,
     period_data, periods, returns,
@@ -200,10 +201,11 @@ def bank_transfers(data):
                 and other.matched_transfer_leg_ref == event.event_ref
                 and event.account_ref != other.account_ref and other.account_ref in names):
             outgoing, incoming = (event, other) if event.direction == "OUT" else (other, event)
+            qualification = "条件匹配，组合内部" if ISSUE in event.issues else "组合内部"
             lines.append(f"- {outgoing.business_date} 转出，{incoming.business_date} 入账。"
                          f"{names[outgoing.account_ref]} → {names[incoming.account_ref]}，"
                          f"{money(abs(outgoing.native_amount))} {outgoing.currency} 转出，"
-                         f"{money(abs(incoming.native_amount))} {incoming.currency} 入账（组合内部）。")
+                         f"{money(abs(incoming.native_amount))} {incoming.currency} 入账（{qualification}）。")
             seen.add(other.event_ref)
         elif (event.transfer_scope == "INTERNAL" and event.matched_transfer_leg_ref
               and "TRANSFER_COUNTERLEG_OUTSIDE_PERIOD" in event.issues):
