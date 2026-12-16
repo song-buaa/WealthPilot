@@ -274,7 +274,7 @@ def _register_investment_performance(server, client, security_meta):
 
 
 def create_server(settings):
-    from pocs.chatgpt_skills import weekly_investment
+    from pocs.chatgpt_skills import execution_plan, weekly_investment
 
     weekly, weekly_writes = weekly_investment.configured(settings)
     client = BusinessClient(settings)
@@ -301,7 +301,10 @@ def create_server(settings):
             "ratings, estimates, financial statements and ETF composition. Simple data queries do not need "
             "professional research. Read stored holdings, wealth, spending and history with "
             "their existing read tools. For historical market windows, size the candle request to the requested "
-            "window. Preserve source dates, scope, units, qualifications and partial or unavailable results.",
+            "window. Preserve source dates, scope, units, qualifications and partial or unavailable results. "
+            "Use evaluate_execution_plan when the user has specified an execution goal or direction and asks "
+            "about staging, coverage, deadlines or execution comparisons. Use the existing portfolio transition "
+            "simulation for pure scenario effects on allocations.",
             "Reuse existing data, fixed views, jobs and artifacts before requesting new work. Read an existing "
             "research result with its original job or artifact ID. Missing, stale, failed, expired or timed-out "
             "results never authorize new research or sync. Keep the original report and evidence time.",
@@ -400,6 +403,7 @@ def create_server(settings):
         weekly_investment.register(server, weekly, security_meta, write_enabled=weekly_writes)
     if period_performance:
         _register_investment_performance(server, client, security_meta)
+    execution_plan.register(server, security_meta)
     read = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
     @server.tool(meta=security_meta, annotations=read,
         description="Read public market quotes for 1–20 symbols. Prefer this for simple prices and changes; do not start PEER research. Use explicit market, e.g. AAPL:US, 3690.HK, IB01:LSE, or BTCUSDT. Defaults to regular equities. Use session=current for US pre-market or after-hours; check current_session_available and the timestamp before comparing prices. BTCUSDT Spot uses rolling 24 hours. Preserve missing data, source times and freshness. No portfolio, orders or model calls.")
