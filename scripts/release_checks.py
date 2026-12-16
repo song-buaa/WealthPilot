@@ -49,7 +49,8 @@ AREAS = (
     ("pocs/poc03_mac_mini/", ("pocs/poc03_mac_mini/test_deployment.py",
                             "pocs/poc03_mac_mini/test_github_release.py",
                             "pocs/poc03_mac_mini/test_shared_database.py",
-                            "pocs/poc03_mac_mini/test_restricted_web.py")),
+                            "pocs/poc03_mac_mini/test_restricted_web.py",
+                            "tests/test_mini_unattended_release.py")),
 )
 DOC_NAMES = {"AGENTS.md", "README.md", "CHANGELOG.md", "pull_request_template.md"}
 RELEASE_FILES = {".github/workflows/ci.yml", "scripts/release_checks.py", "scripts/check_engineering_docs.py"}

@@ -74,3 +74,74 @@ def test_idle_mcp_listener_is_not_a_prepare_job(monkeypatch, worker):
             mini.ensure_idle()
     else:
         mini.ensure_idle()
+
+
+def test_shared_migration_preserves_old_inventory(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(mini.__file__).parent))
+    from shared_release import BOOTSTRAP, validate_plan
+
+    old = {"portfolios": {"rows": 1, "digest": "unchanged"}}
+    plan = {
+        "schema": "wealthpilot.manual_wealth-migration.v1",
+        "old_schema_sha256": BOOTSTRAP["before_schema"],
+        "target_schema_sha256": BOOTSTRAP["after_schema"],
+        "portfolio_id": 1,
+        "corrections": [],
+        "ddl": ["CREATE TABLE manual_wealth_receipts (portfolio_id INTEGER)"],
+        "before_inventory": old,
+        "target_inventory": {**old, "manual_wealth_receipts": {"rows": 0}},
+    }
+    validate_plan(mini.require, plan, BOOTSTRAP)
+    for key, value, error in [
+        ("ddl", ["DROP TABLE portfolios"], "ADDITIVE_TABLE"),
+        ("corrections", [{"position": 1}], "BINDING_MISMATCH"),
+        ("target_inventory", {**old, "manual_wealth_receipts": {"rows": 1}}, "NEW_TABLE_NOT_EMPTY"),
+        ("target_inventory", {"manual_wealth_receipts": {"rows": 0}}, "OLD_INVENTORY_CHANGED"),
+    ]:
+        with pytest.raises(ValueError, match=error):
+            validate_plan(mini.require, {**plan, key: value}, BOOTSTRAP)
+
+
+def test_shared_release_stays_stopped_after_ddl_failure(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(mini.__file__).parent))
+    import shared_release
+
+    old, target = "1" * 40, "2" * 40
+    steps = []
+
+    class Migration:
+        bridge_installed = False
+        ddl_started = False
+        receipt = tmp_path / "receipt"
+
+        def __init__(self, *_args):
+            pass
+
+        def preflight(self):
+            steps.append("preflight")
+
+        def apply(self):
+            self.ddl_started = True
+            raise ValueError("INTERRUPTED_DDL")
+
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(shared_release, "SharedRelease", Migration)
+    monkeypatch.setattr(mini, "TOOL", tmp_path)
+    monkeypatch.setattr(mini, "locked", nullcontext)
+    monkeypatch.setattr(mini, "live_locks", nullcontext)
+    monkeypatch.setattr(mini, "current", lambda: old)
+    monkeypatch.setattr(mini, "trusted", lambda _path: None)
+    monkeypatch.setattr(mini, "verify_github", lambda _revision: {"tree": "3" * 40})
+    monkeypatch.setattr(mini, "user_run", lambda action, *_args: steps.append(action))
+    monkeypatch.setattr(mini, "ensure_idle", lambda: None)
+    monkeypatch.setattr(mini, "apply_plists", lambda *_args: ({}, {}))
+    monkeypatch.setattr(mini, "stop", lambda: steps.append("stop"))
+    monkeypatch.setattr(mini, "start_missing", lambda: pytest.fail("writers must stay stopped"))
+    monkeypatch.setitem(mini.sys.modules, mini.__name__, mini)
+
+    with pytest.raises(ValueError, match="SHARED_RELEASE_STOPPED_FOR_RECOVERY"):
+        mini.cutover(target, with_migration=True)
+    assert steps == ["preflight", "local-preflight", "local-backup", "stop", "stop", "local-restore"]
+    with pytest.raises(ValueError, match="SHARED_RELEASE_PENDING_OPERATOR_RECOVERY"):
+        mini.cutover("4" * 40)

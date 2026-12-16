@@ -425,3 +425,5 @@ S3 相对估值仅在新 Professional 父件中按 [逐件复核合同](v4.3/S3_
 - 复用 [MCP 协议](../pocs/chatgpt_skills/test_policy_protocol.py)和[定向回归](../tests/test_execution_timing_method.py)，生产真实跨 Chat 消费按 [#175](https://github.com/song-buaa/WealthPilot/pull/175) 验证。无新工具、Provider、调度或交易授权。
 
 4.4 T2 [逐股资格投影与离线试点](v4.3/S3_RELATIVE_VALUE_CAPITAL_ALLOCATION.md)复用已有研究读回及经营模型。试点不具生产重签权限。
+
+Mini 部署与共享库迁移的技术 Owner 为项目管理与共享库 Owner。现网覆盖以 [Mini 发布矩阵](../pocs/poc03_mac_mini/README.md#v2-受限生产发布覆盖) 的实际入口及生产回执为准。V2 开发验收与现场安装分别记录。

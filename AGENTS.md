@@ -57,3 +57,5 @@ SEC 开发采集先按[开发配置入口](docs/dev_setup.md#sec-官方来源开
 - **本地测试是所有 4.0—4.11 及项目管理 Codex 的强制执行规则。** 默认只运行与本次改动直接相关的必要定向测试。纯文档只做文档检查；MCP、前端和浏览器仅在实际受影响时验证；Offline M5 退出日常流程。禁止例行或无关的全量后端 pytest；相关代码及测试条件未变时复用已有结果。全量例外和远端优先原则见[治理文档第 6 节](docs/PROJECT_GOVERNANCE.md#6-质量门与当前基线)，隔离与命令见 [dev_setup](docs/dev_setup.md)。
 - PR 使用[模板](.github/pull_request_template.md)，列出风险、复用证据、owner、检查、端到端场景、文档和未验收项。核对实际受验 SHA、Git Tree 及单项 PR 验证；CI 不自动合并或部署。
 - 结果区分已确认、推断、UNKNOWN、运行待验收；记录完整 SHA、PR/CI 链接、失败原因与范围。不得用测试数量、单接口 PASS 或健康检查替代实际业务验收。历史测试债务需相同环境/隔离数据库与 clean main 对照。
+
+新增生产组件、数据库或服务时，随任务核对其自动化发布、维护权限、备份恢复和现场读回能力。Mini 权威发布入口及迁移恢复边界见 [PROJECT_GOVERNANCE](docs/PROJECT_GOVERNANCE.md#mini-v2-数据库发布)。

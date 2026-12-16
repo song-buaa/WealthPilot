@@ -111,3 +111,5 @@ v2 使用 macOS 卷 UUID、inode 和文件创建时间保持同一文件跨重�
 `--stage manual_wealth` 沿用本指南的停写、计划、备份、隔离恢复、应用、绑定和复启顺序。计划只应包含一条 `CREATE TABLE manual_wealth_receipts`，所有旧表的行数和摘要应一致，新表初始为空。以 `(portfolio_id, preview_id)` 作为复合主键。准入核对须覆盖共享库物理身份、Portfolio、旧归档收据和 ACTIVE Policy 读回。
 
 在准确同树制品通过发布门禁且串行窗口获授权后，停写并重新生成计划。校验备份和独立恢复，执行 `apply` 及 `verify`，记录 `mark-writers-enabled` 后才启动写者。仍处于停写且没有新事实时按原规程核准恢复。开放写入后只考虑保留回执的兼容代码回退或前向修复。
+
+V2 安装验收后，已签收的增表或增索引发布可用 `wealthpilot-mini-deploy migrate <完整合并SHA>`。先 stage，再完成候选、前序和 profile 核对。复用原 SQLite Backup API、旧库存核对、正式绑定和停写标记。遇到 `SHARED_RELEASE_PENDING_OPERATOR_RECOVERY` 先查受保护待办和服务用户迁移收据，依本指南原断点恢复条款处理。DDL 开始后若失败，保留停写和现库，禁止自动覆盖旧备份。
