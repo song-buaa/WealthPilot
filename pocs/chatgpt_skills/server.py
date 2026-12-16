@@ -384,6 +384,14 @@ def create_server(settings):
     if weekly is not None:
         instructions.append(weekly_investment.INSTRUCTIONS)
     server_type = weekly_investment.WeeklyProtectedServer if weekly is not None else MCPServer
+    manual_wealth_config = getattr(settings, "manual_wealth_config", None) if settings.real_config else None
+    if manual_wealth_config:
+        from pocs.chatgpt_skills.manual_wealth import ManualWealthProtectedTools
+
+        class ProtectedServer(ManualWealthProtectedTools, server_type):
+            pass
+
+        server_type = ProtectedServer
     server = server_type("WealthPilot ChatGPT Skills", version="0.1.0", lifespan=lifespan,
                          instructions="\n\n".join(instructions))
     overview.settings = settings
@@ -601,6 +609,12 @@ def create_server(settings):
     def get_investment_details(account_ref: str | None = None, symbol: str | None = None, snapshot_id: str | None = None) -> Details:
         return Details.model_validate(client.call("get_investment_details", dict(account_ref=account_ref, symbol=symbol, snapshot_id=snapshot_id)))
 
+    if manual_wealth_config:
+        from pocs.chatgpt_skills.manual_wealth import ManualWealthClient
+        from pocs.chatgpt_skills.manual_wealth import register_tools
+
+        register_tools(server, ManualWealthClient(manual_wealth_config, settings.portfolio_id), security_meta)
+
     account_sync_enabled = bool(settings.real_config and prepare_config and
                                 os.environ.get("WEALTHPILOT_ACCOUNT_SYNC_ENABLED") == "1")
     if account_sync_enabled:
@@ -816,6 +830,7 @@ def main():
     parser.add_argument("--analysis-working-directory", help="Reuse the existing complete Web working directory for relative knowledge/rules assets")
     parser.add_argument("--analysis-business-python", help="Reuse the existing complete Web business Python for PEER dependencies")
     parser.add_argument("--analysis-env-file", help="Existing local runtime JSON; only original analysis provider settings are read")
+    parser.add_argument("--manual-wealth-config", help="Opt-in private loopback config with a dedicated manual wealth update token")
     parser.add_argument("--prepare-config", help="Opt-in private loopback prepare URL/token-file configuration; seven existing tools stay read-only")
     parser.add_argument("--e1-db-path", help="4.3 opt-in private research store; read-only unless separately enabled, no creation or business writes")
     parser.add_argument("--e1-enable-writes", action="store_true", help="Separately authorized E1 preview/confirmed research save ONLY; default off; never enables business/trading writes")
