@@ -209,6 +209,44 @@ def test_ibkr_fx_dedup_retains_both_currency_legs_and_zero_commission(database):
     engine.dispose()
 
 
+def test_hsbc_association_needs_shared_reference_and_exact_authoritative_legs():
+    from backend.services.portfolio_history.period_inputs import _associate_hsbc_transfers, _matched_transfers
+
+    ref = "hsbc:" + "f" * 64
+    bank = dict(kind="CASH_TRANSFER", direction="OUT", source_type="HSBC_ONE",
+                account_ref="bank", business_date="2026-12-18", event_ref="bank-leg",
+                transfer_ref=ref, transfer_scope="UNKNOWN", native_amount="-110", currency="HKD",
+                quality="FACT", issues=[])
+    broker = dict(kind="EXTERNAL_CASH", direction="IN", source_type="IBKR",
+                  account_ref="ibkr", business_date="2026-12-21", event_ref="broker-leg",
+                  transfer_ref=ref, native_amount="110", currency="HKD", quality="FACT", issues=[])
+    for override in ({"transfer_ref": None}, {"source_type": "TIGER"}, {"native_amount": "109.99"},
+                     {"quality": "UNKNOWN"}, {"business_date": "2026-12-17"}):
+        left, right = dict(bank), {**broker, **override}
+        _associate_hsbc_transfers([left, right])
+        assert left["transfer_scope"] == "UNKNOWN" and right["kind"] == "EXTERNAL_CASH"
+    ambiguous = [dict(bank), dict(broker), {**broker, "event_ref": "another-leg"}]
+    _associate_hsbc_transfers(ambiguous)
+    assert ambiguous[0]["transfer_scope"] == "UNKNOWN"
+    legs = [bank, broker]
+    _associate_hsbc_transfers(legs)
+    _matched_transfers(legs, "2026-12-13", "2026-12-20")
+    assert broker["kind"] == "CASH_TRANSFER" and bank["transfer_scope"] == "INTERNAL"
+    assert bank["matched_transfer_leg_ref"] == "broker-leg"
+    assert bank["issues"] == ["TRANSFER_COUNTERLEG_OUTSIDE_PERIOD"]
+
+    from backend.services.portfolio_history.period_performance import _principal_flows
+    from backend.services.portfolio_history.period_performance_contracts import PeriodEvent
+
+    bank["cny_amount"] = broker["cny_amount"] = None
+    legs = tuple(PeriodEvent.model_validate(item) for item in legs)
+    scope = {"bank", "ibkr"}
+    assert _principal_flows(legs, scope, scope, set(), False) == ([], ())
+    assert _principal_flows(legs[:1], scope, scope, set(), False)[1] == ("TRANSFER_RECONCILIATION_UNVERIFIED",)
+    flows, issues = _principal_flows(legs[:1], {"bank"}, scope, set(), True)
+    assert flows == [legs[0]] and issues == ()
+
+
 def test_transfer_counterleg_across_period_is_evidence_not_a_second_event():
     from backend.services.portfolio_history.period_inputs import _matched_transfers
     out = {"kind": "CASH_TRANSFER", "transfer_scope": "INTERNAL", "transfer_ref": "wire-1",

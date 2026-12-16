@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import fcntl
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -113,6 +114,7 @@ class SyncRuntime:
         ):
             raise ValueError("WECHAT_SOURCE_CONFIG_INVALID")
         self.cron = config.get("cron_enabled", False) is True and self.write_enabled
+        self.hsbc_source = config.get("hsbc_source")
         self.fixed_rent = config.get("fixed_rent")
 
     @classmethod
@@ -291,14 +293,26 @@ class SyncRuntime:
                     (("CMB" if kind == CMB else "CCB"), source_file_hash(path.read_bytes())) not in existing
                     for kind, path in self.manual
                 )
-                if bank_baseline_missing and not self.wechat:
-                    result["error"] = "MANUAL_BASELINE_NOT_IMPORTED"
-                    return
+            bank_job = (result.get("trigger") == "schedule" and self.cron and self.contract
+                        and isinstance(self.hsbc_source, dict) and self.hsbc_source.get("enabled") is True)
+            if bank_baseline_missing and not self.wechat and not bank_job:
+                result["error"] = "MANUAL_BASELINE_NOT_IMPORTED"
+                return
             credentials = _retry(lambda: refresh(self.oauth))
             result["authorization"] = "REFRESHED"
             kinds = (CMB, CCB, WECHAT) if self.wechat else (CMB, CCB)
             with AuthorizedSession(credentials) as session:
                 gmail = Gmail(session, wechat_sender=self.wechat["sender"]) if self.wechat else Gmail(session)
+                if bank_job:
+                    try:
+                        from backend.services.portfolio_history.hsbc_evidence import scheduled_hsbc
+                        scheduled_hsbc(
+                            gmail, self.archive, self.db, self.contract, self.hsbc_source)
+                    except Exception:
+                        logging.getLogger(__name__).warning("HSBC_EVIDENCE_REFRESH_FAILED")
+                    if bank_baseline_missing and not self.wechat:
+                        result["error"] = "MANUAL_BASELINE_NOT_IMPORTED"
+                        return
                 for kind in kinds:
                     if bank_baseline_missing and kind != WECHAT:
                         result["banks"][kind.value] = {"state": "FAILED", "error": "MANUAL_BASELINE_NOT_IMPORTED"}
