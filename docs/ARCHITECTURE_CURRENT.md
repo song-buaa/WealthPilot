@@ -50,15 +50,36 @@ Binance Spot 只读接入沿原SyncExecutor → Repository → PositionUpsertSer
 
 ## 2. 生产调用关系
 
+### 统一规划与能力消费
+
+PEER 是统一的工作方法。理解目标并规划、执行、表达、复核可按任务合并完成，简单查询无需四个 Agent 或四次模型调用。下表按职责划分，沿用原业务 L1–L5、专业研究及证据分级的各自定义。组合评估不另设客户端 L1–L4 决策等级或平行规划器。
+
+| 职责 | 边界 |
+| --- | --- |
+| 用户目标与上下文 | 当次问题、角色和偏好限定目标。历史对话仅供参考，正式决定与状态按原记录核验。 |
+| 应用层 Agent | ChatGPT 负责全局 Planning，选择分析深度、跨模块顺序与停止点，综合结果并复核时点、单位、覆盖、冲突和授权。 |
+| Thin MCP | 提供能力发现、输入合同、权限检查、路由与安全投影。实际可用性以部署、启用状态和客户端可见合同为准。 |
+| 专业能力 | 原 PEER 负责适用的专业研究。独立能力可直接调用既有 Skill 或服务，例如 S3 公司池复用研究 Skill，S5 可单独读取历史，组合模拟可直接计算。 |
+| 权威事实与规则 | 4.1 提供数据与资格，4.3 ACTIVE Policy 提供生效政策。原 Evidence、Skill、Service、Provider 与持久记录承载证据、计算和状态，应用层不得自行放宽门禁。 |
+
+**两层 Planning 的交接。** 应用层先判断是否需要专业研究，按既有合同传递限定问题、标的身份、时点与必要历史，在授权范围内委托。原 Planning 在子任务内澄清、路由和选择专业步骤，专业表达与复核仍由原链路承担。应用层核对结论对整体目标的适用性，不重复生成同一份专业研究。Web 直接发起专业对话时保留原意图识别和澄清，无需先经过 ChatGPT。
+
+**深度与停止条件。** 查事实用最小查询，给定输入的试算走确定性服务。先核对已有结果的对象、范围、时效、方法版本和证据资格，进行中的任务先查状态。证据足以回答即停止。仅当缺口可能改变结论且已有相应授权时，补做最小必要研究。缺证或不可用时给出可支持的结论和限制，不自动同步、重提付费任务或写入。
+
+### 主要调用路径
+
 ```mermaid
 flowchart TB
-  Chat[ChatGPT Web / iOS：交互与最终呈现] --> Tunnel[个人 Secure MCP Tunnel]
-  Tunnel --> MCP[原生产读取与分析 / 显式prepare / 可选E1研究工具]
+  Goal[用户目标与业务上下文] --> Chat[ChatGPT Web / iOS：全局规划、综合与复核]
+  Chat --> Tunnel[个人 Secure MCP Tunnel]
+  Tunnel --> MCP[Thin MCP：发现、合同与路由]
+  MCP --> Pool[S3 公司池 Worker] --> Research[研究 Skill 与工件]
+  MCP --> Calc[独立试算与业务服务]
   MCP --> ReadWorker[P1 只读业务 worker]
   MCP --> AnalysisWorker[P3/P4/P5 独立分析 worker]
-  MCP --> URL[P2：纯参数校验 / 预填 URL]
+  MCP --> URL[P2 显式 prepare：纯参数校验 / 预填 URL]
   ReadWorker --> Wealth[原 WealthService / PortfolioService]
-  AnalysisWorker --> PEER[原 PEER：Planning → Executing → Expressing → Reviewing]
+  AnalysisWorker --> PEER[原 PEER 专业子任务：Planning → Executing → Expressing → Reviewing]
   PEER --> Skills[内部Skills及原Service / 数据加载 / 规则 / 信号 / 研究 / 专业 LLM]
   Wealth --> DB[(共享 SQLite WAL)]
   Skills --> DB
@@ -69,6 +90,7 @@ flowchart TB
   URL --> Browser[MacBook / iPhone 私人 Web 链接]
   Browser --> Web[完整 React Web]
   Web --> API[完整 FastAPI 业务 API]
+  API -->|专业对话| PEER
   API --> DB
   API --> Draft[原草稿 / 策略 / 风控 / 人工最终确认]
   Draft --> Broker[原 OrderManager / ExecutionBatch / BrokerAdapter]
@@ -81,7 +103,7 @@ flowchart TB
   Monitor --> E1DB
 ```
 
-ChatGPT 消费原专业结论后再次组织、解释和回答。它没有替代 Expressing 或原专业决策引擎。MCP 分析入口执行一次原专业链路，不复制另一套计算或模型分析；多轮相关历史由 ChatGPT 传入。ChatGPT 自身可能重复调用工具，不能把重复请求误称为同一工具内部只执行一次的保证。
+图中为可选路径，具体启用与验收状态见原能力条目。MCP 分析入口单次委托原专业链路，多轮相关历史由 ChatGPT 传入。客户端可能重复请求，单次委托不保证跨请求去重。
 
 ## 3. MCP 工具与权限
 
@@ -110,7 +132,7 @@ ChatGPT 消费原专业结论后再次组织、解释和回答。它没有替代
 
 | Agent | 职责 | 代码 |
 |---|---|---|
-| Planning | 意图、标的、澄清、Skill 选择与 position_single / position_multi / portfolio / general 路由 | `backend/agents/planning_agent.py` |
+| Planning | 专业任务内识别意图、标的并澄清，选择 position_single / position_multi / portfolio / general 路由。`selected_skills` 为声明，实际执行以 Executing 的 `route` 分支和调用记录为准 | `backend/agents/planning_agent.py` |
 | Executing | 经 invoke_skill 装配持仓、纪律、知识/研究、行情和信号，沿用原支持范围及 fallback | `backend/agents/executing_agent.py` |
 | Expressing | 原 Prompt / 专业 LLM 推理、结构化结论及流式报告；保留新建仓模板和 actionable 规则 | `backend/agents/expressing_agent.py` |
 | Reviewing | 原必填/格式硬校验、模型评分与 pass/warn/fallback 策略 | `backend/agents/reviewing_agent.py` |
