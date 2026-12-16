@@ -196,3 +196,27 @@ def test_poll_health_uses_only_bound_database_path(tmp_path):
         assert _poll_issue(s) is None
         status.write_text(json.dumps(dict(state="PARTIAL", valid_until_ms=0)))
         assert _poll_issue(s) == "HSBC_NOTICE_POLL_FAILED"
+
+
+def test_date_only_debit_sorted_before_credit_replays_same_valid_daily_balance():
+    s = statement()
+    day = date(2025, 2, 1)
+    debit = notice("a", "-11250.00", day)
+    credit = notice("b", "11250.54", day)
+    for items in ([debit, credit], [credit, debit], [debit, credit, credit]):
+        replay = reconcile_notices(s, items, as_of=day)
+        assert replay["balances"]["cash-hkd"] == Decimal("320.54")
+        assert replay["applied"] == [debit.event_ref, credit.event_ref]
+        assert replay["quality"] == "REFERENCE"
+        assert not replay["issues"]
+
+
+def test_negative_daily_net_is_not_applied_or_repaired_by_future_credit():
+    s = statement()
+    day = date(2025, 2, 1)
+    later = date(2025, 2, 2)
+    items = [notice("a", "-500", day), notice("b", "100", day), notice("c", "1000", later)]
+    replay = reconcile_notices(s, items, as_of=later)
+    assert replay["balances"]["cash-hkd"] == Decimal("320")
+    assert not replay["applied"]
+    assert "NOTICE_NEGATIVE_SAVINGS_UNVERIFIED" in replay["issues"]

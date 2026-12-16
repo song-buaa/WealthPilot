@@ -151,36 +151,37 @@ def reconcile_notices(statement, notices, *, as_of, maximum_baseline_age_days=45
             similar = [r for r in c.rows if r.date == n.business_date and r.amount == n.amount]
             overlap["matched_bank_reference" if len(exact) == 1 else
                     "same_date_amount_only" if len(similar) == 1 else "unmatched_or_ambiguous"] += 1
-    # Gmail observation does not order two same-date bank events. Use a direct
-    # post-transaction balance only when the date has a single verified movement.
-    counts = Counter((n.statement_ref, n.business_date) for n in candidates)
+    # Date-only notices cannot establish intraday order. Apply each component's
+    # signed daily net once, then verify the resulting savings balance.
+    days = {}
+    for notice in candidates:
+        days.setdefault((notice.business_date, notice.statement_ref), []).append(notice)
     held = set()
     transfer_counts = Counter((n.statement_ref, n.bank_ref) for n in candidates if n.bank_ref)
     with localcontext() as ctx:
         ctx.prec = 38
-        for n in sorted(candidates, key=lambda x: (x.business_date, x.event_ref)):
-            c = components[n.statement_ref]
-            if c.ref in held:
+        for (_, ref), group in sorted(days.items()):
+            if ref in held:
                 continue
-            if n.bank_ref and transfer_counts[c.ref, n.bank_ref] > 1:
+            if any(n.bank_ref and transfer_counts[ref, n.bank_ref] > 1 for n in group):
                 issues.add("NOTICE_BANK_REFERENCE_CONFLICT")
-                held.add(c.ref)
+                held.add(ref)
                 continue
-            same_day = [x for x in candidates if (x.statement_ref, x.business_date) == (c.ref, n.business_date)]
-            if counts[c.ref, n.business_date] > 1 and any(x.balance_after is not None for x in same_day):
+            direct = [n.balance_after for n in group if n.balance_after is not None]
+            if direct and len(group) > 1:
                 issues.add("NOTICE_BALANCE_ORDER_UNVERIFIED")
-                held.add(c.ref)
+                held.add(ref)
                 continue
-            inferred = balances[c.ref] + n.amount
-            if n.balance_after is not None and n.balance_after != inferred:
+            inferred = balances[ref] + sum((n.amount for n in group), Decimal(0))
+            if direct and direct[0] != inferred:
                 issues.add("NOTICE_BALANCE_RECONCILIATION_GAP")
-            value = n.balance_after if n.balance_after is not None else inferred
+            value = direct[0] if direct else inferred
             if value < 0:
                 issues.add("NOTICE_NEGATIVE_SAVINGS_UNVERIFIED")
-                held.add(c.ref)
+                held.add(ref)
                 continue
-            balances[c.ref] = value
-            applied.append(n.event_ref)
+            balances[ref] = value
+            applied.extend(sorted(n.event_ref for n in group))
     latest = max((n.observed_at for n in candidates if n.event_ref in applied), default=None)
     return dict(statement_date=statement.statement_date, balances=balances,
                 quality="GAP_OR_STALE" if issues else "REFERENCE" if applied or as_of > statement.statement_date else "STATEMENT_AT_DATE",
