@@ -138,3 +138,23 @@ def test_confirmed_baseline_guards_and_replay(tmp_path, monkeypatch):
     assert w.get_item(2, 7)["original_value"] is None
     with pytest.raises(ValueError, match="HSBC_STATEMENT_MANAGED"):
         w.update_item(2, 7, {"original_value": 100})
+
+
+def test_hsbc_scheduler_is_separate_and_explicit():
+    from types import SimpleNamespace
+    from backend.services.consumption.gmail_sync import SyncRuntime, register_scheduler
+
+    jobs = {}
+    runtime = object.__new__(SyncRuntime)
+    runtime.cron = True
+    runtime.contract = "bound-fixture"
+    runtime.hsbc_source = {"enabled": True, "discover_after_ms": 1767225600000, "poll_minutes": 5}
+    scheduler = SimpleNamespace(add_job=lambda func, **args: jobs.update({args["id"]: args}))
+    register_scheduler(scheduler, runtime)
+    assert jobs["daily_consumption_gmail"]["trigger"].fields[5].__str__() == "9"
+    assert jobs["hsbc_notification_poll"]["minutes"] == 5
+    assert jobs["hsbc_notification_poll"]["max_instances"] == 1
+    runtime.hsbc_source.pop("poll_minutes")
+    jobs.clear()
+    register_scheduler(scheduler, runtime)
+    assert set(jobs) == {"daily_consumption_gmail"}

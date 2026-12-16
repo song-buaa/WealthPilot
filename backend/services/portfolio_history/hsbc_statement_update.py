@@ -117,8 +117,10 @@ def _valued(statement, balances, today):
     return amounts, sum((a["cny_amount"] for a in amounts), Decimal(0))
 
 
-def _projection(session, pid, statement, today):
-    state = reconcile_notices(statement, list(_bank_notices(session, pid, statement)), as_of=today)
+def _projection(session, pid, statement, today, *, through=None):
+    as_of = through or today
+    notices = [n for n in _bank_notices(session, pid, statement) if n.business_date <= as_of]
+    state = reconcile_notices(statement, notices, as_of=as_of)
     amounts, total = _valued(statement, state.pop("balances"), today)
     return dict(state, components=amounts, cny_total=total)
 
@@ -159,10 +161,16 @@ def preview_statement(session, portfolio_id, pdf_bytes):
     if prior and statement.statement_date.isoformat() < prior["statement"]["statement_date"]:
         _fail("OLDER_THAN_CURRENT_BASELINE")
     projection = _projection(session, portfolio_id, statement, now.date())
+    previous_at_statement = None
+    if prior:
+        previous_at_statement = _projection(session, portfolio_id,
+                                            Statement.model_validate(prior["statement"]), now.date(),
+                                            through=statement.statement_date)
     token = secrets.token_hex(32)
     frozen = _json(dict(portfolio_id=portfolio_id, asset_ref="wealth:7", statement=statement.model_dump(mode="json"),
                         raw_sha256=_digest(pdf_bytes), key=PREFIX + statement.statement_date.isoformat(),
                         previous_balance=current_balance(session, item), legacy_cny=item.current_value,
+                        previous_at_statement=previous_at_statement,
                         expected_version=_version(item), owner_identity=registered_bank_identity(item),
                         prior_fingerprint=prior["fingerprint"] if prior else None, projection=projection,
                         expires_at=(now + timedelta(minutes=15)).isoformat()))
@@ -178,7 +186,16 @@ def preview_statement(session, portfolio_id, pdf_bytes):
     public = json.loads(frozen)
     public.pop("owner_identity")
     # Only return redacted summaries. Raw rows remain server-owned.
-    public["statement"] = {k: public["statement"][k] for k in ("period_start", "statement_date")}
+    public["statement"] = dict(
+        period_start=statement.period_start.isoformat(), statement_date=statement.statement_date.isoformat(),
+        components=[dict(ref=c.ref, currency=c.currency, kind=c.kind, opening=str(c.opening) if c.opening is not None else None,
+                         closing=str(c.closing), movement_count=len(c.rows)) for c in statement.components],
+        transaction_coverage="STATEMENT_BALANCES_RECONCILED_EVENT_CLASSIFICATION_PENDING")
+    if previous_at_statement:
+        old = {r["ref"]: r["amount"] for r in previous_at_statement["components"]}
+        public["statement_balance_diff"] = [
+            dict(ref=c.ref, currency=c.currency, delta=str(c.closing - old[c.ref]) if c.ref in old else None)
+            for c in statement.components]
     return dict(public, preview_token=token, fingerprint=fingerprint, required_confirmation=_confirm(fingerprint))
 
 
