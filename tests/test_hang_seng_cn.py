@@ -233,3 +233,25 @@ def test_statement_baseline_rejects_same_day_notice(wealth_db, tmp_path, monkeyp
         assert item.original_value == item.current_value == 95
         assert bank.managed(session, item)
     assert apply(db, binding, fact())["status"] == "APPLIED"
+
+
+def test_statement_overlap_requires_unique_same_day_balance_evidence(wealth_db):
+    from backend.services.portfolio_history import hang_seng_cn_statement_update as update
+    from backend.services.portfolio_history.hsbc_balance import Statement
+
+    db, binding = wealth_db
+    apply(db, binding, fact(balance="102.01"))
+    conf = update.Config(archive="/unused", accounts=[update.Account(account="111-111678-900", binding=binding)])
+    now = datetime.fromisoformat("2025-03-19T20:00:00+08:00")
+    component = dict(ref="wealth-20", currency="CNY", kind="SAVINGS", opening="100", closing="110", rows=[
+        dict(date="2025-03-19", amount="2.01", balance="102.01"),
+        dict(date="2025-03-19", amount="7.99", balance="110"),
+    ])
+    statement = Statement(period_start="2025-03-01", statement_date="2025-03-19", components=[component])
+    with db() as session:
+        result = update._build(session, conf, statement, now)
+        assert result[0]["matched_notices"] == 1 and result[0]["amount"] == "110"
+    unconfirmed = Statement(period_start="2025-03-01", statement_date="2025-03-19",
+                            components=[dict(component, rows=[dict(date="2025-03-19", amount="10", balance="110")])])
+    with db() as session, pytest.raises(ValueError, match="SAME_DAY_BALANCE_UNVERIFIED"):
+        update._build(session, conf, unconfirmed, now)

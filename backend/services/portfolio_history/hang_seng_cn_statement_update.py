@@ -1,4 +1,5 @@
 """Confirmed Hang Seng statement calibration using the existing wealth receipts."""
+from collections import Counter
 from datetime import datetime, timedelta
 from decimal import Decimal
 import json
@@ -16,7 +17,7 @@ from app.models import WealthItemSnapshot
 from app.shared_sqlite import private_file
 from backend.services.consumption.gmail_auth import private_directory, write_private
 from backend.services.manual_wealth import BJT, _available, _version
-from .hang_seng_cn import STATEMENT_PREFIX as PREFIX, Binding, _load_bound_item, _value, last_applied, last_statement
+from .hang_seng_cn import PREFIX as SMS_PREFIX, STATEMENT_PREFIX as PREFIX, Binding, _load_bound_item, _value, last_applied, last_statement
 from .hang_seng_cn_statement import parse_hang_seng_statement
 from .hsbc_balance import Statement
 from .hsbc_statement_update import _digest, _json
@@ -73,6 +74,28 @@ def _receipt(session, pid, column, value):
     return json.loads(result) if result else None
 
 
+def _overlap(session, item, component, start, end):
+    records = session.execute(text(
+        "SELECT receipt_json FROM manual_wealth_receipts WHERE portfolio_id=:pid "
+        "AND preview_id LIKE :prefix AND json_extract(receipt_json, '$.item_id')=:item "
+        "AND substr(json_extract(receipt_json, '$.bank_event_at'),1,10) BETWEEN :start AND :end LIMIT 1001"),
+        dict(pid=item.portfolio_id, prefix=SMS_PREFIX + "%", item=item.id,
+             start=start.isoformat(), end=end.isoformat())).scalars().all()
+    if len(records) > 1000:
+        _fail("NOTICE_SCAN_LIMIT")
+    rows = Counter((row.date.isoformat(), row.amount, row.balance) for row in component.rows)
+    notices = [json.loads(row) for row in records]
+    facts = Counter((n["bank_event_at"][:10], Decimal(n["signed_amount"]), Decimal(n["reported_post_balance"]))
+                    for n in notices)
+    matched = set()
+    for notice in notices:
+        key = (notice["bank_event_at"][:10], Decimal(notice["signed_amount"]),
+               Decimal(notice["reported_post_balance"]))
+        if rows[key] == facts[key] == 1:
+            matched.add(notice["key"])
+    return matched, len(records) - len(matched)
+
+
 def _build(session, conf, statement, now):
     components = {c.ref: c for c in statement.components}
     if set(components) != {f"wealth-{a.binding.item_id}" for a in conf.accounts}:
@@ -88,6 +111,11 @@ def _build(session, conf, statement, now):
         if prior and prior["statement"]["statement_date"] > statement.statement_date.isoformat():
             _fail("OLDER_THAN_CURRENT_BALANCE")
         last = last_applied(session, item)
+        matched, unmatched = _overlap(session, item, component, statement.period_start, statement.statement_date)
+        if (last and last["bank_event_at"][:10] == statement.statement_date.isoformat()
+                and last["key"] not in matched
+                and Decimal(last["reported_post_balance"]) != component.closing):
+            _fail("SAME_DAY_BALANCE_UNVERIFIED")
         later = last if last and datetime.fromisoformat(last["bank_event_at"]).date() > statement.statement_date else None
         if item.value_as_of > statement.statement_date and (
                 not later or datetime.fromisoformat(later["bank_event_at"]).date() != item.value_as_of
@@ -102,7 +130,8 @@ def _build(session, conf, statement, now):
                          date=item.value_as_of.isoformat() if later else statement.statement_date.isoformat(),
                          quality="BANK_NOTICE_BALANCE" if later else "BANK_STATEMENT_BALANCE",
                          latest_notice_ref=later["key"] if later else None,
-                         movement_count=len(component.rows), version=_version(item)))
+                         movement_count=len(component.rows), matched_notices=len(matched),
+                         unmatched_notices=unmatched, version=_version(item)))
     return rows
 
 
