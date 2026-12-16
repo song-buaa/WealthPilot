@@ -107,3 +107,40 @@ def test_explicit_pair_wins_and_conditional_pair_flows_once():
     assert sum("条件匹配，组合内部" in line for line in lines) == 1
     assert sum("对侧逐笔券商流水待核" in line for line in lines) == 1
     assert any("0.54 HKD" in line for line in lines)
+
+
+def test_scheduled_archive_consumes_late_mail_and_reuses_funding_page(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from hashlib import sha256
+    import json
+    import pandas as pd
+
+    from backend.services.portfolio_history.estimate_archive import _ledger_path
+
+    day = date.fromisoformat(DAY)
+    ledger, funding, notice = documents()
+    ledger.update(page=1, page_count=1, item_count=1, seg_type="SEC")
+    book = SimpleNamespace(owner_digest="owner", portfolio_id=7)
+    payload = json.dumps(dict(owner=book.owner_digest, end=DAY, rows=[ledger]))
+    path = _ledger_path(tmp_path, book.owner_digest, day)
+    path.write_text(json.dumps(dict(payload=payload, sha256=sha256(payload.encode()).hexdigest())))
+    path.chmod(0o600)
+    calls = []
+    notices = []
+
+    def provider(**kw):
+        calls.append("funding")
+        return pd.DataFrame([funding, {**funding, "id": "other", "currency": "USD"}])
+
+    monkeypatch.setattr(bridge, "_notices", lambda *args: notices)
+    monkeypatch.setattr(bridge, "Session", lambda **kw: nullcontext())
+    monkeypatch.setattr(bridge, "append_matches",
+                        lambda *args, **kw: calls.append(len(list(bridge.candidates(*args[3:])))))
+    session = SimpleNamespace(get_bind=lambda: None)
+    client = SimpleNamespace(get_funding_history=provider)
+    bridge.refresh(session, tmp_path, book, "native", client, day)
+    assert calls == []
+    notices.append(notice)
+    bridge.refresh(session, tmp_path, book, "native", client, day)
+    bridge.refresh(session, tmp_path, book, "native", client, day)
+    assert calls == ["funding", 1, 1]
