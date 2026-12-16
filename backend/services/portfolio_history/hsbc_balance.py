@@ -110,6 +110,11 @@ def reconcile_notices(statement, notices, *, as_of, maximum_baseline_age_days=45
     components = {c.ref: c for c in statement.components}
     raw = {}
     issues = set()
+    maturities = {}
+    for c in statement.components:
+        if c.maturity_date is not None and c.maturity_date <= as_of:
+            issues.add("TIME_DEPOSIT_MATURITY_UNVERIFIED")
+            maturities[c.currency] = min(maturities.get(c.currency, c.maturity_date), c.maturity_date)
     for n in notices:
         raw.setdefault(n.event_ref, []).append(n)
     applied, candidates = [], []
@@ -127,7 +132,10 @@ def reconcile_notices(statement, notices, *, as_of, maximum_baseline_age_days=45
         elif n.business_date > as_of:
             issues.add("NOTICE_DATE_IN_FUTURE")
         elif n.business_date > statement.statement_date:
-            candidates.append(n)
+            if n.currency in maturities and n.business_date >= maturities[n.currency]:
+                issues.add("NOTICE_AFTER_UNVERIFIED_MATURITY")
+            else:
+                candidates.append(n)
         elif n.business_date >= statement.period_start:
             exact = [r for r in c.rows if n.bank_ref and r.bank_ref == n.bank_ref
                      and r.date == n.business_date and r.amount == n.amount]

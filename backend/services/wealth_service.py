@@ -595,6 +595,7 @@ def _manual_totals(portfolio_id: int) -> dict[str, float]:
         liabilities = 0.0
         by_category: dict[str, float] = {}
         liability_categories: dict[str, float] = {}
+        bank_quality = None
         for item in items:
             effective = item.included_in_net_worth and not item.already_investment_accounted
             value = item.current_value
@@ -602,6 +603,7 @@ def _manual_totals(portfolio_id: int) -> dict[str, float]:
                 value, _ = projected_valuation(value, item.original_value, item.currency, item.fx_rate_to_cny)
             if bank := _hsbc_balance(session, item):
                 value = bank["cny_total"]
+                bank_quality = {k: bank[k] for k in ("quality", "statement_date", "issues")}
             value = float(value or 0)
             if item.kind == "ASSET":
                 if item.already_investment_accounted:
@@ -640,6 +642,7 @@ def _manual_totals(portfolio_id: int) -> dict[str, float]:
             "liabilities": liabilities,
             "asset_categories": by_category,
             "liability_categories": liability_categories,
+            **({"hsbc_wealth_quality": bank_quality} if bank_quality else {}),
         }
     finally:
         session.close()
@@ -680,6 +683,7 @@ def _current_totals(portfolio_id: int) -> dict[str, Any]:
         "net_worth": total_assets - total_liabilities,
         "asset_categories": manual["asset_categories"],
         "liability_categories": manual["liability_categories"],
+        **({"hsbc_wealth_quality": manual["hsbc_wealth_quality"]} if "hsbc_wealth_quality" in manual else {}),
     }
 
 
@@ -799,6 +803,7 @@ def get_summary(portfolio_id: int, trend_days: int | None = None, *, record_snap
         ],
     ]
     return {
+        **({"hsbc_wealth_quality": totals["hsbc_wealth_quality"]} if "hsbc_wealth_quality" in totals else {}),
         "net_worth": round(totals["net_worth"], 2),
         "total_assets": round(totals["total_assets"], 2),
         "total_liabilities": round(totals["total_liabilities"], 2),

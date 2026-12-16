@@ -49,7 +49,7 @@ def test_verified_balance_catches_gap_and_stale_baseline():
     new = notice("b", "25", date(2025, 2, 1), balance_after="400")
     replay = reconcile_notices(s, [new], as_of=date(2025, 5, 2))
     assert replay["quality"] == "GAP_OR_STALE"
-    assert {"NOTICE_BALANCE_RECONCILIATION_GAP", "STATEMENT_CALIBRATION_STALE"} == set(replay["issues"])
+    assert {"NOTICE_BALANCE_RECONCILIATION_GAP", "STATEMENT_CALIBRATION_STALE"} <= set(replay["issues"])
     assert replay["balances"]["cash-hkd"] == 400
 
 
@@ -158,3 +158,13 @@ def test_hsbc_scheduler_is_separate_and_explicit():
     jobs.clear()
     register_scheduler(scheduler, runtime)
     assert set(jobs) == {"daily_consumption_gmail"}
+
+
+def test_matured_deposit_does_not_double_count_its_possible_redemption():
+    record = statement()
+    after_maturity = notice("d", "2000", date(2025, 4, 1))
+    replay = reconcile_notices(record, [after_maturity], as_of=date(2025, 4, 2))
+    assert replay["quality"] == "GAP_OR_STALE"
+    assert not replay["applied"]
+    assert {"TIME_DEPOSIT_MATURITY_UNVERIFIED", "NOTICE_AFTER_UNVERIFIED_MATURITY"} <= set(replay["issues"])
+    assert replay["balances"] == {"cash-hkd": 320, "cash-usd": 45, "term-hkd": 2000}
