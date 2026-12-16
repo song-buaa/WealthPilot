@@ -348,11 +348,22 @@ def cutover(revision, *, with_migration=False):
         ensure_idle()
         originals, updates = apply_plists(old, revision)
         fingerprints = {path: bytes_for(path, 0) for path in originals}
-        user_run("local-backup", old, revision)
-        saved.mkdir(mode=0o700)
-        for path, raw in originals.items():
-            (saved / path.name).write_bytes(raw)
-        (saved / "receipt.json").write_text(json.dumps({"previous": old, "evidence": proof}))
+        release_receipt = {"previous": old, "evidence": proof}
+        if migration and saved.is_dir():
+            # The previous pre-DDL rollback kept these exact backups. Every
+            # launch pin is checked again during local-switch.
+            trusted(saved / "receipt.json")
+            require(not (saved / "result.json").exists()
+                    and json.loads((saved / "receipt.json").read_text()) == release_receipt,
+                    "PREVIOUS_ATTEMPT_RECONCILIATION_REQUIRED")
+            for path, raw in originals.items():
+                require(bytes_for(saved / path.name, 0) == raw, "PREVIOUS_ATTEMPT_PRIVILEGED_PIN_MISMATCH")
+        else:
+            user_run("local-backup", old, revision)
+            saved.mkdir(mode=0o700)
+            for path, raw in originals.items():
+                (saved / path.name).write_bytes(raw)
+            (saved / "receipt.json").write_text(json.dumps(release_receipt))
         try:
             stop()
         except Exception:

@@ -109,7 +109,9 @@ class SharedRelease:
     def preflight(self):
         d = self.deploy
         check_window(d.require)
-        d.require(not self.directory.exists() and not self.directory.is_symlink(),
+        d.require(not self.directory.is_symlink()
+                  and (not self.directory.exists() or
+                       (self.directory.is_dir() and not any(self.directory.iterdir()))),
                   "MIGRATION_ALREADY_STARTED_REVIEW_RECEIPT")
         required = sum(p.stat().st_size for p in d.DBS) * 4 + 256 * 1024**2
         d.require(shutil.disk_usage(d.ROOT).free >= required, "SHARED_RELEASE_BACKUP_SPACE_REQUIRED")
@@ -120,8 +122,9 @@ class SharedRelease:
 
     def apply(self):
         self.verify_closed()
-        self.owner("-c", "import os,sys; os.mkdir(sys.argv[1],0o700)", self.directory)
-        self.owner("/bin/cp", "-p", self.contract, self.directory / "database-contract.before.json")
+        self.owner("-c", "import os,sys; os.makedirs(sys.argv[1],0o700,exist_ok=True)", self.directory)
+        self.owner("-c", "import shutil,sys; shutil.copy2(sys.argv[1], sys.argv[2])",
+                   self.contract, self.directory / "database-contract.before.json")
         snapshot = self.release / "code/pocs/poc03_mac_mini/snapshot.py"
         for name, db in zip(("business", "e1"), self.deploy.DBS):
             backup = self.directory / f"{name}.backup.db"
