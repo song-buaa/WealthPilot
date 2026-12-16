@@ -136,8 +136,8 @@ def current_balance(session, item):
     try:
         if not configured_daily_path():
             _fail("FX_UNAVAILABLE")
-        return _projection(session, item.portfolio_id, Statement.model_validate(base["statement"]),
-                           datetime.now(BJT).date())
+        return json.loads(_json(_projection(session, item.portfolio_id, Statement.model_validate(base["statement"]),
+                                            datetime.now(BJT).date())))
     except (ValueError, SQLAlchemyError):
         # Scope, valuation or input failures preserve the last transaction's published total.
         return dict(base["projection"], quality="GAP_OR_STALE",

@@ -134,7 +134,7 @@ def test_confirmed_baseline_guards_and_replay(tmp_path, monkeypatch):
     with db() as s:
         assert u.commit_statement(s, 2, *args)["replayed"]
         assert s.query(WealthItemSnapshot).count() == 1
-    assert w.get_item(2, 7)["current_value"] == 2171
+    assert json.loads(json.dumps(w.get_item(2, 7)))["current_value"] == 2171
     assert w.get_item(2, 7)["original_value"] is None
     with pytest.raises(ValueError, match="HSBC_STATEMENT_MANAGED"):
         w.update_item(2, 7, {"original_value": 100})
