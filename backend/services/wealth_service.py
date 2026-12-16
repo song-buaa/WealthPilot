@@ -281,6 +281,19 @@ def _item_to_dict(item: WealthItem, session=None) -> dict[str, Any]:
                       quality_issues=["HSBC_MULTI_CURRENCY", *bank["issues"]])
         result.pop("stored_current_value", None)
         result.pop("valuation_fx", None)
+    if session is not None and item.item_type == "bank_cash":
+        from backend.services.portfolio_history.hang_seng_cn import last_applied, last_statement
+        notice = last_applied(session, item)
+        statement = last_statement(session, item)
+        statement_date = statement["statement"]["statement_date"] if statement else ""
+        if notice and notice["bank_event_at"][:10] > statement_date:
+            result.update(balance_quality="BANK_SMS_REPORTED_BALANCE", bank_balance={
+                "source": notice["scope"], "bank_event_at": notice["bank_event_at"],
+                "recorded_at": notice["recorded_at"], "audit_ref": notice["key"]})
+        elif statement:
+            result.update(balance_quality="BANK_STATEMENT_BALANCE", bank_balance={
+                "source": "HANG_SENG_CN_BANK_STATEMENT", "statement_date": statement_date,
+                "audit_ref": statement["key"]})
     return result
 
 
@@ -510,8 +523,7 @@ def get_item(portfolio_id: int, item_id: int) -> dict[str, Any]:
 def update_item(portfolio_id: int, item_id: int, payload: dict[str, Any]) -> dict[str, Any]:
     session = get_session()
     try:
-        if item_id == 7:
-            session.execute(text("BEGIN IMMEDIATE"))
+        session.execute(text("BEGIN IMMEDIATE"))
         item = session.query(WealthItem).filter_by(id=item_id, portfolio_id=portfolio_id).first()
         if not item:
             raise LookupError("财富项目不存在")
@@ -519,6 +531,9 @@ def update_item(portfolio_id: int, item_id: int, payload: dict[str, Any]) -> dic
             from backend.services.portfolio_history.hsbc_statement_update import is_managed
             if is_managed(session, item):
                 raise ValueError("HSBC_STATEMENT_MANAGED")
+        from backend.services.portfolio_history.hang_seng_cn import managed
+        if managed(session, item):
+            raise ValueError("HANG_SENG_SMS_MANAGED")
 
         merged = {key: getattr(item, key) for key in ("kind", "name", "item_type", "current_value")}
         merged.update(payload)
@@ -554,8 +569,7 @@ def update_item(portfolio_id: int, item_id: int, payload: dict[str, Any]) -> dic
 def delete_item(portfolio_id: int, item_id: int) -> None:
     session = get_session()
     try:
-        if item_id == 7:
-            session.execute(text("BEGIN IMMEDIATE"))
+        session.execute(text("BEGIN IMMEDIATE"))
         item = session.query(WealthItem).filter_by(id=item_id, portfolio_id=portfolio_id).first()
         if not item:
             raise LookupError("财富项目不存在")
@@ -563,6 +577,9 @@ def delete_item(portfolio_id: int, item_id: int) -> None:
             from backend.services.portfolio_history.hsbc_statement_update import is_managed
             if is_managed(session, item):
                 raise ValueError("HSBC_STATEMENT_MANAGED")
+        from backend.services.portfolio_history.hang_seng_cn import managed
+        if managed(session, item):
+            raise ValueError("HANG_SENG_SMS_MANAGED")
 
         # SQLite does not necessarily enforce ON DELETE CASCADE in older local DBs.
         session.query(WealthItemSnapshot).filter_by(item_id=item.id).delete()

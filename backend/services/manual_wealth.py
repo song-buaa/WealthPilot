@@ -112,6 +112,10 @@ def _inventory(session, pid):
             from backend.services.portfolio_history.hsbc_statement_update import is_managed
             if is_managed(session, item):
                 reason = "HSBC_STATEMENT_MANAGED"
+        if not reason and item.item_type == "bank_cash":
+            from backend.services.portfolio_history.hang_seng_cn import managed
+            if managed(session, item):
+                reason = "HANG_SENG_SMS_MANAGED"
         result[ref] = item, reason
     return result
 

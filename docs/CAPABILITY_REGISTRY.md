@@ -64,6 +64,8 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 | `commit_manual_wealth_update` | 提交用户明确确认的手工估值变更 | Wealth Data（4.1） | [手工估值桥](../backend/api/wealth.py) | 原预览令牌、指纹和当次用户确认原文，限制在当前 Portfolio；不改历史快照 | 候选 · 默认关闭，待联合验收 |
 | `preview_hsbc_statement` | 按用户上传的 HSBC 香港原月结单 PDF 生成完整更新预览 | Wealth Data（4.1） | [月结单 MCP 合同](../pocs/chatgpt_skills/hsbc_statement.py) | ChatGPT 文件引用、独立启用、固定官方 HTTPS 宿主，预览不更新余额 | 候选 · 待真实附件字节级验收 |
 | `commit_hsbc_statement` | 提交用户逐字确认的 HSBC 月结单更新 | Wealth Data（4.1） | [月结单私有桥](../backend/api/hsbc_statement.py) | 同一 Portfolio、原预览令牌及指纹；复用原私有桥；4.1 负责 15 分钟有效期和幂等回执 | 候选 · 默认关闭，待联合验收 |
+| `preview_hang_seng_cn_statement` | 预览用户上传的恒生银行中国月结单与现有资产差异 | Wealth Data（4.1） | [MCP 合同](../pocs/chatgpt_skills/hang_seng_cn_statement.py) | 现有私有桥及固定官方附件宿主，必须预先绑定同一 Portfolio 的银行子账户 | 候选 · 默认关闭 |
+| `commit_hang_seng_cn_statement` | 提交用户逐字确认的恒生结单校准 | Wealth Data（4.1） | [私有桥](../backend/api/hang_seng_cn.py) | 原预览令牌、指纹和确认，十五分钟有效并保留幂等回执 | 候选 · 默认关闭 |
 | `get_open_orders` | 按需查当前活动委托，默认查已接入券商，可按券商及标准证券代码筛选 | Trade / Sync（4.1） | [活动委托投影](../backend/services/action/open_orders.py)、[受保护 Loopback 桥](../pocs/chatgpt_skills/prepare.py) | 私有外部只读，账户绑定；IBKR、Tiger 账户范围，Binance 限 BTCUSDT Spot，国金未接入。按券商区分空、失败及部分覆盖；无订单或同步写入 | 候选，需真实配置与 `--prepare-config`，生产 tools/list、ChatGPT 发现及真实读取待验收 |
 | `get_trade_history` | 已入库成交事实和确定性成本归因 | Portfolio History（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[历史事实](../backend/services/portfolio_history) | 私有只读，无导入或刷新 | 生产 · KEEP |
 | `get_instrument_tradability` | 账户与标的的可交易证据 | Instruments（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[Tradability](../backend/services/instruments/tradability.py) | 只读；可经受保护 prepare 桥查询券商合约元数据；证据不足保留 UNKNOWN | 生产 · IMPROVE |
@@ -432,3 +434,10 @@ S3 相对估值仅在新 Professional 父件中按 [逐件复核合同](v4.3/S3_
 4.4 T2 [逐股资格投影与离线试点](v4.3/S3_RELATIVE_VALUE_CAPITAL_ALLOCATION.md)复用已有研究读回及经营模型。试点不具生产重签权限。
 
 Mini 部署与共享库迁移的技术 Owner 为项目管理与共享库 Owner。现网覆盖以 [Mini 发布矩阵](../pocs/poc03_mac_mini/README.md#v2-受限生产发布覆盖) 的实际入口及生产回执为准。V2 开发验收与现场安装分别记录。
+
+
+### 恒生银行中国余额维护
+
+现有 Backend 可在独立启用后，通过 `POST /api/wealth/hang-seng-cn/sms` 接收指定 iPhone 快捷指令转发的原始短信。使用专用 Bearer 凭据和私有的固定模板、Portfolio、原币及已登记子账户绑定。请求只含字符串 `message`。短信的银行时间与系统接收时间分开，迟到证据可留存。自动余额取有效短信公布的交易后余额或已确认月结单余额。投资收益的正式账户范围及本金归集不由此入口改变。
+
+月结单工具复用现有文件下载桥和确认流程。月结单覆盖的日期以内，后到短信不能更改结单余额。存在结单日之后、同账户有证的交易后余额时，保留较新的余额。支持范围以实际验证的结单版式和通知模板为准。验收分别记录真实结单及确认回执、iPhone 锁屏下收信、专用 HTTPS 入口接收和生产余额读回。

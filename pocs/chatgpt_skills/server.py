@@ -396,6 +396,9 @@ def create_server(settings):
     statements_enabled = getattr(settings, "enable_hsbc_statement", False) is True
     if statements_enabled and not manual_wealth_config:
         raise ValueError("HSBC_STATEMENT_REQUIRES_MANUAL_WEALTH_BRIDGE")
+    hang_seng_enabled = getattr(settings, "enable_hang_seng_cn_statement", False) is True
+    if hang_seng_enabled and not manual_wealth_config:
+        raise ValueError("HANG_SENG_STATEMENT_REQUIRES_MANUAL_WEALTH_BRIDGE")
     if manual_wealth_config:
         from pocs.chatgpt_skills.manual_wealth import ManualWealthProtectedTools
 
@@ -403,6 +406,9 @@ def create_server(settings):
         if statements_enabled:
             from pocs.chatgpt_skills.hsbc_statement import REQUESTS
             enabled_request_models = {**enabled_request_models, **REQUESTS}
+        if hang_seng_enabled:
+            from pocs.chatgpt_skills.hang_seng_cn_statement import REQUESTS as HANG_SENG_REQUESTS
+            enabled_request_models = {**enabled_request_models, **HANG_SENG_REQUESTS}
 
         class ProtectedServer(ManualWealthProtectedTools, server_type):
             request_models = enabled_request_models
@@ -638,6 +644,11 @@ def create_server(settings):
 
         register_statement_tools(server, StatementClient(manual_wealth_config, settings.portfolio_id), security_meta)
 
+    if hang_seng_enabled:
+        from pocs.chatgpt_skills.hang_seng_cn_statement import HangSengStatementClient, register_tools
+
+        register_tools(server, HangSengStatementClient(manual_wealth_config, settings.portfolio_id), security_meta)
+
     account_sync_enabled = bool(settings.real_config and prepare_config and
                                 os.environ.get("WEALTHPILOT_ACCOUNT_SYNC_ENABLED") == "1")
     if account_sync_enabled:
@@ -854,6 +865,8 @@ def main():
     parser.add_argument("--analysis-business-python", help="Reuse the existing complete Web business Python for PEER dependencies")
     parser.add_argument("--analysis-env-file", help="Existing local runtime JSON; only original analysis provider settings are read")
     parser.add_argument("--enable-hsbc-statement", action="store_true", help="Enable HSBC statement tools on the existing private manual wealth bridge")
+    parser.add_argument("--enable-hang-seng-cn-statement", action="store_true",
+                        help="Enable Hang Seng China statement tools on the existing private manual wealth bridge")
     parser.add_argument("--manual-wealth-config", help="Opt-in private loopback config with a dedicated manual wealth update token")
     parser.add_argument("--prepare-config", help="Opt-in private loopback prepare URL/token-file configuration; seven existing tools stay read-only")
     parser.add_argument("--e1-db-path", help="4.3 opt-in private research store; read-only unless separately enabled, no creation or business writes")
