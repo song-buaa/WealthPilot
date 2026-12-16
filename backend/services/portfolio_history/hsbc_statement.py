@@ -4,8 +4,6 @@ from decimal import Decimal
 from io import BytesIO
 import re
 
-from pypdf import PdfReader
-
 from backend.services.portfolio_history.hsbc_balance import Statement
 
 _NUMBER = re.compile(r"(?<![\d.])\d[\d,]*\.\d{2}(?![\d.])")
@@ -31,6 +29,10 @@ def _day(short, ending):
 
 def parse_one_statement(pdf_bytes, matches_account):
     """Match the original bank account with the server's private mask binding."""
+    # The PDF parser belongs to the Backend preview environment. Read-only
+    # workers import the statement projection without downloading or parsing PDFs.
+    from pypdf import PdfReader
+
     if not 0 < len(pdf_bytes) <= 5 * 1024 * 1024 or not pdf_bytes.startswith(b"%PDF-"):
         raise ValueError("HSBC_STATEMENT_INVALID_FILE")
     pdf = PdfReader(BytesIO(pdf_bytes), strict=True)
