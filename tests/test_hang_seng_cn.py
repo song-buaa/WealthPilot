@@ -109,49 +109,59 @@ def test_statement_transaction_balance_reconciliation():
         _component("\n".join(lines), "fixture", "CNY", Decimal("75"))
 
 
-def test_phone_endpoint_exact_bound_template_and_dedup(wealth_db, tmp_path, monkeypatch):
-    import json
-    from app import database
-    from backend.api import hang_seng_cn as api
-    from backend.core import demo_mode
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
+def test_gmail_relay_and_balance_receipt(wealth_db, tmp_path, monkeypatch):
+    from base64 import urlsafe_b64encode
+    from email.message import EmailMessage
+    from sqlalchemy import create_engine
+    from backend.services.portfolio_history import hang_seng_cn_gmail as relay
 
     db, binding = wealth_db
-    token_file = tmp_path.resolve() / "phone-token"
-    token = "k" * 48
-    token_file.write_text(token)
-    token_file.chmod(0o600)
-    config_file = tmp_path.resolve() / "config.json"
-    config_file.write_text(json.dumps(dict(token_file=str(token_file), templates=[dict(
-        literal="【恒生测试】尾号{suffix}于{occurred}入账{amount}元，交易后余额{balance}元",
-        time_format="%Y-%m-%d %H:%M:%S", direction="IN", binding=binding.model_dump())])))
-    config_file.chmod(0o600)
-    monkeypatch.setenv("WEALTHPILOT_HANG_SENG_CN_SOURCE_FILE", str(config_file))
-    monkeypatch.delenv("WEALTHPILOT_MANUAL_WEALTH_TOKEN_FILE", raising=False)
-    monkeypatch.delenv("WEALTHPILOT_ANALYSIS_PREPARE_TOKEN_FILE", raising=False)
-    monkeypatch.setattr(demo_mode, "PUBLIC_DEMO_MODE", False)
-    monkeypatch.setattr(database, "get_session", db)
-    monkeypatch.setattr(api, "_attempts", api.deque())
-    app = FastAPI()
-    app.include_router(api.router, prefix="/api/wealth")
-    client = TestClient(app)
-    uri = "/api/wealth/hang-seng-cn/sms"
-    when = datetime.now(bank.BJT).strftime("%Y-%m-%d %H:%M:%S")
-    sample = f"【恒生测试】尾号6789于{when}入账2.01元，交易后余额122.01元"
-    headers = {"Authorization": "Bearer " + token}
+    binding = binding.model_copy(update={"account_suffix": "56789"})
+    source = relay.Source(enabled=True, sender="fixture@outlook.com", discover_after_ms=1742370000000,
+                         templates=[dict(
+                             literal="【恒生测试】尾号为 {suffix} 账户于 {occurred} 入账 人民币 {amount} ，余额 {balance} 。",
+                             time_format="%Y-%m-%d %H:%M", direction="IN", binding=binding.model_dump())])
+    mail = EmailMessage()
+    mail["From"] = "Fixture <fixture@outlook.com>"
+    mail["Subject"] = relay.SUBJECT
+    mail["Authentication-Results"] = "mx.google.com; spf=pass smtp.mailfrom=fixture@outlook.com; dmarc=pass header.from=outlook.com"
+    mail.set_content("【恒生测试】尾号为 56789 账户于 2025-03-19 19:05 入账 人民币 2.01 ，余额 122.01 。")
+    raw = mail.as_bytes()
+    now = int(datetime.fromisoformat("2025-03-19T19:10:00+08:00").timestamp() * 1000)
+    assert relay.parse_relay(raw, source)[1].balance_after == Decimal("122.01")
+    with pytest.raises(ValueError, match="AUTH_UNVERIFIED"):
+        relay.parse_relay(raw.replace(b"dmarc=pass", b"dmarc=fail"), source)
+    with pytest.raises(ValueError, match="IDENTITY_UNVERIFIED"):
+        relay.parse_relay(raw.replace(b"fixture@outlook.com", b"other@outlook.com"), source)
+    changed = mail.get_content().replace("56789", "abcdef")
+    mail.set_content(changed)
+    with pytest.raises(ValueError, match="TEMPLATE_UNVERIFIED"):
+        relay.parse_relay(mail.as_bytes(), source)
+    db_engine = db.kw["bind"]
 
-    assert client.post(uri, json={"message": sample}).status_code == 403
-    assert client.get(uri, headers=headers).status_code == 405
-    invalid = client.post(uri, json={"message": sample, "portfolio_id": 99}, headers=headers)
-    assert invalid.status_code == 422 and sample not in invalid.text and token not in invalid.text
-    parsed = client.post(uri, json={"message": sample}, headers=headers)
-    assert parsed.status_code == 200 and parsed.json()["status"] == "APPLIED"
-    retry = client.post(uri, json={"message": sample}, headers=headers)
-    assert retry.json()["audit_ref"] == parsed.json()["audit_ref"] and retry.json()["replayed"]
-    other = client.post(uri, json={"message": sample.replace("6789", "6788")}, headers=headers)
-    assert other.status_code == 422 and other.json()["detail"] == "HANG_SENG_SMS_ACCOUNT_UNVERIFIED"
+    class GmailFixture:
+        messages_fetched = 0
+
+        def get(self, path, **params):
+            if not path:
+                assert f'from:{source.sender} subject:"{relay.SUBJECT}"' in params["q"]
+                return {"messages": [{"id": "test-id"}]}
+            self.messages_fetched += 1
+            return {"id": "test-id", "internalDate": str(now - 240000),
+                    "raw": urlsafe_b64encode(raw).decode()}
+
+    monkeypatch.setattr(relay, "verify", lambda *_: {"portfolio_id": 1})
+    # Reuse the isolated test engine instead of the production connection factory.
+    monkeypatch.setattr(relay, "create_engine", lambda *_, **__: create_engine(str(db_engine.url)))
+    gmail = GmailFixture()
+    first = relay.poll_hang_seng(gmail, tmp_path, None, None, source, now)
+    second = relay.poll_hang_seng(gmail, tmp_path, None, None, source, now + 300000)
+    assert first["applied"] == second["replayed"] == gmail.messages_fetched == 1
     with db() as session:
+        item = session.get(WealthItem, 20)
+        receipt = bank.last_applied(session, item)
+        assert item.original_value == 122.01
+        assert receipt["bank_event_at"] != receipt["gmail"]["received_at"] != receipt["recorded_at"]
         assert session.query(WealthItemSnapshot).count() == 1
 
 
@@ -255,3 +265,48 @@ def test_statement_overlap_requires_unique_same_day_balance_evidence(wealth_db):
                             components=[dict(component, rows=[dict(date="2025-03-19", amount="10", balance="110")])])
     with db() as session, pytest.raises(ValueError, match="SAME_DAY_BALANCE_UNVERIFIED"):
         update._build(session, conf, unconfirmed, now)
+
+
+def test_shared_poll_preserves_hsbc_and_isolates_hang_seng_failure(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from backend.services.consumption import gmail_sync
+    from backend.services.portfolio_history import hang_seng_cn_gmail as relay
+
+    runtime = object.__new__(gmail_sync.SyncRuntime)
+    runtime.archive = tmp_path
+    runtime.contract = "test-contract"
+    runtime.db = tmp_path / "database"
+    runtime.oauth = tmp_path / "oauth"
+    runtime.cron = True
+    calls = []
+
+    def hsbc():
+        calls.append("hsbc")
+        return {"state": "OK"}
+
+    monkeypatch.setattr(runtime, "poll_hsbc", hsbc)
+    assert runtime.poll_bank_notifications() == {"state": "OK"}
+    runtime.hang_seng_source = dict(enabled=True, sender="fixture@outlook.com", discover_after_ms=1742370000000,
+                                    templates=[dict(
+                                        literal="【恒生测试】尾号为 {suffix} 账户于 {occurred} 入账 {amount} ，余额 {balance} 。",
+                                        time_format="%Y-%m-%d %H:%M", direction="IN", binding=dict(
+                                            portfolio_id=1, item_id=20, account_suffix="56789", currency="CNY",
+                                            item_identity="a"*64, not_before="2025-03-18T00:00:00+08:00"))])
+    monkeypatch.setattr(gmail_sync, "refresh", lambda _: "fixture")
+    monkeypatch.setattr(gmail_sync, "AuthorizedSession", lambda _: nullcontext(None))
+
+    def failed(*_):
+        calls.append("hang_seng")
+        raise OSError("private context must not leak")
+
+    monkeypatch.setattr(relay, "poll_hang_seng", failed)
+    assert runtime.poll_bank_notifications() == {
+        "hsbc": {"state": "OK"}, "hang_seng_cn": {"state": "PARTIAL", "error": "TRANSPORT_OR_IO_ERROR"}}
+    assert calls == ["hsbc", "hsbc", "hang_seng"]
+
+
+def test_retired_sms_route_is_absent():
+    from backend.api.hang_seng_cn import router
+
+    assert {r.path for r in router.routes} == {
+        "/hang-seng-cn/statement/preview", "/hang-seng-cn/statement/commit"}

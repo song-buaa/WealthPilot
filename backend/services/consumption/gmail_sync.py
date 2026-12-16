@@ -28,6 +28,7 @@ from backend.services.consumption.gmail_ingest import CCB_QUALITY_DECISIONS, CCB
 from backend.services.consumption.models import ImportBatch
 from backend.services.consumption.wechat_ingest import WECHAT_RECEIPTS, ingest_wechat
 
+logger = logging.getLogger(__name__)
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 CONFIG_ENV = "WEALTHPILOT_CONSUMPTION_SYNC_CONFIG"
 _IMPORT_TABLES = frozenset({
@@ -115,6 +116,7 @@ class SyncRuntime:
             raise ValueError("WECHAT_SOURCE_CONFIG_INVALID")
         self.cron = config.get("cron_enabled", False) is True and self.write_enabled
         self.hsbc_source = config.get("hsbc_source")
+        self.hang_seng_source = config.get("hang_seng_cn_source")
         self.fixed_rent = config.get("fixed_rent")
 
     @classmethod
@@ -309,6 +311,38 @@ class SyncRuntime:
         finally:
             os.close(fd)
 
+    def poll_bank_notifications(self):
+        """Run both banks using the existing schedule and Gmail lock."""
+        try:
+            hsbc = self.poll_hsbc()
+        except Exception as exc:
+            hsbc = {"state": "PARTIAL", "error": _error(exc)}
+            logger.warning("HSBC notification poll did not complete: %s", hsbc["error"])
+        source = getattr(self, "hang_seng_source", None)
+        if not (self.cron and self.contract and isinstance(source, dict) and source.get("enabled") is True):
+            return hsbc
+        try:
+            from backend.services.portfolio_history.hang_seng_cn_gmail import Source, poll_hang_seng
+
+            validated = Source.model_validate(source)
+            fd = os.open(self.archive / "gmail-sync.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                credentials = _retry(lambda: refresh(self.oauth))
+                with AuthorizedSession(credentials) as session:
+                    hang_seng = poll_hang_seng(Gmail(session), self.archive, self.db, self.contract,
+                                               validated, int(time.time() * 1000))
+            finally:
+                os.close(fd)
+        except BlockingIOError:
+            hang_seng = {"state": "BUSY"}
+        except Exception as exc:
+            hang_seng = {"state": "PARTIAL", "error": _error(exc)}
+        if hang_seng["state"] == "PARTIAL":
+            logger.warning("Hang Seng notification poll incomplete (rejected=%s, error=%s)",
+                           hang_seng.get("rejected", 0), hang_seng.get("error", "NONE"))
+        return {"hsbc": hsbc, "hang_seng_cn": hang_seng}
+
     @staticmethod
     def _eligible(session):
         from datetime import date
@@ -474,6 +508,6 @@ def register_scheduler(scheduler, runtime):
             max_instances=1, misfire_grace_time=3600,
         )
     if minutes := runtime.hsbc_interval():
-        scheduler.add_job(runtime.poll_hsbc, trigger="interval", minutes=minutes,
+        scheduler.add_job(runtime.poll_bank_notifications, trigger="interval", minutes=minutes,
                           id="hsbc_notification_poll", replace_existing=True,
                           coalesce=True, max_instances=1, misfire_grace_time=60)
