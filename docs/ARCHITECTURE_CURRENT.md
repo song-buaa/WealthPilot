@@ -93,6 +93,15 @@ ChatGPT 消费原专业结论后再次组织、解释和回答。它没有替代
 
 正常异步单标结果的 `stage_diagnostics` 只记录 Planning、Executing、Expressing、Reviewing 的安全阶段状态及专业结果资格。`missing_stages` 可标识已完成阶段后的结果资格失败。阶段无回执时保留未观测状态，空数组不代表专业分析成功。
 
+### S7 共享预算
+
+4.5 负责 [S7](../backend/services/execution_plan/rebalance.py)。[MCP](../pocs/chatgpt_skills/execution_plan.py) 仅在原 Policy 环境注册 `evaluate_rebalance_budget(request)`，服务端绑定组合，读取 ACTIVE 的 etf_internal 并在返回前复核。仅 us_equity_etf、USD、QQQ/VOO/SPMO。纯偏差用原配置入口，未分配的新钱先判断用途，单标分批仍用 S6。需要全组合影响时，以有据现金引用和共同组合事实另调 D 比较明确动作。S7 不为 D 签发现金证明。
+
+- 输入 values 为同一基准的持仓市值，含已成，不含挂单。缺项传 null。budget 是本任务含费原始总帽，allocation 为其中的硬上限，adjustable 才另列一手余款调整。funding 限同账户已核 BUY，成交、活动剩余各自按引用去重，分别提供含费成本，空数组须已核无记录。剩余预算与扣冻后已交收净现金取小。未提供 funding 仅算假设，显式缺证不重复分配。挂单仅预留，不替代已成。
+- continuous 用单边比例费率。A 按目标，E 按入金后的正缺口。用户明确允许卖且给出期限或带宽时才比较 G 中点及 F 完整回归。给出带宽才求 minimum。若净增加 u，卖额同时覆盖超上限金额和低于下限金额扣 u 后的差额。用精确分数验证，展示近似不可直接判定达标。入金期数仅在固定价格、明确等额入金假设下有效。期限不证明能成交。
+- fixed_fee_units 另以零比例费的方案拆分，复用 S6 取整并按非空腿收固定费。买入限价控量，参考价试算，价差单列预留。卖出底价未达阻断，卖款仅假设交收。buy_stress 仅对只买路径按显式压力价重估，保持原美元分配。分别披露实际 ETF 子组合偏差、含余款偏差和未满足条件，不按余款排名。
+- 全部结果仅为条件试算。无 Worker、模型、同步、存储、账户写入及交易权限。[协议验收](../pocs/chatgpt_skills/test_policy_protocol.py) 与 [合成案例](../tests/test_s7_rebalance.py) 独立于上线后的实际用户验收。
+
 ### S6 执行计划试算（4.5，候选）
 
 现有 MCP Server 直接将显式输入传入 [S6](S6_EXECUTION_PLAN.md)。客户端按需从已有只读入口取得证据，服务端仅做确定性计算。复用 execution_batch 整单位向下取整，不经过旧 Web 生成、确认或交易链路。D 继续负责组合后果，E/F 继续负责决定与复核。无新服务、状态、依赖或后台调用。

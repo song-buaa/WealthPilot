@@ -43,7 +43,10 @@ def test_existing_tools_plus_policy_read_and_transition_without_writes(active,tm
         async with Client(server, mode='legacy') as c:
             tools={t.name:t for t in (await c.list_tools()).tools}
             assert 'get_open_orders' in original
-            assert set(tools) == original | {'get_investment_policy_context', 'simulate_portfolio_transition'}
+            assert set(tools) == original | {'get_investment_policy_context', 'simulate_portfolio_transition', 'evaluate_rebalance_budget'}
+            unsupported = await c.call_tool("evaluate_rebalance_budget", {"request": dict(
+                scope="us_equity_etf", currency="USD", budget=10, fee_rate=0, values={})})
+            assert unsupported.is_error
             tool=tools['get_investment_policy_context']
             assert tool.annotations.read_only_hint and not tool.annotations.destructive_hint
             assert 'database_path' not in str(tool.input_schema) and 'portfolio_id' not in str(tool.input_schema)
@@ -640,3 +643,49 @@ with pytest.MonkeyPatch.context() as env:
         assert context(7)["policy_reference"] == policy_reference
 
     asyncio.run(run_protocol())
+
+
+def test_s7_readonly_actual_mcp(request, monkeypatch):
+    from tests import test_policy_integration as policies
+    sample = policies.POLICY.decode().replace("AAA／BBB／CCC", "QQQ／VOO／SPMO").replace(
+        "20%／60%／20%", "50%／30%／20%")
+    monkeypatch.setattr(policies, "POLICY", sample.encode())
+    active = request.getfixturevalue("active")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("S7 cannot invoke a Worker")
+
+    monkeypatch.setattr(BusinessClient, 'call', forbidden)
+    before = active[0].path.read_bytes()
+
+    async def run():
+        server = create_server(SimpleNamespace(real_config='not-opened',portfolio_id=7,web_base_url=''))
+        name = "evaluate_rebalance_budget"
+        assert name in server.instructions
+        async with Client(server, mode="legacy") as c:
+            tool = next(t for t in (await c.list_tools()).tools if t.name == name)
+            assert tool.annotations.read_only_hint and not tool.annotations.destructive_hint
+            assert not tool.annotations.open_world_hint and tool.annotations.idempotent_hint
+            assert set(tool.input_schema["properties"]) == {"request"}
+            req = dict(scope="us_equity_etf", currency="USD", values=dict(QQQ=56000, VOO=26000, SPMO=18000),
+                       fee_rate="0.0005", budget=1000, band="0.03", consider_sales=True)
+            r = await c.call_tool(name, {"request": req})
+            assert not r.is_error
+            value = r.structured_content or json.loads(r.content[0].text)
+            assert not value["execution_authorized"] and value["available"] is None
+            assert value["continuous"]["minimum"]["sell"].startswith("2471.57")
+            assert value["policy_reference"] == context(7)["policy_reference"]
+            light = req | dict(values=dict(QQQ=52000, VOO=29000, SPMO=19000))
+            small = await c.call_tool(name, {"request": light})
+            assert small.structured_content["exact"]["required"] == "4002"
+            lots = req | dict(values=dict(QQQ=0, VOO=0, SPMO=0), consider_sales=False,
+                              quotes=dict(VOO=dict(price=250, fee=1, lot=1), SPMO=dict(price=120, fee=1, lot=1)))
+            for split, remainder in [(520, "138"), (501, "18")]:
+                case = lots | dict(allocation=dict(VOO=split, SPMO=1000-split))
+                res = await c.call_tool(name, {"request": case})
+                assert res.structured_content["fixed_fee_units"]["user"]["remaining"] == remainder
+            for spoof in (dict(targets={}), dict(portfolio_id=8), dict(scope="portfolio")):
+                assert (await c.call_tool(name, {"request": req | spoof})).is_error
+
+    asyncio.run(run())
+    assert before == active[0].path.read_bytes()

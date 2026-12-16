@@ -351,6 +351,11 @@ def create_server(settings):
             )
         if os.environ.get("WEALTHPILOT_POLICY_DB_PATH"):
             instructions.append(
+                "Use evaluate_rebalance_budget for an earmarked US equity ETF shared budget, "
+                "buy-only funding gap or minimum sale. Establish the sleeve budget first. "
+                "Use existing holdings and policy reads for pure deviations, evaluate_execution_plan for "
+                "single-listing staging and simulate_portfolio_transition for specified portfolio actions "
+                "only with valid cash references. Never infer execution authority. "
                 "For execution timing, request the approved investment decision evidence method through "
                 "get_investment_policy_context with execution_timing=true. For material company or industry events "
                 "use evidence_focus=event_risk with scope=position. For FOMC, portfolio macro risk or material "
@@ -472,6 +477,7 @@ def create_server(settings):
         from pocs.chatgpt_skills.consumption import register as register_consumption
         register_consumption(server, consumption_config, security_meta)
     if os.environ.get('WEALTHPILOT_POLICY_DB_PATH'):
+        execution_plan.register_rebalance(server, security_meta, settings.portfolio_id)
         @server.tool(meta=security_meta,annotations=ToolAnnotations(read_only_hint=True,destructive_hint=False,open_world_hint=False),
             description='Read the same verified active Policy Bundle as original Web/PEER/Allocation. No policy writes, broker sync or orders. NOT_ACTIVE is not activation. Scope is a projection only; portfolio and private path are server-controlled. For scope=risk, read current registered assets by default. An explicit snapshot_id selects a historical U1. No prepare or snapshot is generated. ETF observation amounts are research estimates with unknown tails. Use only formal policy_hits for risk decisions. Explain structured thresholds, never redefine them. For actual execution timing retain execution_timing=true. For material company or industry events or FOMC/portfolio/structural macro risk use evidence_focus=event_risk or macro_risk without setting execution_timing unless there is also a timing question. Use scope=position or portfolio to read only policy and the same approved evidence method. Current scope=risk may use existing public valuation. Method lookup itself fetches no observations and starts no research. Follow evidence_workflow with applicable existing tools and client web search. Disclose version and evidence limits. Skip for pure quotes, holdings, balances, historic reports, or valuation without a material evidence question.')
         def get_investment_policy_context(scope: Literal['portfolio','position','risk','full']='portfolio', symbol: str | None = None,
