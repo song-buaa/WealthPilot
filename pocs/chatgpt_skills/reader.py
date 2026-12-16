@@ -122,7 +122,7 @@ def read_retirement_overview(path, portfolio_id, *, database_contract=None, synt
     return dict(result, synthetic=synthetic)
 
 
-def _read_details(path, portfolio_id, operation, arguments, *, database_contract=None, synthetic=False):
+def _read_details(path, portfolio_id, operation, arguments, *, database_contract=None, synthetic=False, live_maintenance=False):
     from app.models import Portfolio, Position
     from app.utils import position_aggregator
     from backend.services import wealth_service, portfolio_service
@@ -143,6 +143,9 @@ def _read_details(path, portfolio_id, operation, arguments, *, database_contract
                     if not items:
                         raise ReadError("ITEM_NOT_FOUND")
                 items = [{k: i[k] for k in (*MANUAL_FIELDS, "valuation_fx", "stored_current_value") if k in i} for i in items]
+                if live_maintenance:
+                    from backend.services.manual_wealth import enrich_items
+                    enrich_items(session, portfolio_id, items)
                 for item in items:
                     if not item["value_as_of"]:
                         issues.append("VALUATION_DATE_UNKNOWN")
@@ -204,12 +207,13 @@ def _read_details(path, portfolio_id, operation, arguments, *, database_contract
                         if operation == "get_investment_details" else {})
 
 
-def read_details(path, portfolio_id, operation, arguments, *, database_contract=None, synthetic=False, cash_configured=False):
+def read_details(path, portfolio_id, operation, arguments, *, database_contract=None, synthetic=False, cash_configured=False, live_maintenance=False):
     root = logging.getLogger()
     probe, handlers = SourceLogProbe(), root.handlers[:]
     root.handlers = [probe]
     try:
-        result = _read_details(path, portfolio_id, operation, arguments, database_contract=database_contract, synthetic=synthetic)
+        result = _read_details(path, portfolio_id, operation, arguments, database_contract=database_contract, synthetic=synthetic,
+                               live_maintenance=live_maintenance)
         if operation == "get_investment_details":
             has_cash = result["sources"].get("tiger_cash") == "stored_native_cash"
             result["sources"]["tiger_cash"] = "stored_native_cash" if has_cash else "not_synced" if cash_configured else "not_configured"

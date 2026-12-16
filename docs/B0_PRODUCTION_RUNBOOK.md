@@ -105,3 +105,9 @@ v2 使用 macOS 卷 UUID、inode 和文件创建时间保持同一文件跨重�
 部署后复核受保护版本、原 Web/Backend/MCP 读取、旧 U1 和财富趋势。使用 `scripts/manage_daily_asset_state.py seed-opening --database … --contract …` 从原 #100 追加批准的 PARTIAL 期初并核对原始哈希和捕获时间。该命令幂等。通过生产门禁后，用相同脚本的 `enable` 更新私有启用文件，`status --day YYYY-MM-DD` 只回传摘要及六来源覆盖。既有 APScheduler 在 00:10 BJT 触发，业务边界始终为 00:00 BJT。后补留存依赖已有效的原始事实或已存 U1，缺日仍披露，不提取后到的最新数值填历史。区分调度注册、自然执行、历史读回及源质量。
 
 如需暂停写入，按原运营权限撤下私有 `daily-asset-state-enabled.json`，保留新增表及全部修订。标记重新开放写入后，或 B-1 已经持久化新事实时，只允许前向修复或保持新表的代码回退，禁止用旧备份覆盖当前数据库。断点处保留原迁移收据并遵循原 `resume-contract` 范围。
+
+## 手工财富操作回执显式迁移
+
+`--stage manual_wealth` 沿用本指南的停写、计划、备份、隔离恢复、应用、绑定和复启顺序。计划只应包含一条 `CREATE TABLE manual_wealth_receipts`，所有旧表的行数和摘要应一致，新表初始为空。以 `(portfolio_id, preview_id)` 作为复合主键。准入核对须覆盖共享库物理身份、Portfolio、旧归档收据和 ACTIVE Policy 读回。
+
+在准确同树制品通过发布门禁且串行窗口获授权后，停写并重新生成计划。校验备份和独立恢复，执行 `apply` 及 `verify`，记录 `mark-writers-enabled` 后才启动写者。仍处于停写且没有新事实时按原规程核准恢复。开放写入后只考虑保留回执的兼容代码回退或前向修复。

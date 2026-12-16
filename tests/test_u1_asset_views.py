@@ -255,6 +255,8 @@ def test_manual_pension_cash_and_trend_use_original_calculation(context):
     assert 'OTHER_PRIVATE' not in json.dumps(public_view(view))
     assert 'PENSION_HOLDING_LINK_UNVERIFIED' in view['data_quality']['issues']
     assert frozen_result(view,'get_manual_wealth_items',{'kind':'LIABILITY'})['items'][0]['name']=='Loan'
+    assert all(not {'record_version', 'update_eligible', 'audit_ref'}.intersection(row)
+               for row in view['views']['get_manual_wealth_items']['items'])
     assert wealth['trend']==[{'date':date.today().isoformat(),'net_worth':890}]
 
 

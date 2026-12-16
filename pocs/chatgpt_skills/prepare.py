@@ -47,9 +47,9 @@ class PrepareClient:
         self.token = private_token(config["token_file"])
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
 
-    def _call(self, path, body=None, *, base=None, timeout=5, safe_errors=frozenset()):
+    def _call(self, path, body=None, *, base=None, timeout=5, safe_errors=frozenset(), headers=None):
         request = Request((base or self.base)+path, data=json.dumps(body).encode() if body is not None else None,
-            headers={"Authorization":"Bearer "+self.token,"Content-Type":"application/json"})
+            headers={"Authorization":"Bearer "+self.token,"Content-Type":"application/json", **(headers or {})})
         try:
             with self.opener.open(request, timeout=timeout) as response:
                 data = response.read(4*1024*1024+1)

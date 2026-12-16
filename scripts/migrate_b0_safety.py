@@ -21,6 +21,7 @@ from app.b0_schema import plan as ddl_plan, verify as verify_shape
 from app.shared_sqlite import verify, schema_digest, load_contract, check_file
 from snapshot import backup, inventory
 
+MIGRATION_STAGES = ("b0", "u0", "u1", "u2", "b2", "binance", "consumption", "daily_state", "manual_wealth")
 MIGRATION_STAGE = "b0"
 RECEIPT_KEY = "b0_migration_receipt"
 SCHEMA_COLUMNS = __import__("app.b0_schema", fromlist=["COLUMNS"]).COLUMNS
@@ -28,7 +29,7 @@ SCHEMA_COLUMNS = __import__("app.b0_schema", fromlist=["COLUMNS"]).COLUMNS
 def select_stage(stage):
     """Explicit opt-in only; the original B0 CLI/receipts stay B0 by default."""
     global MIGRATION_STAGE, RECEIPT_KEY, SCHEMA_COLUMNS, ddl_plan, verify_shape
-    if stage not in {"b0", "u0", "u1", "u2", "b2", "binance", "consumption", "daily_state"}:
+    if stage not in MIGRATION_STAGES:
         raise ValueError("UNKNOWN_MIGRATION_STAGE")
     module = __import__("app."+stage+"_schema", fromlist=["plan","verify","COLUMNS"])
     MIGRATION_STAGE, RECEIPT_KEY = stage, stage+"_migration_receipt"
@@ -201,7 +202,7 @@ def make_plan(database, contract_path, corrections=()):
                     valid_existing.add(sum(len(SCHEMA_COLUMNS[table]) for table in (*bank_tables, WECHAT_TABLE)))
         if MIGRATION_STAGE != "binance" and (existing not in valid_existing or (existing == expected and statements)):
             raise ValueError("PARTIAL_B0_SCHEMA_REQUIRES_RECEIPT_RECOVERY")
-        if MIGRATION_STAGE in {"u1","u2","b2","binance","consumption","daily_state"} and corrections:
+        if MIGRATION_STAGE in {"u1","u2","b2","binance","consumption","daily_state","manual_wealth"} and corrections:
             raise ValueError(MIGRATION_STAGE.upper()+"_HAS_NO_DATA_CORRECTIONS")
         corrections = (cash_owner_plan if MIGRATION_STAGE == "u0" else identity_plan)(
             source, corrections, contract["portfolio_id"])
@@ -332,8 +333,8 @@ def restore_prewrite(database, contract_path, receipt_path, preserved_backup, *,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["plan", "apply", "verify", "resume-contract", "mark-writers-enabled", "restore-prewrite"])
-    parser.add_argument("--stage", choices=["b0","u0","u1","u2","b2","binance","consumption","daily_state"], default="b0",
-                        help="U0/U1/U2/B2 must be explicitly selected; never implicit in B0")
+    parser.add_argument("--stage", choices=MIGRATION_STAGES, default="b0",
+                        help="Select an explicit migration stage (default: b0)")
     parser.add_argument("--database", required=True)
     parser.add_argument("--contract", required=True)
     parser.add_argument("--plan")
