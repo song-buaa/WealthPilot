@@ -601,7 +601,7 @@ def create_server(settings):
     def get_retirement_overview() -> RetirementOverview:
         return RetirementOverview.model_validate(client.call("get_retirement_overview", {}))
 
-    @server.tool(meta=security_meta, annotations=read, description="Read existing manual asset/liability detail, including excluded or linked items. CNY current_value and original currency value in major units. No writes or notes/credentials.")
+    @server.tool(meta=security_meta, annotations=read, description="Read existing manual asset/liability detail, including excluded or linked items. CNY current_value and original currency value in major units. Current records include asset_ref, record_version and update eligibility for manual asset previews. No writes or notes/credentials.")
     def get_manual_wealth_items(kind: Literal["ASSET", "LIABILITY"] | None = None, item_id: int | None = None, snapshot_id: str | None = None) -> Details:
         return Details.model_validate(client.call("get_manual_wealth_items", dict(kind=kind, item_id=item_id, snapshot_id=snapshot_id)))
 

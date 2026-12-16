@@ -13,11 +13,12 @@ from backend import services
 TOKEN = "m" * 40
 CONFIRMATION = "确认更新 abcdef123456"
 UPDATE = dict(asset_ref="manual:fixture", record_version="v1", currency="USD",
-              original_value="123.4500", value_as_of="2026-12-01", update_source="MANUAL")
+              original_value="123.45", value_as_of="2026-12-01", update_source="MANUAL")
 PREFIX = "/api/wealth/manual-update"
 
 
 def test_bridge_binding_and_verbatim_confirmation(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEMO_ACCESS_PASSWORD", "isolated-tests-only")
     from backend.core import demo_mode
 
     token = tmp_path / "token"

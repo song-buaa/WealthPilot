@@ -46,13 +46,16 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 
 ### 正式生产
 
+手工资产维护（4.1 牵头，4.0 公共合同）由明确的余额更新请求触发。图片和 PDF 是资料，不能代替确认。读取当前手工资产，逐项核对唯一标识、版本、币种和资格，再用预览工具传 1 至 50 项 updates（原币 original_value 非负十进制字符串，最多两位小数，value_as_of 为 YYYY-MM-DD，update_source 为 MANUAL、SCREENSHOT 或 PDF）。展示全部新旧金额、日期、来源、折算与限制。等待用户在新消息中逐字回复 required_confirmation，之后提交原 preview_token、fingerprint 与 confirmation。禁止代填、预先授权和静默重试新预览。15 分钟过期或冲突须重新预览确认。丢失响应重试同一凭证，核对原回执与最新余额。服务端核对文本与批次，不能独立证明发言人身份。独立桥启用后预期 43→45，须分别验收服务端与客户端发现。
+
+
 通用入口由 [ChatGPT Skills Server](../pocs/chatgpt_skills/server.py) 注册。存量、分析及组合计算按需经 [Business Worker](../pocs/chatgpt_skills/worker.py) 复用原服务。异步单标的 Worker/持久结果、S3 归档、E1 写入、组合预览和同步各用原私有配置与授权。间接访问外部只读数据或研究额度的入口按实际效果列示。
 
 | 工具 | 用途 | Owner | 实现入口 | 权限及主要效果 | 状态与首次建议 |
 | --- | --- | --- | --- | --- | --- |
 | `get_wealth_overview` | 综合财务资产负债摘要，支持既有固定视图 | Wealth（4.11） | [PoC02 只读计算](../pocs/poc02_wealth_mcp/reader.py)、[固定视图](../app/asset_views.py) | 只读，CNY 最小单位 | 生产 · KEEP |
 | `get_retirement_overview` | 三支柱登记总额、各支柱及第三支柱分类明细、日期与覆盖 | 养老规划（4.9）；财富事实（4.11）及持仓事实（4.1） | [WealthService](../backend/services/wealth_service.py)、[Reader](../pocs/chatgpt_skills/reader.py)、[MCP 协议回归](../pocs/chatgpt_skills/test_protocol.py) | 私有存量只读、CNY 整数分、原币元；保留 UNKNOWN 及 Last-good | 候选 · 待生产发布及 ChatGPT 验收 |
-| `get_manual_wealth_items` | 手工资产、负债及纳入范围 | Wealth（4.11） | [Reader](../pocs/chatgpt_skills/reader.py)、[WealthService](../backend/services/wealth_service.py) | 私有只读 | 生产 · KEEP |
+| `get_manual_wealth_items` | 手工资产、负债及纳入范围，当前读取含 asset_ref、record_version、update_eligible、update_block_reason、last_update_source 和 audit_ref | Wealth（4.11） | [Reader](../pocs/chatgpt_skills/reader.py)、[WealthService](../backend/services/wealth_service.py) | 私有只读 | 生产 · KEEP |
 | `get_investment_details` | 已存持仓、仓位、盈亏和来源日期 | Portfolio（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[PortfolioService](../backend/services/portfolio_service.py) | 私有只读，按不透明账户引用；沿用只读估值来源 | 生产 · KEEP |
 | `get_trade_and_sync_status` | 已存订单、成交及持仓同步覆盖，另可读取指定账户或 Run | Trade / Sync（4.1） | [Trade Status](../app/trade_status.py)、[Account Run](../backend/services/broker_sync/account_sync.py) | 默认订单语义兼容，账户分支显式启用，均只读存量 | 生产 · KEEP，账户分支待验收 |
 | `start_account_sync` | 按用户请求刷新一个配置账户 | Broker Sync（4.1） | [原 Executor](../backend/services/restricted_sync.py) | 私有桥、已启用账户范围、请求 ID、外部只读请求与本地持久化 | 候选 · 待生产授权与验收 |

@@ -143,13 +143,8 @@ def _read_details(path, portfolio_id, operation, arguments, *, database_contract
                     if not items:
                         raise ReadError("ITEM_NOT_FOUND")
                 items = [{k: i[k] for k in (*MANUAL_FIELDS, "valuation_fx", "stored_current_value") if k in i} for i in items]
-                from importlib.util import find_spec
-
-                # The 4.1 implementation lands in the integration tree.
-                if find_spec("backend.services.manual_wealth") is not None:
-                    from backend.services.manual_wealth import enrich_items
-
-                    enrich_items(session, portfolio_id, items)
+                from backend.services.manual_wealth import enrich_items
+                enrich_items(session, portfolio_id, items)
                 for item in items:
                     if not item["value_as_of"]:
                         issues.append("VALUATION_DATE_UNKNOWN")

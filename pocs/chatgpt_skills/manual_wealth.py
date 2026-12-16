@@ -13,7 +13,7 @@ class ManualWealthUpdate(BaseModel):
     asset_ref: str = Field(min_length=1, max_length=256)
     record_version: str = Field(min_length=1, max_length=256)
     currency: str = Field(pattern=r"^[A-Z]{3}$")
-    original_value: str = Field(pattern=r"^(0|[1-9][0-9]*)(\.[0-9]+)?$", max_length=64)
+    original_value: str = Field(pattern=r"^(0|[1-9][0-9]{0,12})(\.[0-9]{1,2})?$", max_length=64)
     value_as_of: str = Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
     update_source: Literal["MANUAL", "PDF", "SCREENSHOT"]
 
@@ -109,7 +109,7 @@ def register_tools(server, client, security_meta):
     @server.tool(meta=security_meta,
         annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False),
         description=(
-            "Preview an explicit valuation update for existing editable manual wealth records. Use asset_ref "
+            "用户要求更新手工资产余额、公积金、养老金、保险累计实缴保费，或上传截图、PDF 要求更新时先读取现值并预览。Preview an explicit valuation update for existing editable manual wealth records. Use asset_ref "
             "and record_version from the current get_manual_wealth_items result, never a historical snapshot. "
             "Send the original-currency amount as a decimal string and the source valuation date. Show the "
             "complete returned preview, including every change, before asking the user to send its required_confirmation verbatim. "
