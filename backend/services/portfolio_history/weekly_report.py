@@ -11,6 +11,7 @@ from .weekly_assets import marks
 from .period_performance import _metric
 from .period_performance_contracts import Period
 from .tiger_hsbc import ISSUE
+from .ibkr_hsbc import ISSUE as IBKR_CONDITIONAL_ISSUE
 from .weekly_returns import (
     DAY, INVALID, NAMES, bound_books, contributions, endpoint, fx,
     period_data, periods, returns,
@@ -201,7 +202,7 @@ def bank_transfers(data):
                 and other.matched_transfer_leg_ref == event.event_ref
                 and event.account_ref != other.account_ref and other.account_ref in names):
             outgoing, incoming = (event, other) if event.direction == "OUT" else (other, event)
-            qualification = "条件匹配，组合内部" if ISSUE in event.issues else "组合内部"
+            qualification = "条件匹配，组合内部" if {ISSUE, IBKR_CONDITIONAL_ISSUE}.intersection(event.issues) else "组合内部"
             lines.append(f"- {outgoing.business_date} 转出，{incoming.business_date} 入账。"
                          f"{names[outgoing.account_ref]} → {names[incoming.account_ref]}，"
                          f"{money(abs(outgoing.native_amount))} {outgoing.currency} 转出，"

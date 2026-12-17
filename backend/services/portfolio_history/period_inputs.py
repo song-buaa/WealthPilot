@@ -19,6 +19,7 @@ from .models import HistoryEvent, HistoryImport, PERIOD_NAMESPACE
 from .period_events import KINDS, PRINCIPAL_KINDS, TRANSFERS, boundary_valuation_proof, economic_revision, valuation_owner_binding
 from .sources import MAX_EVENTS, dumps, event_bounds, number, window_membership
 from .tiger_hsbc import CHANNEL, ISSUE, PREFIX
+from . import ibkr_hsbc
 
 SCHEMA = "wealthpilot.period-inputs.v1"
 SECURITY_KINDS = {"EXECUTION", "DIVIDEND", "INCOME_TAX", "INTEREST", "FEE"}
@@ -467,6 +468,42 @@ def _associate_conditional_tiger_hsbc(facts):
         bank["transfer_scope"] = broker["transfer_scope"] = "INTERNAL"
 
 
+def _associate_conditional_hsbc_ibkr(candidates, facts):
+    markers = [e for e in candidates if ibkr_hsbc.ISSUE in e["issues"]]
+    banks = [e for e in candidates if e["source_type"] == "HSBC_ONE" and e["kind"] == "CASH_TRANSFER"
+             and e["direction"] == "OUT" and e["quality"] == "FACT"
+             and (e.get("transfer_ref") or "").startswith("hsbc:")]
+    originals = {}
+    for event in facts:
+        if event["source_type"] == "IBKR" and event["kind"] in {"EXTERNAL_CASH", "CASH_TRANSFER"}:
+            if ibkr_hsbc.ISSUE not in event["issues"]:
+                originals.setdefault((event["account_ref"], event.get("economic_id")), []).append(event)
+    suppressed = set()
+    for marker in markers:
+        key = (marker["account_ref"], marker.get("economic_id"))
+        normal = originals.get(key, ())
+        fields = ("business_date", "event_at", "direction", "currency", "native_amount")
+        if any(any(e.get(field) != marker.get(field) for field in fields) for e in normal):
+            continue
+        bank, *ambiguous = [e for e in banks if e["transfer_ref"].split(":", 1)[1]
+                            == marker["transfer_ref"].removeprefix(ibkr_hsbc.PREFIX)] or [None]
+        if bank is None or ambiguous or bank["transfer_scope"] != "UNKNOWN":
+            continue
+        if (any(e is not marker and (e["transfer_ref"] == marker["transfer_ref"]
+                                     or (e["account_ref"], e.get("economic_id")) == key) for e in markers)
+                or sum(e["account_ref"] == bank["account_ref"] and e["business_date"] == bank["business_date"]
+                       and e["currency"] == bank["currency"] and e["native_amount"] == bank["native_amount"]
+                       for e in banks) != 1
+                or any(e["kind"] != "EXTERNAL_CASH" or e.get("transfer_ref") for e in normal)
+                or marker["business_date"] != bank["business_date"] or not _transfer_amounts_agree((bank, marker))):
+            continue
+        bank["transfer_ref"] = marker["transfer_ref"]
+        bank["issues"].append(ibkr_hsbc.ISSUE)
+        bank["transfer_scope"] = marker["transfer_scope"] = "INTERNAL"
+        suppressed.update(e["event_ref"] for e in normal)
+    return suppressed
+
+
 def _matched_transfers(facts, start, end):
     groups = {}
     for entry in facts:
@@ -588,6 +625,11 @@ def read_period_inputs(session, portfolio_id, start, end, *, security_closes=())
                             and event["transfer_scope"] == "UNKNOWN"
                             and re.fullmatch(PREFIX + "[0-9a-f]{64}", event["transfer_ref"] or "")):
                         event["issues"].append(ISSUE)
+                    if (receipt.source == PERIOD_NAMESPACE + ibkr_hsbc.CHANNEL and source == "IBKR"
+                            and event["kind"] == "CASH_TRANSFER" and event["direction"] == "IN"
+                            and event["transfer_scope"] == "UNKNOWN"
+                            and re.fullmatch(ibkr_hsbc.PREFIX + "[0-9a-f]{64}", event["transfer_ref"] or "")):
+                        event["issues"].append(ibkr_hsbc.ISSUE)
                     additional.append((key, event))
             elif row.kind in SECURITY_KINDS and not receipt.source.startswith(PERIOD_NAMESPACE):
                 key = (source, account, "TAX" if row.kind == "INCOME_TAX" else row.kind, row.external_id)
@@ -657,8 +699,10 @@ def read_period_inputs(session, portfolio_id, start, end, *, security_closes=())
 
     _associate_hsbc_transfers(transfer_candidates)
     _associate_conditional_tiger_hsbc(transfer_candidates)
+    suppressed = _associate_conditional_hsbc_ibkr(transfer_candidates, facts)
     _matched_transfers(transfer_candidates, start.isoformat(), end.isoformat())
-    facts = [event for event in facts if ISSUE not in event["issues"] or event.get("matched_transfer_leg_ref")]
+    facts = [event for event in facts if event["event_ref"] not in suppressed
+             and (not {ISSUE, ibkr_hsbc.ISSUE}.intersection(event["issues"]) or event.get("matched_transfer_leg_ref"))]
     _link_embedded_events(facts)
     identities = {}
     for event in facts:
