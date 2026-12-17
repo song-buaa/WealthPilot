@@ -289,6 +289,7 @@ def _item_to_dict(item: WealthItem, session=None) -> dict[str, Any]:
         if notice and notice["bank_event_at"][:10] > statement_date:
             result.update(balance_quality="BANK_SMS_REPORTED_BALANCE", bank_balance={
                 "source": notice["scope"], "bank_event_at": notice["bank_event_at"],
+                "mail_received_at": notice.get("gmail", {}).get("received_at"),
                 "recorded_at": notice["recorded_at"], "audit_ref": notice["key"]})
         elif statement:
             result.update(balance_quality="BANK_STATEMENT_BALANCE", bank_balance={

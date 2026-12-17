@@ -22,7 +22,7 @@ class SMSFact(BaseModel):
     """Produced by the bank-specific parser, never accepted directly from a client."""
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
-    account_suffix: str = Field(pattern=r"^[0-9]{4}$")
+    account_suffix: str = Field(pattern=r"^[0-9]{4,5}$")
     currency: Literal["CNY", "HKD", "USD"]
     event_at: datetime
     amount: Amount
@@ -40,7 +40,7 @@ class Binding(BaseModel):
 
     portfolio_id: int = Field(gt=0)
     item_id: int = Field(gt=0)
-    account_suffix: str = Field(pattern=r"^[0-9]{4}$")
+    account_suffix: str = Field(pattern=r"^[0-9]{4,5}$")
     currency: Literal["CNY", "HKD", "USD"]
     item_identity: str = Field(pattern=r"^[a-f0-9]{64}$")
     not_before: str = Field(min_length=20, max_length=40)
@@ -122,17 +122,18 @@ def last_applied(session, item):
     return json.loads(result) if result else None
 
 
-def apply_sms(session, binding, fact, *, received_at, message_sha256):
+def apply_sms(session, binding, fact, *, received_at, message_sha256, gmail=None):
     """Idempotently archive the transaction observation and maintain its last-good balance.
 
     A delayed notice remains factual evidence. It cannot replace a later bank
     observation or a more recent manually confirmed balance.
     """
     when, now = _signed_clock(fact.event_at), _signed_clock(received_at)
+    observed = _signed_clock(gmail["received_at"]) if gmail else now
     lower = _signed_clock(datetime.fromisoformat(binding.not_before))
     if fact.account_suffix != binding.account_suffix or fact.currency != binding.currency:
         _fail("SMS_ACCOUNT_UNVERIFIED")
-    if when > now + timedelta(minutes=5) or when < lower:
+    if when > observed + timedelta(minutes=5) or observed > now + timedelta(minutes=5) or when < lower:
         _fail("SMS_CLOCK_OUT_OF_SCOPE")
     digest = _id([binding.item_identity, binding.currency, when.isoformat(),
                   str(fact.amount.quantize(Decimal("0.01"))), str(fact.balance_after.quantize(Decimal("0.01")))])
@@ -165,6 +166,9 @@ def apply_sms(session, binding, fact, *, received_at, message_sha256):
                       status="RECORDED_LATE", snapshot_id=None)
         statement = last_statement(session, item)
         statement_date = statement["statement"]["statement_date"] if statement else ""
+        if gmail:
+            record["gmail"] = dict(message_ref=gmail["message_ref"], received_at=observed.isoformat(),
+                                   archive_sha256=gmail["archive_sha256"])
         if (when.date().isoformat() > statement_date and when.date() >= item.value_as_of
                 and (last is None or when > last)):
             cny, rate, fx_date = _value(fact.currency, fact.balance_after, now.date())

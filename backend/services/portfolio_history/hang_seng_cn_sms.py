@@ -1,4 +1,4 @@
-"""Literal, owner-approved templates for the dedicated Hang Seng SMS ingress."""
+"""Literal, owner-approved templates for Hang Seng bank notices."""
 from datetime import datetime
 from decimal import Decimal
 import re
@@ -10,7 +10,7 @@ from backend.services.manual_wealth import BJT
 from .hang_seng_cn import Binding, SMSFact
 
 _FIELDS = {
-    "suffix": r"[0-9]{4}",
+    "suffix": r"[0-9]{4,5}",
     "occurred": r"[0-9年月日:\-/ ]{10,22}",
     "amount": r"(?:[0-9]{1,12}|[0-9]{1,3}(?:,[0-9]{3}){1,3})\.[0-9]{2}",
     "balance": r"(?:[0-9]{1,12}|[0-9]{1,3}(?:,[0-9]{3}){1,3})\.[0-9]{2}",
@@ -46,13 +46,6 @@ class Template(BaseModel):
         return re.compile("".join(
             rf"(?P<{piece}>{_FIELDS[piece]})" if i % 2 else re.escape(piece)
             for i, piece in enumerate(pieces)))
-
-
-class Source(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    token_file: str = Field(min_length=1, max_length=1024)
-    templates: list[Template] = Field(min_length=1, max_length=12)
 
 
 def parse_sms(message, templates):
