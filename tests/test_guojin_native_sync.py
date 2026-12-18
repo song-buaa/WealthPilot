@@ -437,6 +437,8 @@ def test_manual_authority_calibration_clear_and_replay(env, monkeypatch):
     trade=dict(operation='execution',business_date=request['business_date'],observation_ref='trade fixture',
                event=dict(event_id='fixture-fill-1',kind='EXECUTION',direction='SELL',symbol='2015.HK',quantity='1',price_hkd='45'))
     with env.sessions() as db: pre_trade=manual.preview(db,7,trade)
+    assert pre_trade['event']==trade['event'] and pre_trade['operation']=='execution'
+    assert pre_trade['cash_cny'] is None
     with env.sessions() as db: assert manual.commit(db,7,pre_trade['preview_token'],pre_trade['fingerprint'],pre_trade['required_confirmation'])['status']=='COMMITTED'
     with env.sessions() as db:
         assert db.query(Position).filter_by(portfolio_id=7,broker='guojin').one().quantity==5

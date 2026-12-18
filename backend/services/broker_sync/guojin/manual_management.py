@@ -209,7 +209,9 @@ def preview(session, portfolio_id, request):
         _pending[token]=(expiry,fp,frozen)
     return dict(preview_token=token,fingerprint=fp,required_confirmation='确认更新国金持仓 '+fp[:12],expires_at=expiry.isoformat(),
         holdings=holdings,cash_cny=cash,positions_as_of=pclock,observation_ref=request['observation_ref'],
-        previous_quantities=prior, indicative_valuation=indicative, fx=fx, price_as_of=price_at, issues=issues,
+        operation=request['operation'],business_date=request['business_date'],event=request.get('event'),
+        available_cash_cny=request.get('available_cash_cny'),withdrawable_cash_cny=request.get('withdrawable_cash_cny'),
+        previous_cash_cny=previous.get('cash_balance_cny'),previous_quantities=prior, indicative_valuation=indicative, fx=fx, price_as_of=price_at, issues=issues,
         valuation_basis='MARKET_QUOTE_AT_COMMIT',cash_quality='UNKNOWN' if cash is None else 'USER_CONFIRMED')
 
 
