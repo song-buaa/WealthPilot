@@ -453,3 +453,19 @@ def test_liquid_registered_scope_reuses_bank_purpose_and_preserves_old_projectio
     uncertain = project(view, denominator_basis=REGISTERED_LIQUID_ASSETS)
     assert uncertain.policy_assets.denominator_cny is None
     assert "wealth:2:REGISTERED_LIQUID_SCOPE_REVIEW_REQUIRED" in uncertain.policy_assets.issues
+
+
+@pytest.mark.parametrize("balance", [None, "0"])
+def test_guojin_missing_cash_account_blocks_registered_total_not_other_rows(view, balance):
+    from backend.services.investment_policy.contracts import REGISTERED_LIQUID_ASSETS
+    view["data_quality"]["accounts"][0].update(broker="tiger", last_good_run_id=10)
+    view["data_quality"]["security_inputs"][0].update(broker="tiger", segment="投资")
+    view["data_quality"]["accounts"].append(dict(account_ref="account_empty", broker="guojin",
+        source="guojin_manual_market", cash_balance_cny=balance, complete=balance is not None,
+        publication_status="matched", account_synced_at=STAMP))
+    result = project(view, denominator_basis=REGISTERED_LIQUID_ASSETS)
+    assert result.known_registered_assets_cny == 1000
+    assert result.policy_assets.denominator_qualified == (balance is not None)
+    if balance is None:
+        assert "GUOJIN_CASH_BALANCE_UNKNOWN" in result.policy_assets.issues
+        assert result.total_assets_cny is result.net_assets_cny is result.policy_assets.denominator_cny is None

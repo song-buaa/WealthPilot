@@ -22,7 +22,8 @@ def position_security_symbol(symbol: str, broker: str | None = None, security_ty
     a trade instruction. No name, currency or arbitrary ticker alias inference.
     """
     match = re.fullmatch(r"(\d{4,5})\.(HGT|SGT):HK", symbol or "")
-    if broker == "guojin" and security_type == "QNX_NATIVE_POSITION" and match:
+    if broker == "guojin" and match and (security_type == "QNX_NATIVE_POSITION"
+            or security_type == "USER_CONFIRMED_HGT_POSITION" and match[2] == "HGT"):
         return normalize_symbol(match[1], "HK")
     return symbol
 

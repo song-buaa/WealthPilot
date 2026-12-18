@@ -47,6 +47,9 @@ def _public_quality(run):
         "time_evidence","price_time_basis", "account_response_at", "account_update_time", "outside_scope",
         "unsupported_assets", "retry_after_seconds", "price_pair", "price_quote_asset", "history_coverage", "history_reason_code", "usdt_relative_reference", "unvalued_assets", "asset_price_times",
         "account_permission_groups", "permission_semantics")}
+    if meta.get("source") == "guojin_manual_market":
+        result.update({key: meta.get(key) for key in
+            ("ownership_mode", "position_confirmed_at", "available_cash_cny", "withdrawable_cash_cny", "liquidity_as_of")})
     # Pre-D1 IBKR cash_as_of was a local download clock. Reusing that last-good
     # must not turn it into authoritative source time in a NEW analysis view.
     # Preserve stored Run/history; only the current quality projection degrades.
@@ -54,6 +57,23 @@ def _public_quality(run):
         result.update(cash_as_of=None, time_evidence={"cash_as_of":"LEGACY_IBKR_CASH_SOURCE_TIME_UNVERIFIED"},
             quality="partial", issues=sorted(set(meta.get("issues") or []) | {"LEGACY_IBKR_CASH_SOURCE_TIME_UNVERIFIED"}))
     return result
+
+
+def guojin_cash_gaps(connection, portfolio_id):
+    """Yield actual owner keys internally, including confirmed empty securities."""
+    import json
+    from sqlalchemy import text
+    seen = set()
+    for account, raw in connection.execute(text(
+        "SELECT account_id, context_json FROM position_snapshot_runs WHERE portfolio_id=:pid "
+        "AND broker='guojin' AND sync_source='api' AND status='success' ORDER BY id DESC"),
+        {"pid": portfolio_id}):
+        if account in seen:
+            continue
+        seen.add(account)
+        meta = json.loads(raw or "{}") or {}
+        if meta.get("source") == "guojin_manual_market" and meta.get("cash_balance_cny") is None:
+            yield account
 
 
 def unvalued_source_assets(connection, portfolio_id):
@@ -83,4 +103,11 @@ def unvalued_source_assets(connection, portfolio_id):
             result.append({"broker": "binance", "account_ref": ref, **{k:item.get(k) for k in (
                 "asset", "symbol", "quantity", "free", "locked", "valuation", "market_value_cny",
                 "reason_code", "last_good_retained")}})
+    for account in guojin_cash_gaps(connection, portfolio_id):
+        from backend.services.action.ownership import stored_account_ref
+        from types import SimpleNamespace
+        ref = stored_account_ref(portfolio_id, SimpleNamespace(broker="guojin",
+            broker_account_id=account, platform="国金证券"))
+        result.append(dict(broker="guojin", account_ref=ref, asset="CNY", symbol="CASH-CNY:CN",
+                           valuation="UNKNOWN", market_value_cny=None, reason_code="CASH_BALANCE_UNKNOWN"))
     return result

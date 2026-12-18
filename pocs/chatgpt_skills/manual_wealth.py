@@ -97,6 +97,8 @@ class ManualWealthProtectedTools:
                 code = "HSBC_STATEMENT_INVALID_INPUT" if name.endswith("_hsbc_statement") else "MANUAL_WEALTH_INVALID_ARGUMENTS"
                 if name.endswith("_hang_seng_cn_statement"):
                     code = "HANG_SENG_STATEMENT_INVALID_INPUT"
+                if name.endswith("_guojin_manual_update"):
+                    code = "GUOJIN_MANUAL_INVALID_INPUT"
                 raise ToolError(code) from None
         return await super().call_tool(name, arguments, context)
 

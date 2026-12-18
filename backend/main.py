@@ -177,6 +177,10 @@ async def lifespan(app: FastAPI):
     if configured_daily_path() is not None:
         scheduler.add_job(refresh_configured_rates, trigger=CronTrigger(hour=8, minute=0, timezone="Asia/Shanghai"),
                           id="daily_fx_refresh", replace_existing=True, max_instances=1, coalesce=True)
+    if _os.environ.get("GUOJIN_NATIVE_CONFIG") and _os.environ.get("WEALTHPILOT_SQLITE_CONTRACT"):
+        from backend.services.broker_sync.guojin.manual_management import refresh as refresh_guojin_manual
+        scheduler.add_job(refresh_guojin_manual, trigger=CronTrigger(hour=18, minute=10, timezone="Asia/Shanghai"),
+                          id="guojin_manual_market_valuation", replace_existing=True, max_instances=1, coalesce=True)
     from backend.services.portfolio_history.daily_state import register_scheduler as register_daily_asset_state
     from app.database import DB_PATH
     if daily_state_contract := _os.environ.get("WEALTHPILOT_SQLITE_CONTRACT"):

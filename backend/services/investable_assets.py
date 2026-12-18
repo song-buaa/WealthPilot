@@ -446,6 +446,10 @@ def _project_registered(source, at, actual_hash, *, strategic, denominator_basis
     account_map = {r["account_ref"]: r for r in accounts}
     if len(account_map) != len(accounts) or None in account_map:
         blockers.add("INVESTABLE_ACCOUNT_IDENTITY_UNKNOWN")
+    missing_guojin_cash = "GUOJIN_CASH_BALANCE_UNKNOWN" in warnings or any(
+        a.get("source") == "guojin_manual_market" and a.get("cash_balance_cny") is None for a in accounts)
+    if missing_guojin_cash:
+        blockers.add("GUOJIN_CASH_BALANCE_UNKNOWN")
     for account in accounts:
         publication = str(account.get("publication_status", "")).lower()
         if publication in {"diverged", "conflict", "mismatched"}:
@@ -595,6 +599,8 @@ def _project_registered(source, at, actual_hash, *, strategic, denominator_basis
             wealth_net = None
     else:
         wealth_net = wealth_assets - debt - negative_cash if wealth_assets is not None and debt is not None else None
+    if missing_guojin_cash:
+        wealth_assets = wealth_net = None
     return InvestableProjection(snapshot_sha256=actual_hash, evaluated_at=at.isoformat(),
         status="QUALIFIED" if qualified else "UNKNOWN", valid_until=expiry if qualified else None,
         policy_assets=receipt, assets=projected, total_assets_cny=wealth_assets,

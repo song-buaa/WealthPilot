@@ -99,6 +99,8 @@ def _norm(name: str) -> str:
 
 def stored_cost_value_cny(position: Position) -> Optional[float]:
     """Native broker cost and reference P&L are independent source facts."""
+    if position.broker == "guojin" and position.broker_security_type == "USER_CONFIRMED_HGT_POSITION":
+        return None
     if position.broker == "binance" and position.cost_price is None:
         return None
     if (position.broker == "guojin" and position.broker_security_type == "QNX_NATIVE_POSITION"

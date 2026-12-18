@@ -47,3 +47,28 @@ def test_guojin_reviewed_close_is_valuation_only_and_does_not_backfill_previous_
     lines = report.allocation(opening, closing)
     assert "| 股票及权益基金 | 80.00 | 80.00% | 80.00 | 42.11% |" in lines
     assert "| 未拆分净值 | 20.00 | 20.00% | 110.00 | 57.89% |" in lines
+
+
+def test_manual_guojin_partial_mark_does_not_claim_six_account_total(monkeypatch):
+    import json
+    stamp = "2026-12-18T09:30:00+08:00"
+    receipt = dict(source="guojin_manual_market", positions_as_of="2026-12-18", price_as_of=stamp,
+                   cash_as_of=None, cash_balance_cny=None, complete=False,
+                   fx={"HKD": dict(rate="0.85", rate_date="2026-12-18", fetched_at=stamp, quality="current")})
+    holding = SimpleNamespace(vehicle_type="STOCK", quantity=Decimal(10), current_price=Decimal(20),
+                              currency="HKD", economic_asset_class="EQUITY", raw_data_json=json.dumps({"quote": {"quote_time": stamp, "trading_date": "2026-12-18"}}))
+    run = SimpleNamespace(id=1, broker="guojin", context_json=json.dumps(receipt))
+    session = SimpleNamespace(query=lambda _: SimpleNamespace(filter_by=lambda **kw: [holding]))
+    monkeypatch.setattr(assets, "runs", lambda *args: SimpleNamespace(limit=lambda _: (run,)))
+    owner = "native", SimpleNamespace(reviewed=[])
+    mark = assets.guojin_mark(session, 1, owner, date(2026, 12, 19))
+    assert mark.amount == 170 and not mark.complete
+    assert mark.categories == {"EQUITY": Decimal(170)}
+    assert "现金未知" in mark.detail
+    all_marks = {name: assets.AssetMark(Decimal(1), "", {}) for name in assets.SOURCES}
+    all_marks["GUOJIN"] = mark
+    assert "国金证券部分" in report.asset_label(all_marks)
+    assert assets.guojin_mark(session, 1, owner, date(2026, 12, 18)) is None
+    receipt["positions_as_of"] = "2026-12-01"
+    run.context_json = json.dumps(receipt)
+    assert assets.guojin_mark(session, 1, owner, date(2026, 12, 19)).amount == 170

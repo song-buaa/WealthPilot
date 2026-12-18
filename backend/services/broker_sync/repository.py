@@ -110,6 +110,11 @@ class PositionSnapshotRepository:
             self._check_claim(run)
             return run
         self._begin()
+        if broker == "guojin" and triggered_by not in {"user_confirmed", "market_valuation"}:
+            from backend.services.broker_sync.guojin.manual_management import active
+            if active(self.session, portfolio_id, account_id):
+                self.session.rollback()
+                raise ValueError("GUOJIN_MANUAL_AUTHORITY_ACTIVE")
         now = datetime.now(timezone.utc)
         if not account_id or account_id in {"pending", "unknown", "__unconfigured__"}:
             if account_request is not None:

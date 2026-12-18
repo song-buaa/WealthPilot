@@ -1,5 +1,5 @@
 """Guojin native batch correctness and original publication, synthetic WAL only."""
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from decimal import Decimal
 import hashlib
 import json
@@ -399,3 +399,94 @@ print(json.dumps({'guarded_connections':len(calls)}))
     assert result['status']=='success' and result['finished_at'].endswith('+00:00')
     assert guard['guarded_connections']>0
     with env.sessions() as db:assert db.query(Position).count()==5
+
+
+def test_manual_authority_calibration_clear_and_replay(env, monkeypatch):
+    from app.manual_wealth_schema import DDL
+    from app.fx_service import FXQuote, fx_service
+    from backend.services.broker_sync.guojin import manual_management as manual
+    assert publish(env).status == 'success'
+    from backend.services.action.models import OrderRecord
+    from backend.services.portfolio_history.models import HistoryEvent, HistoryImport
+    Base.metadata.create_all(env.engine)
+    with env.engine.begin() as conn: conn.execute(text(DDL))
+    original = fx_service.get_quote
+    monkeypatch.setattr(fx_service,'get_quote',lambda src,dst: FXQuote(.8, date.today().isoformat(),'fixture','fixture','current') if src=='HKD' else original(src,dst))
+    monkeypatch.setattr(manual,'_market',lambda symbols:{s:dict(price='50',currency='HKD',freshness='RECENT_CLOSE',trading_date=date.today().isoformat()) for s in symbols})
+    request=dict(operation='calibration',business_date=datetime.now(manual.BJT).date().isoformat(),observation_ref='fixture',
+                 holdings=[dict(symbol='2015.HGT:HK',quantity='6',available_quantity='6',reference_price_hkd='40',name='fixture')],cash_cny=None)
+    with env.sessions() as db: preview=manual.preview(db,7,request)
+    with env.sessions() as db: result=manual.commit(db,7,preview['preview_token'],preview['fingerprint'],preview['required_confirmation']);assert result['status']=='COMMITTED'
+    with env.sessions() as db:
+        assert manual.commit(db,7,preview['preview_token'],preview['fingerprint'],preview['required_confirmation'])['replayed']
+        rows=db.query(Position).filter_by(portfolio_id=7,broker='guojin').all();assert len(rows)==1 and rows[0].quantity==6 and rows[0].market_value_cny==240
+        from backend.services.instruments.issuers import direct_issuer
+        from backend.utils.symbol import position_security_symbol
+        from app.utils.position_aggregator import stored_cost_value_cny
+        row=rows[0]
+        assert row.broker_security_type=='USER_CONFIRMED_HGT_POSITION'
+        assert position_security_symbol(row.symbol,row.broker,row.broker_security_type)=='2015:HK'
+        assert direct_issuer(dict(symbol=row.symbol,broker=row.broker,broker_security_type=row.broker_security_type,
+             currency='HKD',economic_asset_class='EQUITY',vehicle_type='COMMON_STOCK')) == direct_issuer(
+             dict(symbol='LI:US',currency='USD',economic_asset_class='EQUITY',vehicle_type='ADR'))
+        assert stored_cost_value_cny(row) is None
+        assert manual.active(db,7,row.broker_account_id)
+        from backend.services.action.ownership import stored_account_ref
+        ref = stored_account_ref(7, rows[0])
+        with pytest.raises(ValueError,match='GUOJIN_MANUAL_AUTHORITY_ACTIVE'): env.api.Service(env.config_path).sync_and_persist(db)
+    trade=dict(operation='execution',business_date=request['business_date'],observation_ref='trade fixture',
+               event=dict(event_id='fixture-fill-1',kind='EXECUTION',direction='SELL',symbol='2015.HK',quantity='1',price_hkd='45'))
+    with env.sessions() as db: pre_trade=manual.preview(db,7,trade)
+    assert pre_trade['event']==trade['event'] and pre_trade['operation']=='execution'
+    assert pre_trade['cash_cny'] is None
+    with env.sessions() as db: assert manual.commit(db,7,pre_trade['preview_token'],pre_trade['fingerprint'],pre_trade['required_confirmation'])['status']=='COMMITTED'
+    with env.sessions() as db:
+        assert db.query(Position).filter_by(portfolio_id=7,broker='guojin').one().quantity==5
+        with pytest.raises(ValueError,match='GUOJIN_MANUAL_EVENT_ALREADY_RECORDED'): manual.preview(db,7,trade)
+    # A scheduled valuation keeps the confirmed holdings clock and never fabricates cash.
+    with env.sessions() as db:
+        account=db.query(Position).filter_by(portfolio_id=7,broker='guojin').one().broker_account_id
+        inventory,cash,position_clock,cash_clock=manual._inventory(db,7,account)
+        old_meta=manual._latest(db,7,account)
+        frozen=dict(holdings=inventory,cash=cash,positions_as_of=position_clock,cash_as_of=cash_clock,
+                    position_confirmed_at=old_meta['position_confirmed_at'],version=manual._version(db,7,account))
+        monkeypatch.setattr(manual,'_market',lambda symbols:{})
+        assert manual._publish(db,7,account,frozen)['status']=='LAST_GOOD_RETAINED'
+        assert manual._version(db,7,account)==frozen['version']
+        monkeypatch.setattr(manual,'_market',lambda symbols:{s:dict(price='60',currency='HKD',freshness='RECENT_CLOSE',trading_date=date.today().isoformat()) for s in symbols})
+        assert manual._publish(db,7,account,frozen)['status']=='COMMITTED'
+        row=db.query(Position).filter_by(portfolio_id=7,broker='guojin').one()
+        assert row.quantity==5 and row.market_value_cny==240
+        updated=manual._latest(db,7,account)
+        assert updated['position_confirmed_at']==old_meta['position_confirmed_at']
+        assert updated['cash_balance_cny'] is None and updated['source_completeness']=='PARTIAL'
+    buy=dict(trade,event=dict(trade['event'],event_id='fixture-fill-2',direction='BUY'))
+    with env.sessions() as db: pre_buy=manual.preview(db,7,buy)
+    with env.sessions() as db: assert manual.commit(db,7,pre_buy['preview_token'],pre_buy['fingerprint'],pre_buy['required_confirmation'])['status']=='COMMITTED'
+    with env.sessions() as db:
+        assert db.query(Position).filter_by(portfolio_id=7,broker='guojin').one().quantity==6
+        events=db.query(HistoryEvent).all()
+        assert len(events)==2
+        from backend.services.portfolio_history.period_performance import _quantity_delta
+        values = [json.loads(event.payload_json) for event in events]
+        assert {Decimal(event['native_amount']) for event in values} == {Decimal('-45'), Decimal('45')}
+        for event in values:
+            assert _quantity_delta(SimpleNamespace(kind='EXECUTION', direction=event['direction'],
+                quantity=Decimal(event['quantity']), quantity_delta=None, native_amount=Decimal(event['native_amount']),
+                cny_amount=None, commission_currency='HKD', commission=None, instrument_ref=event['instrument_ref'])) == (
+                    Decimal('1') if event['direction']=='BUY' else Decimal('-1'))
+    request=dict(request,holdings=[],observation_ref='clear')
+    with env.sessions() as db: preview=manual.preview(db,7,request)
+    with env.sessions() as db: assert manual.commit(db,7,preview['preview_token'],preview['fingerprint'],preview['required_confirmation'])['status']=='COMMITTED'
+    with env.sessions() as db: assert not db.query(Position).filter_by(portfolio_id=7,broker='guojin').count()
+    from pocs.chatgpt_skills.asset_view import capture
+    snapshot = capture(env.engine.url.database, 7, {}, synthetic=True)
+    details = snapshot["views"]["get_investment_details"]
+    assert snapshot["views"]["wealth_summary"]["valuation_complete"] is False
+    assert snapshot["views"]["get_wealth_overview"]["valuation_complete"] is False
+    assert details["valuation_complete"] is False
+    assert details["unvalued_assets"][0]["account_ref"] == ref
+    assert "GUOJIN_CASH_BALANCE_UNKNOWN" in details["issues"]
+    assert "BINANCE_UNVALUED_ASSETS" not in details["issues"]
+    assert any(a["account_ref"] == ref and a["complete"] is False
+               for a in snapshot["data_quality"]["investable_accounts"])

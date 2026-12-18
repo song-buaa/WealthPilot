@@ -399,6 +399,9 @@ def create_server(settings):
     hang_seng_enabled = getattr(settings, "enable_hang_seng_cn_statement", False) is True
     if hang_seng_enabled and not manual_wealth_config:
         raise ValueError("HANG_SENG_STATEMENT_REQUIRES_MANUAL_WEALTH_BRIDGE")
+    guojin_enabled = getattr(settings, "enable_guojin_manual_update", False) is True
+    if guojin_enabled and not manual_wealth_config:
+        raise ValueError("GUOJIN_MANUAL_REQUIRES_MANUAL_WEALTH_BRIDGE")
     if manual_wealth_config:
         from pocs.chatgpt_skills.manual_wealth import ManualWealthProtectedTools
 
@@ -409,6 +412,10 @@ def create_server(settings):
         if hang_seng_enabled:
             from pocs.chatgpt_skills.hang_seng_cn_statement import REQUESTS as HANG_SENG_REQUESTS
             enabled_request_models = {**enabled_request_models, **HANG_SENG_REQUESTS}
+
+        if guojin_enabled:
+            from pocs.chatgpt_skills.guojin_manual import REQUESTS as GUOJIN_REQUESTS
+            enabled_request_models = {**enabled_request_models, **GUOJIN_REQUESTS}
 
         class ProtectedServer(ManualWealthProtectedTools, server_type):
             request_models = enabled_request_models
@@ -649,6 +656,11 @@ def create_server(settings):
 
         register_tools(server, HangSengStatementClient(manual_wealth_config, settings.portfolio_id), security_meta)
 
+    if guojin_enabled:
+        from pocs.chatgpt_skills.guojin_manual import GuojinManualClient, register_tools
+
+        register_tools(server, GuojinManualClient(manual_wealth_config, settings.portfolio_id), security_meta)
+
     account_sync_enabled = bool(settings.real_config and prepare_config and
                                 os.environ.get("WEALTHPILOT_ACCOUNT_SYNC_ENABLED") == "1")
     if account_sync_enabled:
@@ -865,6 +877,8 @@ def main():
     parser.add_argument("--analysis-business-python", help="Reuse the existing complete Web business Python for PEER dependencies")
     parser.add_argument("--analysis-env-file", help="Existing local runtime JSON; only original analysis provider settings are read")
     parser.add_argument("--enable-hsbc-statement", action="store_true", help="Enable HSBC statement tools on the existing private manual wealth bridge")
+    parser.add_argument("--enable-guojin-manual-update", action="store_true",
+                        help="Enable the private Guojin manual preview/commit bridge.")
     parser.add_argument("--enable-hang-seng-cn-statement", action="store_true",
                         help="Enable Hang Seng China statement tools on the existing private manual wealth bridge")
     parser.add_argument("--manual-wealth-config", help="Opt-in private loopback config with a dedicated manual wealth update token")

@@ -137,6 +137,7 @@ def _clocks_and_values(item, cutoff, *, count_ok, effective_at, observed_at, man
 
 def _account(account, items, cutoff, captured):
     ref = account["account_ref"]
+    manual_guojin = account.get("broker") == "guojin" and account.get("source") == "guojin_manual_market"
     observed = account.get("account_synced_at")
     native_observed = account.get("queried_at") or account.get("fetched_at")
     matched = account.get("publication_status") == "matched" and not account.get("fill_sync_pending")
@@ -149,14 +150,19 @@ def _account(account, items, cutoff, captured):
     for item in sorted(items, key=lambda value: str(value["id"])):
         cash = item.get("vehicle_type") == "CASH"
         effective = account.get("cash_as_of" if cash else "positions_as_of")
+        if manual_guojin and cash and not effective:
+            continue
         eligible = matched and published_before and not _after(effective, cutoff)
-        if captured >= cutoff:
+        if captured >= cutoff or manual_guojin:
             eligible = eligible and _before(effective, cutoff)
         component = _clocks_and_values(item, cutoff, count_ok=eligible,
                                       effective_at=effective, observed_at=native_observed or observed)
         component["source_ref"] = f"position-sync-run:{account['last_good_run_id']}" if account.get("last_good_run_id") else None
         components.append(component)
     complete_at_source = account.get("complete") is True and matched
+    if manual_guojin:
+        complete_at_source = complete_at_source and _before(account.get("cash_as_of"), cutoff)
+        reason = "BOUNDARY_COVERAGE_UNVERIFIED" if complete_at_source else "MANUAL_MARKET_ACCOUNT_INCOMPLETE"
     return {
         "account_ref": ref, "source_ref": f"position-sync-run:{account['last_good_run_id']}" if account.get("last_good_run_id") else None,
         "account_synced_at": observed, "observed_at": native_observed, "positions_as_of": account.get("positions_as_of"),
