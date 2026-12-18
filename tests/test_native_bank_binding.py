@@ -149,7 +149,7 @@ def test_cmb_reference_projects_once_preserves_confirmed_row(tmp_path, monkeypat
         assert db.get(WealthItem, 6).current_value == 100
 
 
-def test_installment_estimate_is_separate_from_confirmed_liability(tmp_path, monkeypatch):
+def test_installment_estimate_is_current_liability_with_prior_registration_preserved(tmp_path, monkeypatch):
     from backend.services import wealth_service
     engine = create_engine("sqlite:///" + str(tmp_path / "estimate.sqlite"))
     Base.metadata.create_all(engine)
@@ -170,11 +170,14 @@ def test_installment_estimate_is_separate_from_confirmed_liability(tmp_path, mon
                          scope="LOAN_ESTIMATE")
     monkeypatch.setattr(wealth_service, "get_session", factory)
     row = wealth_service.get_item(1, 14)
-    assert row["current_value"] == 100
+    assert row["current_value"] == 90 and row["stored_current_value"] == 100
     assert row["bank_balance"]["reference_amount"] == 90
     assert row["bank_balance"]["estimate_basis"] == "INSTALLMENT_PRINCIPAL_ASSUMPTION"
     assert "confirmed_amount" not in row["bank_balance"]
-    assert wealth_service._manual_totals(1)["liabilities"] == 100
+    assert wealth_service._manual_totals(1)["liabilities"] == 90
+    assert wealth_service._manual_totals(1)["native_liability_adjustment"] == -10
+    with factory() as db:
+        assert db.get(WealthItem, 14).current_value == 100
 
 
 def test_unversioned_wealth_snapshot_retains_confirmed_basis(tmp_path, monkeypatch):

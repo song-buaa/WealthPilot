@@ -43,7 +43,7 @@ def test_statement_pair_is_opt_in_and_has_file_metadata(tmp_path, monkeypatch):
             assert {key: after[key] for key in before} == before
             assert after[preview].meta["openai/fileParams"] == ["file"]
             schema = after[preview].input_schema
-            file_schema = schema["$defs"][schema["properties"]["file"]["$ref"].split("/")[-1]]
+            file_schema = schema["$defs"][next(x["$ref"] for x in schema["properties"]["file"]["anyOf"] if "$ref" in x).split("/")[-1]]
             assert set(file_schema["properties"]) == {"file_id", "download_url", "mime_type", "file_name"}
             assert set(file_schema["required"]) == {"file_id", "download_url"}
             assert after[preview].annotations.open_world_hint
@@ -54,6 +54,11 @@ def test_statement_pair_is_opt_in_and_has_file_metadata(tmp_path, monkeypatch):
             assert not calls
             assert not (await client.call_tool(preview, {"file": pdf})).is_error
             assert calls[0] == ("/preview", {"file": {**pdf, "mime_type": "", "file_name": ""}})
+            cal = {"balance_date": "2026-12-18", "savings_hkd": "100.00", "savings_usd": "0", "term_hkd": "1000"}
+            assert (await client.call_tool(preview, {"file": pdf, "calibration": cal})).is_error
+            assert (await client.call_tool(preview, {})).is_error
+            assert not (await client.call_tool(preview, {"calibration": cal})).is_error
+            assert calls[-1] == ("/preview", {"calibration": cal})
             args = {"preview_token": "x", "fingerprint": "f", "confirmation": "按原文确认"}
             assert not (await client.call_tool(commit, args)).is_error
             assert calls[-1] == ("/commit", args)
