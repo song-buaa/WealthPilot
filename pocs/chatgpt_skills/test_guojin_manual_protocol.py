@@ -61,6 +61,8 @@ def test_guojin_manual_discovery_confirmation_and_bridge(tmp_path, monkeypatch):
             assert tools[preview_name].input_schema["additionalProperties"] is False
             assert not tools[commit_name].annotations.read_only_hint
             assert tools[preview_name].annotations.read_only_hint
+            assert tools[preview_name].annotations.open_world_hint
+            assert tools[commit_name].annotations.open_world_hint
             for updates in [dict(UPDATE, cash_cny=1), dict(UPDATE, business_date="2026-02-30"),
                             dict(UPDATE, unexpected=True), dict(UPDATE, operation="trade"),
                             dict(UPDATE, holdings=[dict(symbol="x", quantity=1)]),

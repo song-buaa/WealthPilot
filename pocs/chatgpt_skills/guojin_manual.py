@@ -102,20 +102,21 @@ def register_tools(server, client, security_meta):
             raise ToolError(str(exc)) from None
 
     @server.tool(meta=security_meta,
-                 annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False),
+                 annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True),
                  description="Preview a manual Guojin account calibration or an already observed execution/cash fact. "
                              "Only use actual user-provided evidence, original date and amounts as decimal strings. "
-                             "Do not invent missing facts. Never submit or execute orders, transfer cash or sync a broker. "
+                             "May retrieve current market quotes and FX for indicative valuation. Do not invent missing facts. "
+                             "Never submit or execute orders, transfer cash or sync a broker. "
                              "Show the complete preview and its required_confirmation before requesting confirmation.")
     def preview_guojin_manual_update(request: GuojinManualRequest) -> dict:
         return invoke(client.preview, PreviewGuojinManualUpdate(request=request))
 
     @server.tool(meta=security_meta,
-                 annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False),
+                 annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True),
                  description="Record only the exact Guojin manual preview after a new actual user message contains its "
                              "required_confirmation. Pass the token, fingerprint and confirmation verbatim. Never infer "
                              "confirmation. The server checks text, not human identity. If uncertain, reconcile first. "
-                             "No order execution, funds transfer or broker synchronization.")
+                             "May retrieve current market quotes and FX for valuation. No order execution, funds transfer or broker synchronization.")
     def commit_guojin_manual_update(preview_token: str, fingerprint: str, confirmation: str) -> dict:
         return invoke(client.commit, CommitManualWealthUpdate(
             preview_token=preview_token, fingerprint=fingerprint, confirmation=confirmation))
