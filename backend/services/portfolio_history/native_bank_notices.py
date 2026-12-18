@@ -37,16 +37,33 @@ def parse_cmb_cash(body, received, source_ref, account_ref, suffix):
         return None
     account = re.escape(suffix)
     prefix = rf"【招商银行】您账户{account}于(\d{{2}})月(\d{{2}})日(\d{{2}}):(\d{{2}})"
+    # The balance is optional in older debit messages. A merchant remark may
+    # contain nested full-width parentheses, but must still be one balanced
+    # outer remark without unrelated trailing text.
+    debit = rf"银联扣款人民币{_MONEY}元(?:，余额{_MONEY}元)?（(.+)）[ \t\u3000]*"
+    if m := re.fullmatch(prefix + debit, body):
+        depth = 0
+        for character in m[7]:
+            if character == "（":
+                depth += 1
+            elif character == "）":
+                depth -= 1
+                if depth < 0:
+                    return None
+        if depth:
+            return None
+        return Notice("EXTERNAL_OUT", Decimal(m[5]), _day_clock(*m.groups()[:4], received),
+                      source_ref, account_ref, Decimal(m[6]) if m[6] is not None else None)
     for event, kind in (
-        (rf"银联扣款人民币{_MONEY}元，余额{_MONEY}元（[^）]+）", "EXTERNAL_OUT"),
         (rf"实时转至他行人民币{_MONEY}，余额{_MONEY}，收款人[^，。]+", "EXTERNAL_OUT"),
         (rf"收款{_MONEY}元，余额{_MONEY}，备注：.+", "EXTERNAL_IN"),
-        (rf"入账款项，人民币{_MONEY}，余额人民币{_MONEY}。?", "EXTERNAL_IN"),
+        (rf"入账(?:款项|工资)，人民币{_MONEY}(?:，余额人民币{_MONEY})?。?", "EXTERNAL_IN"),
+        (rf"发生三方存管/保证金转银行活期人民币{_MONEY}，余额{_MONEY}", "EXTERNAL_IN"),
     ):
         if not (m := re.fullmatch(prefix + event, body)):
             continue
         return Notice(kind, Decimal(m[5]), _day_clock(*m.groups()[:4], received),
-                      source_ref, account_ref, Decimal(m[6]))
+                      source_ref, account_ref, Decimal(m[6]) if m[6] is not None else None)
     if (m := re.fullmatch(rf"【招商银行】您尾号{account}的账户于(\d{{2}})月(\d{{2}})日发起朝朝宝(?:转入|转出)，交易金额：人民币{_MONEY}元。", body)):
         # The notice gives a date only. Neither a pending instruction nor an
         # eventual internal transfer changes the combined cash asset.
@@ -144,6 +161,7 @@ def parse_loan_notice(body, received, source_ref, account_ref, *, bank, contract
             ("DUE", prefix + rf"将于{date_pattern}扣款。应还本息合计{_MONEY}元,.+"),
             ("REPAYMENT_TOTAL", prefix + rf"已于{date_pattern}足额扣款，还本息合计{_MONEY}\s*。.+"),
             ("DRAW", r"【南京银行】尊敬的[^，]+，您的个人额度贷款，金额" + _MONEY + rf"元，于{date_pattern}发放成功，请您注意。"),
+            ("DRAW", r"【南京银行】尊敬的[^，]+，您的\(个人额度贷款\)贷款，金额" + _MONEY + rf"，于{date_pattern}发放成功。首次还款日为\d{{8}}。提请您注意。详情请询客服95302。"),
         ]
     elif bank == "XSRC" and contract and card:
         m = re.fullmatch(

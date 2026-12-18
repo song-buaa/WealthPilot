@@ -69,3 +69,50 @@ def test_nanjing_cash_repayment_and_xiaoshan_interest_are_not_principal():
     assert cash.kind == "REPAYMENT_TOTAL" and cash.balance_after == Decimal("10991.50")
     assert expected.kind == "EXPECTED_INTEREST" and expected.amount == Decimal("475")
     assert project_amount(Decimal("100"), when(1), [cash, expected], liability=True)["amount"] == Decimal("100")
+
+
+def test_cmb_debit_nested_remark_and_missing_balance_preserve_strict_shape():
+    prefix = "【招商银行】您账户1234于12月18日08:41银联扣款人民币2.00元"
+    def parse(body, ref="one"):
+        return parse_cmb_cash(body, when(18), ref, "cash", "1234")
+
+    ordinary = parse(prefix + "，余额18.85元（银联在线支付）")
+    nested = parse(prefix + "，余额18.85元（银联在线支付，银联转账（测试（渠道））-用户）")
+    no_balance = parse(prefix + "（银联在线支付，银联转账（测试）-用户）      ", "two")
+    assert ordinary == nested
+    assert nested.amount == Decimal("2") and nested.balance_after == Decimal("18.85")
+    assert no_balance.kind == "EXTERNAL_OUT" and no_balance.balance_after is None
+    for malformed in (prefix + "（外层（内层）", prefix + "（外层）无关（另一个）",
+                      prefix + "（备注）额外通知", prefix + "（备注（）",
+                      prefix.replace("1234", "9999") + "（备注）"):
+        assert parse(malformed) is None
+
+    second = parse(prefix.replace("2.00元", "10.00元") + "（银联在线支付，银联转账（测试））", "three")
+    result = project_amount(Decimal("100"), when(17), [nested, second, nested], liability=False)
+    assert result["amount"] == Decimal("88") and result["applied"] == ["one", "three"]
+    assert project_amount(Decimal("100"), when(18, 15, 12), [nested, second], liability=False)["amount"] == Decimal("100")
+
+
+def test_cmb_explicit_incoming_templates_and_undated_redemption():
+    prefix = "【招商银行】您账户1234于12月18日12:35"
+    for message, balance in (("入账款项，人民币8.00。", None),
+                             ("入账工资，人民币8.00。", None),
+                             ("发生三方存管/保证金转银行活期人民币8.00，余额9.00", Decimal("9"))):
+        notice = parse_cmb_cash(prefix + message, when(18, 13), "in", "cash", "1234")
+        assert notice.kind == "EXTERNAL_IN" and notice.amount == Decimal("8")
+        assert notice.balance_after == balance
+    # An undated product credit is evidence of a credit, but cannot be placed
+    # safely before or after a confirmed intraday balance boundary.
+    redemption = "【招商银行】到账通知：季季宝|测试产品赎回金额1.08元已划入您尾号为1234的账户，活期余额19.81元。"
+    assert parse_cmb_cash(redemption, when(18), "redemption", "cash", "1234") is None
+    partial_payment = "【招商银行】您账户1234关联个人信用卡未足额扣款，应扣人民币60.00，实扣30.00。剩余部分请自行还款。"
+    assert parse_cmb_cash(partial_payment, when(18), "payment", "cash", "1234") is None
+
+
+def test_nanjing_explicit_dated_draw_alternate_template():
+    from backend.services.portfolio_history.native_bank_notices import parse_loan_notice
+    raw = "【南京银行】尊敬的测试客户，您的(个人额度贷款)贷款，金额10000.00，于2026-11-25发放成功。首次还款日为20261220。提请您注意。详情请询客服95302。"
+    notice = parse_loan_notice(raw, when(18), "draw", "loan", bank="NJ", card="1234")
+    assert notice.kind == "DRAW" and notice.amount == Decimal("10000")
+    assert notice.business_at.date().isoformat() == "2026-11-25" and notice.time_precision == "DATE"
+    assert project_amount(Decimal("130000"), when(18, 15, 20), [notice], liability=True)["amount"] == Decimal("130000")
