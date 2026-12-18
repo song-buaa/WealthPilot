@@ -19,6 +19,8 @@ class Notice:
     account_ref: str
     balance_after: Decimal | None = None
     time_precision: Literal["MINUTE", "DATE"] = "MINUTE"
+    observed_at: datetime | None = None
+    obligation_ref: str | None = None
 
 
 def _day_clock(month, day, hour, minute, received):

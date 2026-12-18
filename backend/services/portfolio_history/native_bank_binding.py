@@ -97,6 +97,8 @@ def record_fact(session, *, portfolio_id, baseline_ref, fact):
         content = dict(baseline_ref=baseline_ref, item_id=item.id, account_ref=fact.account_ref,
                        source_ref=fact.source_ref, kind=fact.kind, amount=str(fact.amount),
                        business_at=fact.business_at.isoformat(), time_precision=fact.time_precision,
+                       observed_at=fact.observed_at.isoformat() if fact.observed_at else None,
+                       obligation_ref=fact.obligation_ref,
                        balance_after=None if fact.balance_after is None else str(fact.balance_after))
         fingerprint = sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
         key = EVENT_PREFIX + sha256(json.dumps([baseline_ref, fact.source_ref]).encode()).hexdigest()
@@ -144,10 +146,26 @@ def read_reference(session, item, baseline_ref):
         events.append(Notice(row["kind"], Decimal(row["amount"]), datetime.fromisoformat(row["business_at"]),
                              row["source_ref"], row["account_ref"],
                              Decimal(row["balance_after"]) if row["balance_after"] is not None else None,
-                             row["time_precision"]))
+                             row["time_precision"],
+                             datetime.fromisoformat(row["observed_at"]) if row.get("observed_at") else None,
+                             row.get("obligation_ref")))
     projection = project_amount(Decimal(base["amount"]), datetime.fromisoformat(base["boundary"]),
                                 events, liability=item.kind == "LIABILITY")
+    # A new reminder for the same obligation and due date supersedes an
+    # earlier reminder; separate loan contracts are never collapsed.
+    upcoming = {}
+    for fact in events:
+        if fact.kind not in {"DUE", "EXPECTED_INTEREST"} or fact.observed_at is None or not fact.obligation_ref:
+            continue
+        key = (fact.obligation_ref, fact.business_at.date())
+        if key not in upcoming or upcoming[key].observed_at < fact.observed_at:
+            upcoming[key] = fact
+    today = datetime.now(datetime.fromisoformat(base["boundary"]).tzinfo).date()
+    plans = [dict(date=due.isoformat(), amount=str(fact.amount), quality=fact.kind,
+                  observed_at=fact.observed_at.isoformat())
+             for (_, due), fact in sorted(upcoming.items(), key=lambda item: item[0][1]) if due >= today]
     return dict(projection, calculation_quality=projection["quality"], quality="REFERENCE_PARTIAL",
+                upcoming=plans,
                 confirmed_at=base["boundary"], observation_count=len(events),
                 scope=base.get("scope", "REFERENCE_ONLY"), baseline_amount=Decimal(base["amount"]),
                 registered_amount=Decimal(base.get("registered_amount", base["amount"])))

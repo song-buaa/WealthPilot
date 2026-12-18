@@ -118,6 +118,7 @@ class SyncRuntime:
         self.hsbc_source = config.get("hsbc_source")
         self.hang_seng_source = config.get("hang_seng_cn_source")
         self.native_sms_source = config.get("native_sms_source")
+        self.installment_source = config.get("native_installment_source")
         self.fixed_rent = config.get("fixed_rent")
 
     @classmethod
@@ -360,7 +361,9 @@ class SyncRuntime:
             engine = create_engine("sqlite://", poolclass=NullPool,
                                    creator=lambda: writer_connection(self.db, self.contract))
             try:
-                result = poll_spool(engine, source["spool"], rules)
+                folder = private_directory(self.archive / "native-sms-evidence")
+                originals = private_directory(folder / "originals")
+                result = poll_spool(engine, source["spool"], rules, archive=originals)
             finally:
                 engine.dispose()
             folder = private_directory(self.archive / "native-sms-evidence")
@@ -370,10 +373,51 @@ class SyncRuntime:
             logger.warning("Native SMS evidence poll incomplete: %s", _error(exc))
             return {"state": "PARTIAL", "error": _error(exc)}
 
+    def poll_native_installment(self):
+        source = getattr(self, "installment_source", None)
+        if not (self.cron and self.contract and isinstance(source, dict) and source.get("enabled") is True):
+            return {"state": "DISABLED"}
+        try:
+            from sqlalchemy.pool import NullPool
+            from app.shared_sqlite import verify, writer_connection
+            from backend.services.portfolio_history.native_installment_statement import poll_installment_archive
+            if source["portfolio_id"] != verify(self.db, self.contract)["portfolio_id"]:
+                raise ValueError("INSTALLMENT_SCOPE_UNVERIFIED")
+            fd = os.open(self.archive / "gmail-sync.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                folder = private_directory(self.archive / "native-installment-evidence")
+                # Avoid OAuth/network on most five-minute ticks.
+                status = folder / "status.json"
+                if status.exists():
+                    from app.shared_sqlite import private_file
+                    checked = json.loads(private_file(status).read_bytes())["checked_at"]
+                    if (datetime.now(timezone.utc) - datetime.fromisoformat(checked)).total_seconds() < 43200:
+                        return {"state": "RECENTLY_CHECKED"}
+                engine = create_engine("sqlite://", poolclass=NullPool,
+                                       creator=lambda: writer_connection(self.db, self.contract))
+                try:
+                    credentials = _retry(lambda: refresh(self.oauth))
+                    with AuthorizedSession(credentials) as session:
+                        return poll_installment_archive(Gmail(session), engine, folder, source,
+                                                        now=datetime.now(SHANGHAI))
+                finally:
+                    engine.dispose()
+            finally:
+                os.close(fd)
+        except BlockingIOError:
+            return {"state": "BUSY"}
+        except Exception as exc:
+            logger.warning("Native installment poll incomplete: %s", _error(exc))
+            return {"state": "PARTIAL", "error": _error(exc)}
+
     def poll_financial_notifications(self):
         banks = self.poll_bank_notifications()
         native = self.poll_native_sms()
-        return banks if native["state"] == "DISABLED" else {"banks": banks, "native_sms": native}
+        installment = self.poll_native_installment()
+        if native["state"] == installment["state"] == "DISABLED":
+            return banks
+        return {"banks": banks, "native_sms": native, "installment": installment}
 
     @staticmethod
     def _eligible(session):

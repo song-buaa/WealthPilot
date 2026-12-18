@@ -1,4 +1,5 @@
 """Read the native collector's private spool for explicitly bound accounts."""
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
@@ -10,7 +11,8 @@ from sqlalchemy.orm import Session
 
 from app.shared_sqlite import private_file
 from .native_bank_binding import record_fact
-from .native_bank_notices import parse_ccb_draw, parse_cmb_cash, parse_loan_notice
+from .native_bank_notices import observe_credit_card, parse_ccb_draw, parse_cmb_cash, parse_loan_notice
+from backend.services.consumption.gmail_auth import private_directory, write_private
 from .hang_seng_cn import apply_sms
 from .hang_seng_cn_sms import Template, parse_sms
 
@@ -39,6 +41,7 @@ class Rule(BaseModel):
     contract: str | None = None
     card: str | None = None
     hang_seng_template: Template | None = None
+    bank_marker: str | None = None
 
 
 def _parse(row, rule, at, source):
@@ -50,7 +53,7 @@ def _parse(row, rule, at, source):
                              bank=rule.bank, contract=rule.contract, card=rule.card)
 
 
-def poll_spool(engine, path, rules, *, now=None):
+def poll_spool(engine, path, rules, *, now=None, archive=None):
     """One bounded pass. Source receipts handle retries after partial commits.
 
     Invalid or ambiguous messages remain visible in the private spool. A
@@ -63,7 +66,8 @@ def poll_spool(engine, path, rules, *, now=None):
     if not isinstance(payload, list) or len(payload) > 10000:
         raise ValueError("NATIVE_BANK_SPOOL_LIMIT")
     now = now or datetime.now(BJT)
-    counts = dict(recorded=0, replayed=0, unmatched=0, rejected=0)
+    folder = private_directory(Path(archive)) if archive else None
+    counts = dict(recorded=0, replayed=0, unmatched=0, rejected=0, credit_observed=0)
     for value in payload:
         try:
             row = SpoolRow.model_validate(value)
@@ -86,6 +90,9 @@ def poll_spool(engine, path, rules, *, now=None):
                     if (binding.portfolio_id == rule.portfolio_id
                             and f"wealth:{binding.item_id}" == rule.account_ref):
                         choices.append((rule, (binding, fact)))
+                elif rule.bank == "CREDIT_OBSERVATION" and rule.card and rule.bank_marker:
+                    if observed := observe_credit_card(row.body, bank_marker=rule.bank_marker, suffix=rule.card):
+                        choices.append((rule, observed))
                 elif rule.baseline_ref and (fact := _parse(row, rule, received, source)):
                     choices.append((rule, fact))
             if not choices:
@@ -94,6 +101,17 @@ def poll_spool(engine, path, rules, *, now=None):
             if len(choices) != 1:
                 raise ValueError("NATIVE_BANK_AMBIGUOUS_SOURCE")
             rule, fact = choices[0]
+            if folder is not None:
+                raw = json.dumps(row.model_dump(), ensure_ascii=False, sort_keys=True).encode()
+                digest = sha256(raw).hexdigest()
+                archived = folder / (digest + ".json")
+                if not archived.exists():
+                    write_private(archived, raw)
+                if sha256(private_file(archived).read_bytes()).hexdigest() != digest:
+                    raise ValueError("NATIVE_BANK_ARCHIVE_CONFLICT")
+            if rule.bank == "CREDIT_OBSERVATION":
+                counts["credit_observed"] += 1
+                continue
             with Session(engine) as db:
                 if rule.bank == "HANG_SENG_CN":
                     binding, notice = fact
@@ -102,6 +120,9 @@ def poll_spool(engine, path, rules, *, now=None):
                     result = apply_sms(db, binding, notice, received_at=now,
                                        message_sha256=sha256(row.body.strip().encode()).hexdigest())
                 else:
+                    identity = sha256(json.dumps([rule.account_ref, rule.bank, rule.contract],
+                                                 sort_keys=True).encode()).hexdigest()
+                    fact = replace(fact, observed_at=received, obligation_ref=identity)
                     result = record_fact(db, portfolio_id=rule.portfolio_id,
                                          baseline_ref=rule.baseline_ref, fact=fact)
             counts["replayed" if result["replayed"] else "recorded"] += 1

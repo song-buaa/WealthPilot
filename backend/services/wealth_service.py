@@ -305,7 +305,7 @@ def _item_to_dict(item: WealthItem, session=None) -> dict[str, Any]:
     if reference := _native_bank_reference(session, item):
         amount = reference.get("amount")
         details = {k: reference[k] for k in ("quality", "audit_ref", "scope", "confirmed_at",
-                                               "observation_count") if k in reference}
+                                               "observation_count", "upcoming") if k in reference}
         if amount is not None:
             details.update(reference_amount=float(amount), registered_amount=float(reference["registered_amount"]))
             if reference.get("scope") != "LOAN_ESTIMATE":
