@@ -18,7 +18,7 @@ class Notice:
     source_ref: str
     account_ref: str
     balance_after: Decimal | None = None
-    time_precision: Literal["MINUTE", "DATE"] = "MINUTE"
+    time_precision: Literal["MINUTE", "DATE", "DATE_REALTIME"] = "MINUTE"
     observed_at: datetime | None = None
     obligation_ref: str | None = None
 
@@ -64,6 +64,15 @@ def parse_cmb_cash(body, received, source_ref, account_ref, suffix):
             continue
         return Notice(kind, Decimal(m[5]), _day_clock(*m.groups()[:4], received),
                       source_ref, account_ref, Decimal(m[6]) if m[6] is not None else None)
+    # This template provides a business date and an explicit real-time credit,
+    # but no transaction minute. Retain the separate SMS observation clock.
+    if m := re.fullmatch(
+        rf"【招商银行】您账户{account}于(\d{{2}})月(\d{{2}})日他行实时转入人民币{_MONEY}，余额{_MONEY}，付方[^，。]+",
+        body,
+    ):
+        return Notice("EXTERNAL_IN", Decimal(m[3]), _day_clock(m[1], m[2], 0, 0, received),
+                      source_ref, account_ref, Decimal(m[4]), time_precision="DATE_REALTIME",
+                      observed_at=received)
     if (m := re.fullmatch(rf"【招商银行】您尾号{account}的账户于(\d{{2}})月(\d{{2}})日发起朝朝宝(?:转入|转出)，交易金额：人民币{_MONEY}元。", body)):
         # The notice gives a date only. Neither a pending instruction nor an
         # eventual internal transfer changes the combined cash asset.
@@ -84,6 +93,38 @@ def parse_ccb_draw(body, received, source_ref, account_ref, suffix):
     return Notice("DRAW", Decimal(m[3]), _day_clock(m[1], m[2], 0, 0, received), source_ref, account_ref, time_precision="DATE")
 
 
+def _same_day_realtime_credits(boundary, notices):
+    """Estimate only a reconciled, same-day observed credit sequence and internal instruction.
+
+    An isolated day-precision notice cannot locate a credit across an intraday
+    baseline. A zero-start balance chain and a later, equal internal instruction support
+    the reference projection without treating SMS reception as a bank clock.
+    """
+    after = [fact for fact in notices if fact.business_at.date() == boundary.date()
+             and fact.observed_at is not None and fact.observed_at.date() == boundary.date()
+             and fact.observed_at > boundary]
+    credits = sorted((fact for fact in after if fact.kind == "EXTERNAL_IN"
+                      and fact.time_precision == "DATE_REALTIME"), key=lambda fact: fact.observed_at)
+    if not credits:
+        return set()
+    if len({fact.observed_at for fact in credits}) != len(credits):
+        return set()
+    balance = Decimal("0")
+    for fact in credits:
+        balance += fact.amount
+        if fact.balance_after != balance:
+            return set()
+    matching_internal = [fact for fact in after if fact.kind == "INTERNAL"
+              and fact.amount == balance and fact.observed_at > credits[-1].observed_at]
+    if len(matching_internal) != 1:
+        return set()
+    # Other movements in the same interval prevent this narrow reconciliation.
+    if any(fact.kind in {"EXTERNAL_IN", "EXTERNAL_OUT"} and fact not in credits
+           and fact.observed_at <= matching_internal[0].observed_at for fact in after):
+        return set()
+    return {fact.source_ref for fact in credits}
+
+
 def project_amount(initial, boundary, notices, *, liability):
     """Replay event times from a confirmed opening; preserve ambiguous facts.
 
@@ -97,7 +138,7 @@ def project_amount(initial, boundary, notices, *, liability):
         raise ValueError("MIXED_ACCOUNT_PROJECTION")
     amount = initial
     applied, pending, seen = [], [], {}
-    for fact in sorted(notices, key=lambda n: (n.business_at, n.source_ref)):
+    for fact in notices:
         if fact.business_at.utcoffset() is None or fact.amount <= 0:
             raise ValueError("INVALID_NOTICE")
         if prior := seen.get(fact.source_ref):
@@ -105,8 +146,10 @@ def project_amount(initial, boundary, notices, *, liability):
                 raise ValueError("SOURCE_REFERENCE_CONFLICT")
             continue
         seen[fact.source_ref] = fact
-        if fact.business_at <= boundary:
-            if (fact.business_at == boundary or fact.time_precision == "DATE" and fact.business_at.date() == boundary.date()) and fact.kind in {"DRAW", "REPAYMENT_PRINCIPAL",
+    estimated = set() if liability else _same_day_realtime_credits(boundary, seen.values())
+    for fact in sorted(seen.values(), key=lambda n: (n.business_at, n.source_ref)):
+        if fact.business_at <= boundary and fact.source_ref not in estimated:
+            if (fact.business_at == boundary or fact.time_precision in {"DATE", "DATE_REALTIME"} and fact.business_at.date() == boundary.date()) and fact.kind in {"DRAW", "REPAYMENT_PRINCIPAL",
                                                                            "EXTERNAL_IN", "EXTERNAL_OUT"}:
                 pending.append(fact.source_ref)
             continue
