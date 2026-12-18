@@ -58,6 +58,8 @@ def capture(path, portfolio_id, internal, *, synthetic=False):
             owners = {(p.broker, p.broker_account_id, p.sync_source) for p in rows if p.broker and p.broker_account_id}
             owners.update((o["broker"], o["account"], "api") for o in requested if o["account"])
             owners.update((broker,account,"api") for broker,account in unsettled if account)
+            from app.sync_status import guojin_cash_gaps
+            owners.update(("guojin", account, "api") for account in guojin_cash_gaps(session.connection(), portfolio_id))
             investment_owners = set(owners)
             owners.update((p.broker,p.broker_account_id,p.sync_source) for p in all_rows if p.broker and p.broker_account_id)
             investment_issues = issues
@@ -75,6 +77,10 @@ def capture(path, portfolio_id, internal, *, synthetic=False):
                     sample = next((p for p in all_rows if p.broker == broker and p.broker_account_id == account), None)
                 if sample is not None:
                     ref = account_ref(portfolio_id, sample)
+                elif broker == "guojin":
+                    from types import SimpleNamespace
+                    ref = account_ref(portfolio_id, SimpleNamespace(broker=broker, broker_account_id=account,
+                                                                   platform="国金证券"))
                 else:
                     import hashlib
                     ref = "account_" + hashlib.sha256(repr((portfolio_id,broker,account)).encode()).hexdigest()[:20]

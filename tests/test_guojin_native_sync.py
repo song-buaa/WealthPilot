@@ -431,6 +431,8 @@ def test_manual_authority_calibration_clear_and_replay(env, monkeypatch):
              dict(symbol='LI:US',currency='USD',economic_asset_class='EQUITY',vehicle_type='ADR'))
         assert stored_cost_value_cny(row) is None
         assert manual.active(db,7,row.broker_account_id)
+        from backend.services.action.ownership import stored_account_ref
+        ref = stored_account_ref(7, rows[0])
         with pytest.raises(ValueError,match='GUOJIN_MANUAL_AUTHORITY_ACTIVE'): env.api.Service(env.config_path).sync_and_persist(db)
     trade=dict(operation='execution',business_date=request['business_date'],observation_ref='trade fixture',
                event=dict(event_id='fixture-fill-1',kind='EXECUTION',direction='SELL',symbol='2015.HK',quantity='1',price_hkd='45'))
@@ -475,3 +477,14 @@ def test_manual_authority_calibration_clear_and_replay(env, monkeypatch):
     with env.sessions() as db: preview=manual.preview(db,7,request)
     with env.sessions() as db: assert manual.commit(db,7,preview['preview_token'],preview['fingerprint'],preview['required_confirmation'])['status']=='COMMITTED'
     with env.sessions() as db: assert not db.query(Position).filter_by(portfolio_id=7,broker='guojin').count()
+    from pocs.chatgpt_skills.asset_view import capture
+    snapshot = capture(env.engine.url.database, 7, {}, synthetic=True)
+    details = snapshot["views"]["get_investment_details"]
+    assert snapshot["views"]["wealth_summary"]["valuation_complete"] is False
+    assert snapshot["views"]["get_wealth_overview"]["valuation_complete"] is False
+    assert details["valuation_complete"] is False
+    assert details["unvalued_assets"][0]["account_ref"] == ref
+    assert "GUOJIN_CASH_BALANCE_UNKNOWN" in details["issues"]
+    assert "BINANCE_UNVALUED_ASSETS" not in details["issues"]
+    assert any(a["account_ref"] == ref and a["complete"] is False
+               for a in snapshot["data_quality"]["investable_accounts"])

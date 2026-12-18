@@ -162,7 +162,8 @@ def read_overview(path, portfolio_id, *, cash_configured=False, now=None, databa
                 from app.sync_status import unvalued_source_assets
                 source_gaps = unvalued_source_assets(connection, portfolio_id)
                 if source_gaps:
-                    issues.append("BINANCE_UNVALUED_ASSETS")
+                    issues.extend("GUOJIN_CASH_BALANCE_UNKNOWN" if g["broker"] == "guojin"
+                                  else "BINANCE_UNVALUED_ASSETS" for g in source_gaps)
                 totals = wealth._current_totals(portfolio_id)
                 has_cash = any(p.broker == "tiger" and p.vehicle_type == "CASH" for p in positions)
                 cash_status = "stored_native_cash" if has_cash else "not_synced" if cash_configured else "not_configured"

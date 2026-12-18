@@ -195,7 +195,8 @@ def _read_details(path, portfolio_id, operation, arguments, *, database_contract
                 raise ReadError("UNKNOWN_OPERATION")
             source_gaps = summary.get("unvalued_assets", []) if summary else []
             if source_gaps:
-                issues.append("BINANCE_UNVALUED_ASSETS")
+                issues.extend("GUOJIN_CASH_BALANCE_UNKNOWN" if g["broker"] == "guojin"
+                                  else "BINANCE_UNVALUED_ASSETS" for g in source_gaps)
                 if arguments.get("account_ref"):
                     source_gaps = [g for g in source_gaps if g["account_ref"] == arguments["account_ref"]]
                 if arguments.get("symbol"):

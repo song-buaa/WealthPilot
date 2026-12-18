@@ -59,6 +59,23 @@ def _public_quality(run):
     return result
 
 
+def guojin_cash_gaps(connection, portfolio_id):
+    """Yield actual owner keys internally, including confirmed empty securities."""
+    import json
+    from sqlalchemy import text
+    seen = set()
+    for account, raw in connection.execute(text(
+        "SELECT account_id, context_json FROM position_snapshot_runs WHERE portfolio_id=:pid "
+        "AND broker='guojin' AND sync_source='api' AND status='success' ORDER BY id DESC"),
+        {"pid": portfolio_id}):
+        if account in seen:
+            continue
+        seen.add(account)
+        meta = json.loads(raw or "{}") or {}
+        if meta.get("source") == "guojin_manual_market" and meta.get("cash_balance_cny") is None:
+            yield account
+
+
 def unvalued_source_assets(connection, portfolio_id):
     """Project latest successful original source receipts, never create holdings.
 
@@ -86,4 +103,11 @@ def unvalued_source_assets(connection, portfolio_id):
             result.append({"broker": "binance", "account_ref": ref, **{k:item.get(k) for k in (
                 "asset", "symbol", "quantity", "free", "locked", "valuation", "market_value_cny",
                 "reason_code", "last_good_retained")}})
+    for account in guojin_cash_gaps(connection, portfolio_id):
+        from backend.services.action.ownership import stored_account_ref
+        from types import SimpleNamespace
+        ref = stored_account_ref(portfolio_id, SimpleNamespace(broker="guojin",
+            broker_account_id=account, platform="国金证券"))
+        result.append(dict(broker="guojin", account_ref=ref, asset="CNY", symbol="CASH-CNY:CN",
+                           valuation="UNKNOWN", market_value_cny=None, reason_code="CASH_BALANCE_UNKNOWN"))
     return result

@@ -888,6 +888,8 @@ def get_summary(portfolio_id: int, trend_days: int | None = None, *, record_snap
         ],
     ]
     return {
+        **({key: investment[key] for key in ("valuation_complete", "valuation_scope", "unvalued_assets")}
+           if any(g.get("broker") == "guojin" for g in investment.get("unvalued_assets", [])) else {}),
         **({"hsbc_wealth_quality": totals["hsbc_wealth_quality"]} if "hsbc_wealth_quality" in totals else {}),
         **({"native_wealth_quality": totals["native_wealth_quality"]} if "native_wealth_quality" in totals else {}),
         "net_worth": round(totals["net_worth"], 2),
