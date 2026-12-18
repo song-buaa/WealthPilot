@@ -117,12 +117,30 @@ class SyncRuntime:
         self.cron = config.get("cron_enabled", False) is True and self.write_enabled
         self.hsbc_source = config.get("hsbc_source")
         self.hang_seng_source = config.get("hang_seng_cn_source")
+        self.native_sms_source = config.get("native_sms_source")
+        self.installment_source = config.get("native_installment_source")
         self.fixed_rent = config.get("fixed_rent")
 
     @classmethod
     def configured(cls):
         from pocs.chatgpt_skills.prepare import _private
-        return cls(json.loads(_private(os.environ[CONFIG_ENV])))
+        path = os.environ[CONFIG_ENV]
+        runtime = cls(json.loads(_private(path)))
+        runtime._native_config_path = path
+        return runtime
+
+    def _native_source(self, key, current):
+        # Re-read only the newly introduced opt-in sources. Existing Gmail and
+        # HSBC settings retain their original boot-time behavior.
+        path = getattr(self, "_native_config_path", None)
+        if path is None:
+            return current
+        from pocs.chatgpt_skills.prepare import _private
+        try:
+            config = json.loads(_private(path))
+            return config.get(key) if isinstance(config, dict) else None
+        except (ValueError, OSError):
+            return None
 
     @contextmanager
     def session(self, *, write=False, recurring_rent=False):
@@ -343,6 +361,80 @@ class SyncRuntime:
                            hang_seng.get("rejected", 0), hang_seng.get("error", "NONE"))
         return {"hsbc": hsbc, "hang_seng_cn": hang_seng}
 
+    def poll_native_sms(self):
+        source = self._native_source("native_sms_source", getattr(self, "native_sms_source", None))
+        if not (self.cron and self.contract and isinstance(source, dict) and source.get("enabled") is True):
+            return {"state": "DISABLED"}
+        try:
+            from sqlalchemy.pool import NullPool
+            from app.shared_sqlite import verify, writer_connection
+            from backend.services.portfolio_history.native_bank_spool import Rule, poll_spool
+
+            pid = verify(self.db, self.contract)["portfolio_id"]
+            rules = [Rule.model_validate(raw) for raw in source["rules"]]
+            if not rules or len(rules) > 50 or any(rule.portfolio_id != pid for rule in rules):
+                raise ValueError("NATIVE_BANK_SCOPE_UNVERIFIED")
+            engine = create_engine("sqlite://", poolclass=NullPool,
+                                   creator=lambda: writer_connection(self.db, self.contract))
+            try:
+                folder = private_directory(self.archive / "native-sms-evidence")
+                originals = private_directory(folder / "originals")
+                result = poll_spool(engine, source["spool"], rules, archive=originals)
+            finally:
+                engine.dispose()
+            folder = private_directory(self.archive / "native-sms-evidence")
+            write_private(folder / "status.json", json.dumps(dict(result, checked_at=_now())).encode())
+            return result
+        except Exception as exc:
+            logger.warning("Native SMS evidence poll incomplete: %s", _error(exc))
+            return {"state": "PARTIAL", "error": _error(exc)}
+
+    def poll_native_installment(self):
+        source = self._native_source("native_installment_source", getattr(self, "installment_source", None))
+        if not (self.cron and self.contract and isinstance(source, dict) and source.get("enabled") is True):
+            return {"state": "DISABLED"}
+        try:
+            from sqlalchemy.pool import NullPool
+            from app.shared_sqlite import verify, writer_connection
+            from backend.services.portfolio_history.native_installment_statement import poll_installment_archive
+            if source["portfolio_id"] != verify(self.db, self.contract)["portfolio_id"]:
+                raise ValueError("INSTALLMENT_SCOPE_UNVERIFIED")
+            fd = os.open(self.archive / "gmail-sync.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                folder = private_directory(self.archive / "native-installment-evidence")
+                # Avoid OAuth/network on most five-minute ticks.
+                status = folder / "status.json"
+                if status.exists():
+                    from app.shared_sqlite import private_file
+                    checked = json.loads(private_file(status).read_bytes())["checked_at"]
+                    if (datetime.now(timezone.utc) - datetime.fromisoformat(checked)).total_seconds() < 43200:
+                        return {"state": "RECENTLY_CHECKED"}
+                engine = create_engine("sqlite://", poolclass=NullPool,
+                                       creator=lambda: writer_connection(self.db, self.contract))
+                try:
+                    credentials = _retry(lambda: refresh(self.oauth))
+                    with AuthorizedSession(credentials) as session:
+                        return poll_installment_archive(Gmail(session), engine, folder, source,
+                                                        now=datetime.now(SHANGHAI))
+                finally:
+                    engine.dispose()
+            finally:
+                os.close(fd)
+        except BlockingIOError:
+            return {"state": "BUSY"}
+        except Exception as exc:
+            logger.warning("Native installment poll incomplete: %s", _error(exc))
+            return {"state": "PARTIAL", "error": _error(exc)}
+
+    def poll_financial_notifications(self):
+        banks = self.poll_bank_notifications()
+        native = self.poll_native_sms()
+        installment = self.poll_native_installment()
+        if native["state"] == installment["state"] == "DISABLED":
+            return banks
+        return {"banks": banks, "native_sms": native, "installment": installment}
+
     @staticmethod
     def _eligible(session):
         from datetime import date
@@ -508,6 +600,6 @@ def register_scheduler(scheduler, runtime):
             max_instances=1, misfire_grace_time=3600,
         )
     if minutes := runtime.hsbc_interval():
-        scheduler.add_job(runtime.poll_bank_notifications, trigger="interval", minutes=minutes,
+        scheduler.add_job(runtime.poll_financial_notifications, trigger="interval", minutes=minutes,
                           id="hsbc_notification_poll", replace_existing=True,
                           coalesce=True, max_instances=1, misfire_grace_time=60)

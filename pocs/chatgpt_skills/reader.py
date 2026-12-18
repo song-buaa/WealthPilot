@@ -149,6 +149,8 @@ def _read_details(path, portfolio_id, operation, arguments, *, database_contract
                 for item in items:
                     if not item["value_as_of"]:
                         issues.append("VALUATION_DATE_UNKNOWN")
+                    if item.get("balance_quality") in {"REFERENCE_PARTIAL", "BASELINE_CHANGED"}:
+                        issues.append("NATIVE_BANK_REFERENCE_PARTIAL")
 
                 scope = "Stored manual WealthItems, including excluded/linked items. current_value is CNY; original_value uses currency. Not an additional net-worth total."
             elif operation == "get_investment_details":

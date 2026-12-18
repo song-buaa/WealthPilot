@@ -1,0 +1,191 @@
+"""Normalize explicitly bound bank messages for event-driven wealth maintenance."""
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+import re
+from typing import Literal
+
+Kind = Literal["EXTERNAL_IN", "EXTERNAL_OUT", "INTERNAL", "DRAW", "REPAYMENT_TOTAL",
+               "REPAYMENT_PRINCIPAL", "DUE", "EXPECTED_INTEREST", "FAILED", "OBSERVATION"]
+_MONEY = r"([0-9]+(?:\.[0-9]{1,2})?)"
+
+
+@dataclass(frozen=True)
+class Notice:
+    kind: Kind
+    amount: Decimal
+    business_at: datetime
+    source_ref: str
+    account_ref: str
+    balance_after: Decimal | None = None
+    time_precision: Literal["MINUTE", "DATE"] = "MINUTE"
+    observed_at: datetime | None = None
+    obligation_ref: str | None = None
+
+
+def _day_clock(month, day, hour, minute, received):
+    value = received.replace(month=int(month), day=int(day), hour=int(hour), minute=int(minute),
+                             second=0, microsecond=0)
+    if value.date() > received.date():
+        raise ValueError("NOTICE_BUSINESS_YEAR_UNVERIFIED")
+    return value
+
+
+def parse_cmb_cash(body, received, source_ref, account_ref, suffix):
+    """Only explicit CMB cash notices qualify; product instructions stay observations."""
+    if not body.startswith("【招商银行】") or received.utcoffset() is None:
+        return None
+    account = re.escape(suffix)
+    prefix = rf"【招商银行】您账户{account}于(\d{{2}})月(\d{{2}})日(\d{{2}}):(\d{{2}})"
+    for event, kind in (
+        (rf"银联扣款人民币{_MONEY}元，余额{_MONEY}元（[^）]+）", "EXTERNAL_OUT"),
+        (rf"实时转至他行人民币{_MONEY}，余额{_MONEY}，收款人[^，。]+", "EXTERNAL_OUT"),
+        (rf"收款{_MONEY}元，余额{_MONEY}，备注：.+", "EXTERNAL_IN"),
+        (rf"入账款项，人民币{_MONEY}，余额人民币{_MONEY}。?", "EXTERNAL_IN"),
+    ):
+        if not (m := re.fullmatch(prefix + event, body)):
+            continue
+        return Notice(kind, Decimal(m[5]), _day_clock(*m.groups()[:4], received),
+                      source_ref, account_ref, Decimal(m[6]))
+    if (m := re.fullmatch(rf"【招商银行】您尾号{account}的账户于(\d{{2}})月(\d{{2}})日发起朝朝宝(?:转入|转出)，交易金额：人民币{_MONEY}元。", body)):
+        # The notice gives a date only. Neither a pending instruction nor an
+        # eventual internal transfer changes the combined cash asset.
+        return Notice("INTERNAL", Decimal(m[3]), _day_clock(m[1], m[2], 0, 0, received),
+                      source_ref, account_ref, time_precision="DATE")
+    return None
+
+
+def parse_ccb_draw(body, received, source_ref, account_ref, suffix):
+    """A CCB draw need not contain the marketing name of the loan."""
+    if received.utcoffset() is None:
+        return None
+    m = re.fullmatch(
+        rf"【建设银行】[^，]+，您尾号{re.escape(suffix)}的贷款于(\d{{2}})月(\d{{2}})日在手机银行支用{_MONEY}元，到期日为(\d{{4}})年(\d{{2}})月(\d{{2}})日，即日计息，.+", body)
+    if not m:
+        return None
+    # A date-only loan notice cannot be sequenced within its business day.
+    return Notice("DRAW", Decimal(m[3]), _day_clock(m[1], m[2], 0, 0, received), source_ref, account_ref, time_precision="DATE")
+
+
+def project_amount(initial, boundary, notices, *, liability):
+    """Replay event times from a confirmed opening; preserve ambiguous facts.
+
+    Only exact source duplicate IDs are removed. Business cross-source
+    matching must occur upstream: equal minute/amount is insufficient.
+    """
+    if boundary.utcoffset() is None or initial < 0:
+        raise ValueError("INVALID_BASELINE")
+    notices = list(notices)
+    if len({fact.account_ref for fact in notices}) > 1:
+        raise ValueError("MIXED_ACCOUNT_PROJECTION")
+    amount = initial
+    applied, pending, seen = [], [], {}
+    for fact in sorted(notices, key=lambda n: (n.business_at, n.source_ref)):
+        if fact.business_at.utcoffset() is None or fact.amount <= 0:
+            raise ValueError("INVALID_NOTICE")
+        if prior := seen.get(fact.source_ref):
+            if prior != fact:
+                raise ValueError("SOURCE_REFERENCE_CONFLICT")
+            continue
+        seen[fact.source_ref] = fact
+        if fact.business_at <= boundary:
+            if (fact.business_at == boundary or fact.time_precision == "DATE" and fact.business_at.date() == boundary.date()) and fact.kind in {"DRAW", "REPAYMENT_PRINCIPAL",
+                                                                           "EXTERNAL_IN", "EXTERNAL_OUT"}:
+                pending.append(fact.source_ref)
+            continue
+        delta = {"DRAW": 1, "REPAYMENT_PRINCIPAL": -1} if liability else {"EXTERNAL_IN": 1, "EXTERNAL_OUT": -1}
+        if fact.kind not in delta:
+            if fact.kind == "REPAYMENT_TOTAL":
+                pending.append(fact.source_ref)
+            continue
+        next_value = amount + fact.amount * delta[fact.kind]
+        if next_value < 0:
+            pending.append(fact.source_ref)
+            continue
+        amount = next_value
+        applied.append(fact.source_ref)
+    return {"amount": amount, "applied": applied, "pending": pending,
+            "quality": "ESTIMATE" if applied or pending else "CONFIRMED_BASELINE"}
+
+
+def parse_loan_notice(body, received, source_ref, account_ref, *, bank, contract=None, card=None):
+    """Parse loan-specific facts, never infer a principal leg from gross cash."""
+    if received.utcoffset() is None:
+        return None
+    contract_pattern = re.escape(contract or "")
+    card_pattern = re.escape(card or "")
+    date_pattern = r"(\d{4})\s*[年/-](\d{1,2})[月/-](\d{1,2})日?"
+    patterns = []
+    if bank == "ABC" and contract and card:
+        prefix = rf"【中国农业银行】您的贷款（还款账号尾号{card_pattern}，贷款合约号尾号{contract_pattern}）"
+        patterns = [
+            ("DUE", prefix + rf"还款日为{date_pattern}，应还金额{_MONEY}元，.+"),
+            ("REPAYMENT_TOTAL", prefix + rf"于{date_pattern}偿还{_MONEY}元。"),
+            ("DRAW", prefix + rf"已于{date_pattern}发放，贷款金额{_MONEY}元。.+"),
+        ]
+    elif bank == "BOB" and contract and card:
+        # Bind the full loan-note identifier, independently of the card.
+        prefix = rf"【北京银行】(?:北京银行：)?尊敬的[^，]+，您在北京银行网银/手机银行办理的编号为[0-9A-Z]+合同下借据为{contract_pattern}的贷款，"
+        patterns = [
+            ("DUE", prefix + rf"在{date_pattern}应还的本期贷款本息为人民币{_MONEY}，请确保尾号{card_pattern}银行卡内余额充足，以免影响扣款。"),
+            ("REPAYMENT_TOTAL", prefix + rf"我行已于{date_pattern}从您的还款银行卡{card_pattern}成功扣款归还您本期应还的个贷款项人民币{_MONEY}元，谢谢。"),
+        ]
+    elif bank == "NJ":
+        if card and (m := re.fullmatch(
+                rf"【南京银行】您尾号{card_pattern}的账号于{date_pattern}(\d{{1,2}})时(\d{{1,2}})分支出{_MONEY}元，余额{_MONEY}元，对方户名：[^，]+，摘要：归还贷款", body)):
+            year, month, day, hour, minute, amount, balance = m.groups()
+            at = received.replace(year=int(year), month=int(month), day=int(day),
+                                  hour=int(hour), minute=int(minute), second=0, microsecond=0)
+            if at.date() > received.date():
+                return None
+            return Notice("REPAYMENT_TOTAL", Decimal(amount), at, source_ref, account_ref, Decimal(balance))
+        prefix = r"【南京银行】尊敬的客户，您有\d+笔贷款"
+        patterns = [
+            ("DUE", prefix + rf"将于{date_pattern}扣款。应还本息合计{_MONEY}元,.+"),
+            ("REPAYMENT_TOTAL", prefix + rf"已于{date_pattern}足额扣款，还本息合计{_MONEY}\s*。.+"),
+            ("DRAW", r"【南京银行】尊敬的[^，]+，您的个人额度贷款，金额" + _MONEY + rf"元，于{date_pattern}发放成功，请您注意。"),
+        ]
+    elif bank == "XSRC" and contract and card:
+        m = re.fullmatch(
+            rf"【浙江农信】萧山农商银行温馨提醒：[^，]+，您的借款合同{contract_pattern}本期应付利息预计为{_MONEY}元\(实际金额以系统扣收为准\)，本月预计因使用利率优惠券共为您减免利息金额为{_MONEY}元，请于(\d{{2}})月(\d{{2}})日当天17:00前在尾号为{card_pattern}的账户中存入足额资金；.+", body)
+        if m:
+            at = received.replace(month=int(m[3]), day=int(m[4]), hour=0, minute=0, second=0, microsecond=0)
+            if at.date() >= received.date():
+                return Notice("EXPECTED_INTEREST", Decimal(m[1]), at, source_ref, account_ref, time_precision="DATE")
+    elif bank == "JIEBEI":
+        patterns = [("DUE", rf"【(?:借呗Pro|蚂蚁借呗信用贷)】支付宝借呗Pro{date_pattern}需还{_MONEY}元。还款日将从余额、储蓄卡或余额宝中自动还款。")]
+    for kind, pattern in patterns:
+        if not (m := re.fullmatch(pattern, body)):
+            continue
+        fields = m.groups()
+        if bank == "NJ" and kind == "DRAW":
+            amount, year, month, day = fields
+        else:
+            year, month, day, amount = fields
+        at = received.replace(year=int(year), month=int(month), day=int(day),
+                              hour=0, minute=0, second=0, microsecond=0)
+        if kind != "DUE" and at.date() > received.date():
+            return None
+        return Notice(kind, Decimal(amount), at, source_ref, account_ref, time_precision="DATE")
+    return None
+
+
+def observe_credit_card(body, *, bank_marker, suffix):
+    """Preserve an ordinary-card message for later statement reconciliation.
+
+    This is intentionally a candidate label, not a posted consumption fact.
+    """
+    if not body.startswith(bank_marker) or not re.search(rf"尾号(?:为)?{re.escape(suffix)}(?:的)?(?:龙卡信用卡|信用卡|贷记卡|卡|账户)", body):
+        return None
+    if re.search(r"[eEｅＥ]招贷|快贷|贷款|借据|验证码|动态密码|校验码", body):
+        return None
+    label = "UNRESOLVED"
+    if re.search("失败|未成功|拒绝", body):
+        label = "FAILED"
+    elif re.search("退款|撤销|冲正", body):
+        label = "REVERSAL_CANDIDATE"
+    elif re.search("还款|账单|应还", body):
+        label = "NON_PURCHASE"
+    elif re.search("消费|支付|交易", body):
+        label = "TRANSACTION_CANDIDATE"
+    return {"observation_kind": label, "posting_status": "UNVERIFIED"}

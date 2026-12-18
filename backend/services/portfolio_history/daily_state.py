@@ -171,6 +171,15 @@ def _account(account, items, cutoff, captured):
     }
 
 
+def _confirmed_manual_basis(item):
+    # Native reference facts may arrive after the day boundary. Existing
+    # registered clocks describe the confirmed row, not the live projection.
+    if (item.get("bank_balance") or {}).get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL"}:
+        stored = item.get("stored_current_value")
+        return dict(item, current_value=stored, original_value=stored if item.get("currency") == "CNY" else None)
+    return item
+
+
 def project(day, view, *, source_ref=None, source_hash=None, opening=False):
     cutoff = boundary(day)
     captured = _instant(view.get("captured_at"))
@@ -179,7 +188,7 @@ def project(day, view, *, source_ref=None, source_hash=None, opening=False):
     facts, views = view.get("data_quality", {}), view.get("views", {})
     raw_positions = {r["id"]: r for r in views.get("positions", {}).get("items", [])}
     positions = facts.get("investable_security_inputs") or facts.get("security_inputs") or []
-    manual = {r["id"]: r for r in views.get("get_manual_wealth_items", {}).get("items", [])}
+    manual = {r["id"]: _confirmed_manual_basis(r) for r in views.get("get_manual_wealth_items", {}).get("items", [])}
     by_account = {}
     for position in positions:
         if position.get("account_ref") and position.get("segment") == "投资":
@@ -515,7 +524,8 @@ def _annual_registered_wealth(view, day):
 
     cutoff = boundary(day)
     entries = []
-    for item in view["views"]["get_manual_wealth_items"]["items"]:
+    for raw_item in view["views"]["get_manual_wealth_items"]["items"]:
+        item = _confirmed_manual_basis(raw_item)
         recorded = item.get("updated_at")
         effective = item.get("value_as_of")
         reviewed = item.get("last_verified_at")

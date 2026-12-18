@@ -174,6 +174,8 @@ def read_overview(path, portfolio_id, *, cash_configured=False, now=None, databa
                     if bank["quality"] != "STATEMENT_AT_DATE":
                         issues.append("HSBC_REFERENCE_BALANCE")
                     issues.extend(bank["issues"])
+                if totals.get("native_wealth_quality"):
+                    issues.append("NATIVE_BANK_REFERENCE_PARTIAL")
                 amounts = {f"{name}_minor": _minor(totals[name])
                            for name in ("total_assets", "total_liabilities", "net_worth")}
                 missing_cash = "TIGER_CASH_NOT_SYNCED" in issues
