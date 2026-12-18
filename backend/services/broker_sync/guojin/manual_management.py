@@ -74,7 +74,7 @@ def _version(db, pid, account):
 
 def _symbol(raw):
     m = re.fullmatch(r'(\d{4,5})(?:\.HK|\.HGT:HK|:HK)?', raw or '')
-    if not m:
+    if not m or int(m[1]) == 0:
         raise ValueError('GUOJIN_MANUAL_HGT_SYMBOL_REQUIRED')
     return f'{int(m[1]):04d}.HGT:HK'
 
@@ -85,7 +85,7 @@ def _market(symbols):
     if not codes:
         return {}
     rows = market_quotes(codes, allow_network=True)['quotes']
-    return {symbol: q for symbol,q in zip(symbols,rows) if q.get('status')=='AVAILABLE'
+    return {symbol: q for symbol,q in zip(symbols,rows) if q.get('status')=='AVAILABLE' and q.get('symbol') == symbol.split('.')[0]+':HK'
             and q.get('currency')=='HKD' and q.get('freshness') in {'REALTIME','DELAYED','RECENT_CLOSE'}}
 
 
@@ -111,6 +111,8 @@ def _normalize(db,pid,account,request):
         raise ValueError('GUOJIN_MANUAL_OLDER_OBSERVATION')
     old = {r['symbol']:dict(r) for r in holdings}
     event = request.get('event')
+    for field in ('available_cash_cny','withdrawable_cash_cny'):
+        if request.get(field) is not None: _money(request[field], signed=field=='available_cash_cny')
     if operation == 'calibration':
         if event or request.get('holdings') is None:
             raise ValueError('GUOJIN_MANUAL_CALIBRATION_REQUIRED')
@@ -124,6 +126,8 @@ def _normalize(db,pid,account,request):
             available = _money(row['available_quantity']) if row.get('available_quantity') is not None else None
             if available is not None and available > qty:
                 raise ValueError('GUOJIN_MANUAL_QUANTITY_INVALID')
+            for field in ('reference_price_hkd','broker_cost_hkd','broker_market_value_cny','broker_pnl_cny'):
+                if row.get(field) is not None: _money(row[field], signed=field=='broker_pnl_cny')
             old[symbol] = dict(row,symbol=symbol,quantity=str(qty))
         position_clock = day.isoformat()
     elif operation in {'execution','cash_fact'} and event and position_clock:
@@ -142,8 +146,10 @@ def _normalize(db,pid,account,request):
             if remaining<0: raise ValueError('GUOJIN_MANUAL_QUANTITY_INVALID')
             old[symbol]=dict(row,quantity=str(remaining),available_quantity=None,reference_price_hkd=str(price),broker_cost_hkd=None)
             position_clock=day.isoformat()
+            if event.get('fee_hkd') is not None: _money(event['fee_hkd'])
             cash=None;cash_clock=None # actual settlement is separately confirmed
-        elif event['kind'] not in {'CASH_TRANSFER','DIVIDEND'} or event['direction'] not in {'IN','OUT'} or _money(event['amount_cny'])<=0:
+        elif (event['kind'] not in {'CASH_TRANSFER','DIVIDEND'} or event['direction'] not in {'IN','OUT'}
+              or (event['kind']=='DIVIDEND' and event['direction']!='IN') or _money(event['amount_cny'])<=0):
             raise ValueError('GUOJIN_MANUAL_EVENT_INVALID')
         else:
             cash=None;cash_clock=None
@@ -181,6 +187,8 @@ def preview(session, portfolio_id, request):
     account=_scope(session,portfolio_id); version=_version(session,portfolio_id,account)
     holdings,cash,pclock,cclock=_normalize(session,portfolio_id,account,request)
     prior = {r.symbol: str(r.quantity) for r in _rows(session,portfolio_id,account) if r.vehicle_type != 'CASH'}
+    previous = _latest(session,portfolio_id,account)
+    session.rollback()
     quotes=_market([r['symbol'] for r in holdings]); valued,price_at,issues=_value(account,[dict(r) for r in holdings],cash,quotes)
     from app.fx_service import fx_service, use_daily_valuation
     with use_daily_valuation():
@@ -188,6 +196,7 @@ def preview(session, portfolio_id, request):
     indicative=[dict(symbol=p.symbol,quantity=str(p.quantity),price=str(p.current_price),currency=p.currency,
                      market_value_cny=str((p.market_value*Decimal(str(fx['rate']))).quantize(Decimal('0.01'))) if p.currency=='HKD' and fx and fx.get('rate') is not None else str(p.market_value) if p.currency=='CNY' else None) for p in valued]
     token=secrets.token_hex(32); frozen=dict(pid=portfolio_id,account=account,version=version,request=request,
+        position_confirmed_at=previous.get('position_confirmed_at') if request['operation']=='cash_fact' else None,
         holdings=holdings,cash=cash,positions_as_of=pclock,cash_as_of=cclock)
     fp=_digest(frozen); expiry=datetime.now(timezone.utc)+timedelta(minutes=15)
     with _lock:
@@ -214,18 +223,27 @@ def commit(session,portfolio_id,preview_token,fingerprint,confirmation):
     frozen=pending[2]
     if (frozen['pid'],frozen['account'],frozen['version'])!=(portfolio_id,account,_version(session,portfolio_id,account)):
         raise ValueError('GUOJIN_MANUAL_VERSION_CONFLICT')
+    frozen=dict(frozen)
+    if frozen['request']['operation']!='cash_fact':
+        frozen['position_confirmed_at']=datetime.now(timezone.utc).isoformat()
     result=_publish(session,portfolio_id,account,frozen,key,preview_token)
     with _lock: _pending.pop(preview_token,None)
     return result
 
 
 def _publish(db,pid,account,frozen,key=None,token=None):
+    previous=_latest(db,pid,account)
+    db.rollback()
     holdings=[dict(r) for r in frozen['holdings']]; cash=frozen['cash']
     quotes=_market([r['symbol'] for r in holdings]); positions,price_at,issues=_value(account,holdings,cash,quotes)
     if key is None and len(quotes)!=len(holdings):
         return dict(status='LAST_GOOD_RETAINED')
     info=dict(source=SOURCE,complete=True,empty_confirmed=not positions,issues=issues,positions_as_of=frozen['positions_as_of'],
+              position_confirmed_at=frozen.get('position_confirmed_at'),
               cash_as_of=frozen['cash_as_of'],price_as_of=price_at,manual_inventory=holdings,cash_balance_cny=cash,
+              available_cash_cny=(frozen.get('request') or {}).get('available_cash_cny') if key else previous.get('available_cash_cny'),
+              withdrawable_cash_cny=(frozen.get('request') or {}).get('withdrawable_cash_cny') if key else previous.get('withdrawable_cash_cny'),
+              liquidity_as_of=frozen['request']['business_date'] if key and any(frozen['request'].get(field) is not None for field in ('available_cash_cny','withdrawable_cash_cny')) else previous.get('liquidity_as_of') if not key else None,
               ownership_mode='USER_CONFIRMED',request=frozen.get('request'))
     def reconcile(session,upsert,snapshots):
         if frozen['version']!=_version(session,pid,account):raise ValueError('GUOJIN_MANUAL_VERSION_CONFLICT')
@@ -270,4 +288,4 @@ def refresh():
         db.info['portfolio_id']=pid
         if not active(db,pid,account):return
         holdings,cash,pclock,cclock=_inventory(db,pid,account)
-        _publish(db,pid,account,dict(holdings=holdings,cash=cash,positions_as_of=pclock,cash_as_of=cclock,version=_version(db,pid,account)))
+        _publish(db,pid,account,dict(holdings=holdings,cash=cash,positions_as_of=pclock,cash_as_of=cclock,position_confirmed_at=_latest(db,pid,account).get('position_confirmed_at'),version=_version(db,pid,account)))

@@ -20,6 +20,8 @@ class Holding(BaseModel):
     available_quantity: DecimalString | None = None
     reference_price_hkd: DecimalString | None = None
     broker_cost_hkd: DecimalString | None = None
+    broker_market_value_cny: DecimalString | None = None
+    broker_pnl_cny: DecimalString | None = None
     name: Text | None = None
 
 
@@ -67,6 +69,10 @@ ERRORS = BRIDGE_ERRORS | {"GUOJIN_MANUAL_" + reason for reason in (
     "SCOPE_MISMATCH", "VERSION_CONFLICT", "INELIGIBLE", "CONTENT_CHANGED",
     "PREVIEW_EXPIRED", "CONFIRMATION_REQUIRED", "STORAGE_UNAVAILABLE",
     "EVIDENCE_UNVERIFIED", "EVENT_CONFLICT", "DATE_CONFLICT",
+    "INVALID_AMOUNT", "HGT_SYMBOL_REQUIRED", "QUANTITY_INVALID", "DATE_OR_EVIDENCE_INVALID",
+    "OLDER_OBSERVATION", "CALIBRATION_REQUIRED", "LIMIT", "EVENT_INVALID", "EVENT_ALREADY_RECORDED",
+    "OPERATION_INVALID", "PRICE_UNAVAILABLE", "SCOPE_INVALID", "ACCOUNT_UNPROVEN",
+    "PREVIEW_LIMIT", "PUBLICATION_FAILED", "AUTHORITY_ACTIVE",
 )}
 
 

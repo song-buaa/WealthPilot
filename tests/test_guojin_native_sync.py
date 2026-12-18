@@ -406,6 +406,9 @@ def test_manual_authority_calibration_clear_and_replay(env, monkeypatch):
     from app.fx_service import FXQuote, fx_service
     from backend.services.broker_sync.guojin import manual_management as manual
     assert publish(env).status == 'success'
+    from backend.services.action.models import OrderRecord
+    from backend.services.portfolio_history.models import HistoryEvent, HistoryImport
+    Base.metadata.create_all(env.engine)
     with env.engine.begin() as conn: conn.execute(text(DDL))
     original = fx_service.get_quote
     monkeypatch.setattr(fx_service,'get_quote',lambda src,dst: FXQuote(.8, date.today().isoformat(),'fixture','fixture','current') if src=='HKD' else original(src,dst))
@@ -419,6 +422,13 @@ def test_manual_authority_calibration_clear_and_replay(env, monkeypatch):
         rows=db.query(Position).filter_by(portfolio_id=7,broker='guojin').all();assert len(rows)==1 and rows[0].quantity==6 and rows[0].market_value_cny==240
         assert manual.active(db,7,rows[0].broker_account_id)
         with pytest.raises(ValueError,match='GUOJIN_MANUAL_AUTHORITY_ACTIVE'): env.api.Service(env.config_path).sync_and_persist(db)
+    trade=dict(operation='execution',business_date=request['business_date'],observation_ref='trade fixture',
+               event=dict(event_id='fixture-fill-1',kind='EXECUTION',direction='SELL',symbol='2015.HK',quantity='1',price_hkd='45'))
+    with env.sessions() as db: pre_trade=manual.preview(db,7,trade)
+    with env.sessions() as db: assert manual.commit(db,7,pre_trade['preview_token'],pre_trade['fingerprint'],pre_trade['required_confirmation'])['status']=='COMMITTED'
+    with env.sessions() as db:
+        assert db.query(Position).filter_by(portfolio_id=7,broker='guojin').one().quantity==5
+        with pytest.raises(ValueError,match='GUOJIN_MANUAL_EVENT_ALREADY_RECORDED'): manual.preview(db,7,trade)
     request=dict(request,holdings=[],observation_ref='clear')
     with env.sessions() as db: preview=manual.preview(db,7,request)
     with env.sessions() as db: assert manual.commit(db,7,preview['preview_token'],preview['fingerprint'],preview['required_confirmation'])['status']=='COMMITTED'
