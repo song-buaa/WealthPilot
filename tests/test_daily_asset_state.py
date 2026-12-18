@@ -606,3 +606,23 @@ def test_native_live_reference_cannot_replace_confirmed_boundary():
     projected = daily.project(day, view)
     assert projected["sources"][4]["accounts"][0]["components"][0]["cny_value"] == "120"
     assert cmb["current_value"] == 999
+
+
+def test_guojin_manual_boundary_preserves_security_and_unknown_cash():
+    day = date(2026, 12, 19)
+    cutoff = daily.boundary(day)
+    old = (cutoff - timedelta(hours=2)).isoformat()
+    view = _view(day)
+    a = view["data_quality"]["accounts"][0]
+    a.update(broker="guojin", source="guojin_manual_market", complete=False,
+             account_synced_at=old, positions_as_of=old, cash_as_of=None)
+    item = view["data_quality"]["security_inputs"][1]
+    item.update(price_as_of=old, currency="CNY", market_value_cny=500)
+    result = daily.project(day, view)["sources"][2]["accounts"][0]
+    assert result["source_coverage"] == "PARTIAL"
+    assert result["reason"] == "MANUAL_MARKET_ACCOUNT_INCOMPLETE"
+    assert [c["kind"] for c in result["components"]] == ["SECURITY"]
+    assert result["components"][0]["cny_value"] == "500"
+    a["positions_as_of"] = (cutoff + timedelta(minutes=1)).isoformat()
+    result = daily.project(day, view)["sources"][2]["accounts"][0]
+    assert result["components"][0]["quantity"] is None

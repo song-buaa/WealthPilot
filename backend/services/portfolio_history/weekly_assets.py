@@ -1,13 +1,13 @@
 """Boundary valuation for the six registered sources, independent of return eligibility."""
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 import json
 
 from app.models import WealthItem, WealthItemSnapshot
 from services.broker_sync.models import PositionSnapshot
-from .daily_state import BANK_ITEMS, BJT, SOURCES
+from .daily_state import BANK_ITEMS, BJT, SOURCES, _before, _instant
 from .weekly_returns import DAY, INVALID, boundary, endpoint, fx, runs, spot_value, utc
 
 
@@ -16,6 +16,7 @@ class AssetMark:
     amount: Decimal
     detail: str
     categories: dict[str, Decimal]
+    complete: bool = True
 
 
 def _number(value):
@@ -89,6 +90,69 @@ def bank_mark(session, pid, source, day, owners):
     return AssetMark(total, "；".join(notes) + "；银行流水未核验", {"CASH": total})
 
 
+def _market_day(value):
+    stamp = _instant(value)
+    return stamp.astimezone(BJT).date() if stamp else date.fromisoformat(value)
+
+
+def _manual_guojin_mark(session, run, receipt, native, day):
+    cutoff = boundary(day)
+    confirmed = receipt.get("positions_as_of")
+    if not _before(confirmed, cutoff):
+        return None
+    observed_day = _market_day(confirmed)
+    categories = defaultdict(Decimal)
+    holdings = session.query(PositionSnapshot).filter_by(run_id=run.id, broker=run.broker, account_id=native)
+    missing, count = 0, 0
+    market_days = []
+    for holding in holdings:
+        if holding.vehicle_type == "CASH" or holding.quantity == 0:
+            continue
+        count += 1
+        raw = json.loads(holding.raw_data_json or "{}")
+        quote = raw.get("quote") or {}
+        price_at = quote.get("quote_time") or quote.get("trading_date") or raw.get("price_as_of") or receipt.get("price_as_of")
+        if (not _before(price_at, cutoff) or not day-5*DAY <= _market_day(price_at) < day
+                or holding.quantity < 0 or holding.current_price <= 0):
+            missing += 1
+            continue
+        rate = Decimal(1)
+        if holding.currency != "CNY":
+            quote = receipt.get("fx", {}).get(holding.currency, {})
+            observed = _instant(quote.get("fetched_at"))
+            if (observed is None or observed >= cutoff or not quote.get("rate_date")
+                    or not day-7*DAY <= _market_day(quote["rate_date"]) < day
+                    or quote.get("quality") not in {"current", "stale"} or quote.get("rate") is None):
+                missing += 1
+                continue
+            rate = _number(quote["rate"])
+            if rate <= 0:
+                missing += 1
+                continue
+        market_days.append(_market_day(price_at))
+        categories[holding.economic_asset_class or "OTHER"] += holding.quantity * holding.current_price * rate
+    cash_at = receipt.get("cash_as_of")
+    cash = receipt.get("cash_balance_cny")
+    cash_known = _before(cash_at, cutoff) and cash is not None
+    if cash_known:
+        categories["CASH"] += _number(cash)
+    if not categories:
+        return None
+    detail = f"人工持仓确认 {observed_day}（Run {run.id}）；市场估值 {count-missing}/{count} 项"
+    if cash_known:
+        detail += f"；现金确认 {_market_day(cash_at)}"
+    else:
+        detail += "；现金未知，仅有据证券市值"
+    if missing:
+        detail += "；部分证券行情或汇率缺证"
+    if market_days:
+        detail += f"；行情日 {min(market_days)}–{max(market_days)}"
+    valuation_day = max(market_days) if market_days else _market_day(cash_at)
+    return valuation_day, AssetMark(sum(categories.values()), detail, dict(categories),
+                                                  bool(cash_known and not missing and receipt.get("complete") is True
+                                                       and len(receipt.get("manual_inventory", ())) == count))
+
+
 def guojin_mark(session, pid, owner, day):
     native, book = owner
     # Re-reading a sealed batch does not give it a new valuation date. A recent
@@ -101,6 +165,12 @@ def guojin_mark(session, pid, owner, day):
     for run in runs(session, pid, "GUOJIN", native, day-5*DAY, day).limit(24):
         try:
             receipt = json.loads(run.context_json)
+            if receipt.get("source") == "guojin_manual_market":
+                manual = _manual_guojin_mark(session, run, receipt, native, day)
+                if manual:
+                    as_of, mark = manual
+                    choices.append((as_of, False, mark))
+                continue
             batch = receipt["native_batch"]
             clocks = [datetime.fromisoformat(x) for x in batch["queries"].values()]
             if len(clocks) != 3 or any(x.tzinfo is None for x in clocks):

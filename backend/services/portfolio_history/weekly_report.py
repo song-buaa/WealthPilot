@@ -84,9 +84,10 @@ def asset_sum(marks_by_source):
 
 
 def asset_label(marks_by_source):
-    if len(marks_by_source) == len(NAMES):
+    if len(marks_by_source) == len(NAMES) and all(mark.complete for mark in marks_by_source.values()):
         return "六户资产估值"
-    known = "、".join(name for source, name in NAMES.items() if source in marks_by_source)
+    known = "、".join(name + ("部分" if not marks_by_source[source].complete else "")
+                     for source, name in NAMES.items() if source in marks_by_source)
     return f"有估值小计（{known}）" if known else "无有据估值"
 
 
