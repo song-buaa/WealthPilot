@@ -18,6 +18,7 @@ class Notice:
     source_ref: str
     account_ref: str
     balance_after: Decimal | None = None
+    time_precision: Literal["MINUTE", "DATE"] = "MINUTE"
 
 
 def _day_clock(month, day, hour, minute, received):
@@ -48,7 +49,7 @@ def parse_cmb_cash(body, received, source_ref, account_ref, suffix):
         # The notice gives a date only. Neither a pending instruction nor an
         # eventual internal transfer changes the combined cash asset.
         return Notice("INTERNAL", Decimal(m[3]), _day_clock(m[1], m[2], 0, 0, received),
-                      source_ref, account_ref)
+                      source_ref, account_ref, time_precision="DATE")
     return None
 
 
@@ -61,7 +62,7 @@ def parse_ccb_draw(body, received, source_ref, account_ref, suffix):
     if not m:
         return None
     # A date-only loan notice cannot be sequenced within its business day.
-    return Notice("DRAW", Decimal(m[3]), _day_clock(m[1], m[2], 0, 0, received), source_ref, account_ref)
+    return Notice("DRAW", Decimal(m[3]), _day_clock(m[1], m[2], 0, 0, received), source_ref, account_ref, time_precision="DATE")
 
 
 def project_amount(initial, boundary, notices, *, liability):
@@ -86,7 +87,7 @@ def project_amount(initial, boundary, notices, *, liability):
             continue
         seen[fact.source_ref] = fact
         if fact.business_at <= boundary:
-            if fact.business_at.date() == boundary.date() and fact.kind in {"DRAW", "REPAYMENT_PRINCIPAL",
+            if (fact.business_at == boundary or fact.time_precision == "DATE" and fact.business_at.date() == boundary.date()) and fact.kind in {"DRAW", "REPAYMENT_PRINCIPAL",
                                                                            "EXTERNAL_IN", "EXTERNAL_OUT"}:
                 pending.append(fact.source_ref)
             continue
@@ -148,5 +149,5 @@ def parse_loan_notice(body, received, source_ref, account_ref, *, bank, contract
                               hour=0, minute=0, second=0, microsecond=0)
         if kind != "DUE" and at.date() > received.date():
             return None
-        return Notice(kind, Decimal(amount), at, source_ref, account_ref)
+        return Notice(kind, Decimal(amount), at, source_ref, account_ref, time_precision="DATE")
     return None
