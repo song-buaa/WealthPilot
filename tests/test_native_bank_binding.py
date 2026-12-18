@@ -209,3 +209,6 @@ def test_live_private_native_disable_is_consumed_without_restart(tmp_path):
     assert runtime._native_source("native_sms_source", {"enabled": True})["enabled"] is False
     path.write_text("invalid")
     assert runtime._native_source("native_sms_source", {"enabled": True}) is None
+    for malformed in ("null", "[]", '"unexpected"'):
+        path.write_text(malformed)
+        assert runtime._native_source("native_sms_source", {"enabled": True}) is None

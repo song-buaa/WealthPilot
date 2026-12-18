@@ -137,7 +137,8 @@ class SyncRuntime:
             return current
         from pocs.chatgpt_skills.prepare import _private
         try:
-            return json.loads(_private(path)).get(key)
+            config = json.loads(_private(path))
+            return config.get(key) if isinstance(config, dict) else None
         except (ValueError, OSError):
             return None
 
