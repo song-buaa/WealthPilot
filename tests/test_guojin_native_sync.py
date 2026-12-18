@@ -429,6 +429,23 @@ def test_manual_authority_calibration_clear_and_replay(env, monkeypatch):
     with env.sessions() as db:
         assert db.query(Position).filter_by(portfolio_id=7,broker='guojin').one().quantity==5
         with pytest.raises(ValueError,match='GUOJIN_MANUAL_EVENT_ALREADY_RECORDED'): manual.preview(db,7,trade)
+    # A scheduled valuation keeps the confirmed holdings clock and never fabricates cash.
+    with env.sessions() as db:
+        account=db.query(Position).filter_by(portfolio_id=7,broker='guojin').one().broker_account_id
+        inventory,cash,position_clock,cash_clock=manual._inventory(db,7,account)
+        old_meta=manual._latest(db,7,account)
+        frozen=dict(holdings=inventory,cash=cash,positions_as_of=position_clock,cash_as_of=cash_clock,
+                    position_confirmed_at=old_meta['position_confirmed_at'],version=manual._version(db,7,account))
+        monkeypatch.setattr(manual,'_market',lambda symbols:{})
+        assert manual._publish(db,7,account,frozen)['status']=='LAST_GOOD_RETAINED'
+        assert manual._version(db,7,account)==frozen['version']
+        monkeypatch.setattr(manual,'_market',lambda symbols:{s:dict(price='60',currency='HKD',freshness='RECENT_CLOSE',trading_date=date.today().isoformat()) for s in symbols})
+        assert manual._publish(db,7,account,frozen)['status']=='COMMITTED'
+        row=db.query(Position).filter_by(portfolio_id=7,broker='guojin').one()
+        assert row.quantity==5 and row.market_value_cny==240
+        updated=manual._latest(db,7,account)
+        assert updated['position_confirmed_at']==old_meta['position_confirmed_at']
+        assert updated['cash_balance_cny'] is None and updated['source_completeness']=='PARTIAL'
     request=dict(request,holdings=[],observation_ref='clear')
     with env.sessions() as db: preview=manual.preview(db,7,request)
     with env.sessions() as db: assert manual.commit(db,7,preview['preview_token'],preview['fingerprint'],preview['required_confirmation'])['status']=='COMMITTED'
