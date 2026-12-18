@@ -593,3 +593,16 @@ def test_annual_observation_rolls_back_u1_when_boundary_write_fails(database, mo
     assert daily.read_latest(db, contract, day) is None
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("SELECT count(*) FROM wealth_snapshots").fetchone()[0] == 0
+
+
+def test_native_live_reference_cannot_replace_confirmed_boundary():
+    day = daily.ANNUAL_BOUNDARY_DAY
+    cutoff = daily.boundary(day)
+    view = _view(day)
+    cmb = view["views"]["get_manual_wealth_items"]["items"][0]
+    cmb.update(current_value=999, original_value=None, stored_current_value=120,
+               bank_balance={"scope": "CMB_COMBINED", "quality": "REFERENCE_PARTIAL"},
+               value_as_of="2026-12-31", updated_at=(cutoff-timedelta(hours=1)).isoformat())
+    projected = daily.project(day, view)
+    assert projected["sources"][4]["accounts"][0]["components"][0]["cny_value"] == "120"
+    assert cmb["current_value"] == 999

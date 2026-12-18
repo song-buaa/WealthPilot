@@ -66,6 +66,7 @@ def poll_spool(engine, path, rules, *, now=None, archive=None):
     if not isinstance(payload, list) or len(payload) > 10000:
         raise ValueError("NATIVE_BANK_SPOOL_LIMIT")
     now = now or datetime.now(BJT)
+    stale = now.timestamp() - path.stat().st_mtime > 900
     folder = private_directory(Path(archive)) if archive else None
     counts = dict(recorded=0, replayed=0, unmatched=0, rejected=0, credit_observed=0)
     for value in payload:
@@ -75,7 +76,7 @@ def poll_spool(engine, path, rules, *, now=None, archive=None):
                                               timezone.utc).astimezone(BJT)
             if received > now:
                 raise ValueError("NATIVE_BANK_FUTURE_MESSAGE")
-            if any(word in row.body for word in ("验证码", "动态密码", "校验码")):
+            if any(word in row.body for word in ("验证码", "动态密码", "校验码", "短信密码", "一次性密码")):
                 raise ValueError("NATIVE_BANK_NON_BUSINESS_MESSAGE")
             source = sha256(row.guid.encode()).hexdigest()
             choices = []
@@ -128,4 +129,5 @@ def poll_spool(engine, path, rules, *, now=None, archive=None):
             counts["replayed" if result["replayed"] else "recorded"] += 1
         except (ValueError, KeyError, TypeError, OverflowError):
             counts["rejected"] += 1
-    return dict(counts, state="PARTIAL" if counts["rejected"] or counts["unmatched"] else "OK")
+    return dict(counts, spool_stale=stale,
+                state="PARTIAL" if stale or counts["rejected"] or counts["unmatched"] else "OK")

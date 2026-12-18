@@ -82,7 +82,8 @@ func run() throws {
         guard let guid = string(statement, 1), let sender = string(statement, 2),
               let markers = config.senders[sender] else { throw Failure.query }
         guard let body = string(statement, 4) ?? decode(statement, 5) else { throw Failure.decode }
-        if !body.contains("验证码") && !body.contains("动态密码") && !body.contains("校验码"),
+        if !body.contains("验证码") && !body.contains("动态密码") && !body.contains("校验码")
+           && !body.contains("短信密码") && !body.contains("一次性密码"),
            body.utf8.count <= 8192, markers.contains(where: { !$0.isEmpty && body.contains($0) }) {
             records.append(Notice(rowid: sqlite3_column_int64(statement, 0), guid: guid,
                                   sender: sender, appleNS: sqlite3_column_int64(statement, 3), body: body))
