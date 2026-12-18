@@ -167,20 +167,23 @@ def _value(account,holdings,cash,quotes):
     for row in holdings:
         symbol=row['symbol']; q=quotes.get(symbol)
         if not q:
-            if row.get('reference_price_hkd') is None:
+            reference=row.get('last_good_price_hkd') or row.get('reference_price_hkd')
+            if reference is None:
                 raise ValueError('GUOJIN_MANUAL_PRICE_UNAVAILABLE')
-            quote= _money(row['reference_price_hkd']); issues.append('GUOJIN_PRICE_LAST_GOOD_OR_USER_REFERENCE')
+            quote=_money(reference); issues.append('GUOJIN_PRICE_LAST_GOOD_OR_USER_REFERENCE')
         else:
             quote=Decimal(str(q['price'])); prices.append(q.get('quote_time') or q.get('trading_date'))
         if quote<=0: raise ValueError('GUOJIN_MANUAL_PRICE_UNAVAILABLE')
-        qty=Decimal(row['quantity']); row['reference_price_hkd']=str(quote)
+        qty=Decimal(row['quantity'])
+        if q: row['last_good_price_hkd']=str(quote)
         pos=adapter.to_position(dict(symbol=symbol,raw_symbol=symbol.split('.')[0],name=row.get('name') or symbol,
-            quantity=qty,available_quantity=row.get('available_quantity'),currency='HKD',last_price=quote,market_value=qty*quote),now)
+            quantity=qty,available_quantity=row.get('available_quantity'),currency='HKD',last_price=quote,market_value=qty*quote,
+            security_type='USER_CONFIRMED_HGT_POSITION'),now)
         positions.append(pos.model_copy(update=dict(avg_cost=None,cost_basis=None,unrealized_pnl=None,unrealized_pnl_pct=None,
             raw_data={'source_channel':SOURCE,'security_symbol':symbol.replace('.HGT',''),'user_observation':row,'quote':q})))
     if cash is None: issues.append('CASH_BALANCE_UNKNOWN')
     else: positions.append(cash_position('guojin',account,'CNY',Decimal(cash),now))
-    return positions, min((v for v in prices if v),default=None) if len(prices)==len(holdings) else None,issues
+    return positions, min(prices,default=None) if len(prices)==len(holdings) and all(prices) else None,issues
 
 
 def preview(session, portfolio_id, request):
@@ -271,7 +274,7 @@ def _record_event(session,pid,account,request):
     from backend.services.portfolio_history.period_events import append_period_evidence
     event=request['event']; day=date.fromisoformat(request['business_date']); eid='manual-guojin:'+event['event_id']
     raw=dict(economic_id=eid,source_event_id=eid,kind=event['kind'],business_date=str(day),direction=event['direction'],currency='HKD' if event['kind']=='EXECUTION' else 'CNY')
-    if event['kind']=='EXECUTION':raw.update(instrument_ref=_symbol(event['symbol']).replace('.HGT',''),quantity=event['quantity'],price=event['price_hkd'],native_amount=str(Decimal(event['quantity'])*Decimal(event['price_hkd'])),commission=event.get('fee_hkd'),commission_currency='HKD')
+    if event['kind']=='EXECUTION':raw.update(instrument_ref=_symbol(event['symbol']).replace('.HGT',''),quantity=event['quantity'],price=event['price_hkd'],native_amount=str(Decimal(event['quantity'])*Decimal(event['price_hkd'])*(-1 if event['direction']=='BUY' else 1)),commission=event.get('fee_hkd'),commission_currency='HKD')
     else:
         raw['native_amount']=str(Decimal(event['amount_cny'])*(1 if event['direction']=='IN' else -1))
         if event['kind']=='CASH_TRANSFER':raw.update(transfer_ref=eid,transfer_scope='UNKNOWN')

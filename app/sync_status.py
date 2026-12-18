@@ -47,6 +47,9 @@ def _public_quality(run):
         "time_evidence","price_time_basis", "account_response_at", "account_update_time", "outside_scope",
         "unsupported_assets", "retry_after_seconds", "price_pair", "price_quote_asset", "history_coverage", "history_reason_code", "usdt_relative_reference", "unvalued_assets", "asset_price_times",
         "account_permission_groups", "permission_semantics")}
+    if meta.get("source") == "guojin_manual_market":
+        result.update({key: meta.get(key) for key in
+            ("ownership_mode", "position_confirmed_at", "available_cash_cny", "withdrawable_cash_cny", "liquidity_as_of")})
     # Pre-D1 IBKR cash_as_of was a local download clock. Reusing that last-good
     # must not turn it into authoritative source time in a NEW analysis view.
     # Preserve stored Run/history; only the current quality projection degrades.

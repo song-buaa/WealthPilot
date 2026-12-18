@@ -420,7 +420,17 @@ def test_manual_authority_calibration_clear_and_replay(env, monkeypatch):
     with env.sessions() as db:
         assert manual.commit(db,7,preview['preview_token'],preview['fingerprint'],preview['required_confirmation'])['replayed']
         rows=db.query(Position).filter_by(portfolio_id=7,broker='guojin').all();assert len(rows)==1 and rows[0].quantity==6 and rows[0].market_value_cny==240
-        assert manual.active(db,7,rows[0].broker_account_id)
+        from backend.services.instruments.issuers import direct_issuer
+        from backend.utils.symbol import position_security_symbol
+        from app.utils.position_aggregator import stored_cost_value_cny
+        row=rows[0]
+        assert row.broker_security_type=='USER_CONFIRMED_HGT_POSITION'
+        assert position_security_symbol(row.symbol,row.broker,row.broker_security_type)=='2015:HK'
+        assert direct_issuer(dict(symbol=row.symbol,broker=row.broker,broker_security_type=row.broker_security_type,
+             currency='HKD',economic_asset_class='EQUITY',vehicle_type='COMMON_STOCK')) == direct_issuer(
+             dict(symbol='LI:US',currency='USD',economic_asset_class='EQUITY',vehicle_type='ADR'))
+        assert stored_cost_value_cny(row) is None
+        assert manual.active(db,7,row.broker_account_id)
         with pytest.raises(ValueError,match='GUOJIN_MANUAL_AUTHORITY_ACTIVE'): env.api.Service(env.config_path).sync_and_persist(db)
     trade=dict(operation='execution',business_date=request['business_date'],observation_ref='trade fixture',
                event=dict(event_id='fixture-fill-1',kind='EXECUTION',direction='SELL',symbol='2015.HK',quantity='1',price_hkd='45'))
@@ -446,6 +456,21 @@ def test_manual_authority_calibration_clear_and_replay(env, monkeypatch):
         updated=manual._latest(db,7,account)
         assert updated['position_confirmed_at']==old_meta['position_confirmed_at']
         assert updated['cash_balance_cny'] is None and updated['source_completeness']=='PARTIAL'
+    buy=dict(trade,event=dict(trade['event'],event_id='fixture-fill-2',direction='BUY'))
+    with env.sessions() as db: pre_buy=manual.preview(db,7,buy)
+    with env.sessions() as db: assert manual.commit(db,7,pre_buy['preview_token'],pre_buy['fingerprint'],pre_buy['required_confirmation'])['status']=='COMMITTED'
+    with env.sessions() as db:
+        assert db.query(Position).filter_by(portfolio_id=7,broker='guojin').one().quantity==6
+        events=db.query(HistoryEvent).all()
+        assert len(events)==2
+        from backend.services.portfolio_history.period_performance import _quantity_delta
+        values = [json.loads(event.payload_json) for event in events]
+        assert {Decimal(event['native_amount']) for event in values} == {Decimal('-45'), Decimal('45')}
+        for event in values:
+            assert _quantity_delta(SimpleNamespace(kind='EXECUTION', direction=event['direction'],
+                quantity=Decimal(event['quantity']), quantity_delta=None, native_amount=Decimal(event['native_amount']),
+                cny_amount=None, commission_currency='HKD', commission=None, instrument_ref=event['instrument_ref'])) == (
+                    Decimal('1') if event['direction']=='BUY' else Decimal('-1'))
     request=dict(request,holdings=[],observation_ref='clear')
     with env.sessions() as db: preview=manual.preview(db,7,request)
     with env.sessions() as db: assert manual.commit(db,7,preview['preview_token'],preview['fingerprint'],preview['required_confirmation'])['status']=='COMMITTED'
