@@ -151,3 +151,24 @@ def parse_loan_notice(body, received, source_ref, account_ref, *, bank, contract
             return None
         return Notice(kind, Decimal(amount), at, source_ref, account_ref, time_precision="DATE")
     return None
+
+
+def observe_credit_card(body, *, bank_marker, suffix):
+    """Preserve an ordinary-card message for later statement reconciliation.
+
+    This is intentionally a candidate label, not a posted consumption fact.
+    """
+    if not body.startswith(bank_marker) or not re.search(rf"尾号(?:为)?{re.escape(suffix)}(?:的)?(?:信用卡|卡|账户)", body):
+        return None
+    if re.search(r"[eEｅＥ]招贷|快贷|贷款|借据|验证码|动态密码|校验码", body):
+        return None
+    label = "UNRESOLVED"
+    if re.search("失败|未成功|拒绝", body):
+        label = "FAILED"
+    elif re.search("退款|撤销|冲正", body):
+        label = "REVERSAL_CANDIDATE"
+    elif re.search("还款|账单|应还", body):
+        label = "NON_PURCHASE"
+    elif re.search("消费|支付|交易", body):
+        label = "TRANSACTION_CANDIDATE"
+    return {"observation_kind": label, "posting_status": "UNVERIFIED"}

@@ -48,3 +48,11 @@ def test_explicit_loan_contract_and_reminder_vs_paid():
     assert due.kind == "DUE" and result.kind == "REPAYMENT_TOTAL"
     assert parse_loan_notice(paid, when(22), "b", "loan", **dict(args, contract="4321")) is None
     assert project_amount(Decimal("1000"), when(17), [due, result], liability=True)["amount"] == Decimal("1000")
+
+
+def test_credit_observation_excludes_loan_and_never_claims_posting():
+    from backend.services.portfolio_history.native_bank_notices import observe_credit_card
+    options = dict(bank_marker="【招商银行】", suffix="1234")
+    assert observe_credit_card("【招商银行】您尾号1234信用卡消费人民币500元。", **options) == {
+        "observation_kind": "TRANSACTION_CANDIDATE", "posting_status": "UNVERIFIED"}
+    assert observe_credit_card("【招商银行】您尾号1234信用卡e招贷还款。", **options) is None

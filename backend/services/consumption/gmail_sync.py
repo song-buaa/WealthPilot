@@ -117,6 +117,7 @@ class SyncRuntime:
         self.cron = config.get("cron_enabled", False) is True and self.write_enabled
         self.hsbc_source = config.get("hsbc_source")
         self.hang_seng_source = config.get("hang_seng_cn_source")
+        self.native_sms_source = config.get("native_sms_source")
         self.fixed_rent = config.get("fixed_rent")
 
     @classmethod
@@ -343,6 +344,37 @@ class SyncRuntime:
                            hang_seng.get("rejected", 0), hang_seng.get("error", "NONE"))
         return {"hsbc": hsbc, "hang_seng_cn": hang_seng}
 
+    def poll_native_sms(self):
+        source = getattr(self, "native_sms_source", None)
+        if not (self.cron and self.contract and isinstance(source, dict) and source.get("enabled") is True):
+            return {"state": "DISABLED"}
+        try:
+            from sqlalchemy.pool import NullPool
+            from app.shared_sqlite import verify, writer_connection
+            from backend.services.portfolio_history.native_bank_spool import Rule, poll_spool
+
+            pid = verify(self.db, self.contract)["portfolio_id"]
+            rules = [Rule.model_validate(raw) for raw in source["rules"]]
+            if not rules or len(rules) > 50 or any(rule.portfolio_id != pid for rule in rules):
+                raise ValueError("NATIVE_BANK_SCOPE_UNVERIFIED")
+            engine = create_engine("sqlite://", poolclass=NullPool,
+                                   creator=lambda: writer_connection(self.db, self.contract))
+            try:
+                result = poll_spool(engine, source["spool"], rules)
+            finally:
+                engine.dispose()
+            folder = private_directory(self.archive / "native-sms-evidence")
+            write_private(folder / "status.json", json.dumps(dict(result, checked_at=_now())).encode())
+            return result
+        except Exception as exc:
+            logger.warning("Native SMS evidence poll incomplete: %s", _error(exc))
+            return {"state": "PARTIAL", "error": _error(exc)}
+
+    def poll_financial_notifications(self):
+        banks = self.poll_bank_notifications()
+        native = self.poll_native_sms()
+        return banks if native["state"] == "DISABLED" else {"banks": banks, "native_sms": native}
+
     @staticmethod
     def _eligible(session):
         from datetime import date
@@ -508,6 +540,6 @@ def register_scheduler(scheduler, runtime):
             max_instances=1, misfire_grace_time=3600,
         )
     if minutes := runtime.hsbc_interval():
-        scheduler.add_job(runtime.poll_bank_notifications, trigger="interval", minutes=minutes,
+        scheduler.add_job(runtime.poll_financial_notifications, trigger="interval", minutes=minutes,
                           id="hsbc_notification_poll", replace_existing=True,
                           coalesce=True, max_instances=1, misfire_grace_time=60)
