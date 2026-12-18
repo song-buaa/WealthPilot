@@ -77,3 +77,40 @@ def test_observation_receipt_is_idempotent_and_conflicts_fail_closed(tmp_path):
     from dataclasses import replace
     with factory() as db, pytest.raises(ValueError, match="SOURCE_CONFLICT"):
         record_fact(db, **args, fact=replace(event, amount=Decimal("16")))
+
+
+def test_native_spool_reuses_receipt_without_double_count(tmp_path):
+    import json
+    from backend.services.portfolio_history.native_bank_spool import Rule, poll_spool, APPLE_EPOCH
+    engine = create_engine("sqlite:///" + str(tmp_path / "spool.sqlite"))
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine)
+    boundary = datetime(2026, 12, 18, 15, tzinfo=ZoneInfo("Asia/Shanghai"))
+    with factory.begin() as db:
+        db.execute(text(DDL))
+        db.add(Portfolio(id=1, name="fixture"))
+        db.add(WealthItem(id=10, portfolio_id=1, kind="ASSET", name="fixture",
+                          item_type="bank_cash", category="cash_deposits", currency="CNY",
+                          current_value=100, original_value=100, value_as_of=date(2026, 12, 1)))
+    with factory() as db:
+        item = db.get(WealthItem, 10)
+        identity, version = registered_bank_identity(item), _version(item)
+    with factory() as db:
+        base = confirm_baseline(db, portfolio_id=1, item_id=10, expected_identity=identity,
+                                expected_version=version, amount=Decimal("100"), confirmed_at=boundary,
+                                confirmation_ref="fixture")
+    stamp = boundary.replace(hour=16)
+    spool = tmp_path / "notices.json"
+    spool.write_text(json.dumps([dict(rowid=1,guid="fixture-guid",sender="test",
+                                      appleNS=int((stamp.timestamp()-APPLE_EPOCH)*1e9),
+                                      body="【招商银行】您账户1234于12月18日16:00实时转至他行人民币20.00，余额0.00，收款人测试")]))
+    spool.chmod(0o600)
+    rule = Rule(bank="CMB", sender="test", account_ref="wealth:10", portfolio_id=1,
+                baseline_ref=base["key"], card="1234")
+    assert poll_spool(engine, spool, [rule], now=stamp)["recorded"] == 1
+    assert poll_spool(engine, spool, [rule], now=stamp)["replayed"] == 1
+    from backend.services.portfolio_history.native_bank_binding import read_reference
+    with factory() as db:
+        item = db.get(WealthItem, 10)
+        assert item.current_value == 100
+        assert read_reference(db, item, base["key"])["amount"] == Decimal("80")
