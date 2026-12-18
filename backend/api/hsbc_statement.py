@@ -11,7 +11,7 @@ from fastapi import APIRouter, Header, HTTPException, Request as APIRequest
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from pocs.chatgpt_skills.hsbc_statement import STATEMENT_ERRORS, CommitStatement, PreviewStatement
+from pocs.chatgpt_skills.hsbc_statement import STATEMENT_ERRORS, CommitStatement, HSBCPreviewRequest
 from pocs.chatgpt_skills.prepare import NoRedirect
 
 router = APIRouter(prefix="/hsbc-statement", include_in_schema=False)
@@ -87,15 +87,17 @@ def _read_pdf(file, host):
 
 
 def _statement(operation, request, portfolio):
-    if _host_observation_enabled():
+    calibration = getattr(request, "calibration", None) if operation == "preview" else None
+    manual_commit = operation == "commit" and request.confirmation.startswith("确认汇丰余额校准 ")
+    if _host_observation_enabled() and calibration is None and not manual_commit:
         if operation != "preview":
             raise HTTPException(503, "HSBC_STATEMENT_NOT_CONFIGURED")
         return {"status": "HOST_OBSERVED", "host": _official_https_host(request.file)}
 
     from app.database import get_session
 
-    host = _file_host()
-    if operation == "preview":
+    host = _file_host() if calibration is None and not manual_commit else None
+    if operation == "preview" and calibration is None:
         candidate = _official_https_host(request.file)
         if candidate != host:
             # Only an authenticated caller receives this validated hostname.
@@ -106,9 +108,11 @@ def _statement(operation, request, portfolio):
     except ImportError:
         raise HTTPException(503, "HSBC_STATEMENT_NOT_CONFIGURED") from None
 
-    pdf = _read_pdf(request.file, host) if operation == "preview" else None
+    pdf = _read_pdf(request.file, host) if operation == "preview" and calibration is None else None
     try:
         with get_session() as session:
+            if calibration is not None:
+                return hsbc_statement_update.preview_calibration(session, portfolio, calibration)
             if pdf is not None:
                 return hsbc_statement_update.preview_statement(session, portfolio, pdf)
             return hsbc_statement_update.commit_statement(session, portfolio, request.preview_token,
@@ -133,7 +137,7 @@ async def preview_statement(request: APIRequest, authorization: str | None = Hea
             raise HTTPException(413, "HSBC_STATEMENT_FILE_TOO_LARGE")
         body.extend(chunk)
     try:
-        payload = PreviewStatement.model_validate_json(body)
+        payload = HSBCPreviewRequest.model_validate_json(body)
     except ValidationError:
         raise HTTPException(422, "HSBC_STATEMENT_INVALID_INPUT") from None
     return await run_in_threadpool(_statement, "preview", payload, portfolio)

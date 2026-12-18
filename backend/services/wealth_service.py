@@ -284,8 +284,13 @@ def _item_to_dict(item: WealthItem, session=None) -> dict[str, Any]:
         result.update(current_value=round(float(bank["cny_total"]), 2), original_value=None,
                       currency="MULTI", registered_currency=item.currency, fx_rate_to_cny=None, fx_rate_date=None,
                       balance_quality=bank["quality"], bank_balance=bank,
-                      value_as_of=str(bank["statement_date"]), review_required=True,
+                      value_as_of=str(bank.get("balance_date", bank["statement_date"])), review_required=True,
                       quality_issues=["HSBC_MULTI_CURRENCY", *bank["issues"]])
+        if bank.get("balance_source") == "USER_CONFIRMED_CALIBRATION":
+            # Use the actual confirmation/notice clocks for new boundary captures.
+            observed = max((datetime.fromisoformat(v) for v in
+                            (bank["confirmed_at"], bank.get("last_observed_at")) if v))
+            result.update(last_verified_at=bank["confirmed_at"], updated_at=observed.isoformat())
         result.pop("stored_current_value", None)
         result.pop("valuation_fx", None)
     if session is not None and item.item_type == "bank_cash":
@@ -312,9 +317,13 @@ def _item_to_dict(item: WealthItem, session=None) -> dict[str, Any]:
                 details["confirmed_amount"] = float(reference["baseline_amount"])
             else:
                 details["estimate_basis"] = "INSTALLMENT_PRINCIPAL_ASSUMPTION"
+                details["registered_value_as_of"] = result["value_as_of"]
+                details["registered_updated_at"] = result["updated_at"]
+                result["value_as_of"] = datetime.fromisoformat(reference["confirmed_at"]).date().isoformat()
+                result["updated_at"] = reference["confirmed_at"]
         result.update(bank_balance=details, balance_quality=reference["quality"], review_required=True,
                       quality_issues=[*result["quality_issues"], "BANK_EVENT_COVERAGE_PARTIAL"])
-        if amount is not None and reference.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL"}:
+        if amount is not None and reference.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL", "LOAN_ESTIMATE"}:
             # The single existing row represents the amount; keep its separately
             # confirmed principal or source-currency basis available.
             result.update(current_value=float(amount), stored_current_value=item.current_value,
@@ -561,7 +570,7 @@ def update_item(portfolio_id: int, item_id: int, payload: dict[str, Any]) -> dic
             raise ValueError("HANG_SENG_SMS_MANAGED")
 
         if reference := _native_bank_reference(session, item):
-            if reference.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL"} and reference.get("amount") is not None:
+            if reference.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL", "LOAN_ESTIMATE"} and reference.get("amount") is not None:
                 proposed = payload.get("original_value", payload.get("current_value"))
                 if (proposed is not None and round(float(proposed), 2) == round(float(reference["amount"]), 2)
                         and round(float(proposed), 2) != round(float(item.current_value), 2)):
@@ -657,7 +666,7 @@ def _manual_totals(portfolio_id: int) -> dict[str, float]:
                 bank_quality = {k: bank[k] for k in ("quality", "statement_date", "issues")}
             if reference := _native_bank_reference(session, item):
                 native_quality.append(dict(asset_ref=f"wealth:{item.id}", quality=reference["quality"]))
-                if reference.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL"} and reference.get("amount") is not None:
+                if reference.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL", "LOAN_ESTIMATE"} and reference.get("amount") is not None:
                     if effective:
                         adjustment = float(reference["amount"]) - float(value or 0)
                         if item.kind == "ASSET":

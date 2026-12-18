@@ -145,6 +145,48 @@ def test_confirmed_baseline_guards_and_replay(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="HSBC_STATEMENT_MANAGED"):
         w.update_item(2, 7, {"original_value": 100})
 
+    from pocs.chatgpt_skills.hsbc_statement import BalanceCalibration
+    new_statement = Statement.model_validate(dict(period_start=today-timedelta(days=2),
+        statement_date=today-timedelta(days=1), components=[
+            dict(ref="savings-hkd", kind="SAVINGS", currency="HKD", opening="50", closing="50"),
+            dict(ref="savings-usd", kind="SAVINGS", currency="USD", opening="20", closing="20"),
+            dict(ref="term-hkd", kind="TIME_DEPOSIT", currency="HKD", closing="2000",
+                 maturity_date=today+timedelta(days=30), annual_rate_percent="2.3")]))
+    monkeypatch.setattr(u, "parse_one_statement", lambda raw, bound: new_statement)
+    with db() as s:
+        pdf = u.preview_statement(s, 2, b"second synthetic fixture")
+        u.commit_statement(s, 2, pdf["preview_token"], pdf["fingerprint"], pdf["required_confirmation"])
+    cal = BalanceCalibration(balance_date=str(today), savings_hkd="100", savings_usd="0", term_hkd="2000")
+    same_day = notice("f", "5", today, statement_ref="savings-hkd")
+    later = notice("b", "10", today+timedelta(days=1), statement_ref="savings-hkd")
+    observed = [same_day]
+    monkeypatch.setattr(u, "_bank_notices", lambda *args: iter(observed))
+    with db() as s:
+        before = s.query(WealthItemSnapshot).count()
+        pre = u.preview_calibration(s, 2, cal)
+        assert pre["projection"]["cny_total"] == "1680.00"
+        assert pre["projection"]["quality"] == "USER_CONFIRMED"
+        assert not pre["projection"]["applied"] and "raw_sha256" not in pre
+        assert s.query(WealthItemSnapshot).count() == before
+    args = pre["preview_token"], pre["fingerprint"], pre["required_confirmation"]
+    with db() as s:
+        with pytest.raises(ValueError, match="CONFIRMATION_REQUIRED"):
+            u.commit_statement(s, 2, args[0], args[1], u._confirm(args[1]))
+        assert not u.commit_statement(s, 2, *args)["replayed"]
+    with db() as s:
+        assert u.commit_statement(s, 2, *args)["replayed"]
+        assert s.query(WealthItemSnapshot).count() == before + 1
+        assert s.get(WealthItem, 7).current_value == 7
+        last = u._latest(s, 2)
+        assert last["statement"]["statement_date"] == str(today-timedelta(days=1))
+        assert "raw_sha256" not in last
+        assert u.snapshot_basis(s, s.get(WealthItem, 7), last["snapshot_id"])["balance_source"] == "USER_CONFIRMED_CALIBRATION"
+        observed.extend([later, notice("c", "3", today, statement_ref="savings-hkd")])
+        projected = u._record_projection(s, 2, last, today+timedelta(days=1))
+        assert projected["cny_total"] == Decimal("1688.00")
+        assert projected["applied"] == [later.event_ref]
+        assert "HSBC_CALIBRATION_SAME_DAY_NOTICE_UNVERIFIED" in projected["issues"]
+
 
 def test_hsbc_scheduler_is_separate_and_explicit():
     from types import SimpleNamespace

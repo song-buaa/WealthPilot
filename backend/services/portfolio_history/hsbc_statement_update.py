@@ -1,5 +1,5 @@
 """Owner-bound statement preview, confirmed baseline and current wealth projection."""
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 import json
@@ -46,7 +46,7 @@ def _latest(session, pid, key=None):
     if key is None:
         result = session.execute(text(
             "SELECT receipt_json FROM manual_wealth_receipts WHERE portfolio_id=:pid "
-            "AND preview_id LIKE :prefix ORDER BY preview_id DESC LIMIT 1"),
+            "AND preview_id LIKE :prefix ORDER BY COALESCE(json_extract(receipt_json, '$.calibration.balance_date'), json_extract(receipt_json, '$.statement.statement_date')) DESC, rowid DESC LIMIT 1"),
             {"pid": pid, "prefix": PREFIX + "%"}).scalar()
     else:
         result = session.execute(text(
@@ -139,6 +139,48 @@ def _projection(session, pid, statement, today, *, through=None):
     return dict(state, components=amounts, cny_total=total)
 
 
+def _baseline_date(record):
+    return (record.get("calibration") or record["statement"]).get("balance_date", record["statement"]["statement_date"])
+
+
+def _calibration_statement(record):
+    calibration = record["calibration"]
+    day = date.fromisoformat(calibration["balance_date"])
+    prior = Statement.model_validate(record["statement"])
+    values = calibration["balances"]
+    if set(values) != {c.ref for c in prior.components}:
+        _fail("INVALID_INPUT")
+    components = []
+    for row in prior.components:
+        amount = Decimal(values[row.ref])
+        if row.kind == "TIME_DEPOSIT" and (row.maturity_date <= day or amount != row.closing):
+            # The existing terms may not be carried onto an unverified new deposit.
+            _fail("INVALID_INPUT")
+        components.append(row.model_copy(update=dict(closing=amount, rows=[],
+            opening=amount if row.kind == "SAVINGS" else None)))
+    return Statement(period_start=day, statement_date=day, components=components)
+
+
+def _record_projection(session, pid, record, today, *, through=None):
+    if "calibration" not in record:
+        return _projection(session, pid, Statement.model_validate(record["statement"]), today, through=through)
+    statement = _calibration_statement(record)
+    as_of = through or today
+    projection = _projection(session, pid, statement, today, through=as_of)
+    same_day = {n.event_ref for n in _bank_notices(session, pid, statement)
+                if n.business_date == statement.statement_date}
+    if same_day - set(record["calibration"]["known_same_day_notice_refs"]):
+        projection["quality"] = "GAP_OR_STALE"
+        projection["issues"].append("HSBC_CALIBRATION_SAME_DAY_NOTICE_UNVERIFIED")
+    if projection["quality"] == "STATEMENT_AT_DATE":
+        projection["quality"] = "USER_CONFIRMED"
+    projection.update(statement_date=record["statement"]["statement_date"],
+                      balance_date=statement.statement_date.isoformat(),
+                      balance_source="USER_CONFIRMED_CALIBRATION",
+                      confirmed_at=record["calibration"]["confirmed_at"])
+    return projection
+
+
 def _poll_issue(session):
     try:
         paths = session.execute(text("PRAGMA database_list")).all()
@@ -164,10 +206,9 @@ def current_balance(session, item):
     try:
         if not configured_daily_path():
             _fail("FX_UNAVAILABLE")
-        result = _projection(session, item.portfolio_id, Statement.model_validate(base["statement"]),
-                             datetime.now(BJT).date())
+        result = _record_projection(session, item.portfolio_id, base, datetime.now(BJT).date())
         if issue := _poll_issue(session):
-            if result["quality"] != "STATEMENT_AT_DATE":
+            if result["quality"] not in {"STATEMENT_AT_DATE", "USER_CONFIRMED"}:
                 result["quality"] = "GAP_OR_STALE"
             result["issues"].append(issue)
         return json.loads(_json(result))
@@ -177,8 +218,8 @@ def current_balance(session, item):
                     issues=["HSBC_BALANCE_LAST_GOOD"])
 
 
-def _confirm(fingerprint):
-    return "确认校准汇丰结单 " + fingerprint[:12]
+def _confirm(fingerprint, manual=False):
+    return ("确认汇丰余额校准 " if manual else "确认校准汇丰结单 ") + fingerprint[:12]
 
 
 def preview_statement(session, portfolio_id, pdf_bytes):
@@ -191,14 +232,13 @@ def preview_statement(session, portfolio_id, pdf_bytes):
         _fail("PDF_UNVERIFIED")
     now = datetime.now(BJT)
     prior = _latest(session, portfolio_id)
-    if prior and statement.statement_date.isoformat() < prior["statement"]["statement_date"]:
+    if prior and statement.statement_date.isoformat() < _baseline_date(prior):
         _fail("OLDER_THAN_CURRENT_BASELINE")
     projection = _projection(session, portfolio_id, statement, now.date())
     previous_at_statement = None
     if prior:
-        previous_at_statement = _projection(session, portfolio_id,
-                                            Statement.model_validate(prior["statement"]), now.date(),
-                                            through=statement.statement_date)
+        previous_at_statement = _record_projection(session, portfolio_id, prior, now.date(),
+                                                   through=statement.statement_date)
     token = secrets.token_hex(32)
     frozen = _json(dict(portfolio_id=portfolio_id, asset_ref="wealth:7", statement=statement.model_dump(mode="json"),
                         raw_sha256=_digest(pdf_bytes), key=PREFIX + statement.statement_date.isoformat(),
@@ -232,10 +272,55 @@ def preview_statement(session, portfolio_id, pdf_bytes):
     return dict(public, preview_token=token, fingerprint=fingerprint, required_confirmation=_confirm(fingerprint))
 
 
+def preview_calibration(session, portfolio_id, calibration):
+    if not _available(session):
+        _fail("STORAGE_UNAVAILABLE")
+    item, _ = _binding(session, portfolio_id)
+    prior = _latest(session, portfolio_id)
+    if prior is None:
+        _fail("INELIGIBLE")
+    now = datetime.now(BJT)
+    try:
+        day = date.fromisoformat(calibration.balance_date)
+    except ValueError:
+        _fail("INVALID_INPUT")
+    if day > now.date() or day.isoformat() < _baseline_date(prior):
+        _fail("OLDER_THAN_CURRENT_BASELINE" if day <= now.date() else "INVALID_INPUT")
+    balances = {ref: str(Decimal(getattr(calibration, ref.replace("-", "_"))).quantize(Decimal("0.01")))
+                for ref in ("savings-hkd", "savings-usd", "term-hkd")}
+    manual = dict(balance_date=day.isoformat(), balances=balances,
+                  confirmed_at=now.isoformat(), known_same_day_notice_refs=[])
+    record = dict(portfolio_id=portfolio_id, asset_ref="wealth:7", statement=prior["statement"],
+                  calibration=manual, previous_balance=current_balance(session, item),
+                  expected_version=_version(item), owner_identity=registered_bank_identity(item),
+                  prior_fingerprint=prior["fingerprint"], expires_at=(now + timedelta(minutes=15)).isoformat())
+    baseline = _calibration_statement(record)
+    manual["known_same_day_notice_refs"] = sorted({n.event_ref for n in _bank_notices(session, portfolio_id, baseline)
+                                                  if n.business_date == day})
+    record["projection"] = _record_projection(session, portfolio_id, record, now.date())
+    token = secrets.token_hex(32)
+    token_key = _digest(token.encode())
+    record["key"] = PREFIX + day.isoformat() + ":calibration:" + token_key
+    frozen = _json(record)
+    fingerprint = _digest((token_key + frozen).encode())
+    with _lock:
+        tick = time.monotonic()
+        for expired in [key for key, (ttl, _, _) in _pending.items() if ttl <= tick]:
+            del _pending[expired]
+        if len(_pending) >= 16:
+            _fail("STORAGE_UNAVAILABLE")
+        _pending[token_key] = tick + 900, frozen, None
+    # The manual form deliberately contains no PDF bytes/hash or historical rows.
+    return dict(asset_ref=record["asset_ref"], calibration=calibration.model_dump(mode="json"),
+                previous_balance=record["previous_balance"], projection=json.loads(_json(record["projection"])),
+                expires_at=record["expires_at"], preview_token=token, fingerprint=fingerprint,
+                required_confirmation=_confirm(fingerprint, manual=True))
+
+
 def commit_statement(session, portfolio_id, preview_token, fingerprint, confirmation):
     if not all(isinstance(x, str) and re.fullmatch("[a-f0-9]{64}", x) for x in (preview_token, fingerprint)):
         _fail("INVALID_INPUT")
-    if confirmation != _confirm(fingerprint):
+    if confirmation not in {_confirm(fingerprint), _confirm(fingerprint, manual=True)}:
         _fail("CONFIRMATION_REQUIRED")
     token_key = _digest(preview_token.encode())
     with _lock:
@@ -249,6 +334,8 @@ def commit_statement(session, portfolio_id, preview_token, fingerprint, confirma
             {"pid": portfolio_id, "prefix": PREFIX + "%", "fp": fingerprint}).scalar()
         if saved:
             record = json.loads(saved)
+            if confirmation != _confirm(fingerprint, manual="calibration" in record):
+                _fail("CONFIRMATION_REQUIRED")
             if record["token_sha256"] != token_key:
                 _fail("CONTENT_CHANGED")
             session.rollback()
@@ -256,6 +343,9 @@ def commit_statement(session, portfolio_id, preview_token, fingerprint, confirma
         if frozen is None or time.monotonic() >= expires:
             _fail("PREVIEW_EXPIRED")
         record = json.loads(frozen)
+        manual = "calibration" in record
+        if confirmation != _confirm(fingerprint, manual=manual):
+            _fail("CONFIRMATION_REQUIRED")
         if record["portfolio_id"] != portfolio_id or _digest((token_key + frozen).encode()) != fingerprint:
             _fail("CONTENT_CHANGED")
         item, _ = _binding(session, portfolio_id)
@@ -269,19 +359,24 @@ def commit_statement(session, portfolio_id, preview_token, fingerprint, confirma
             session.rollback()
             return dict(status="COMMITTED", audit_ref=existing["key"], projection=existing["projection"], replayed=True)
         now = datetime.now(BJT)
-        statement = Statement.model_validate(record["statement"])
-        state = _projection(session, portfolio_id, statement, now.date())
+        state = _record_projection(session, portfolio_id, record, now.date())
         if _json(state) != _json(record["projection"]):
             _fail("VERSION_CONFLICT")
-        # Existing bank evidence private archive. No PDF leaves this host.
-        from backend.services.consumption.gmail_auth import private_directory, write_private
-        from backend.services.consumption.gmail_sync import CONFIG_ENV
-        config = json.loads(private_file(Path(os.environ[CONFIG_ENV])).read_bytes())
-        dest = private_directory(Path(config["archive"]) / "hsbc-evidence") / (record["raw_sha256"] + ".pdf")
-        if not dest.exists():
-            write_private(dest, raw)
-        if _digest(private_file(dest).read_bytes()) != record["raw_sha256"]:
-            _fail("ARCHIVE_MISMATCH")
+        if manual:
+            record["calibration"]["previewed_at"] = record["calibration"]["confirmed_at"]
+            record["calibration"]["confirmed_at"] = now.isoformat()
+            state["confirmed_at"] = now.isoformat()
+            record["projection"] = state
+        if not manual:
+            # Existing bank evidence private archive. No PDF leaves this host.
+            from backend.services.consumption.gmail_auth import private_directory, write_private
+            from backend.services.consumption.gmail_sync import CONFIG_ENV
+            config = json.loads(private_file(Path(os.environ[CONFIG_ENV])).read_bytes())
+            dest = private_directory(Path(config["archive"]) / "hsbc-evidence") / (record["raw_sha256"] + ".pdf")
+            if not dest.exists():
+                write_private(dest, raw)
+            if _digest(private_file(dest).read_bytes()) != record["raw_sha256"]:
+                _fail("ARCHIVE_MISMATCH")
         record.update(fingerprint=fingerprint, token_sha256=token_key, items=[], committed_at=now.isoformat())
         snapshot = WealthItemSnapshot(item_id=ITEM, value=float(state["cny_total"]), value_as_of=now.date(),
                                       created_at=now.replace(tzinfo=None))

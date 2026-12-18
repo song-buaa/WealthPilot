@@ -174,9 +174,13 @@ def _account(account, items, cutoff, captured):
 def _confirmed_manual_basis(item):
     # Native reference facts may arrive after the day boundary. Existing
     # registered clocks describe the confirmed row, not the live projection.
-    if (item.get("bank_balance") or {}).get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL"}:
+    bank = item.get("bank_balance") or {}
+    if bank.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL", "LOAN_ESTIMATE"}:
         stored = item.get("stored_current_value")
-        return dict(item, current_value=stored, original_value=stored if item.get("currency") == "CNY" else None)
+        result = dict(item, current_value=stored, original_value=stored if item.get("currency") == "CNY" else None)
+        if bank.get("scope") == "LOAN_ESTIMATE" and "registered_value_as_of" in bank:
+            result.update(value_as_of=bank["registered_value_as_of"], updated_at=bank["registered_updated_at"])
+        return result
     return item
 
 

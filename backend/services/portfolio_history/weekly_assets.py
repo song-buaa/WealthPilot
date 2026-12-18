@@ -59,7 +59,9 @@ def bank_mark(session, pid, source, day, owners):
             if bank:
                 when = bank.get("last_observed_at")
                 when = datetime.fromisoformat(when).astimezone(BJT).strftime("%m-%d %H:%M BJT") if when else "无后续通知"
-                note = (f"汇丰结单 {bank['statement_date']}；观察 {when}；"
+                basis = (f"汇丰人工确认 {bank['balance_date']}" if bank.get("balance_source") == "USER_CONFIRMED_CALIBRATION"
+                         else f"汇丰结单 {bank['statement_date']}")
+                note = (f"{basis}；观察 {when}；"
                         f"价值状态 {bank['quality']}（录入 {_bjt(record.created_at):%m-%d %H:%M} BJT）")
                 if bank["issues"]:
                     note += "；" + "、".join(bank["issues"])
