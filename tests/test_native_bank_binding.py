@@ -175,3 +175,23 @@ def test_installment_estimate_is_separate_from_confirmed_liability(tmp_path, mon
     assert row["bank_balance"]["estimate_basis"] == "INSTALLMENT_PRINCIPAL_ASSUMPTION"
     assert "confirmed_amount" not in row["bank_balance"]
     assert wealth_service._manual_totals(1)["liabilities"] == 100
+
+
+def test_unversioned_wealth_snapshot_retains_confirmed_basis(tmp_path, monkeypatch):
+    from app.models import WealthSnapshot
+    from backend.services import wealth_service
+    engine = create_engine("sqlite:///" + str(tmp_path / "aggregate.sqlite"))
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine)
+    with factory.begin() as db:
+        db.add(Portfolio(id=1, name="fixture"))
+    monkeypatch.setattr(wealth_service, "get_session", factory)
+    totals = dict(total_assets=80, total_liabilities=30, net_worth=50, non_investment_assets=80,
+                  investment_assets=0, investment_profit_loss=0, pension_benefit_value=0,
+                  native_wealth_quality=[{"quality": "REFERENCE_PARTIAL"}],
+                  native_asset_adjustment=-20, native_liability_adjustment=10)
+    wealth_service._record_aggregate_snapshot(1, totals)
+    with factory() as db:
+        snapshot = db.query(WealthSnapshot).one()
+        assert (snapshot.total_assets, snapshot.total_liabilities, snapshot.net_worth) == (100, 20, 80)
+    assert totals["net_worth"] == 50

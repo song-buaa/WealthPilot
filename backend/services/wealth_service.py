@@ -560,6 +560,13 @@ def update_item(portfolio_id: int, item_id: int, payload: dict[str, Any]) -> dic
         if managed(session, item):
             raise ValueError("HANG_SENG_SMS_MANAGED")
 
+        if reference := _native_bank_reference(session, item):
+            if reference.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL"} and reference.get("amount") is not None:
+                proposed = payload.get("original_value", payload.get("current_value"))
+                if (proposed is not None and round(float(proposed), 2) == round(float(reference["amount"]), 2)
+                        and round(float(proposed), 2) != round(float(item.current_value), 2)):
+                    raise ValueError("NATIVE_BANK_REFERENCE_CONFIRMATION_REQUIRED")
+
         merged = {key: getattr(item, key) for key in ("kind", "name", "item_type", "current_value")}
         merged.update(payload)
         kind, item_type, category, _ = _validate_payload(merged)
@@ -639,6 +646,7 @@ def _manual_totals(portfolio_id: int) -> dict[str, float]:
         liability_categories: dict[str, float] = {}
         bank_quality = None
         native_quality = []
+        native_asset_adjustment = native_liability_adjustment = 0.0
         for item in items:
             effective = item.included_in_net_worth and not item.already_investment_accounted
             value = item.current_value
@@ -650,6 +658,12 @@ def _manual_totals(portfolio_id: int) -> dict[str, float]:
             if reference := _native_bank_reference(session, item):
                 native_quality.append(dict(asset_ref=f"wealth:{item.id}", quality=reference["quality"]))
                 if reference.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL"} and reference.get("amount") is not None:
+                    if effective:
+                        adjustment = float(reference["amount"]) - float(value or 0)
+                        if item.kind == "ASSET":
+                            native_asset_adjustment += adjustment
+                        else:
+                            native_liability_adjustment += adjustment
                     value = reference["amount"]
             value = float(value or 0)
             if item.kind == "ASSET":
@@ -690,7 +704,9 @@ def _manual_totals(portfolio_id: int) -> dict[str, float]:
             "asset_categories": by_category,
             "liability_categories": liability_categories,
             **({"hsbc_wealth_quality": bank_quality} if bank_quality else {}),
-            **({"native_wealth_quality": native_quality} if native_quality else {}),
+            **({"native_wealth_quality": native_quality,
+                "native_asset_adjustment": native_asset_adjustment,
+                "native_liability_adjustment": native_liability_adjustment} if native_quality else {}),
         }
     finally:
         session.close()
@@ -732,12 +748,23 @@ def _current_totals(portfolio_id: int) -> dict[str, Any]:
         "asset_categories": manual["asset_categories"],
         "liability_categories": manual["liability_categories"],
         **({"hsbc_wealth_quality": manual["hsbc_wealth_quality"]} if "hsbc_wealth_quality" in manual else {}),
-        **({"native_wealth_quality": manual["native_wealth_quality"]} if "native_wealth_quality" in manual else {}),
+        **({key: manual[key] for key in ("native_wealth_quality", "native_asset_adjustment",
+                                        "native_liability_adjustment")} if "native_wealth_quality" in manual else {}),
     }
 
 
 def _record_aggregate_snapshot(portfolio_id: int, totals: dict[str, Any] | None = None) -> None:
     totals = _current_totals(portfolio_id) if totals is None else totals
+    # The unversioned historical aggregate has no quality/observation field.
+    # Preserve the confirmed registration there; reference is live-only.
+    if "native_wealth_quality" in totals:
+        totals = dict(totals)
+        assets = totals.get("native_asset_adjustment", 0)
+        liabilities = totals.get("native_liability_adjustment", 0)
+        totals["total_assets"] -= assets
+        totals["non_investment_assets"] -= assets
+        totals["total_liabilities"] -= liabilities
+        totals["net_worth"] = totals["total_assets"] - totals["total_liabilities"]
     session = get_session()
     try:
         # Append current observations without rewriting historical scope. Repeated
