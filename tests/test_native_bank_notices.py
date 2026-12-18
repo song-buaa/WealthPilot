@@ -116,3 +116,43 @@ def test_nanjing_explicit_dated_draw_alternate_template():
     assert notice.kind == "DRAW" and notice.amount == Decimal("10000")
     assert notice.business_at.date().isoformat() == "2026-11-25" and notice.time_precision == "DATE"
     assert project_amount(Decimal("130000"), when(18, 15, 20), [notice], liability=True)["amount"] == Decimal("130000")
+
+
+def test_cmb_dated_realtime_credit_reconciles_with_later_sweep_without_fabricating_clock():
+    from dataclasses import replace
+
+    def credit(amount, balance, observed, ref, *, suffix="1234", day=18):
+        return parse_cmb_cash(
+            f"【招商银行】您账户{suffix}于12月{day}日他行实时转入人民币{amount}，余额{balance}，付方测试",
+            observed, ref, "cash", "1234",
+        )
+
+    boundary = when(18, 15, 0)
+    first = credit("6.00", "6.00", when(18, 21, 1), "a")
+    second = credit("4.00", "10.00", when(18, 21, 2), "b")
+    third = credit("4.00", "14.00", when(18, 21, 3), "c")
+    sweep = parse_cmb_cash("【招商银行】您尾号1234的账户于12月18日发起朝朝宝转入，交易金额：人民币14元。",
+                           when(18, 21, 5), "s", "cash", "1234")
+    sweep = replace(sweep, observed_at=when(18, 21, 5))
+    earlier = credit("8.00", "8.00", when(18, 12), "previous")
+    assert first.kind == "EXTERNAL_IN" and first.time_precision == "DATE_REALTIME"
+    assert first.business_at == when(18, 0) and first.observed_at == when(18, 21, 1)
+    assert credit("6.00", "6.00", when(18, 21, 1), "wrong", suffix="9999") is None
+    notices = [earlier, first, second, third, sweep, second]
+    result = project_amount(Decimal("100"), boundary, notices, liability=False)
+    assert result["amount"] == Decimal("114") and result["quality"] == "ESTIMATE"
+    assert result["applied"] == ["a", "b", "c"]
+    for ambiguous in (
+        [first, second, third],  # no later sweep
+        [first, replace(second, balance_after=Decimal("11")), third, sweep],
+        [first, second, third, replace(sweep, observed_at=when(18, 12))],
+        [first, second, replace(third, observed_at=when(19, 0)), sweep],
+    ):
+        result = project_amount(Decimal("100"), boundary, ambiguous, liability=False)
+        assert result["amount"] == Decimal("100") and result["pending"]
+    # A whole earlier business day remains included even with a late delivery.
+    delayed = credit("6.00", "6.00", when(18, 21, 1), "old", day=17)
+    assert project_amount(Decimal("100"), boundary, [delayed], liability=False)["amount"] == 100
+    # Later dates need no intraday boundary bridge.
+    later = credit("6.00", "6.00", when(19, 21, 1), "next", day=19)
+    assert project_amount(Decimal("100"), boundary, [later, later], liability=False)["amount"] == 106
