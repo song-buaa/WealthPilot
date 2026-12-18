@@ -175,7 +175,7 @@ def observe_credit_card(body, *, bank_marker, suffix):
 
     This is intentionally a candidate label, not a posted consumption fact.
     """
-    if not body.startswith(bank_marker) or not re.search(rf"尾号(?:为)?{re.escape(suffix)}(?:的)?(?:信用卡|卡|账户)", body):
+    if not body.startswith(bank_marker) or not re.search(rf"尾号(?:为)?{re.escape(suffix)}(?:的)?(?:龙卡信用卡|信用卡|贷记卡|卡|账户)", body):
         return None
     if re.search(r"[eEｅＥ]招贷|快贷|贷款|借据|验证码|动态密码|校验码", body):
         return None
