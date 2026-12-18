@@ -45,8 +45,11 @@ func ownerOnly(_ url: URL, mode: Int) throws {
           values[.type] as? FileAttributeType != .typeSymbolicLink else { throw Failure.config }
 }
 func run() throws {
-    guard CommandLine.arguments.count == 2 else { throw Failure.config }
-    let configURL = URL(fileURLWithPath: CommandLine.arguments[1])
+    guard CommandLine.arguments.count <= 2 else { throw Failure.config }
+    let configURL = CommandLine.arguments.count == 2
+        ? URL(fileURLWithPath: CommandLine.arguments[1])
+        : FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+            "Library/Application Support/WealthPilotSMSResearch/production-config.json")
     try ownerOnly(configURL, mode: 0o600)
     let config = try JSONDecoder().decode(Config.self, from: Data(contentsOf: configURL))
     guard config.database.hasPrefix("/"), config.output.hasPrefix("/"), !config.senders.isEmpty,
