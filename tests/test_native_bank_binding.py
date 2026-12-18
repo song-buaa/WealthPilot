@@ -195,3 +195,17 @@ def test_unversioned_wealth_snapshot_retains_confirmed_basis(tmp_path, monkeypat
         snapshot = db.query(WealthSnapshot).one()
         assert (snapshot.total_assets, snapshot.total_liabilities, snapshot.net_worth) == (100, 20, 80)
     assert totals["net_worth"] == 50
+
+
+def test_live_private_native_disable_is_consumed_without_restart(tmp_path):
+    import json
+    from backend.services.consumption.gmail_sync import SyncRuntime
+    path = tmp_path / "config.json"
+    runtime = object.__new__(SyncRuntime)
+    runtime._native_config_path = str(path)
+    path.write_text(json.dumps({"native_sms_source": {"enabled": True}})); path.chmod(0o600)
+    assert runtime._native_source("native_sms_source", None)["enabled"] is True
+    path.write_text(json.dumps({"native_sms_source": {"enabled": False}}))
+    assert runtime._native_source("native_sms_source", {"enabled": True})["enabled"] is False
+    path.write_text("invalid")
+    assert runtime._native_source("native_sms_source", {"enabled": True}) is None

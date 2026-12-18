@@ -124,7 +124,22 @@ class SyncRuntime:
     @classmethod
     def configured(cls):
         from pocs.chatgpt_skills.prepare import _private
-        return cls(json.loads(_private(os.environ[CONFIG_ENV])))
+        path = os.environ[CONFIG_ENV]
+        runtime = cls(json.loads(_private(path)))
+        runtime._native_config_path = path
+        return runtime
+
+    def _native_source(self, key, current):
+        # Re-read only the newly introduced opt-in sources. Existing Gmail and
+        # HSBC settings retain their original boot-time behavior.
+        path = getattr(self, "_native_config_path", None)
+        if path is None:
+            return current
+        from pocs.chatgpt_skills.prepare import _private
+        try:
+            return json.loads(_private(path)).get(key)
+        except (ValueError, OSError):
+            return None
 
     @contextmanager
     def session(self, *, write=False, recurring_rent=False):
@@ -346,7 +361,7 @@ class SyncRuntime:
         return {"hsbc": hsbc, "hang_seng_cn": hang_seng}
 
     def poll_native_sms(self):
-        source = getattr(self, "native_sms_source", None)
+        source = self._native_source("native_sms_source", getattr(self, "native_sms_source", None))
         if not (self.cron and self.contract and isinstance(source, dict) and source.get("enabled") is True):
             return {"state": "DISABLED"}
         try:
@@ -374,7 +389,7 @@ class SyncRuntime:
             return {"state": "PARTIAL", "error": _error(exc)}
 
     def poll_native_installment(self):
-        source = getattr(self, "installment_source", None)
+        source = self._native_source("native_installment_source", getattr(self, "installment_source", None))
         if not (self.cron and self.contract and isinstance(source, dict) and source.get("enabled") is True):
             return {"state": "DISABLED"}
         try:
