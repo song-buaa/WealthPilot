@@ -114,3 +114,64 @@ def test_native_spool_reuses_receipt_without_double_count(tmp_path):
         item = db.get(WealthItem, 10)
         assert item.current_value == 100
         assert read_reference(db, item, base["key"])["amount"] == Decimal("80")
+
+
+def test_cmb_reference_projects_once_preserves_confirmed_row(tmp_path, monkeypatch):
+    from backend.services import wealth_service
+    from backend.services.portfolio_history.native_bank_binding import record_fact
+    from backend.services.portfolio_history.native_bank_notices import Notice
+    engine = create_engine("sqlite:///" + str(tmp_path / "cmb.sqlite"))
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine)
+    boundary = datetime(2026, 12, 18, 15, tzinfo=ZoneInfo("Asia/Shanghai"))
+    with factory.begin() as db:
+        db.execute(text(DDL))
+        db.add(Portfolio(id=1, name="fixture"))
+        db.add(WealthItem(id=6, portfolio_id=1, kind="ASSET", name="fixture", item_type="bank_cash",
+                          category="cash_deposits", currency="CNY", current_value=100, original_value=100,
+                          value_as_of=date(2026, 12, 18)))
+    with factory() as db:
+        item = db.get(WealthItem, 6)
+        identity, version = registered_bank_identity(item), _version(item)
+    with factory() as db:
+        base = confirm_baseline(db, portfolio_id=1, item_id=6, expected_identity=identity, expected_version=version,
+                                amount=Decimal("100"), confirmed_at=boundary, confirmation_ref="fixture",
+                                scope="CMB_COMBINED")
+    with factory() as db:
+        record_fact(db, portfolio_id=1, baseline_ref=base["key"],
+                    fact=Notice("EXTERNAL_OUT", Decimal("20"), boundary.replace(hour=16), "sms", "wealth:6"))
+    monkeypatch.setattr(wealth_service, "get_session", factory)
+    row = wealth_service.get_item(1, 6)
+    assert row["current_value"] == 80 and row["stored_current_value"] == 100
+    assert row["original_value"] is None and row["bank_balance"]["confirmed_amount"] == 100
+    assert wealth_service._manual_totals(1)["non_investment_assets"] == 80
+    with factory() as db:
+        assert db.get(WealthItem, 6).current_value == 100
+
+
+def test_installment_estimate_is_separate_from_confirmed_liability(tmp_path, monkeypatch):
+    from backend.services import wealth_service
+    engine = create_engine("sqlite:///" + str(tmp_path / "estimate.sqlite"))
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine)
+    boundary = datetime(2026, 12, 18, 15, tzinfo=ZoneInfo("Asia/Shanghai"))
+    with factory.begin() as db:
+        db.execute(text(DDL))
+        db.add(Portfolio(id=1, name="fixture"))
+        db.add(WealthItem(id=14, portfolio_id=1, kind="LIABILITY", name="fixture", item_type="consumer_loan",
+                          category="loan", currency="CNY", current_value=100, original_value=100,
+                          value_as_of=date(2026, 12, 18)))
+    with factory() as db:
+        item = db.get(WealthItem, 14)
+        identity, version = registered_bank_identity(item), _version(item)
+    with factory() as db:
+        confirm_baseline(db, portfolio_id=1, item_id=14, expected_identity=identity, expected_version=version,
+                         amount=Decimal("90"), confirmed_at=boundary, confirmation_ref="fixture-approval",
+                         scope="LOAN_ESTIMATE")
+    monkeypatch.setattr(wealth_service, "get_session", factory)
+    row = wealth_service.get_item(1, 14)
+    assert row["current_value"] == 100
+    assert row["bank_balance"]["reference_amount"] == 90
+    assert row["bank_balance"]["estimate_basis"] == "INSTALLMENT_PRINCIPAL_ASSUMPTION"
+    assert "confirmed_amount" not in row["bank_balance"]
+    assert wealth_service._manual_totals(1)["liabilities"] == 100

@@ -129,12 +129,27 @@ def parse_loan_notice(body, received, source_ref, account_ref, *, bank, contract
             ("REPAYMENT_TOTAL", prefix + rf"我行已于{date_pattern}从您的还款银行卡{card_pattern}成功扣款归还您本期应还的个贷款项人民币{_MONEY}元，谢谢。"),
         ]
     elif bank == "NJ":
+        if card and (m := re.fullmatch(
+                rf"【南京银行】您尾号{card_pattern}的账号于{date_pattern}(\d{{1,2}})时(\d{{1,2}})分支出{_MONEY}元，余额{_MONEY}元，对方户名：[^，]+，摘要：归还贷款", body)):
+            year, month, day, hour, minute, amount, balance = m.groups()
+            at = received.replace(year=int(year), month=int(month), day=int(day),
+                                  hour=int(hour), minute=int(minute), second=0, microsecond=0)
+            if at.date() > received.date():
+                return None
+            return Notice("REPAYMENT_TOTAL", Decimal(amount), at, source_ref, account_ref, Decimal(balance))
         prefix = r"【南京银行】尊敬的客户，您有\d+笔贷款"
         patterns = [
             ("DUE", prefix + rf"将于{date_pattern}扣款。应还本息合计{_MONEY}元,.+"),
             ("REPAYMENT_TOTAL", prefix + rf"已于{date_pattern}足额扣款，还本息合计{_MONEY}\s*。.+"),
             ("DRAW", r"【南京银行】尊敬的[^，]+，您的个人额度贷款，金额" + _MONEY + rf"元，于{date_pattern}发放成功，请您注意。"),
         ]
+    elif bank == "XSRC" and contract and card:
+        m = re.fullmatch(
+            rf"【浙江农信】萧山农商银行温馨提醒：[^，]+，您的借款合同{contract_pattern}本期应付利息预计为{_MONEY}元\(实际金额以系统扣收为准\)，本月预计因使用利率优惠券共为您减免利息金额为{_MONEY}元，请于(\d{{2}})月(\d{{2}})日当天17:00前在尾号为{card_pattern}的账户中存入足额资金；.+", body)
+        if m:
+            at = received.replace(month=int(m[3]), day=int(m[4]), hour=0, minute=0, second=0, microsecond=0)
+            if at.date() >= received.date():
+                return Notice("EXPECTED_INTEREST", Decimal(m[1]), at, source_ref, account_ref, time_precision="DATE")
     elif bank == "JIEBEI":
         patterns = [("DUE", rf"【(?:借呗Pro|蚂蚁借呗信用贷)】支付宝借呗Pro{date_pattern}需还{_MONEY}元。还款日将从余额、储蓄卡或余额宝中自动还款。")]
     for kind, pattern in patterns:

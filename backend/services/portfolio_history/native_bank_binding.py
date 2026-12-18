@@ -18,15 +18,15 @@ PREFIX = "native-bank-baseline:"
 
 
 def confirm_baseline(session, *, portfolio_id, item_id, expected_identity, expected_version,
-                     amount, confirmed_at, confirmation_ref):
+                     amount, confirmed_at, confirmation_ref, scope="REFERENCE_ONLY"):
     """Keep the existing wealth row/history and record the approved boundary."""
-    if confirmed_at.utcoffset() is None or not confirmation_ref or amount < 0:
+    if confirmed_at.utcoffset() is None or not confirmation_ref or amount < 0 or scope not in {"REFERENCE_ONLY", "CMB_COMBINED", "LOAN_PRINCIPAL", "LOAN_ESTIMATE"}:
         raise ValueError("NATIVE_BANK_BASELINE_INVALID")
     if session.in_transaction():
         raise ValueError("NATIVE_BANK_STORAGE_UNAVAILABLE")
     content = dict(portfolio_id=portfolio_id, item_id=item_id, identity=expected_identity,
                    amount=str(amount.quantize(Decimal("0.01"))), boundary=confirmed_at.isoformat(),
-                   confirmation_ref=confirmation_ref)
+                   confirmation_ref=confirmation_ref, scope=scope)
     fingerprint = sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
     key = PREFIX + fingerprint
     try:
@@ -38,15 +38,20 @@ def confirm_baseline(session, *, portfolio_id, item_id, expected_identity, expec
                 or item.kind not in {"ASSET", "LIABILITY"} or item.already_investment_accounted
                 or registered_bank_identity(item) != expected_identity):
             raise ValueError("NATIVE_BANK_IDENTITY_UNVERIFIED")
+        if (scope == "CMB_COMBINED" and (item.id != 6 or item.kind != "ASSET" or item.item_type != "bank_cash")
+                or scope == "LOAN_PRINCIPAL" and item.kind != "LIABILITY"
+                or scope == "LOAN_ESTIMATE" and (item.id != 14 or item.kind != "LIABILITY")):
+            raise ValueError("NATIVE_BANK_SCOPE_UNVERIFIED")
         args = dict(pid=portfolio_id, key=key)
         if saved := session.execute(text("SELECT receipt_json FROM manual_wealth_receipts "
                                          "WHERE portfolio_id=:pid AND preview_id=:key"), args).scalar():
             session.rollback()
             return {**json.loads(saved), "replayed": True}
-        if _version(item) != expected_version or Decimal(str(item.current_value)).quantize(Decimal("0.01")) != amount:
+        registered = Decimal(str(item.current_value)).quantize(Decimal("0.01"))
+        if _version(item) != expected_version or (scope != "LOAN_ESTIMATE" and registered != amount):
             raise ValueError("NATIVE_BANK_BASELINE_VERSION_CONFLICT")
         record = dict(content, key=key, status="BASELINE_CONFIRMED", items=[],
-                      previous_version=expected_version, kind=item.kind)
+                      previous_version=expected_version, kind=item.kind, registered_amount=str(registered))
         session.execute(text("INSERT INTO manual_wealth_receipts "
                              "(portfolio_id,preview_id,fingerprint,committed_at,receipt_json) "
                              "VALUES (:pid,:key,:fp,:at,:raw)"),
@@ -143,4 +148,23 @@ def read_reference(session, item, baseline_ref):
     projection = project_amount(Decimal(base["amount"]), datetime.fromisoformat(base["boundary"]),
                                 events, liability=item.kind == "LIABILITY")
     return dict(projection, calculation_quality=projection["quality"], quality="REFERENCE_PARTIAL",
-                confirmed_at=base["boundary"], observation_count=len(events))
+                confirmed_at=base["boundary"], observation_count=len(events),
+                scope=base.get("scope", "REFERENCE_ONLY"), baseline_amount=Decimal(base["amount"]),
+                registered_amount=Decimal(base.get("registered_amount", base["amount"])))
+
+
+def current_reference(session, item):
+    """Resolve the latest approved baseline for this live registered asset."""
+    if not _available(session):
+        return None
+    key = session.execute(text(
+        "SELECT preview_id FROM manual_wealth_receipts WHERE portfolio_id=:pid "
+        "AND preview_id LIKE :prefix AND json_extract(receipt_json,'$.item_id')=:item "
+        "ORDER BY rowid DESC LIMIT 1"),
+        dict(pid=item.portfolio_id, item=item.id, prefix=PREFIX+"%")).scalar()
+    if key is None:
+        return None
+    result = read_reference(session, item, key)
+    if result is not None:
+        result["audit_ref"] = key
+    return result

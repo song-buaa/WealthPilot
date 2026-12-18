@@ -227,6 +227,13 @@ def _hsbc_balance(session, item):
     return None
 
 
+def _native_bank_reference(session, item):
+    if session is None or (item.id != 6 and item.kind != "LIABILITY"):
+        return None
+    from backend.services.portfolio_history.native_bank_binding import current_reference
+    return current_reference(session, item)
+
+
 def _item_to_dict(item: WealthItem, session=None) -> dict[str, Any]:
     today = date.today()
     # Editing a label today must not rejuvenate a previously confirmed balance.
@@ -295,6 +302,23 @@ def _item_to_dict(item: WealthItem, session=None) -> dict[str, Any]:
             result.update(balance_quality="BANK_STATEMENT_BALANCE", bank_balance={
                 "source": "HANG_SENG_CN_BANK_STATEMENT", "statement_date": statement_date,
                 "audit_ref": statement["key"]})
+    if reference := _native_bank_reference(session, item):
+        amount = reference.get("amount")
+        details = {k: reference[k] for k in ("quality", "audit_ref", "scope", "confirmed_at",
+                                               "observation_count") if k in reference}
+        if amount is not None:
+            details.update(reference_amount=float(amount), registered_amount=float(reference["registered_amount"]))
+            if reference.get("scope") != "LOAN_ESTIMATE":
+                details["confirmed_amount"] = float(reference["baseline_amount"])
+            else:
+                details["estimate_basis"] = "INSTALLMENT_PRINCIPAL_ASSUMPTION"
+        result.update(bank_balance=details, balance_quality=reference["quality"], review_required=True,
+                      quality_issues=[*result["quality_issues"], "BANK_EVENT_COVERAGE_PARTIAL"])
+        if amount is not None and reference.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL"}:
+            # The single existing row represents the amount; keep its separately
+            # confirmed principal or source-currency basis available.
+            result.update(current_value=float(amount), stored_current_value=item.current_value,
+                          original_value=None, registered_currency=item.currency)
     return result
 
 
@@ -614,6 +638,7 @@ def _manual_totals(portfolio_id: int) -> dict[str, float]:
         by_category: dict[str, float] = {}
         liability_categories: dict[str, float] = {}
         bank_quality = None
+        native_quality = []
         for item in items:
             effective = item.included_in_net_worth and not item.already_investment_accounted
             value = item.current_value
@@ -622,6 +647,10 @@ def _manual_totals(portfolio_id: int) -> dict[str, float]:
             if bank := _hsbc_balance(session, item):
                 value = bank["cny_total"]
                 bank_quality = {k: bank[k] for k in ("quality", "statement_date", "issues")}
+            if reference := _native_bank_reference(session, item):
+                native_quality.append(dict(asset_ref=f"wealth:{item.id}", quality=reference["quality"]))
+                if reference.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL"} and reference.get("amount") is not None:
+                    value = reference["amount"]
             value = float(value or 0)
             if item.kind == "ASSET":
                 if item.already_investment_accounted:
@@ -661,6 +690,7 @@ def _manual_totals(portfolio_id: int) -> dict[str, float]:
             "asset_categories": by_category,
             "liability_categories": liability_categories,
             **({"hsbc_wealth_quality": bank_quality} if bank_quality else {}),
+            **({"native_wealth_quality": native_quality} if native_quality else {}),
         }
     finally:
         session.close()
@@ -702,6 +732,7 @@ def _current_totals(portfolio_id: int) -> dict[str, Any]:
         "asset_categories": manual["asset_categories"],
         "liability_categories": manual["liability_categories"],
         **({"hsbc_wealth_quality": manual["hsbc_wealth_quality"]} if "hsbc_wealth_quality" in manual else {}),
+        **({"native_wealth_quality": manual["native_wealth_quality"]} if "native_wealth_quality" in manual else {}),
     }
 
 
@@ -822,6 +853,7 @@ def get_summary(portfolio_id: int, trend_days: int | None = None, *, record_snap
     ]
     return {
         **({"hsbc_wealth_quality": totals["hsbc_wealth_quality"]} if "hsbc_wealth_quality" in totals else {}),
+        **({"native_wealth_quality": totals["native_wealth_quality"]} if "native_wealth_quality" in totals else {}),
         "net_worth": round(totals["net_worth"], 2),
         "total_assets": round(totals["total_assets"], 2),
         "total_liabilities": round(totals["total_liabilities"], 2),

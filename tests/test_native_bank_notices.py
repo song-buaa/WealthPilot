@@ -56,3 +56,13 @@ def test_credit_observation_excludes_loan_and_never_claims_posting():
     assert observe_credit_card("【招商银行】您尾号1234信用卡消费人民币500元。", **options) == {
         "observation_kind": "TRANSACTION_CANDIDATE", "posting_status": "UNVERIFIED"}
     assert observe_credit_card("【招商银行】您尾号1234信用卡e招贷还款。", **options) is None
+
+
+def test_nanjing_cash_repayment_and_xiaoshan_interest_are_not_principal():
+    from backend.services.portfolio_history.native_bank_notices import parse_loan_notice
+    cash = parse_loan_notice("【南京银行】您尾号1234的账号于2026年12月10日18时21分支出10012.50元，余额10991.50元，对方户名：测试，摘要：归还贷款",
+                             when(10, 18, 22), "a", "loan", bank="NJ", card="1234")
+    expected = parse_loan_notice("【浙江农信】萧山农商银行温馨提醒：尊敬的测试，您的借款合同5678本期应付利息预计为475.00元(实际金额以系统扣收为准)，本月预计因使用利率优惠券共为您减免利息金额为221.67元，请于12月20日当天17:00前在尾号为1234的账户中存入足额资金；请注意。", when(13), "b", "loan", bank="XSRC", contract="5678", card="1234")
+    assert cash.kind == "REPAYMENT_TOTAL" and cash.balance_after == Decimal("10991.50")
+    assert expected.kind == "EXPECTED_INTEREST" and expected.amount == Decimal("475")
+    assert project_amount(Decimal("100"), when(1), [cash, expected], liability=True)["amount"] == Decimal("100")
