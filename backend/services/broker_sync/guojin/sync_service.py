@@ -53,6 +53,9 @@ class GuojinSyncService:
             metadata.update(evidence)
             return positions
         def reconcile(db, upsert, snapshots):
+            from backend.services.broker_sync.guojin.manual_management import active
+            if active(db, upsert.portfolio_id, account):
+                raise ValueError("GUOJIN_MANUAL_AUTHORITY_ACTIVE")
             native = metadata.get("native_batch")
             if native:
                 self._validate_publication(db, upsert, native, metadata, complete=metadata.get("complete") is not False)

@@ -91,6 +91,8 @@ def source_quality(connection, row):
             import json
             meta = json.loads(success["context_json"] or "{}")
             issues.extend(meta.get("issues", []))
+            if meta.get("source") == "guojin_manual_market":
+                issues.append("GUOJIN_USER_CONFIRMED_MARKET_VALUATION")
             if not meta:
                 issues.append("SOURCE_EVIDENCE_UNKNOWN")
             updated = datetime.fromisoformat(str(success["finished_at"])).date().isoformat()
@@ -167,8 +169,9 @@ def _read_details(path, portfolio_id, operation, arguments, *, database_contract
                 for row in rows:
                     ref = account_ref(portfolio_id, row)
                     updated, row_issues = source_quality(connection, row)
+                    source = "manual" if "GUOJIN_USER_CONFIRMED_MARKET_VALUATION" in row_issues else row.sync_source
                     owner_map.setdefault(ref, {"account_ref": ref, "broker": row.broker, "platform": row.platform,
-                                               "source": row.sync_source, "identity": "opaque_stored_owner_no_raw_account_id"})
+                                               "source": source, "identity": "opaque_stored_owner_no_raw_account_id"})
                     if arguments.get("account_ref") and ref != arguments["account_ref"]:
                         continue
                     if arguments.get("symbol") and arguments["symbol"] not in (row.symbol, row.ticker, by_id[row.id].get("security_symbol")):
@@ -176,7 +179,7 @@ def _read_details(path, portfolio_id, operation, arguments, *, database_contract
                     item = {k: by_id[row.id].get(k) for k in POSITION_FIELDS}
                     item.update({k: by_id[row.id][k] for k in ("valuation_fx", "stored_market_value_cny")
                                  if k in by_id[row.id]})
-                    item.update(symbol=row.symbol, account_ref=ref, source=row.sync_source,
+                    item.update(symbol=row.symbol, account_ref=ref, source=source,
                                 data_updated_date=updated, issues=row_issues,
                                 symbol_weight_of_investments=weights.get(by_id[row.id].get("security_symbol") or row.symbol or row.ticker))
                     items.append(item); issues.extend(row_issues)

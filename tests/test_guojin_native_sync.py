@@ -1,5 +1,5 @@
 """Guojin native batch correctness and original publication, synthetic WAL only."""
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from decimal import Decimal
 import hashlib
 import json
@@ -399,3 +399,27 @@ print(json.dumps({'guarded_connections':len(calls)}))
     assert result['status']=='success' and result['finished_at'].endswith('+00:00')
     assert guard['guarded_connections']>0
     with env.sessions() as db:assert db.query(Position).count()==5
+
+
+def test_manual_authority_calibration_clear_and_replay(env, monkeypatch):
+    from app.manual_wealth_schema import DDL
+    from app.fx_service import FXQuote, fx_service
+    from backend.services.broker_sync.guojin import manual_management as manual
+    assert publish(env).status == 'success'
+    with env.engine.begin() as conn: conn.execute(text(DDL))
+    original = fx_service.get_quote
+    monkeypatch.setattr(fx_service,'get_quote',lambda src,dst: FXQuote(.8, date.today().isoformat(),'fixture','fixture','current') if src=='HKD' else original(src,dst))
+    monkeypatch.setattr(manual,'_market',lambda symbols:{s:dict(price='50',currency='HKD',freshness='RECENT_CLOSE',trading_date=date.today().isoformat()) for s in symbols})
+    request=dict(operation='calibration',business_date=datetime.now(manual.BJT).date().isoformat(),observation_ref='fixture',
+                 holdings=[dict(symbol='2015.HGT:HK',quantity='6',available_quantity='6',reference_price_hkd='40',name='fixture')],cash_cny=None)
+    with env.sessions() as db: preview=manual.preview(db,7,request)
+    with env.sessions() as db: result=manual.commit(db,7,preview['preview_token'],preview['fingerprint'],preview['required_confirmation']);assert result['status']=='COMMITTED'
+    with env.sessions() as db:
+        assert manual.commit(db,7,preview['preview_token'],preview['fingerprint'],preview['required_confirmation'])['replayed']
+        rows=db.query(Position).filter_by(portfolio_id=7,broker='guojin').all();assert len(rows)==1 and rows[0].quantity==6 and rows[0].market_value_cny==240
+        assert manual.active(db,7,rows[0].broker_account_id)
+        with pytest.raises(ValueError,match='GUOJIN_MANUAL_AUTHORITY_ACTIVE'): env.api.Service(env.config_path).sync_and_persist(db)
+    request=dict(request,holdings=[],observation_ref='clear')
+    with env.sessions() as db: preview=manual.preview(db,7,request)
+    with env.sessions() as db: assert manual.commit(db,7,preview['preview_token'],preview['fingerprint'],preview['required_confirmation'])['status']=='COMMITTED'
+    with env.sessions() as db: assert not db.query(Position).filter_by(portfolio_id=7,broker='guojin').count()
