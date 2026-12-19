@@ -11,6 +11,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import unicodedata
 
 from backend.services.consumption.contracts import canonical_json, source_file_hash
 from backend.services.consumption.ccb_quality import ccb_facts, reconciliation_errors
@@ -23,7 +24,7 @@ WECHAT = SourceKind.WECHAT_WALLET
 CMB_SENDER = "ccsvc@message.cmbchina.com"
 CCB_SENDER = "service@vip.ccb.com"
 QUERIES = {
-    CMB: f'from:{CMB_SENDER} subject:"招商银行信用卡电子账单" filename:pdf',
+    CMB: f'from:{CMB_SENDER} subject:"招商银行信用卡电子账单"',
     CCB: f'from:{CCB_SENDER} subject:账单',
 }
 EXTENSIONS = {CMB: ".pdf", CCB: ".eml", WECHAT: ".xlsx"}
@@ -39,7 +40,9 @@ def is_statement(kind, sender: str, subject: str, *, wechat_sender=None) -> bool
     address = parseaddr(sender)[1].casefold()
     subject = "".join(subject.split())
     if kind == CMB:
-        return address == CMB_SENDER and "招商银行信用卡电子账单" in subject
+        title = unicodedata.normalize("NFKC", subject).casefold()
+        return (address == CMB_SENDER and "招商银行信用卡电子账单" in title
+                and "招贷" not in title and not title.startswith(("fw:", "fwd:", "转发:")))
     if kind == WECHAT:
         return bool(wechat_sender and address == wechat_sender and WECHAT_SUBJECT in subject)
     return (
@@ -106,12 +109,13 @@ class Gmail:
             return None
         if kind in {CCB, WECHAT}:
             return [raw]
-        return [
+        pdfs = [
             part.get_payload(decode=True) for part in message.walk()
             if not part.is_multipart()
             and (part.get_content_type() == "application/pdf"
                  or (part.get_filename() or "").lower().endswith(".pdf"))
         ]
+        return pdfs or ([raw] if any(part.get_content_type() == "text/html" for part in message.walk()) else [])
 
 
 def statement_facts(kind, content):
@@ -129,6 +133,24 @@ def parsed_statement_facts(kind, parsed):
         identity = (kind, meta.account_masked or meta.instrument_masked, cycle)
     if kind == CCB:
         return identity, ccb_facts(parsed), cycle
+    if kind == CMB:
+        from backend.services.consumption.normalization.rules import classify_source
+
+        rows = []
+        for row in parsed.transactions:
+            facts = row.to_dict()
+            evidence = classify_source(
+                raw_description=row.raw_description, account_type="CREDIT_CARD", source_amount=row.amount,
+                source_section=row.parser_provenance.get("statement_section"),
+            )
+            rows.append((
+                facts["transaction_date"] or "", facts["posting_date"] or "",
+                row.instrument_masked or "", facts["amount"], row.currency,
+                facts["settlement_amount"] or "", row.settlement_currency or "",
+                "".join(unicodedata.normalize("NFKC", row.raw_description).casefold().split()),
+                evidence.event_type.value,
+            ))
+        return identity, tuple(sorted(rows)), cycle
     # Ignore container/header and row positions. Retain multiset cardinality,
     # signed amounts, and the rest of the normalized source facts.
     rows = []
@@ -173,7 +195,7 @@ def wechat_mime_payloads(raw, sender):
 
 
 def archive_artifacts(directory, kind):
-    suffixes = (".eml", ".pdf") if kind == CCB else (EXTENSIONS[kind],)
+    suffixes = (".eml", ".pdf") if kind in {CMB, CCB} else (EXTENSIONS[kind],)
     return [path for suffix in suffixes for path in directory.glob("*" + suffix)]
 
 
@@ -196,7 +218,7 @@ def _collect_locked(gmail, state, kinds, manual_files, incremental):
         originals = private_directory(root / "originals")
         duplicates = private_directory(root / "duplicates")
         review = private_directory(root / "review")
-        messages = private_directory(root / "source-messages") if kind in {CCB, WECHAT} else None
+        messages = private_directory(root / "source-messages")
         index = {}
         manual_hashes = set()
         hashes = {p.stem for directory in (originals, duplicates, review) for p in archive_artifacts(directory, kind)}
@@ -223,13 +245,15 @@ def _collect_locked(gmail, state, kinds, manual_files, incremental):
 
         stats = Counter(messages=0, accepted_messages=0, acquired=0, parsed=0, parse_failed=0,
                         missing_payload=0, new=0, exact_duplicate=0, manual_exact_duplicate=0, same_statement=0,
-                        cycle_conflict=0, identity_unavailable=0)
+                        cycle_conflict=0, identity_unavailable=0, query_matches=0, already_discovered=0)
         months = Counter()
         latest = None
         seen_path = root / "gmail-discovery.json"
         discovered = set(json.loads(seen_path.read_bytes())) if incremental and seen_path.exists() else set()
         for message_id in gmail.message_ids(kind):
+            stats["query_matches"] += 1
             if incremental and source_file_hash(message_id.encode()) in discovered:
+                stats["already_discovered"] += 1
                 continue
             stats["messages"] += 1
             payloads = gmail.statement_payloads(kind, message_id)
@@ -238,6 +262,7 @@ def _collect_locked(gmail, state, kinds, manual_files, incremental):
             stats["accepted_messages"] += 1
             artifacts = []
             receipt = None
+            errors_before = stats["missing_payload"] + stats["parse_failed"]
             if kind in {CCB, WECHAT}:
                 for raw in payloads:
                     if re.fullmatch(r"[A-Za-z0-9_-]+", message_id):
@@ -248,22 +273,35 @@ def _collect_locked(gmail, state, kinds, manual_files, incremental):
                     else:
                         artifacts.extend(wechat_mime_payloads(raw, gmail.wechat_sender))
             else:
-                artifacts.extend((body, extension) for body in payloads)
-            if not artifacts:
+                for body in payloads:
+                    if not body:
+                        stats["missing_payload"] += 1
+                    elif body.startswith(b"%PDF-"):
+                        artifacts.append((body, extension))
+                    elif b"content-type:" in body[:4096].lower():
+                        if not re.fullmatch(r"[A-Za-z0-9_-]+", message_id):
+                            raise ValueError("Invalid Gmail message ID")
+                        write_private(messages / (message_id + ".eml"), body)
+                        receipt = {"message_id": message_id, "mime_sha256": source_file_hash(body), "statements": []}
+                        artifacts.append((body, ".eml"))
+            if not artifacts and stats["missing_payload"] + stats["parse_failed"] == errors_before:
                 stats["missing_payload"] += 1
-            errors_before = stats["missing_payload"] + stats["parse_failed"]
             for content, suffix in artifacts:
-                if not content or (kind == CMB and not content.startswith(b"%PDF-")):
+                if not content:
                     stats["missing_payload"] += 1
                     continue
                 stats["acquired"] += 1
                 digest = source_file_hash(content)
                 try:
-                    if kind in {CCB, WECHAT}:
+                    if kind in {CCB, WECHAT} or (kind == CMB and suffix == ".eml"):
                         prepared, = prepare_sources((BootstrapSource(kind, content, "gmail-source"),))
                         parsed = prepared.parsed_statement
                         identity, rows, cycle = parsed_statement_facts(kind, parsed)
                         errors = reconciliation_errors(parsed) if kind == CCB else ()
+                        if kind == CMB:
+                            from backend.services.consumption.adapters.cmb_credit_card_eml import cmb_eml_errors
+
+                            errors = cmb_eml_errors(parsed)
                     else:
                         identity, rows, cycle = statement_facts(kind, content)
                         errors = ()

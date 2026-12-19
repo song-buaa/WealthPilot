@@ -50,6 +50,10 @@ def classify_source(
         return Evidence(EventType.REFUND, RuleSource.DESCRIPTION_RULE, "SOURCE_STATEMENT_REFUND_SECTION")
     if source_section == "CREDIT_CARD_REPAYMENT":
         return Evidence(EventType.CREDIT_CARD_REPAYMENT, RuleSource.DESCRIPTION_RULE, "SOURCE_STATEMENT_REPAYMENT_SECTION")
+    if source_section == "INSTALLMENT_PRINCIPAL":
+        return Evidence(EventType.DEBT_REPAYMENT, RuleSource.DESCRIPTION_RULE, "SOURCE_STATEMENT_INSTALLMENT_PRINCIPAL")
+    if source_section in {"FEE_INTEREST", "INSTALLMENT_SUBSIDY"}:
+        return Evidence(EventType.FEE_INTEREST, RuleSource.DESCRIPTION_RULE, "SOURCE_STATEMENT_FEE_INTEREST")
 
     marker = _marker(raw_description)
     if marker in _MARKERS:

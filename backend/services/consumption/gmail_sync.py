@@ -257,7 +257,8 @@ class SyncRuntime:
             result = {"run_id": run_id, "trigger": trigger, "state": "RUNNING", "started_at": _now(),
                       "data_updated_at": (previous or {}).get("data_updated_at"),
                       "wechat_last_checked_at": (previous or {}).get("wechat_last_checked_at"),
-                      "bank_latest_statement_date": (previous or {}).get("bank_latest_statement_date", {})}
+                      "bank_latest_statement_date": (previous or {}).get("bank_latest_statement_date", {}),
+                      "source_last_query_at": (previous or {}).get("source_last_query_at", {})}
             self._write(result, insert=True)
             threading.Thread(target=self._run, args=(dict(result), fd), daemon=True, name="gmail-consumption-sync").start()
             return result
@@ -510,6 +511,7 @@ class SyncRuntime:
                         continue
                     try:
                         report = _retry(lambda: collect(gmail, self.archive, (kind,), self.manual, incremental=True))[kind.value]
+                        result.setdefault("source_last_query_at", {})[kind.value] = _now()
                         result["banks"][kind.value] = report | {
                             "state": "REVIEW_ONLY" if kind == CCB and not self.ccb_enabled else (
                                 "PARTIAL" if report["parse_failed"] or report["missing_payload"] else "OK"

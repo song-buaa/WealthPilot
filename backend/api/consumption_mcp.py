@@ -1,7 +1,7 @@
 """Token-protected private bridge for the existing WealthPilot MCP server."""
 
 from dataclasses import asdict, replace
-from datetime import date, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 import json
 import logging
@@ -19,7 +19,7 @@ from backend.services.consumption.analytics import ConsumptionAnalyticsService
 from backend.services.consumption.analytics_design import AverageMetric, DataCoverageStatus, evaluate_spending
 from backend.services.consumption.candidate_review import ConsumptionCandidateReviewService
 from backend.services.consumption.classification_design import ClassificationStatus, PrimaryCategory
-from backend.services.consumption.gmail_sync import SyncRuntime
+from backend.services.consumption.gmail_sync import SHANGHAI, SyncRuntime
 from backend.services.consumption.mcp_contracts import DetailQuery, RUN_ID, SpendingQuery, SyncRequest
 from backend.services.consumption.models import Account, EconomicEvent, ImportBatch
 from backend.services.consumption.presentation import account_display_label
@@ -198,7 +198,7 @@ def quality(runtime: Runtime):
     from backend.services.consumption.recurring_rent import RENT_AUDIT
 
     pending = {
-        CMB: list((runtime.archive / CMB.value / "review").glob("*.pdf")),
+        CMB: archive_artifacts(runtime.archive / CMB.value / "review", CMB),
         CCB: [path for folder in (("review",) if runtime.ccb_enabled else ("review", "originals"))
               for path in archive_artifacts(runtime.archive / CCB.value / folder, CCB)],
         WECHAT: archive_artifacts(runtime.archive / WECHAT.value / "review", WECHAT),
@@ -261,6 +261,7 @@ def quality(runtime: Runtime):
             "reauthorize_command": "python -m backend.scripts.collect_gmail_statements --state-dir <private-state> authorize --client-json <desktop-client-json>",
             "data_updated_at": (last or {}).get("data_updated_at") or baseline_time,
             "latest_discovered_statement_dates": (last or {}).get("bank_latest_statement_date", {}),
+            "credit_card_coverage": _credit_card_coverage(last or {}, coverage, pending, runtime.ccb_enabled),
             "coverage": [{"bank": b, "account_type": t, "observed_start": start, "observed_end": end,
                           "latest_explicit_statement_end": cycle} for b, t, start, end, cycle, _ in coverage],
             "accounts": [{"account_id": a.id, "label": account_display_label(None, a.institution, a.account_type, include_mask=False)}
@@ -287,3 +288,50 @@ def quality(runtime: Runtime):
                                        or (last or {}).get("banks", {}).get(WECHAT.value, {}).get("checked_at")),
             },
         })
+
+
+def _credit_card_coverage(run, coverage, pending, ccb_enabled):
+    """Report the expected cycle using the last scheduled check, in Beijing time."""
+    started = run.get("started_at")
+    checked_at = datetime.fromisoformat(started).astimezone(SHANGHAI) if started else None
+    sources = {}
+    bank_data = {row[0]: row for row in coverage if row[1] == "CREDIT_CARD"}
+    for bank, day, first in (("CMB", 12, None), ("CCB", 5, date(2027, 1, 5))):
+        kind = bank + "_CREDIT"
+        row = bank_data.get(bank)
+        observed, imported = (row[3], row[4]) if row else (None, None)
+        discovered = run.get("bank_latest_statement_date", {}).get(kind)
+        expected = None
+        reason = "NO_RUN_EVIDENCE"
+        if checked_at:
+            current_cycle = checked_at.date().replace(day=day)
+            # A morning check on the day after issue can precede delivery.
+            if checked_at.date() < current_cycle:
+                current_cycle = (current_cycle.replace(day=1) - timedelta(days=1)).replace(day=day)
+            expected = max(current_cycle, first) if first else current_cycle
+            threshold = datetime.combine(expected + timedelta(days=2), time(9), SHANGHAI)
+            if checked_at < threshold:
+                reason = "AWAITING_EXPECTED_STATEMENT"
+            elif imported and imported >= expected:
+                reason = "CYCLE_IMPORTED"
+            elif bank == "CCB" and not ccb_enabled:
+                reason = "REVIEW_ONLY"
+            elif discovered and discovered >= expected.isoformat():
+                reason = "DISCOVERED_NOT_IMPORTED"
+            elif observed and observed >= expected:
+                reason = "OBSERVED_WITHOUT_VERIFIED_CYCLE"
+            else:
+                reason = "STATEMENT_NOT_DISCOVERED"
+        latest = run.get("banks", {}).get(kind, {})
+        sources[kind] = {
+            "expected_statement_date": expected,
+            "expected_arrival_check_at": threshold if expected else None,
+            "status": reason,
+            "latest_imported_statement_date": imported,
+            "latest_observed_transaction_date": observed,
+            "last_successful_gmail_query_at": run.get("source_last_query_at", {}).get(kind),
+            "query_matches": latest.get("query_matches"), "already_discovered": latest.get("already_discovered"),
+            "parsed": latest.get("parsed"), "parse_failed": latest.get("parse_failed"),
+            "pending_files": len(pending.get(kind, ())),
+        }
+    return sources
