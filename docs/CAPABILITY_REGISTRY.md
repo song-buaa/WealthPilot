@@ -66,8 +66,8 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 | `commit_hsbc_statement` | 提交用户逐字确认的 HSBC 月结单更新 | Wealth Data（4.1） | [月结单私有桥](../backend/api/hsbc_statement.py) | 同一 Portfolio、原预览令牌及指纹；复用原私有桥；4.1 负责 15 分钟有效期和幂等回执 | 候选 · 默认关闭，待联合验收 |
 | `preview_hang_seng_cn_statement` | 预览用户上传的恒生银行中国月结单与现有资产差异 | Wealth Data（4.1） | [MCP 合同](../pocs/chatgpt_skills/hang_seng_cn_statement.py) | 现有私有桥及固定官方附件宿主，必须预先绑定同一 Portfolio 的银行子账户 | 候选 · 默认关闭 |
 | `commit_hang_seng_cn_statement` | 提交用户逐字确认的恒生结单校准 | Wealth Data（4.1） | [私有桥](../backend/api/hang_seng_cn.py) | 原预览令牌、指纹和确认，十五分钟有效并保留幂等回执 | 候选 · 默认关闭 |
-| `preview_guojin_manual_update` | 预览国金人工校准或已观察成交及资金事实 | Wealth Data（4.1） | [MCP 合同](../pocs/chatgpt_skills/guojin_manual.py) | 原私有鉴权及绑定 Portfolio，业务服务核实账户身份、原币及证据，不下单或同步 | 候选 · 默认关闭 |
-| `commit_guojin_manual_update` | 提交同一国金人工记录预览 | Wealth Data（4.1） | [私有桥](../backend/api/guojin_manual.py) | 原预览令牌、指纹及实际用户逐字确认，业务服务负责事务与幂等，不执行交易或资金操作 | 候选 · 默认关闭 |
+| `preview_guojin_manual_update` | 预览国金人工校准或已观察成交及资金事实 | Wealth Data（4.1） | [MCP 合同](../pocs/chatgpt_skills/guojin_manual.py) | 原私有鉴权及绑定 Portfolio，业务服务核实账户身份、原币及证据，不下单或同步 | 已生产启用（#293），外部客户端发现待复核 |
+| `commit_guojin_manual_update` | 提交同一国金人工记录预览 | Wealth Data（4.1） | [私有桥](../backend/api/guojin_manual.py) | 原预览令牌、指纹及实际用户逐字确认，业务服务负责事务与幂等，不执行交易或资金操作 | 已生产启用（#293），真实确认、重复提交验收通过 |
 | `get_open_orders` | 按需查当前活动委托，默认查已接入券商，可按券商及标准证券代码筛选 | Trade / Sync（4.1） | [活动委托投影](../backend/services/action/open_orders.py)、[受保护 Loopback 桥](../pocs/chatgpt_skills/prepare.py) | 私有外部只读，账户绑定；IBKR、Tiger 账户范围，Binance 限 BTCUSDT Spot，国金未接入。按券商区分空、失败及部分覆盖；无订单或同步写入 | 候选，需真实配置与 `--prepare-config`，生产 tools/list、ChatGPT 发现及真实读取待验收 |
 | `get_trade_history` | 已入库成交事实和确定性成本归因 | Portfolio History（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[历史事实](../backend/services/portfolio_history) | 私有只读，无导入或刷新 | 生产 · KEEP |
 | `get_instrument_tradability` | 账户与标的的可交易证据 | Instruments（4.1） | [Reader](../pocs/chatgpt_skills/reader.py)、[Tradability](../backend/services/instruments/tradability.py) | 只读；可经受保护 prepare 桥查询券商合约元数据；证据不足保留 UNKNOWN | 生产 · IMPROVE |
@@ -234,10 +234,16 @@ PR #24 修复仍复用原 owner：Run context 的原子发布指纹用于复用�
 - 测试：[故障/并发/覆盖](../tests/test_u2_fill_sync.py)、[迁移](../tests/test_u2_schema.py)、[MCP](../pocs/chatgpt_skills/test_protocol.py)、[U1 浏览器](../frontend/tests/e2e/asset-view.spec.ts)。无生产/真实交易验收，本批不含完整历史账本或 B2/B3/QMT。
 
 
-### 国金完整原生持仓来源（已合入）
+### 国金人工持仓与自动市场估值（已生产启用）
+
+- 4.1 Owner：[人工管理服务](../backend/services/broker_sync/guojin/manual_management.py)、[受保护 MCP 合同](../pocs/chatgpt_skills/guojin_manual.py)。复用原国金账户及持仓、快照、经济事实和幂等回执；实际成交与资金交收分开，校准不生成成交。已确认人工权威后原生入口拒绝覆盖。
+- 通过预览、用户逐字确认及提交维护；原行情及 FX 服务、Backend 每日18:10 重估，缺证保留 Last-good，确认时钟与行情和 FX 时钟分别留证。受控重估已验收，首次自然调度待回读。原始历史和4.7收益资格保留。
+- 现役国金旧11:45/17:30 GUI 调度已停用；旧配置、原始文件、历史证据与恢复能力保留。[#293](https://github.com/song-buaa/WealthPilot/pull/293)
+
+### 国金原生持仓来源（历史兼容，生产 GUI 已退出）
 
 - 能力/Owner：[原 GuojinSyncService](../backend/services/broker_sync/guojin/sync_service.py)、[Adapter](../backend/services/broker_sync/guojin/adapter.py)、[默认三文件及有证停采解析](../backend/services/broker_sync/guojin/native_exports.py)，复用原 Executor/Repository/Upsert/FX/Portfolio/Wealth/MCP。旧 MiniQMT HTTP 来源退出；无 Schema 新增。
-- 入口：原 broker-sync trigger/status；[原脚本](../backend/scripts/guojin_sync_e2e.py) 默认仅校验，显式发布仍经原 Executor/严格共享契约。文件由既有 GUI 操作生成；已启用午间11:45及收盘后17:30双窗口/按需编排，复用 [Guojin CLI](../backend/scripts/guojin_daily_sync.py) 和原 Mini 定时机制，候选先验再原子 ready、同批次恢复，v2 仅更新有证事实，港股通具名双零行可清除当前投影，缺行仍保留。深港通可按私有清仓证据停采；金额双上限WARNING不平账。真实worker/候选及受控发布已验收，双次任务已加载；自然运行持续观察，见[结项记录](releases/v4.1.md)。
+- 入口：原 broker-sync trigger/status；[原脚本](../backend/scripts/guojin_sync_e2e.py) 默认仅校验，显式发布仍经原 Executor/严格共享契约。文件原由既有 GUI 操作生成；曾启用午间11:45及收盘后17:30双窗口/按需编排，复用 [Guojin CLI](../backend/scripts/guojin_daily_sync.py) 和原 Mini 定时机制，候选先验再原子 ready、同批次恢复，v2 仅更新有证事实，港股通具名双零行可清除当前投影，缺行仍保留。深港通可按私有清仓证据停采；金额双上限WARNING不平账。真实worker/候选及受控发布系历史验收，双次任务在#293人工权威生效后已停用，见[结项记录](releases/v4.1.md)。
 - 复用：沪港通/深港通底层身份独立，原聚合/issuer 投影合并敞口；CNY 估值和成本，HKD 报价独立证据；旧汇总/截图按显式归属和 CAS 处理，失败不发布。
 - 测试：[隔离安全回归](../tests/test_guojin_native_sync.py)、原 restricted/U0 与 [浏览器](../frontend/tests/e2e/guojin-native.spec.ts)。
 - 限制：HK 文件无账户号或估值时间，必须依赖私有 GUI 来源收据；mtime 不作报价时间，未知仍 partial；生产同步已有独立验收记录，来源未知时间和完整性不因D1或结项升级。只验证过已提供的原生版本；表头/市场代码变化拒绝发布，不宽松猜测。[完整来源/启用合同](GUOJIN_NATIVE_SYNC.md)。
