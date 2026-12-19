@@ -185,13 +185,19 @@ def build(view, business_date, history=()):
     for r in investment.get("items", []):
         asset_rows.append((r.get("name"), "投资持仓 / " + str(r.get("asset_class") or r.get("economic_asset_class") or "UNKNOWN"),
                            _native(r), _money(minor(r.get("market_value_cny"))), r.get("source"), r.get("data_updated_date"),
-                           "Portfolio 原始明细；" + (_quality(r) or "UNKNOWN")))
+                           "Portfolio 未经财富调整的原值；不可逐行加总为核心资产；" + (_quality(r) or "UNKNOWN")))
+    adjustments = {r.get("wealth_item_id"): r for r in wealth.get("investment", {}).get("adjustments", [])}
     for r in manual:
         if r.get("kind", "").lower() != "asset":
             continue
-        counted = "计入核心" if r.get("included_in_net_worth") is True else "仅展示"
+        included = r.get("effective_included_in_net_worth", r.get("included_in_net_worth"))
+        counted = "计入核心" if included is True else "仅展示"
         if r.get("already_investment_accounted"):
-            counted += "；与投资金额级关联，非新增资产"
+            treatment = adjustments.get(r.get("id"), {}).get("treatment")
+            counted = {"reclassified": "金额级重分类（从普通投资移出，不新增总资产）",
+                       "excluded": "金额级已排除核心（从普通投资扣除，仅展示）"}.get(
+                           treatment, "金额级投资关联（核心处理资格未核）")
+            counted += "；未映射到具体证券，不重复加总"
         asset_rows.append((r.get("name"), LABELS.get(r.get("item_type"), r.get("item_type")), _native(r),
                            _money(minor(r.get("current_value"))), r.get("source_type"), r.get("value_as_of"), counted + "；" + _quality(r)))
         for component in (r.get("bank_balance") or {}).get("components", []):
@@ -227,7 +233,8 @@ def build(view, business_date, history=()):
         ("核心净资产", _money(core)), ("独立、未计核心的养老保障权益", _money(pension)),
         ("含上述养老权益的扩展净资产参考", _money(summary["extended_net_worth_cny_minor"])),
         ("住房公积金（核心内子集，不另加）", _money(housing)), ("普通可投资资产", UNKNOWN)])
-        + "\n\n扩展参考仅复用 WealthService 的 pension_benefit，不能直接叠加三支柱登记总额。核心资产、住房用途受限资产及可投资分母保留各自资格。")
+        + "\n\n扩展参考仅复用 WealthService 的 pension_benefit，不能直接叠加三支柱登记总额。核心资产、住房用途受限资产及可投资分母保留各自资格。"
+        + "本版日报尚未接入普通可投资分母的同冻结专业投影，统一显示 UNKNOWN，不以核心资产或投资余额替代。")
     trend_rows = [(r["business_date"], _money(r["core_net_worth_cny_minor"]), "同口径" if r["comparable"] else "口径不可比") for r in trend]
     comparisons = []
     for lag in (7, 30):
