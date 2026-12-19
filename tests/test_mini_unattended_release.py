@@ -64,7 +64,7 @@ def test_protected_pin_refuses_symlink(tmp_path):
 def test_idle_mcp_listener_is_not_a_prepare_job(monkeypatch, worker):
     def capture(*args, **kwargs):
         if args[0] == "/bin/launchctl":
-            output = "active count = 0\nstate = not running"
+            output = "\tactive count = 0\n\tstate = not running"
         else:
             output = (f"/usr/bin/python3 {mini.ROOT}/current/code/server.py"
                       f" --prepare-config {mini.ROOT}/config/analysis-prepare.json{worker}")
@@ -205,3 +205,47 @@ def test_verify_github_reuses_tree_from_live_ancestry(monkeypatch):
     assert len(calls) == 1
     with pytest.raises(ValueError, match="RELEASE_NOT_MAIN_ANCESTOR"):
         mini.verify_github("c" * 40, fetch)
+
+
+GUOJIN = "com.wealthpilot.guojin-native-twice-daily"
+ABSENT = f'Bad request.\nCould not find service "{GUOJIN}" in domain for user gui: 501\n'
+DISABLED = f'\t"{GUOJIN}" => disabled\n'
+
+
+@pytest.mark.parametrize(("status", "stdout", "stderr", "disabled_status", "override", "expected"), [
+    (0, "\tactive count = 0\n\tstate = not running\n", "", 0, "", "IDLE"),
+    (0, "\tactive count = 1\n\tstate = running\n\t\tactive count = 0\n\t\tstate = not running\n",
+     "", 0, DISABLED, "GUOJIN_ACTIVE"),
+    (113, "", ABSENT, 0, DISABLED, "RETIRED"),
+    (113, "", ABSENT, 0, DISABLED.replace("disabled", "enabled"), "GUOJIN_STATE_UNKNOWN"),
+    (113, "", ABSENT, 0, DISABLED.replace(GUOJIN, GUOJIN + ".other"), "GUOJIN_STATE_UNKNOWN"),
+    (113, "", ABSENT, 0, DISABLED + DISABLED.replace("disabled", "enabled"), "GUOJIN_STATE_UNKNOWN"),
+    (113, "", ABSENT, 1, DISABLED, "GUOJIN_STATE_UNKNOWN"),
+    (1, "", "Operation not permitted", 0, DISABLED, "GUOJIN_STATE_UNKNOWN"),
+    (113, "", ABSENT.replace("501", "502"), 0, DISABLED, "GUOJIN_STATE_UNKNOWN"),
+])
+def test_guojin_release_state(monkeypatch, status, stdout, stderr, disabled_status, override, expected):
+    def run(*args, check=True):
+        assert not check
+        assert args[0] == "/bin/launchctl"
+        if args[1] == "print":
+            assert args[2] == f"gui/501/{GUOJIN}"
+            return subprocess.CompletedProcess(args, status, stdout, stderr)
+        assert args[1:] == ("print-disabled", "gui/501")
+        assert status == 113 and stderr == ABSENT
+        return subprocess.CompletedProcess(args, disabled_status, override, "")
+
+    monkeypatch.setattr(mini, "run", run)
+    if expected in {"IDLE", "RETIRED"}:
+        assert mini.guojin_release_state() == expected
+    else:
+        with pytest.raises(ValueError, match=expected):
+            mini.guojin_release_state()
+
+
+def test_retired_guojin_with_surviving_sync_process_still_blocks_release(monkeypatch):
+    monkeypatch.setattr(mini, "guojin_release_state", lambda: "RETIRED")
+    monkeypatch.setattr(mini, "run", lambda *args: subprocess.CompletedProcess(
+        args, 0, f"python {mini.ROOT}/current/code/backend/scripts/guojin_daily_sync.py\n", ""))
+    with pytest.raises(ValueError, match="ACTIVE_WORK_OR_MAINTENANCE"):
+        mini.ensure_idle()

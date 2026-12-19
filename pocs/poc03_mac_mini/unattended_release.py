@@ -320,9 +320,35 @@ def healthy(revision):
     raise ValueError("PRODUCTION_HEALTH_TIMEOUT")
 
 
+def guojin_release_state():
+    domain = "gui/501"
+    label = "com.wealthpilot.guojin-native-twice-daily"
+    service = run("/bin/launchctl", "print", f"{domain}/{label}", check=False)
+    if service.returncode == 0:
+        # Only the first-level job fields count. Nested launchd service
+        # fields describe dependencies and need not themselves be idle.
+        fields = [line[1:] for line in service.stdout.splitlines()
+                  if line.startswith(("\tactive count = ", "\tstate = "))]
+        require(sorted(fields) == ["active count = 0", "state = not running"], "GUOJIN_ACTIVE")
+        return "IDLE"
+
+    absent = f'Could not find service "{label}" in domain for user gui: 501'
+    require(service.returncode == 113 and absent in
+            {line.strip() for line in (service.stdout + "\n" + service.stderr).splitlines()},
+            "GUOJIN_STATE_UNKNOWN")
+    disabled = run("/bin/launchctl", "print-disabled", domain, check=False)
+    # Always require an explicit override for the exact job. A vanished
+    # job, disabled parent, wrong domain, or launchctl failure is not proof.
+    expected = re.escape(f'"{label}"') + r"\s*=>\s*disabled\s*,?"
+    matches = [line.strip() for line in disabled.stdout.splitlines()
+               if line.strip().startswith(f'"{label}"')]
+    require(disabled.returncode == 0 and len(matches) == 1 and
+            re.fullmatch(expected, matches[0]), "GUOJIN_STATE_UNKNOWN")
+    return "RETIRED"
+
+
 def ensure_idle():
-    state = run("/bin/launchctl", "print", "gui/501/com.wealthpilot.guojin-native-twice-daily").stdout
-    require("active count = 0" in state and "state = not running" in state, "GUOJIN_ACTIVE")
+    guojin_release_state()
     login = run("/bin/ps", "-axo", "command=").stdout.splitlines()
     # The standing MCP listener advertises this configuration even when idle.
     # Strip only that argument; continue matching worker markers on the same line.
@@ -330,7 +356,8 @@ def ensure_idle():
     commands = (re.sub(prepare_config + r"(?=\s|$)", "", row) for row in login)
     require(not any(str(ROOT) in row and re.search(
         r"analysis-prepare|refresh_etf_evidence\.py(?!.*--watch)|"
-        r"execute_once|run_broker_sync|run_consumption_sync|position-analysis|company-pool-", row)
+        r"execute_once|run_broker_sync|run_consumption_sync|guojin_daily_sync\.py|"
+        r"position-analysis|company-pool-", row)
         for row in commands), "ACTIVE_WORK_OR_MAINTENANCE")
 
 
