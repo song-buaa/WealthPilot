@@ -156,3 +156,27 @@ def test_interrupted_publication_recovers_same_capture_and_stopped_job_still_rea
     monkeypatch.setattr(s, "load_contract", lambda _: {"portfolio_id": 7})
     assert s.bind_capture("unused.db", folder / "contract.json") is None
     assert s.query(folder, 7, date="2026-12-20")["status"] == "ARCHIVED"
+
+
+def test_live_disable_also_stops_recovery_and_capture(archive, monkeypatch):
+    folder, _ = archive
+    monkeypatch.setattr(s, "load_contract", lambda _: {"portfolio_id": 7})
+    callback = s.bind_capture("unused.db", folder / "contract.json")
+    with closing(s.open_archive(folder, 7)) as a:
+        a.capture("2026-12-20", source())
+    class Clock(s.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 20, 0, 20, tzinfo=s.BJT)
+    monkeypatch.setattr(s, "datetime", Clock)
+    gate = folder / s.GATE
+    c = json.loads(gate.read_text())
+    c["enabled"] = False
+    gate.write_text(json.dumps(c))
+    callback.recover()
+    assert callback.needs_capture(s.day_value("2026-12-21")) is False
+    assert s.query(folder, 7, date="2026-12-20")["status"] == "CAPTURED"
+    c.update(enabled=True, first_business_date="2026-12-21")
+    gate.write_text(json.dumps(c))
+    callback.recover()
+    assert s.query(folder, 7, date="2026-12-20")["status"] == "CAPTURED"
