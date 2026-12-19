@@ -427,6 +427,12 @@ def create_server(settings):
     security_meta = {"securitySchemes": [{"type": "noauth"}]}  # Private Tunnel supplies access control.
     if weekly is not None:
         weekly_investment.register(server, weekly, security_meta, write_enabled=weekly_writes)
+    if getattr(settings, "enable_daily_wealth_report", False):
+        if not settings.real_config or getattr(settings, "mock_database", None):
+            raise ValueError("DAILY_WEALTH_REPORT_REQUIRES_BOUND_PORTFOLIO")
+        from pocs.chatgpt_skills import daily_wealth
+
+        daily_wealth.register(server, settings, security_meta)
     if period_performance:
         _register_investment_performance(server, client, security_meta)
     execution_plan.register(server, security_meta)
@@ -876,6 +882,8 @@ def main():
     parser.add_argument("--analysis-working-directory", help="Reuse the existing complete Web working directory for relative knowledge/rules assets")
     parser.add_argument("--analysis-business-python", help="Reuse the existing complete Web business Python for PEER dependencies")
     parser.add_argument("--analysis-env-file", help="Existing local runtime JSON; only original analysis provider settings are read")
+    parser.add_argument("--enable-daily-wealth-report", action="store_true",
+                        help="Expose the existing private Daily Wealth Report archive for read only access")
     parser.add_argument("--enable-hsbc-statement", action="store_true", help="Enable HSBC statement tools on the existing private manual wealth bridge")
     parser.add_argument("--enable-guojin-manual-update", action="store_true",
                         help="Enable the private Guojin manual preview/commit bridge.")
