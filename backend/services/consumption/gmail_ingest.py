@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from hashlib import sha256
 from pathlib import Path
 
-from sqlalchemy import Column, MetaData, String, Table, select
+from sqlalchemy import Column, MetaData, String, Table, and_, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
 from app.consumption_schema import QUALITY_TABLE, REVIEW_TABLE, TABLE
@@ -45,6 +45,10 @@ def _approved(prepared):
     """Fail closed on unknown fields required for unattended consumption."""
     parsed = prepared.parsed_statement
     meta = parsed.metadata
+    if meta.source_format == "EML":
+        from backend.services.consumption.adapters.cmb_credit_card_eml import cmb_eml_errors
+
+        return not cmb_eml_errors(parsed)
     if not meta.statement_date or not meta.account_masked:
         return False
     ids = set()
@@ -185,6 +189,31 @@ def ingest_archive(session, archive: Path, *, ccb_enabled=False, bank_insertions
                 counts["review"] += 1
                 hold(path, candidate, "CCB_IMPORTED_CYCLE_WITHOUT_MATCHING_SOURCE_PROOF")
                 continue
+            if kind == CMB and prepared.parsed_statement.metadata.source_format == "EML":
+                from email import policy
+                from email.parser import BytesParser
+                from backend.services.consumption.gmail_collector import is_statement
+
+                meta = prepared.parsed_statement.metadata
+                envelope = BytesParser(policy=policy.default).parsebytes(path.read_bytes(), headersonly=True)
+                if not is_statement(CMB, str(envelope.get("From", "")), str(envelope.get("Subject", ""))):
+                    counts["review"] += 1
+                    continue
+                legacy_overlap = session.query(ImportBatch).filter(
+                    ImportBatch.institution == "CMB", ImportBatch.statement_type == "CREDIT_CARD",
+                    ImportBatch.status == "COMPLETED",
+                    or_(
+                        ImportBatch.statement_period_end == meta.statement_period_end,
+                        and_(
+                            ImportBatch.statement_period_end.is_(None),
+                            ImportBatch.observed_transaction_end >= meta.statement_period_start,
+                            ImportBatch.observed_transaction_start <= meta.statement_period_end,
+                        ),
+                    ),
+                ).first()
+                if legacy_overlap:
+                    counts["review"] += 1
+                    continue
             proposed[key].append((prepared, fingerprint, path))
     staged = []
     receipts = []

@@ -22,6 +22,7 @@ from backend.services.consumption.adapters.ccb_credit_card_pdf import parse_ccb_
 from backend.services.consumption.adapters.cmb_credit_card_pdf import (
     parse_cmb_credit_card_pdf,
 )
+from backend.services.consumption.adapters.cmb_credit_card_eml import parse_cmb_credit_card_eml
 from backend.services.consumption.adapters.cmb_debit_card_pdf import (
     parse_cmb_debit_card_pdf,
 )
@@ -128,6 +129,10 @@ def prepare_sources(sources: Iterable[BootstrapSource]) -> tuple[PreparedSource,
             parser = source.parser or definition.parser
             if source.parser is None and source.kind == SourceKind.CCB_CREDIT and source.source_bytes.startswith(b"%PDF-"):
                 parser = parse_ccb_credit_card_pdf
+            if (source.parser is None and source.kind == SourceKind.CMB_CREDIT
+                    and b"content-type:" in source.source_bytes[:4096].lower()
+                    and not source.source_bytes.startswith(b"%PDF-")):
+                parser = parse_cmb_credit_card_eml
             parsed = parser(source.source_bytes)
         except Exception as exc:  # parser details may include source text; never surface them
             raise BootstrapError(
