@@ -123,3 +123,5 @@ V2.1 在原受限 SSH 和 sudo 入口中统一读取 GitHub 发布证据。使�
 stage 将本机 Git 对象的准确 Tree 与受保护的 GitHub 证据比对。probe 和 apply 直接复用实时 GitHub ancestry 响应中与完整 Commit SHA 绑定的 Tree。PR 关联、最新 workflow run 与 attempt 一律实时读取。仅允许对精确 run/attempt 的 jobs 响应发送条件请求，GitHub 实时返回 304 后才可消费已验完整性的本机副本。缓存过期、候选或 attempt 变化，以及摘要不符均按新响应验证。
 
 Primary 额度归零按 reset 恢复，secondary 按 Retry-After 或至少一分钟退避，网络和上游错误有限重试。所有等待在生产锁及停写之前完成，恢复时重新核对前序、最新 main 归属及准确 CI。迁移同时重查维护窗口及原 profile。生产前序改变或迁移窗口关闭时停止本次执行。GitHub 账号的额度通常为 5,000 次每小时，以 `probe` 的实际读回为准。正常部署通过下一次真实有业务需求的生产发布补证。
+
+国金原 GUI LaunchAgent 退役后，发布预检接受两种状态。已加载时必须空闲；未加载时必须同时取得同一用户域、同一标签的明确 `disabled` 覆盖。运行中、缺少禁用证据、读取状态失败或仍有国金同步进程都阻断。部署器修复沿原管理员维护入口，只替换受保护预检代码，保留旧版本备份，现有 SSH、sudo、GitHub 凭据及其他发布门禁沿用。
