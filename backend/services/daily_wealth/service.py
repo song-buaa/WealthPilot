@@ -302,16 +302,25 @@ def bind_capture(database, contract):
     def capture(db, cx, day, view):
         return retain_observation(db, cx, day, view)
     def needs_capture(day):
-        if day.isoformat() < c["first_business_date"]:
+        current = config(folder, pid)
+        if not current["enabled"] or day.isoformat() < current["first_business_date"]:
             return False
         with closing(open_archive(folder, pid)) as archive:
             return archive.read_capture(day.isoformat()) is None
     def recover():
+        current = config(folder, pid)
+        if not current["enabled"]:
+            return
         with closing(open_archive(folder, pid)) as archive:
             for delta in range(2, -1, -1):
                 key = (datetime.now(BJT).date() - timedelta(days=delta)).isoformat()
+                if key < current["first_business_date"]:
+                    continue
                 if archive.read_capture(key):
                     for attempt in range(2):
+                        current = config(folder, pid)
+                        if not current["enabled"] or key < current["first_business_date"]:
+                            return
                         try:
                             archive.publish(key)
                             break
