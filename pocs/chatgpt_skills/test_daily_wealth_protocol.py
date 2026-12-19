@@ -64,3 +64,37 @@ def test_daily_wealth_read_only_contract(tmp_path, monkeypatch):
             assert "/private/" not in str(error.content)
 
     asyncio.run(exercise())
+
+
+def test_actual_archive_is_read_without_mutation(tmp_path):
+    from contextlib import closing
+    from backend.services.daily_wealth.service import DailyArchive, GATE
+    from tests.test_daily_wealth_archive import source
+    config = tmp_path / "config"
+    config.mkdir(mode=0o700)
+    (tmp_path / "data").mkdir(mode=0o700)
+    root = tmp_path / "data" / "daily-wealth"
+    root.mkdir(mode=0o700)
+    gate = config / GATE
+    gate.write_text(json.dumps(dict(enabled=True, portfolio_id=7, first_business_date="2026-12-20",
+                                   root=str(root), quota_bytes=64 * 1024**2)))
+    gate.chmod(0o600)
+    with closing(DailyArchive(root, 7, 64 * 1024**2)) as a:
+        a.capture("2026-12-20", source())
+        a.publish("2026-12-20")
+    settings = SimpleNamespace(real_config=str(config / "real.json"), portfolio_id=7,
+                               mock_database=None, web_base_url="", enable_daily_wealth_report=True)
+    def files():
+        return {str(p): (p.read_bytes(), p.stat().st_mtime_ns) for p in root.rglob("*") if p.is_file()}
+    before = files()
+    async def exercise():
+        async with Client(create_server(settings), mode="legacy") as client:
+            result = await client.call_tool("get_daily_wealth_report", {"date": "2026-12-20"})
+            assert not result.is_error
+            report = json.loads(result.content[0].text)
+            assert report["status"] == "ARCHIVED" and report["markdown"].count("\n## ") == 8
+            assert "snapshot" not in report
+            missing = await client.call_tool("get_daily_wealth_report", {"date": "2026-12-21"})
+            assert json.loads(missing.content[0].text)["status"] == "MISSING"
+    asyncio.run(exercise())
+    assert files() == before

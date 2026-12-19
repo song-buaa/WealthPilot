@@ -132,3 +132,27 @@ def test_symlink_and_quota_fail_closed(archive, tmp_path):
         a.quota = 1
         with pytest.raises(s.ReportError, match="CAPACITY"):
             a.capture("2026-12-21", source("2026-12-21"))
+
+
+def test_interrupted_publication_recovers_same_capture_and_stopped_job_still_reads(archive, monkeypatch):
+    folder, _ = archive
+    from backend.services.daily_wealth import render
+    original_build = render.build
+    with closing(s.open_archive(folder, 7)) as a:
+        first = a.capture("2026-12-20", source())
+        def fail(*args):
+            raise OSError("synthetic interruption")
+        monkeypatch.setattr(render, "build", fail)
+        with pytest.raises(OSError):
+            a.publish("2026-12-20")
+        assert a.read_record("2026-12-20")["status"] == "CAPTURED"
+        monkeypatch.setattr(render, "build", original_build)
+        result = a.publish("2026-12-20")
+        assert result["snapshot_sha256"] == first["sha256"]
+    gate = folder / s.GATE
+    c = json.loads(gate.read_text())
+    c["enabled"] = False
+    gate.write_text(json.dumps(c))
+    monkeypatch.setattr(s, "load_contract", lambda _: {"portfolio_id": 7})
+    assert s.bind_capture("unused.db", folder / "contract.json") is None
+    assert s.query(folder, 7, date="2026-12-20")["status"] == "ARCHIVED"

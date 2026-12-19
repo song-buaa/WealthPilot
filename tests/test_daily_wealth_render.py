@@ -81,3 +81,14 @@ def test_bank_multi_components_are_shown_without_extra_asset_addition():
     result = build(source, "2026-12-20")
     assert result["summary"]["core_assets_cny_minor"] == 100001
     assert "usd-cash" in result["markdown"] and "不可重复加总" in result["markdown"]
+
+
+def test_amount_linked_pension_discloses_exclusion_without_claiming_a_holding_match():
+    source = view()
+    source["views"]["get_manual_wealth_items"]["items"][0].update(
+        item_type="personal_pension", already_investment_accounted=True, included_in_net_worth=False)
+    source["views"]["wealth_summary"]["investment"] = {"adjustments": [
+        {"wealth_item_id": 1, "treatment": "excluded"}]}
+    body = build(source, "2026-12-20")["markdown"]
+    assert "金额级已排除核心" in body and "未映射到具体证券" in body
+    assert "未经财富调整的原值" in body
