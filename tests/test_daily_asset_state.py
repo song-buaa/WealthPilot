@@ -626,3 +626,65 @@ def test_guojin_manual_boundary_preserves_security_and_unknown_cash():
     a["positions_as_of"] = (cutoff + timedelta(minutes=1)).isoformat()
     result = daily.project(day, view)["sources"][2]["accounts"][0]
     assert result["components"][0]["quantity"] is None
+
+
+@pytest.mark.parametrize("day", [date(2026, 12, 20), daily.ANNUAL_BOUNDARY_DAY])
+def test_wealth_hook_shares_frozen_database_without_changing_boundary(database, monkeypatch, day):
+    from contextlib import contextmanager
+
+    db, contract, _ = database
+    at = daily.boundary(day) + timedelta(minutes=10)
+    original = _view(day)
+    original["totals"] = dict.fromkeys(daily.WEALTH_TOTALS, 0)
+    calls = []
+
+    @contextmanager
+    def freeze(*args):
+        calls.append("freeze")
+        yield "frozen-fixture.db", original
+        calls.append("release")
+
+    def retirement(path, pid, operation, args, *, frozen):
+        assert (path, pid, operation, frozen) == ("frozen-fixture.db", 7, "get_retirement_overview", True)
+        calls.append("retirement")
+        return {"status": "partial"}
+
+    def report(path, key, date, view):
+        assert (path, key, date) == (db, contract, day)
+        published = daily.read_latest(db, contract, day)
+        assert published["revision"] == 1
+        assert view["views"]["get_retirement_overview"] == {"status": "partial"}
+        if day == daily.ANNUAL_BOUNDARY_DAY:
+            link = view["daily_wealth_annual_u1"]
+            assert link["u1_ref"] == published["payload"]["reference"]["u1_ref"]
+            annual = asset_views.load_view(db, 7, link["u1_ref"], contract)
+            assert "get_retirement_overview" not in annual["views"]
+        else:
+            assert "daily_wealth_annual_u1" not in view
+            expected = daily.project(day, {**original, "snapshot_id": "current-observation"})
+            assert published["evidence_sha256"] == daily._digest(expected)
+        calls.append("report")
+        raise RuntimeError("isolated report error")
+
+    monkeypatch.setattr(daily, "enabled", lambda *_: True)
+    monkeypatch.setattr(daily, "_snapshot", lambda *_: None)
+    monkeypatch.setattr(daily, "_frozen_observation", freeze)
+    monkeypatch.setattr("backend.services.asset_analysis.worker_call", retirement)
+    monkeypatch.setattr("backend.services.wealth_service.freeze_investable_scope", lambda view: None)
+    outcomes = daily.run_retention(db, contract, at=at, wealth_report_capture=report)
+    assert (day.isoformat(), "PUBLISHED") in outcomes
+    assert calls == ["freeze", "retirement", "report", "release"]
+    assert "get_retirement_overview" not in original["views"]
+
+    def catch_up(path, key, date, view):
+        assert "daily_wealth_annual_u1" not in view
+        calls.append("catch_up")
+
+    catch_up.needs_capture = lambda _: True
+    assert (day.isoformat(), "PUBLISHED") not in daily.run_retention(
+        db, contract, at=at, wealth_report_capture=catch_up)
+    assert calls[-4:] == ["freeze", "retirement", "catch_up", "release"]
+    catch_up.needs_capture = lambda _: False
+    daily.run_retention(db, contract, at=at, wealth_report_capture=catch_up)
+    daily.run_retention(db, contract, at=at + timedelta(hours=1), wealth_report_capture=catch_up)
+    assert calls.count("freeze") == 2

@@ -1,5 +1,6 @@
 """Retain investment-scope daily observations without refreshing their sources."""
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from copy import deepcopy
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -520,12 +521,18 @@ def retain_opening(database, contract_path):
     return publish(database, contract_path, portfolio_id, payload, reason="PO_APPROVED_U1_100")
 
 
-def _capture_observation(database, contract_path, portfolio_id):
+@contextmanager
+def _frozen_observation(database, contract_path, portfolio_id):
     from backend.services.asset_analysis import worker_call
 
     with TemporaryDirectory(prefix="wealthpilot-daily-state-") as scratch:
         internal, path = asset_views.create_frozen_copy(database, contract_path, scratch_root=scratch)
-        return worker_call(path, portfolio_id, "capture_asset_view", {"internal": internal}, frozen=True)
+        yield path, worker_call(path, portfolio_id, "capture_asset_view", {"internal": internal}, frozen=True)
+
+
+def _capture_observation(database, contract_path, portfolio_id):
+    with _frozen_observation(database, contract_path, portfolio_id) as (_, view):
+        return view
 
 
 def _annual_registered_wealth(view, day):
@@ -742,10 +749,10 @@ def _publish_bound_revision(conn, portfolio_id, day, current, view, investment_p
     return "PUBLISHED", revision
 
 
-def _current_observation(database, contract_path, portfolio_id, day):
+def _current_observation(database, contract_path, portfolio_id, day, *, capture=None):
     from backend.services.wealth_service import freeze_investable_scope
 
-    view = _capture_observation(database, contract_path, portfolio_id)
+    view = (capture or _capture_observation)(database, contract_path, portfolio_id)
     view["snapshot_id"] = "current-observation"
     freeze_investable_scope(view)
     return project(day, view)
@@ -807,7 +814,64 @@ def _improves_boundary(existing, payload):
                  or payload["captured_at_utc"] > previous["captured_at_utc"]))
 
 
-def run_retention(database, contract_path, *, at=None):
+def run_retention(database, contract_path, *, at=None, wealth_report_capture=None):
+    if wealth_report_capture is None:
+        return _run_retention(database, contract_path, at=at)
+    at = at or datetime.now(timezone.utc)
+    today = at.astimezone(BJT).date()
+    with ExitStack() as frozen:
+        observation = None
+
+        def capture(db, contract, portfolio_id):
+            nonlocal observation
+            path, view = frozen.enter_context(_frozen_observation(db, contract, portfolio_id))
+            observation = (path, portfolio_id, view)
+            return deepcopy(view)
+
+        outcomes = _run_retention(database, contract_path, at=at, capture=capture)
+        try:
+            if today <= OPENING_DAY or not pending_window(today, at):
+                return outcomes
+            needs_capture = getattr(wealth_report_capture, "needs_capture", None)
+            if needs_capture is not None and not needs_capture(today):
+                return outcomes
+            if observation is None:
+                # Reuse the same job/window when investment already has its day's record.
+                # A new observation here must not be attributed to the existing B-1/U1.
+                if not enabled(database, contract_path):
+                    return outcomes
+                with _reader(database, contract_path) as (_, portfolio_id):
+                    pass
+                capture(database, contract_path, portfolio_id)
+            path, portfolio_id, view = observation
+            captured = _instant(view.get("captured_at"))
+            if (view.get("portfolio_id") != portfolio_id or view.get("state") != "ready"
+                    or captured is None or not pending_window(today, captured)):
+                return outcomes
+            annual_u1 = None
+            if today == ANNUAL_BOUNDARY_DAY and (today.isoformat(), "PUBLISHED") in outcomes:
+                with _reader(database, contract_path) as (conn, _):
+                    annual = read_boundary(conn, portfolio_id, today, revision=1)
+                reference = annual["payload"]["reference"]
+                if reference.get("wealth_binding") == ANNUAL_BINDING:
+                    annual_u1 = {k: reference[k] for k in ("u1_ref", "u1_payload_sha256")}
+            from backend.services.asset_analysis import worker_call
+
+            try:
+                retirement = worker_call(path, portfolio_id, "get_retirement_overview", {}, frozen=True)
+            except Exception as error:
+                LOG.warning("Daily wealth retirement projection failed: %s", type(error).__name__)
+                retirement = {"status": "unavailable", "issues": ["RETIREMENT_OBSERVATION_UNAVAILABLE"]}
+            report_view = {**view, "views": {**view["views"], "get_retirement_overview": retirement}}
+            if annual_u1 is not None:
+                report_view["daily_wealth_annual_u1"] = annual_u1
+            wealth_report_capture(database, contract_path, today, report_view)
+        except Exception as error:
+            LOG.warning("Daily wealth report capture failed: %s", type(error).__name__)
+    return outcomes
+
+
+def _run_retention(database, contract_path, *, at=None, capture=None):
     if not enabled(database, contract_path):
         return []
     at = at or datetime.now(timezone.utc)
@@ -825,7 +889,7 @@ def run_retention(database, contract_path, *, at=None):
             if pending_window(day, at):
                 with _reader(database, contract_path) as (_, portfolio_id):
                     pass
-                view = _capture_observation(database, contract_path, portfolio_id)
+                view = (capture or _capture_observation)(database, contract_path, portfolio_id)
                 result, _ = _retain_annual_observation(database, contract_path, portfolio_id, day, view)
             else:
                 result = "NO_ANNUAL_BOUNDARY_EVIDENCE"
@@ -842,7 +906,8 @@ def run_retention(database, contract_path, *, at=None):
                 continue
         elif pending_window(day, at):
             try:
-                current = _current_observation(database, contract_path, portfolio_id, day)
+                current = (_current_observation(database, contract_path, portfolio_id, day, capture=capture)
+                           if capture else _current_observation(database, contract_path, portfolio_id, day))
             except (OSError, TimeoutExpired):
                 if payload is None:
                     raise
@@ -865,16 +930,23 @@ def pending_window(day, at):
     return boundary(day) + timedelta(minutes=10) <= at < boundary(day) + timedelta(hours=1)
 
 
-def register_scheduler(scheduler, database, contract_path):
+def register_scheduler(scheduler, database, contract_path, *, wealth_report_capture=None):
     """Only the existing Backend scheduler invokes this job."""
     if not contract_path:
         return
     from apscheduler.triggers.cron import CronTrigger
 
     def run():
+        if recover := getattr(wealth_report_capture, "recover", None):
+            try:
+                recover()
+            except Exception as error:
+                LOG.warning("Daily wealth report recovery failed: %s", type(error).__name__)
         for attempt in range(2):
             try:
-                for day, outcome in run_retention(database, contract_path):
+                outcomes = (run_retention(database, contract_path, wealth_report_capture=wealth_report_capture)
+                            if wealth_report_capture is not None else run_retention(database, contract_path))
+                for day, outcome in outcomes:
                     LOG.info("Daily asset state %s %s", day, outcome)
                 return
             except (sqlite3.OperationalError, TimeoutExpired) as error:
