@@ -17,7 +17,7 @@ def test_daily_wealth_read_only_contract(tmp_path, monkeypatch):
         calls.append((folder, portfolio_id, filters))
         if filters["revision"] == 99:
             raise OSError("/private/archive")
-        if filters["date"]:
+        if filters["start_date"] is None:
             return archived
         return {"missing_dates": ["2026-12-19"], "trend": []}
 
@@ -41,12 +41,16 @@ def test_daily_wealth_read_only_contract(tmp_path, monkeypatch):
             assert {key: tools[key] for key in baseline} == baseline
             assert tools[name].annotations.read_only_hint
             assert not tools[name].annotations.open_world_hint
-            for arguments in ({}, {"date": "2026-02-30"},
+            for arguments in ({"date": "2026-02-30"}, {"start_date": "2026-12-18"},
+                              {"start_date": "2025-01-01", "end_date": "2026-12-19"},
                               {"date": "2026-12-19", "end_date": "2026-12-20"},
                               {"start_date": "2026-12-20", "end_date": "2026-12-19"},
                               {"date": "2026-12-19", "revision": "2"}):
                 assert (await client.call_tool(name, arguments)).is_error
             assert not calls
+            default = await client.call_tool(name, {})
+            assert not default.is_error and json.loads(default.content[0].text) == archived
+            assert calls[-1][2]["date"] is None
             result = await client.call_tool(name, {"date": "2026-12-19", "revision": 2})
             assert not result.is_error and json.loads(result.content[0].text) == archived
             assert calls[-1] == (tmp_path, 7, dict(date="2026-12-19", revision=2, start_date=None,

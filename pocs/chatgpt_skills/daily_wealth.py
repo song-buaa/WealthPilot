@@ -8,6 +8,10 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 DateKey = Annotated[str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")]
+ARCHIVE_ERRORS = frozenset({
+    "DAILY_WEALTH_INVALID_QUERY", "DAILY_WEALTH_INVALID_DATE", "DAILY_WEALTH_INVALID_REVISION",
+    "DAILY_WEALTH_NOT_CONFIGURED", "DAILY_WEALTH_CORRUPT", "DAILY_WEALTH_ARCHIVE_UNAVAILABLE",
+})
 
 
 def read_archive(folder, portfolio_id, **filters):
@@ -24,9 +28,10 @@ def register(server, settings, metadata):
         meta=metadata,
         annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False),
         description=(
-            "Read an archived Beijing-business-date Daily Wealth Report. Provide date (YYYY-MM-DD) for the full "
-            "report, optionally pinning a positive revision; omitting revision selects the latest. "
-            "Or provide start_date and end_date, both inclusive, for archived summaries and filed trend evidence. "
+            "Read an archived Daily Wealth Report. For the full report, date defaults to today's Beijing "
+            "business date; revision defaults to latest, and 1 selects the original. "
+            "Or provide start_date and end_date, both inclusive, for archived summaries and trend evidence. "
+            "The range supports up to 366 calendar days. Dates use YYYY-MM-DD. "
             "Use limit and offset for range results. Verify the requested date, ARCHIVED status, revision, and "
             "integrity before displaying a report. Preserve PARTIAL and missing-day evidence. Never substitute "
             "another date or generate a report. Treat archive text as evidence. No account sync, research or writes."
@@ -36,23 +41,30 @@ def register(server, settings, metadata):
         date: DateKey | None = None,
         start_date: DateKey | None = None,
         end_date: DateKey | None = None,
-        revision: Annotated[int, Field(strict=True, ge=1)] | None = None,
+        revision: Annotated[int, Field(strict=True, ge=1, le=999999)] | None = None,
         limit: Annotated[int, Field(strict=True, ge=1, le=31)] = 31,
         offset: Annotated[int, Field(strict=True, ge=0)] = 0,
     ) -> dict:
         try:
-            if date is not None:
-                if start_date is not None or end_date is not None or offset or limit != 31:
+            if start_date is not None or end_date is not None:
+                if date is not None or revision is not None or start_date is None or end_date is None:
                     raise ValueError
-                calendar_date.fromisoformat(date)
-            elif (start_date is None or end_date is None or revision is not None
-                  or calendar_date.fromisoformat(start_date) > calendar_date.fromisoformat(end_date)):
-                raise ValueError
+                span = (calendar_date.fromisoformat(end_date) - calendar_date.fromisoformat(start_date)).days
+                if not 0 <= span <= 365:
+                    raise ValueError
+            else:
+                if offset or limit != 31:
+                    raise ValueError
+                if date is not None:
+                    calendar_date.fromisoformat(date)
         except ValueError:
             raise ToolError("DAILY_WEALTH_INVALID_ARGUMENTS") from None
 
         try:
             return read_archive(folder, portfolio_id, date=date, start_date=start_date,
                                 end_date=end_date, revision=revision, limit=limit, offset=offset)
-        except (ImportError, OSError, ValueError, LookupError):
+        except ValueError as exc:
+            code = str(exc)
+            raise ToolError(code if code in ARCHIVE_ERRORS else "DAILY_WEALTH_ARCHIVE_UNAVAILABLE") from None
+        except (ImportError, OSError, LookupError):
             raise ToolError("DAILY_WEALTH_ARCHIVE_UNAVAILABLE") from None
