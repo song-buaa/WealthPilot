@@ -184,7 +184,14 @@ async def lifespan(app: FastAPI):
     from backend.services.portfolio_history.daily_state import register_scheduler as register_daily_asset_state
     from app.database import DB_PATH
     if daily_state_contract := _os.environ.get("WEALTHPILOT_SQLITE_CONTRACT"):
-        register_daily_asset_state(scheduler, DB_PATH, daily_state_contract)
+        from backend.services.daily_wealth.service import bind_capture
+        try:
+            wealth_capture = bind_capture(DB_PATH, daily_state_contract)
+        except (OSError, ValueError):
+            wealth_capture = None
+            print("[scheduler] daily wealth archive gate unavailable", flush=True)
+        register_daily_asset_state(scheduler, DB_PATH, daily_state_contract,
+                                   wealth_report_capture=wealth_capture)
         from backend.services.portfolio_history.weekly_job import register_scheduler as register_weekly
         register_weekly(scheduler, DB_PATH, daily_state_contract)
         print("[scheduler] daily_portfolio_asset_state registered (00:10 Asia/Shanghai, gated)", flush=True)

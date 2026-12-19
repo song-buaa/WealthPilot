@@ -2,6 +2,22 @@
 
 本文是 WealthPilot 产品模块、技术架构及数据权威的详细定义。任务入口见 [AGENTS](../AGENTS.md)，实现与验收索引见 [Registry](CAPABILITY_REGISTRY.md)，工程流程见[治理文档](PROJECT_GOVERNANCE.md)。
 
+## 每日资产负债报告 V1.0（#295）
+
+4.11 牵头的[正式批准](https://github.com/song-buaa/WealthPilot/issues/295#issuecomment-7860150999)采用 Asia/Shanghai 的 00:00 业务日界、原 B-1 00:10 同次冻结及 00:30 ChatGPT 只读推送。周末及节假日执行；实际捕获时间与业务截止、来源时间分别保留，不声称精确零点余额。
+
+[原日状态作业](../backend/services/portfolio_history/daily_state.py)先提交投资日状态/年度绑定，再把同次只读冻结及同库养老投影分发给[日报归档](../backend/services/daily_wealth/service.py)。日报失败不回滚 B-1，原选择、hash、年界及收益资格不变；日报不创建普通 U1 候选或数据库表，避免污染 latest、请求限额或执行资格。原投资边界未选中本次观察时，日报只声称自己的实际冻结，年度绑定另存原 U1 引用。原窗口为 00:10（含）至 01:00（不含）；超窗无原冻结的日期为 MISSING。
+
+同一次冻结包含 WealthService 核心总额、Portfolio 明细、手工资产负债及三支柱养老。确定性[八章模板](../backend/services/daily_wealth/render.py)不调用模型、行情、同步或 PEER。核心净资产、住房公积金子集、独立未计核心养老、扩展净资产及普通可投资资格分别呈现；目标、利率、原因无确认依据时 UNKNOWN，保留 #219/#227/#233 和 4.7 收益合同，不用持仓盈亏差分或 residual 归因。
+
+私有 `config/daily-wealth-enabled.json`（0600）严格包含 `enabled`、`portfolio_id`、`first_business_date`、`root`、`quota_bytes`。root 只允许同一生产根 `data/daily-wealth`（0700，非符号链接），与原周报私有目录并列；复用原 Archive/PositionStore 的描述符路径校验、锁、fsync 和原子不可覆盖文件。冻结上限 4 MiB、Markdown 上限 1 MiB，配额显式 32 MiB 至 2 GiB，建议初始 512 MiB；无自动删除。单日大小与备份空间须现场实测，不承诺固定保留年限。
+
+按 `YYYY-MM-DD/v000001` 保存完整冻结 `capture.json`，再生成八章 `report.md`，最后用 `record.json` 作为原子正式发布标记；快照、正文及元数据均校验 SHA256 和 Portfolio/日键/修订。原件不覆盖；修订必须有原 Owner 批准引用、理由及同日原冻结 SHA，追加新版本，旧版仍可读。报告重试仅使用首次归档冻结及当时历史比较引用；单轮最多两次，原作业重启最多恢复近两日加当日的已捕获记录。不重读今日资产伪造旧日。
+
+`get_daily_wealth_report` 是唯一新增统一只读工具，日期省略为北京今日，单日返回完整正文、摘要和完整性元数据；区间最多 366 日、每页 31 日，保留缺日/未归档及可比趋势。查询不生成、不写入、不回退昨日、不暴露内部快照或原账户标识。原实时 overview/manual 工具不能表达正式日键和归档状态，因此不扩充为隐式报告生成入口。读取与归档分别启用；停用生成仍可读取旧归档。
+
+生产开关、自然调度、MCP 发现、指定「资产配置」Project/「综合财务管理」Chat 无人值守读取及推送分别验收。ChatGPT 仅展示当日 ARCHIVED 正文并核验日期/版本/hash，PARTIAL 可推，缺报不重算或推昨日；定时延迟及跨运行 exactly-once 未实测不保证。当前代码候选不证明已发布或已推送。
+
 ## 4.x 正式产品模块
 
 WealthPilot 是 AI 驱动的个人全生命周期财富管理平台（Personal Wealth Management Platform）。产品入口为 ChatGPT + MCP + Web。以下为一级业务模块，以 [PO 正式治理台账 #119](https://github.com/song-buaa/WealthPilot/issues/119) 为准。2026-12-05 PO 确认在原 [2026-12-02 蓝图](https://github.com/song-buaa/WealthPilot/issues/119#issuecomment-7334733671) 基础上新增 4.7 收益分析，并在个人财务管理中新增 4.10 住房规划，综合财务管理最终顺延至 4.11。编号表示长期业务归属。

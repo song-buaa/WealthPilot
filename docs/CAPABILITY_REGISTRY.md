@@ -17,7 +17,7 @@
 | 4.8 消费分析 | [消费 API](../backend/api/consumption_mcp.py)、[Analytics](../backend/services/consumption/analytics.py)、[建行验收](CONSUMPTION_CCB_DUAL_FORMAT_ACCEPTANCE.md) | [#178](https://github.com/song-buaa/WealthPilot/pull/178) 已合入；最新生产注册含消费工具，正式入库、调度与自然运行按各自收据判定。 |
 | 4.9 养老规划 | [WealthService](../backend/services/wealth_service.py)、[三大支柱统一资产视图](ARCHITECTURE_CURRENT.md#49-三大支柱统一资产视图-v10) | 复用已登记养老资产、时效及金额级关联，返回三支柱已登记金额与质量限制。完整养老规划按需开展。 |
 | 4.10 住房规划 | [WealthService](../backend/services/wealth_service.py)、[原资产负债口径](ARCHITECTURE_CURRENT.md#8-分层依赖与数据权威)、`get_manual_wealth_items` | 复用既有住房公积金及资产负债读取能力，实际账户覆盖待核查；住房专项资金、房产、贷款及规划按真实需求建设，不代表独立住房服务已实现。 |
-| 4.11 综合财务管理 | [WealthService](../backend/services/wealth_service.py)、[现有 Web 页面](../frontend/src/pages/WealthOverview.tsx)、`get_wealth_overview` | 资产负债汇总可复用。当前 Web 入口仍显示「财富总览」；更广的现金流、偿债及财务健康分析按现有数据覆盖判断。 |
+| 4.11 综合财务管理 | [WealthService](../backend/services/wealth_service.py)、[日报归档](../backend/services/daily_wealth/service.py)、[八章模板](../backend/services/daily_wealth/render.py)、`get_wealth_overview` | #295 每日完整冻结与报告候选复用原 B-1；[时点/口径/归档合同](ARCHITECTURE_CURRENT.md#每日资产负债报告-v10295)。生产自然归档及 ChatGPT 无人值守推送独立验收；原 Web 不变。 |
 
 ## 专项入口与公开合同
 
