@@ -40,10 +40,13 @@ def parse_cmb_cash(body, received, source_ref, account_ref, suffix):
     # The balance is optional in older debit messages. A merchant remark may
     # contain nested full-width parentheses, but must still be one balanced
     # outer remark without unrelated trailing text.
-    debit = rf"银联扣款人民币{_MONEY}元(?:，余额{_MONEY}元)?（(.+)）[ \t\u3000]*"
-    if m := re.fullmatch(prefix + debit, body):
+    unionpay = rf"(银联扣款|银联退款|银联入账)人民币{_MONEY}元(?:，余额{_MONEY}元)?（(.+)）[ \t\u3000]*"
+    if m := re.fullmatch(prefix + unionpay, body):
+        kind = "EXTERNAL_OUT" if m[5] == "银联扣款" else "EXTERNAL_IN"
+        if kind == "EXTERNAL_IN" and (m[7] is None or Decimal(m[6]) <= 0):
+            return None
         depth = 0
-        for character in m[7]:
+        for character in m[8]:
             if character == "（":
                 depth += 1
             elif character == "）":
@@ -52,9 +55,11 @@ def parse_cmb_cash(body, received, source_ref, account_ref, suffix):
                     return None
         if depth:
             return None
-        return Notice("EXTERNAL_OUT", Decimal(m[5]), _day_clock(*m.groups()[:4], received),
-                      source_ref, account_ref, Decimal(m[6]) if m[6] is not None else None)
+        return Notice(kind, Decimal(m[6]), _day_clock(*m.groups()[:4], received),
+                      source_ref, account_ref, Decimal(m[7]) if m[7] is not None else None)
     for event, kind in (
+        (rf"入账{_MONEY}元，余额{_MONEY}元（[^，。/（）]+/余额宝提现）", "EXTERNAL_IN"),
+        (rf"在支付宝-[^，。\r\n]+快捷支付{_MONEY}元，余额{_MONEY}", "EXTERNAL_OUT"),
         (rf"实时转至他行人民币{_MONEY}，余额{_MONEY}，收款人[^，。]+", "EXTERNAL_OUT"),
         (rf"收款{_MONEY}元，余额{_MONEY}，备注：.+", "EXTERNAL_IN"),
         (rf"入账(?:款项|工资)，人民币{_MONEY}(?:，余额人民币{_MONEY})?。?", "EXTERNAL_IN"),

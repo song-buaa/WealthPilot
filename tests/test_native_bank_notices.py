@@ -156,3 +156,41 @@ def test_cmb_dated_realtime_credit_reconciles_with_later_sweep_without_fabricati
     # Later dates need no intraday boundary bridge.
     later = credit("6.00", "6.00", when(19, 21, 1), "next", day=19)
     assert project_amount(Decimal("100"), boundary, [later, later], liability=False)["amount"] == 106
+
+
+def test_cmb_new_cash_templates_and_replay():
+    prefix = "【招商银行】您账户1234于12月19日15:56"
+    cases = (
+        ("银联扣款人民币20.00元，余额0.00元（银联在线支付，银联转账（测试））", "EXTERNAL_OUT", "20", "0"),
+        ("银联退款人民币20.00元，余额20.00元（银联在线支付冲正，银联转账（测试））", "EXTERNAL_IN", "20", "20"),
+        ("银联入账人民币7.00元，余额27.00元（测试）", "EXTERNAL_IN", "7", "27"),
+        ("银联入账人民币7.00元，余额34.00元（测试）", "EXTERNAL_IN", "7", "34"),
+        ("入账3.00元，余额37.00元（测试/余额宝提现）", "EXTERNAL_IN", "3", "37"),
+        ("在支付宝-测试快捷支付11.00元，余额26.00", "EXTERNAL_OUT", "11", "26"),
+    )
+    facts = []
+    for i, (body, kind, amount, balance) in enumerate(cases):
+        fact = parse_cmb_cash(prefix + body, when(19, 16), str(i), "cash", "1234")
+        assert (fact.kind, fact.amount, fact.balance_after) == (kind, Decimal(amount), Decimal(balance))
+        assert fact.business_at == when(19, 15, 56)
+        facts.append(fact)
+    internal = parse_cmb_cash("【招商银行】您尾号1234的账户于12月19日发起朝朝宝转入，交易金额：人民币26元。",
+                              when(19, 16), "internal", "cash", "1234")
+    result = project_amount(Decimal("100"), when(18), facts + facts + [internal], liability=False)
+    assert result["amount"] == Decimal("106") and len(result["applied"]) == 6
+    assert project_amount(Decimal("100"), when(19, 16), facts, liability=False)["amount"] == 100
+
+
+def test_cmb_new_cash_templates_reject_unbound_or_incomplete_messages():
+    prefix = "【招商银行】您账户1234于12月19日15:56"
+    for body in (
+        "银联退款人民币20.00元（银联在线支付冲正）",
+        "银联入账人民币20.00元，余额20.00元（备注（不完整）",
+        "银联入账人民币20.00元，余额20.00元（备注）额外通知",
+        "入账20.00元，余额20.00元（测试/未知理财）",
+        "在支付宝-测试快捷支付失败20.00元，余额20.00",
+        "在支付宝-测试快捷支付20.00元，余额20.00其他",
+    ):
+        assert parse_cmb_cash(prefix + body, when(19, 16), "a", "cash", "1234") is None
+    assert parse_cmb_cash(prefix.replace("1234", "9999") + "银联入账人民币20.00元，余额20.00元（测试）",
+                          when(19, 16), "a", "cash", "1234") is None
