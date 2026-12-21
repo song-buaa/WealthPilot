@@ -76,7 +76,7 @@ def test_report_workflow_protocol(tmp_path, monkeypatch):
             assert qualification["binding"]["portfolio_id"] == 7
             assert (await client.call_tool("preview_report_workflow", dict(location, document=document))).is_error
             document["evidence"] = qualification["required_evidence"]
-            document["metrics"]["source_quality"] = qualification["binding"]["quality"]
+            document["metrics"] = qualification["required_metrics"]
             assert (await client.call_tool("get_report_workflow", dict(location, view="input", revision=1))).is_error
             draft = await call("preview_report_workflow", **location, document=document)
             assert draft["status"] == "REVIEWING" and draft["document"] == document
@@ -161,9 +161,14 @@ seed_period_contract(Path(sys.argv[1]), qualified_account=True)
             second = repeat.structured_content or json.loads(repeat.content[0].text)
             assert second["source_qualification"] == qualification
             document = dict(markdown="Synthetic reader report, UNKNOWN retained", charts=[],
-                            metrics={"source_quality": qualification["binding"]["quality"]},
+                            metrics=qualification["required_metrics"],
                             evidence=qualification["required_evidence"], template_version="2")
             location = dict(kind="investment", cutoff="2026-01-11")
+            from copy import deepcopy
+            wrong = deepcopy(document)
+            wrong["metrics"]["report"]["portfolio"]["net_investment_gain"] = {"status": "KNOWN", "value": 999}
+            rejected = await client.call_tool("preview_report_workflow", dict(location, document=wrong))
+            assert rejected.is_error and "REPORT_SOURCE_METRICS_MISMATCH" in str(rejected.content)
             preview = await client.call_tool("preview_report_workflow", dict(location, document=document))
             assert not preview.is_error, preview.content
             draft = preview.structured_content or json.loads(preview.content[0].text)

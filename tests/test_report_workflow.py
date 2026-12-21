@@ -24,7 +24,7 @@ def synthetic_source(kind, cutoff):
     interval = dict(start=selected["start"], end=selected["end_exclusive"])
     source = dict(period=selected, metrics={"report": dict(requested_period=interval,
         effective_period=interval, period_in_progress=False, closing_boundary=boundary,
-        opening_boundary=None)}, evidence=[dict(kind="investment_performance", digest="b" * 64)])
+        opening_boundary=None, portfolio={"net_investment_gain": {"status": "UNKNOWN", "value": None}})}, evidence=[dict(kind="investment_performance", digest="b" * 64)])
     return {**source, "input_digest": digest(source)}
 
 
@@ -32,7 +32,7 @@ def bind(service, kind, day, value):
     if kind in {"wealth", "investment"}:
         qualified = service.qualify_source(kind, day)
         return {**value, "evidence": qualified["required_evidence"],
-                "metrics": {**value["metrics"], "source_quality": qualified["binding"]["quality"]}}
+                "metrics": qualified["required_metrics"]}
     return value
 
 
@@ -149,7 +149,14 @@ def test_source_gate_rejects_missing_forgery_stale_and_future(workflow, kind, mo
         workflow.preview(kind, SUNDAY, wrong)
     wrong = deepcopy(correct)
     wrong["metrics"]["source_quality"] = "COMPLETE"
-    with pytest.raises(ReportWorkflowError, match="REPORT_SOURCE_BINDING_MISMATCH"):
+    with pytest.raises(ReportWorkflowError, match="REPORT_SOURCE_METRICS_MISMATCH"):
+        workflow.preview(kind, SUNDAY, wrong)
+    wrong = deepcopy(correct)
+    if kind == "investment":
+        wrong["metrics"]["report"]["portfolio"]["net_investment_gain"] = {"status": "KNOWN", "value": 999}
+    else:
+        wrong["metrics"]["invented_net_worth"] = 999
+    with pytest.raises(ReportWorkflowError, match="REPORT_SOURCE_METRICS_MISMATCH"):
         workflow.preview(kind, SUNDAY, wrong)
     future = date.today() + timedelta(days=3)
     with pytest.raises(ReportWorkflowError, match="REPORT_PERIOD_NOT_CLOSED"):

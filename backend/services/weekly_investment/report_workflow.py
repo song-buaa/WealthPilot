@@ -61,7 +61,7 @@ def source_qualification(kind, portfolio_id, cutoff, source):
     An absent closing observation cannot authorize a formal report. An actual
     partial closing observation can, even when the opening or submetrics lack
     evidence. The caller must preserve the authoritative evidence list and
-    quality in the reviewed document; narrative and presentation remain editable.
+    structured metrics in the reviewed document; narrative and presentation remain editable.
     """
     target = period(kind, cutoff)
     if cutoff > datetime.now(BJT).date():
@@ -73,7 +73,8 @@ def source_qualification(kind, portfolio_id, cutoff, source):
             raise ReportWorkflowError("REPORT_SOURCE_MISSING")
         document = source["document"]
         evidence = document["evidence"]
-        quality = document["metrics"]["quality"]
+        metrics = document["metrics"]
+        quality = metrics["quality"]
         closing = [ref for ref in evidence if ref.get("kind") == "wealth_observation"
                    and ref.get("business_date") == cutoff.isoformat()]
         if (len(closing) != 1 or closing[0].get("source_status") not in {"CAPTURED", "ARCHIVED"}
@@ -81,7 +82,8 @@ def source_qualification(kind, portfolio_id, cutoff, source):
             raise ReportWorkflowError("REPORT_SOURCE_MISSING")
         source_digest = digest(source)
     else:
-        primary = source["metrics"]["report"]
+        metrics = source["metrics"]
+        primary = metrics["report"]
         boundary = primary.get("closing_boundary")
         expected = {"start": target["start"], "end": target["end_exclusive"]}
         if (primary.get("requested_period") != expected or primary.get("effective_period") != expected
@@ -113,7 +115,8 @@ def source_qualification(kind, portfolio_id, cutoff, source):
         raise ReportWorkflowError("REPORT_SOURCE_INVALID")
     binding = dict(kind=SOURCE_BINDING, report_kind=kind, portfolio_id=portfolio_id,
                    cutoff=cutoff.isoformat(), period=target, source_digest=source_digest, quality=quality)
-    return dict(status="QUALIFIED", binding=binding, required_evidence=[*evidence, binding])
+    return dict(status="QUALIFIED", binding=binding, required_evidence=[*evidence, binding],
+                required_metrics={**metrics, "source_quality": quality})
 
 
 class WorkflowFiles(ReportFiles):
@@ -144,9 +147,10 @@ class ReportWorkflow(Archive):
         if kind not in SOURCE_KINDS:
             return None
         qualified = self.qualify_source(kind, cutoff)
-        if (document["evidence"] != qualified["required_evidence"]
-                or document["metrics"].get("source_quality") != qualified["binding"]["quality"]):
+        if digest(document["evidence"]) != digest(qualified["required_evidence"]):
             raise ReportWorkflowError("REPORT_SOURCE_BINDING_MISMATCH")
+        if digest(document["metrics"]) != digest(qualified["required_metrics"]):
+            raise ReportWorkflowError("REPORT_SOURCE_METRICS_MISMATCH")
         return qualified["binding"]
 
     @contextmanager

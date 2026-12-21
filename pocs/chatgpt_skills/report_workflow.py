@@ -28,7 +28,7 @@ ERRORS = frozenset({
     "EXPLICIT_CONFIRMATION_REQUIRED", "CONFIRMATION_MISMATCH", "CONFIRMATION_REQUIRED",
     "REPORT_PERIOD_NOT_CLOSED", "REPORT_SOURCE_PERIOD_MISMATCH", "REPORT_SOURCE_MISSING",
     "REPORT_SOURCE_INVALID", "REPORT_SOURCE_UNAVAILABLE", "REPORT_SOURCE_BINDING_MISMATCH",
-    "REPORT_SOURCE_CONFIRMATION_REQUIRED",
+    "REPORT_SOURCE_CONFIRMATION_REQUIRED", "REPORT_SOURCE_METRICS_MISMATCH",
 })
 
 
@@ -200,8 +200,8 @@ def register(server, service, metadata, *, write_enabled, folder, client):
                     "read the current draft and supply its exact expected_parent fingerprint. Show the full "
                     "business content and fingerprint; do not automatically confirm a draft or treat it as formal. "
                     "For investment and wealth, read view=input first. Only source_qualification.status=QUALIFIED "
-                    "permits preview; copy required_evidence exactly to document.evidence and binding.quality to "
-                    "document.metrics.source_quality, preserving UNKNOWN and source coverage. "
+                    "permits preview; copy required_evidence and required_metrics exactly to document.evidence and "
+                    "document.metrics, preserving authoritative values, UNKNOWN and source coverage. "
                     "A scheduled task may prepare a draft only. No sync, research, policy change or trading.")
     @guarded
     def preview_report_workflow(kind: Kind, cutoff: Cutoff, document: Document,

@@ -86,7 +86,7 @@ def test_actual_frozen_input_gate_partial_and_missing(archive, tmp_path):
         assert qualified["binding"]["quality"] == "PARTIAL"
         doc = report_input.read_report_input(folder, 7, end)["document"]
         doc["evidence"] = qualified["required_evidence"]
-        doc["metrics"]["source_quality"] = "PARTIAL"
+        doc["metrics"] = qualified["required_metrics"]
         draft = workflow.preview("wealth", end, doc)
         args = "wealth", end, draft["revision"], draft["fingerprint"]
         assert workflow.confirm(*args, confirmed=True, confirmation="Isolated fixture")["status"] == "CONFIRMED"
