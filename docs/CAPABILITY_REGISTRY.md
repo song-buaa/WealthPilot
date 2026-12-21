@@ -81,6 +81,9 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 | `get_position_analysis_result` | 用原作业 ID 读取进度和 Reader/Audit 报告 | L1（4.2） | [PositionJobs](../pocs/chatgpt_skills/position_jobs.py) | 读取已有结果，恢复时可更新同一私有作业回执及样本记录，无新研究或模型 | 保留读取注解以兼容既有取回，描述披露同一作业回执和样本恢复 |
 | `analyze_position` | 同步单标研究兼容入口 | L1 / PEER（4.2） | [分析适配](../pocs/chatgpt_skills/analysis.py)、[原专业服务](../backend/services/position_analysis.py) | 可能调用 Provider 和付费模型，无交易 | 生产兼容 · KEEP / E；消费者证据不足，非阻断维护，不启动退役，无自动回退 |
 | `get_weekly_investment_records` | 4.5 周度管理 SOP、模板、正式计划/复盘、[收益周报](../backend/services/portfolio_history/weekly_job.py)及前四周窗口 | 4.5 Weekly Investment | [记录服务](../backend/services/weekly_investment/service.py)、[MCP](../pocs/chatgpt_skills/weekly_investment.py) | 私有只读，无 Provider/Worker/写入；缺周和损坏单列 | 生产发现 · KEEP；需独立私人归档根 |
+| `get_report_workflow` | 按北京业务截止日读取 V2 正式报告或显式草稿版本 | 4.0 公共 MCP / WP-305 | [报告合同](../pocs/chatgpt_skills/report_workflow.py) | 默认正式档，只读，无刷新 | 候选 · 默认关闭 |
+| `preview_report_workflow` | 冻结并留存报告草稿及完整业务内容指纹，等待用户确认 | 4.0 公共 MCP / WP-305 | [报告服务](../backend/services/weekly_investment/report_workflow.py) | 私有 Portfolio 及独立写入开关；无交易权限 | 候选 · 默认关闭 |
+| `commit_report_workflow` | 用户明确确认后归档同一报告版本 | 4.0 公共 MCP / WP-305 | [报告合同](../pocs/chatgpt_skills/report_workflow.py) | 确认指纹、原文、版本和依赖校验；幂等恢复 | 候选 · 默认关闭 |
 | `get_daily_wealth_report` | 按北京业务日读取正式财富日报及修订，或按日期区间读取归档摘要和趋势 | 4.11 综合财务管理 | [MCP 合同](../pocs/chatgpt_skills/daily_wealth.py) | 绑定 Portfolio，私有归档只读，保留缺日和质量；不生成、不写入、不刷新 | 生产发现 · KEEP；#295/#297 归档读取实际抽查，质量按原结果，不证明无人值守推送 |
 | `preview_weekly_investment_record` | 冻结完整计划/复盘及版本 | 4.5 Weekly Investment | [原确认模式适配](../backend/services/weekly_investment/service.py) | 有界内存状态，15 分钟，无持久化 | 生产发现 · KEEP；独立写开关与原预览条件 |
 | `commit_weekly_investment_record` | 保存并读回明确确认的冻结版本 | 4.5 Weekly Investment | [私人归档](../backend/services/weekly_investment/archive.py) | 仅私人 Markdown 归档，持久幂等，无投资决定或执行权限 | 生产发现 · KEEP；独立写开关及原确认条件 |

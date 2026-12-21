@@ -1,0 +1,214 @@
+"""Exercise V2 registration, archive semantics and exact confirmation over MCP."""
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+from mcp import Client
+import pytest
+
+from backend.services.weekly_investment.report_workflow import ReportWorkflow
+from pocs.chatgpt_skills.server import create_server
+from pocs.chatgpt_skills import report_workflow
+
+
+def test_report_workflow_protocol(tmp_path, monkeypatch):
+    folder = Path(tmp_path).resolve() / "config"
+    folder.mkdir(mode=0o700)
+    root = folder.parent / "data/report-workflow"
+    root.mkdir(parents=True, mode=0o700)
+    config = folder / "report-workflow.json"
+    settings = SimpleNamespace(real_config=str(folder / "wealth.json"), mock_database=None,
+                               portfolio_id=7, web_base_url="")
+    document = dict(markdown="Synthetic report", metrics={"total": "12.34"}, charts=[],
+                    evidence=[], template_version="2")
+    location = dict(kind="wealth", cutoff="2026-12-20")
+    names = {"get_report_workflow", "preview_report_workflow", "commit_report_workflow"}
+
+    def configure(writes, **overrides):
+        payload = dict(root=str(root), portfolio_id=7, enable_writes=writes)
+        config.write_text(json.dumps({**payload, **overrides}))
+        config.chmod(0o600)
+
+    def source_input(source_folder, service, kind, cutoff, client):
+        assert source_folder == folder and service.portfolio_id == 7
+        assert kind == "wealth" and cutoff.isoformat() == location["cutoff"]
+        return {"status": "READY", "document": document}
+
+    monkeypatch.setattr(report_workflow, "report_input", source_input)
+
+    async def run():
+        async with Client(create_server(settings), mode="legacy") as client:
+            baseline = {t.name: t for t in (await client.list_tools()).tools}
+        configure(False)
+        assert report_workflow.read_config(folder, 7)["activation_cutoff"] is None
+        configure(False, activation_cutoff=None)
+        assert report_workflow.read_config(folder, 7)["activation_cutoff"] is None
+        configure(False, activation_cutoff="2027-01-03")
+        assert report_workflow.read_config(folder, 7)["activation_cutoff"] == "2027-01-03"
+        async with Client(create_server(settings), mode="legacy") as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            assert set(tools) == set(baseline) | {"get_report_workflow"}
+            assert {key: tools[key] for key in baseline} == baseline
+        configure(True)
+        async with Client(create_server(settings), mode="legacy") as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            assert set(tools) == set(baseline) | names
+            assert {key: tools[key] for key in baseline} == baseline
+            assert tools["get_report_workflow"].annotations.read_only_hint
+            assert not tools["preview_report_workflow"].annotations.read_only_hint
+            assert not tools["commit_report_workflow"].annotations.open_world_hint
+
+            async def call(name, **arguments):
+                result = await client.call_tool(name, arguments)
+                assert not result.is_error, result.content
+                return json.loads(result.content[0].text)
+
+            assert (await client.call_tool("get_report_workflow", dict(location, portfolio_id=8))).is_error
+            assert (await call("get_report_workflow", **location))["status"] == "MISSING"
+            assert (await call("get_report_workflow", **location, view="input"))["document"] == document
+            assert (await client.call_tool("get_report_workflow", dict(location, view="input", revision=1))).is_error
+            draft = await call("preview_report_workflow", **location, document=document)
+            assert draft["status"] == "REVIEWING" and draft["document"] == document
+            args = dict(location, revision=draft["revision"], fingerprint=draft["fingerprint"])
+            assert (await call("get_report_workflow", **location, revision=1))["status"] == "MISSING"
+            assert (await call("get_report_workflow", **location, view="draft")) == draft
+            assert (await client.call_tool("commit_report_workflow", args)).is_error
+            assert (await client.call_tool("commit_report_workflow", dict(args, confirmed=True,
+                        confirmation="confirm", document=document))).is_error
+            args.update(confirmed=True, confirmation="I confirm the synthetic report")
+            original = ReportWorkflow.publish_confirmed
+            with monkeypatch.context() as patch:
+                def fail(*args):
+                    raise OSError("/private/fixture")
+                patch.setattr(ReportWorkflow, "publish_confirmed", fail)
+                error = await client.call_tool("commit_report_workflow", args)
+                assert error.is_error and "/private/" not in str(error.content)
+                assert (await call("get_report_workflow", **location, view="draft"))["status"] == "CONFIRMED"
+            assert ReportWorkflow.publish_confirmed is original
+            saved = await call("commit_report_workflow", **args)
+            assert saved["status"] == "ARCHIVED" and saved["document"] == document
+            assert (await call("commit_report_workflow", **args)) == saved
+            assert (await call("get_report_workflow", **location)) == saved
+
+        for value in ("2026-02-30", "20261221", "2026-12-21T00:00:00", False, 20261221):
+            configure(True, activation_cutoff=value)
+            with pytest.raises(ValueError, match="REPORT_WORKFLOW_CONFIG_INVALID"):
+                create_server(settings)
+        configure(True, portfolio_id=8)
+        with pytest.raises(ValueError, match="REPORT_WORKFLOW_CONFIG_INVALID"):
+            create_server(settings)
+        configure(True, root=str(root.parent))
+        with pytest.raises(ValueError, match="REPORT_WORKFLOW_CONFIG_INVALID"):
+            create_server(settings)
+
+    asyncio.run(run())
+
+
+def test_investment_input_uses_bound_reader(tmp_path):
+    """Real MCP -> business Worker -> R1 query, using disposable six-source evidence."""
+    import os
+    import subprocess
+
+    python = os.environ["WP_BUSINESS_PYTHON"]
+    repo = Path(__file__).resolve().parents[2]
+    folder = tmp_path.resolve() / "config"
+    folder.mkdir(mode=0o700)
+    root = folder.parent / "data/report-workflow"
+    root.mkdir(parents=True, mode=0o700)
+    subprocess.run([python, "-c", """
+from pathlib import Path
+import sys
+from tests.test_investment_performance_mcp_reader import seed_period_contract
+seed_period_contract(Path(sys.argv[1]), qualified_account=True)
+""", str(folder)], cwd=repo, check=True, env={
+        **os.environ, "PYTHONPATH": os.pathsep.join((str(repo), str(repo / "backend"))),
+        "PYTHON_DOTENV_DISABLED": "1", "PUBLIC_DEMO_MODE": "false",
+        "WEALTHPILOT_DB_PATH": str(folder / "shared.db"),
+    })
+    config = folder / "report-workflow.json"
+    config.write_text(json.dumps(dict(root=str(root), portfolio_id=7, enable_writes=False)))
+    config.chmod(0o600)
+    settings = SimpleNamespace(real_config=str(folder / "config.json"), mock_database=None,
+                               portfolio_id=7, business_python=python, web_base_url="")
+    database = folder / "shared.db"
+    before = database.read_bytes()
+
+    async def run():
+        async with Client(create_server(settings), mode="legacy") as client:
+            arguments = dict(kind="investment", cutoff="2026-01-11", view="input")
+            result = await client.call_tool("get_report_workflow", arguments)
+            assert not result.is_error, result.content
+            data = result.structured_content or json.loads(result.content[0].text)
+            assert data["period"]["end_exclusive"] == "2026-01-11"
+            assert len(data["metrics"]["report"]["sources"]) == 6
+            assert data["input_digest"] and data["evidence"]
+            assert (await client.call_tool("get_report_workflow", dict(arguments, portfolio_id=8))).is_error
+            assert (await client.call_tool("get_report_workflow", dict(arguments, view="formal"))).is_error is False
+
+    asyncio.run(run())
+    assert database.read_bytes() == before
+    assert not list(root.iterdir())
+
+
+def test_cutover_preserves_history_and_blocks_legacy_new_write(tmp_path):
+    import os
+    folder = tmp_path.resolve() / "config"
+    folder.mkdir(mode=0o700)
+    root = folder.parent / "data/report-workflow"
+    root.mkdir(parents=True, mode=0o700)
+    weekly = folder.parent / "weekly"
+    weekly.mkdir(mode=0o700)
+    configs = {
+        "report-workflow.json": dict(root=str(root), portfolio_id=7, enable_writes=True,
+                                      activation_cutoff="2026-12-20"),
+        "weekly-investment.json": dict(root=str(weekly), portfolio_id=7, enable_writes=True),
+    }
+    for name, value in configs.items():
+        path = folder / name
+        path.write_text(json.dumps(value))
+        path.chmod(0o600)
+    settings = SimpleNamespace(real_config=str(folder / "wealth.json"), mock_database=None,
+                               portfolio_id=7, business_python=os.environ["WP_BUSINESS_PYTHON"],
+                               web_base_url="")
+
+    async def run():
+        async with Client(create_server(settings), mode="legacy") as client:
+            post = await client.call_tool("preview_weekly_investment_record", dict(
+                year=2026, week=51, record_type="review", markdown="synthetic"))
+            assert post.is_error and "REPORT_WORKFLOW_V2_REQUIRED" in str(post.content)
+            pre = await client.call_tool("preview_weekly_investment_record", dict(
+                year=2026, week=50, record_type="review", markdown="synthetic"))
+            assert not pre.is_error
+            result = await client.call_tool("get_weekly_investment_records",
+                                            dict(view="period", year=2026, week=51))
+            assert not result.is_error
+            payload = result.structured_content or json.loads(result.content[0].text)
+            assert payload["post_cutover_automatic_performance_authority"] == "SYSTEM_EVIDENCE_ONLY"
+    asyncio.run(run())
+
+
+def test_cutover_labels_only_new_automatic_wealth_evidence(tmp_path, monkeypatch):
+    from backend.services.daily_wealth import service
+    from pocs.chatgpt_skills.daily_wealth import read_archive
+
+    folder = tmp_path.resolve() / "config"
+    folder.mkdir(mode=0o700)
+    root = folder.parent / "data/report-workflow"
+    root.mkdir(parents=True, mode=0o700)
+    config = folder / "report-workflow.json"
+    config.write_text(json.dumps(dict(root=str(root), portfolio_id=7,
+                                      enable_writes=True, activation_cutoff="2026-12-20")))
+    config.chmod(0o600)
+    monkeypatch.setattr(service, "query", lambda *args, **kwargs: {
+        "status": "OK", "items": [{"business_date": "2026-12-19"},
+                                      {"business_date": "2026-12-20"}]})
+    result = read_archive(folder, 7)
+    assert "report_authority" not in result["items"][0]
+    assert result["items"][1]["report_authority"] == "SYSTEM_EVIDENCE_ONLY"
+
+
+def test_unconfigured_legacy_settings_without_portfolio_id(tmp_path):
+    settings = SimpleNamespace(real_config=str(tmp_path.resolve() / "wealth.json"),
+                               mock_database=None)
+    assert report_workflow.configured(settings) == (None, False)

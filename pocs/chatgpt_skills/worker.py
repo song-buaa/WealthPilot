@@ -29,7 +29,9 @@ from backend.services.allocation_scenarios import TRANSITION_REJECTION_CODES
 SAFE_ERRORS |= TRANSITION_REJECTION_CODES | {"REGISTERED_INVENTORY_VIEW_UNAVAILABLE", "POLICY_VERSION_CONFLICT", "POLICY_CONTEXT_UNAVAILABLE",
                                              "CONCENTRATION_POLICY_BINDING_MISMATCH"}
 from backend.services.portfolio_history.sources import ERRORS as HISTORY_ERRORS
-SAFE_ERRORS |= HISTORY_ERRORS
+SAFE_ERRORS |= HISTORY_ERRORS | {"INVALID_PERIOD", "INVESTMENT_REPORT_EVIDENCE_CHANGED",
+                                 "INVESTMENT_REPORT_CUTOFF_NOT_CLOSED", "INVESTMENT_REPORT_READ_SNAPSHOT_REQUIRED",
+                                 "PORTFOLIO_MISMATCH", "PERIOD_INPUTS_LIMIT"}
 SAFE_ERRORS |= {"PERFORMANCE_ACCOUNT_NOT_FOUND", "PERFORMANCE_INSTRUMENT_NOT_FOUND",
                 "PERFORMANCE_RESULT_CHANGED", "PERFORMANCE_INPUTS_UNAVAILABLE",
                 "PERFORMANCE_RANGE_IN_FUTURE", "PERIOD_INPUTS_RANGE_INVALID"}
@@ -444,6 +446,14 @@ def main():
                             config['portfolio_id'] if config else args.portfolio_id,a,
                             database_contract=config.get('database_contract_path') if config else None,
                             synthetic=args.synthetic_input or config is None)
+                    elif operation == "read_investment_report_input" and args.real_config and not (
+                        workflow or args.synthetic_input or args.single_analysis
+                    ):
+                        from pocs.chatgpt_skills.reader import read_investment_report_input
+                        result = read_investment_report_input(
+                            config["database_path"], config["portfolio_id"], a,
+                            database_contract=config.get("database_contract_path"),
+                        )
                     elif operation == "get_investment_performance" and args.real_config and not (
                         workflow or args.synthetic_input or args.single_analysis
                     ):

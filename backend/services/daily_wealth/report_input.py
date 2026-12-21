@@ -1,0 +1,117 @@
+"""R2 draft inputs from immutable daily observations; no publication or refresh."""
+from contextlib import closing
+from datetime import date, datetime, timedelta
+
+from backend.services.weekly_investment.report_workflow import period
+from . import render, service
+
+
+TEMPLATE = "wealth-period-2.0"
+AMOUNTS = {
+    "core_assets_cny_minor": "核心总资产",
+    "liabilities_cny_minor": "总负债",
+    "core_net_worth_cny_minor": "核心净资产",
+    "investment_assets_cny_minor": "财富口径投资资产",
+    "cash_deposits_cny_minor": "现金及存款",
+    "housing_assets_cny_minor": "住房公积金（核心内子集）",
+    "pension_benefit_cny_minor": "独立养老保障权益",
+    "extended_net_worth_cny_minor": "扩展净资产参考",
+    "ordinary_investable_cny_minor": "普通可投资资产",
+}
+
+
+def _observe(archive, day):
+    key = day.isoformat()
+    record = archive.read_record(key)
+    if record is None:
+        return None
+    capture = archive.read_capture(key, record["revision"])
+    view = capture["view"]
+    observed = datetime.fromisoformat(view["captured_at"])
+    if (view.get("portfolio_id") != archive.portfolio_id or view.get("state") != "ready"
+            or observed.utcoffset() is None or not service.pending_window(day, observed)):
+        raise service.ReportError("DAILY_WEALTH_INVALID_OBSERVATION")
+    result = record if record["status"] == "ARCHIVED" else render.build(view, key, capture["history"])
+    summary = dict(result["summary"])
+    wealth = view.get("views", {}).get("wealth_summary", {})
+    # Use the already adjusted WealthService category values, never raw holding sums.
+    categories = wealth.get("asset_breakdown", [])
+    for category, field in (("investment", "investment_assets_cny_minor"),
+                            ("cash_deposits", "cash_deposits_cny_minor")):
+        matches = [row for row in categories if row.get("category") == category]
+        summary[field] = (render.minor(matches[0].get("value")) if len(matches) == 1
+                          and summary.get("core_assets_cny_minor") is not None else None)
+    reference = dict(kind="wealth_observation", business_date=key, revision=record["revision"],
+                     captured_at=view["captured_at"], snapshot_sha256=capture["sha256"],
+                     source_status=record["status"], quality=result["quality"])
+    if record["status"] == "ARCHIVED":
+        reference.update(record_id=record["record_id"], report_sha256=record["report_sha256"])
+    return dict(summary=summary, reference=reference, markdown=result["markdown"], issues=result["issues"])
+
+
+def _comparable(left, right):
+    return bool(left and right and left.get("scope_version") and left.get("scope_signature")
+                and left["scope_version"] == right.get("scope_version")
+                and left["scope_signature"] == right.get("scope_signature"))
+
+
+def read_report_input(folder, portfolio_id, cutoff: date):
+    """Return a deterministic candidate document; Sunday replaces the daily report.
+
+    A weekly period has seven closing observations and a distinct opening
+    boundary. Missing observations are explicit nulls; no current-state fallback.
+    """
+    selected = period("wealth", cutoff)
+    start = date.fromisoformat(selected["start"])
+    days = [start + timedelta(days=i) for i in range((cutoff - start).days + 1)]
+    with closing(service.open_archive(folder, portfolio_id)) as archive:
+        observations = {day: _observe(archive, day) for day in days}
+    closing_observation = observations[cutoff]
+    missing = [day.isoformat() for day in days if observations[day] is None]
+    evidence = [observations[day]["reference"] for day in days if observations[day] is not None]
+    if closing_observation is None:
+        return dict(status="MISSING", period=selected, document=None,
+                    missing_dates=missing, evidence=evidence)
+    end = closing_observation["summary"]
+    opening = observations[start]["summary"] if observations[start] else None
+    comparable = _comparable(opening, end)
+    changes = {}
+    for key in AMOUNTS:
+        before = opening.get(key) if opening else None
+        after = end.get(key)
+        changes[key] = after - before if comparable and before is not None and after is not None else None
+    points = []
+    for day in days[1:]:
+        obs = observations[day]
+        summary = obs["summary"] if obs else None
+        same_scope = _comparable(summary, end)
+        points.append(dict(date=day.isoformat(), captured_at=summary.get("captured_at") if summary else None,
+                           value=(summary.get("core_net_worth_cny_minor") if same_scope else None),
+                           comparable=same_scope, quality=obs["reference"]["quality"] if obs else "MISSING"))
+    quality = "PARTIAL" if (missing or not comparable or any(end.get(key) is None for key in AMOUNTS) or any(
+        obs["reference"]["quality"] != "COMPLETE" or not _comparable(obs["summary"], end)
+        for obs in observations.values() if obs)) else "COMPLETE"
+    metrics = dict(unit="CNY_MINOR", quality=quality, missing_dates=missing, endpoint_comparable=comparable,
+                   closing={key: end.get(key) for key in AMOUNTS}, changes=changes,
+                   income_cny_minor=None, expense_cny_minor=None, repayment_cny_minor=None,
+                   investment_return_cny_minor=None)
+    charts = [dict(kind="line", title="核心净资产观察趋势", unit="CNY_MINOR", connect_gaps=False,
+                   points=points)]
+    weekly = selected["frequency"] == "weekly"
+    title = "财富周报" if weekly else "财富日报"
+    lines = [f"# {title} V2.0", "", f"统计周期（北京时间）：{selected['start']} 00:00 至 {selected['end_exclusive']} 00:00（末端不含）",
+             f"期末实际捕获：{closing_observation['reference']['captured_at']}；质量：{quality}。", "",
+             "底层观察为原00:10冻结，不代表市场收盘或精确零点余额。以下为待确认报告草稿。", "",
+             "## 期末财富与期间变化", "", "| 指标 | 期末观察 | 期间观察差 |", "| --- | --- | --- |"]
+    lines.extend(f"| {label} | {render._money(end.get(key))} | {render._money(changes[key])} |"
+                 for key, label in AMOUNTS.items())
+    lines.extend(["", "期间差为同口径端点观察差，不等同收益、还款或资金流。收入、支出、偿债额、投资收益及原因：UNKNOWN（无同周期已核证据）。",
+                  "", "## 期间趋势与覆盖", "", "| 截止日 | 核心净资产 | 质量 |", "| --- | --- | --- |"])
+    lines.extend(f"| {point['date']} | {render._money(point['value'])} | {point['quality']} |" for point in points)
+    lines.extend(["", "缺失边界：" + ("、".join(missing) or "无") + "。缺失或不可比点不连线。",
+                  "期初、期末范围" + ("可比。" if comparable else "不可比或缺失，期间变化保留 UNKNOWN。"),
+                  "", "## 期末原冻结明细与资格", "", "以下为期末单日原系统证据；其中相邻日/7日/30日观察差保留原语义，不是本报告期间归因。", "",
+                  closing_observation["markdown"]])
+    document = dict(markdown="\n".join(lines), metrics=metrics, charts=charts, evidence=evidence,
+                    template_version=TEMPLATE)
+    return dict(status="READY", period=selected, document=document)

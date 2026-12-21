@@ -12,7 +12,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field, StrictBool, ValidationError
 
 from backend.services.weekly_investment.archive import (
-    Archive, DEFAULT_QUOTA, HEX, MAX_BODY, ReportFiles, Slot, WeeklyError,
+    Archive, DEFAULT_QUOTA, HEX, MAX_BODY, ReportFiles, Slot, WeeklyError, decode_id, performance_bounds,
 )
 from backend.services.weekly_investment.service import WeeklyInvestment
 from .position_store import StoreError
@@ -85,7 +85,23 @@ def configured(settings):
         raise ValueError("WEEKLY_INVESTMENT_ARCHIVE_UNAVAILABLE") from None
 
 
-def register(server, service, metadata, *, write_enabled):
+def register(server, service, metadata, *, write_enabled, workflow_folder=None):
+    def cutover():
+        if workflow_folder is None:
+            return None
+        from .report_workflow import read_config
+        config = read_config(workflow_folder, service.archive.portfolio_id)
+        return config.get("activation_cutoff") if config else None
+
+    def require_legacy_write(slot, *, saved=False):
+        active = cutover()
+        if not active or saved:
+            return
+        start, end = performance_bounds(slot)
+        boundary = start if slot.record_type == "plan" else end
+        if boundary.isoformat() >= active:
+            raise WeeklyError("REPORT_WORKFLOW_V2_REQUIRED")
+
     def guarded(fn):
         @wraps(fn)
         def invoke(*args, **kwargs):
@@ -116,8 +132,13 @@ def register(server, service, metadata, *, write_enabled):
         offset: Annotated[int, Field(strict=True, ge=0, lt=MAX_BODY)] | None = None,
         expected_sha256: Digest | None = None,
     ) -> dict:
-        return service.get(view=view, year=year, week=week, record_type=record_type, version=version,
-                           limit=limit, after=after, offset=offset, expected_sha256=expected_sha256)
+        result = service.get(view=view, year=year, week=week, record_type=record_type, version=version,
+                             limit=limit, after=after, offset=offset, expected_sha256=expected_sha256)
+        active = cutover()
+        if active:
+            result["v2_activation_cutoff"] = active
+            result["post_cutover_automatic_performance_authority"] = "SYSTEM_EVIDENCE_ONLY"
+        return result
 
     if not write_enabled:
         return
@@ -133,7 +154,9 @@ def register(server, service, metadata, *, write_enabled):
         markdown: Annotated[str, Field(min_length=1, max_length=MAX_BODY)],
         revision_reason: Annotated[str, Field(min_length=1, max_length=500)] | None = None,
     ) -> dict:
-        return service.preview(Slot(year, week, record_type), markdown, revision_reason)
+        slot = Slot(year, week, record_type)
+        require_legacy_write(slot)
+        return service.preview(slot, markdown, revision_reason)
 
     @server.tool(meta=metadata, annotations=ToolAnnotations(
         read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False),
@@ -147,4 +170,7 @@ def register(server, service, metadata, *, write_enabled):
         preview_fingerprint: Digest, confirmed: StrictBool = False,
         confirmation: Annotated[str, Field(min_length=1, max_length=1000)] | None = None,
     ) -> dict:
+        if cutover():
+            slot, version = decode_id(preview_token.partition(".")[0])
+            require_legacy_write(slot, saved=service.archive.read(slot, version) is not None)
         return service.commit(preview_token, preview_fingerprint, confirmed=confirmed, confirmation=confirmation)
