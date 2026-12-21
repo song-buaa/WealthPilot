@@ -11,6 +11,8 @@ from backend.services.weekly_investment.archive import Archive, Slot, WeeklyErro
 from backend.services.weekly_investment.maintenance import copy_archive
 from backend.services.weekly_investment.performance_archive import publish_report, read_plan
 from backend.services.weekly_investment.service import WeeklyInvestment
+from backend.services.weekly_investment.report_workflow import ReportWorkflow
+from backend.services.weekly_investment.weekly_context import weekly_context
 
 START = date(2026, 12, 20)
 NOW = datetime.fromisoformat("2026-12-27T00:45:00+08:00")
@@ -63,6 +65,11 @@ def test_exact_plan_and_same_period_three_records(private):
         assert "confirmation_source" not in period["performance"]["metadata"]
         assert period["performance"]["metadata"]["quality"] == "PARTIAL"
         assert not period["execution_authorized"]
+        # Even exact legacy matches cannot authorize a V2 plan or review.
+        with closing(ReportWorkflow(root, 7)) as workflow:
+            cutoff = START + timedelta(weeks=1)
+            assert weekly_context(workflow, "plan", cutoff)["missing_dependencies"] == ["investment", "review"]
+            assert weekly_context(workflow, "review", cutoff)["missing_dependencies"] == ["investment"]
         current = period["performance"]
         chunks = []
         while True:
