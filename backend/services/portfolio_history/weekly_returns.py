@@ -48,6 +48,7 @@ class Row:
     closing: D
     flows: tuple
     observed: str
+    evidence_refs: tuple[str, ...] = ()
 
 
 def returns(rows, period):
@@ -189,7 +190,8 @@ def spot_row(session, pid, native, book, period, rates, events):
         return sum(q*p for q, p in shot.values()) * rates(day)[2]
     return Row(book.source, nav(shots[-1], period.start-DAY), nav(shots[0], period.end-DAY), (),
                f"现货 {opening.finished_at:%m/%d %H:%M}–{closing.finished_at:%m/%d %H:%M} UTC，"
-               f"{len(shots)} 次库存一致，假设无遗漏钱包净流，USDT 按美元平价")
+               f"{len(shots)} 次库存一致，假设无遗漏钱包净流，USDT 按美元平价",
+               tuple(f"Run {run.id}" for run in snapshots if run.finished_at >= opening.finished_at))
 
 
 def account_rows(session, pid, period, owners, events, rates):
@@ -210,7 +212,7 @@ def account_rows(session, pid, period, owners, events, rates):
                 continue
             flows = principal(book, period, w, rates, owned)
             rows.append(Row(src, w.opening*rates(period.start-DAY)[2], w.closing*rates(period.end-DAY)[2],
-                            flows, f"纽约 {w.opening_date}–{w.closing_date}，美元净值 {w.opening:,.2f} → {w.closing:,.2f}"))
+                            flows, f"纽约 {w.opening_date}–{w.closing_date}，美元净值 {w.opening:,.2f} → {w.closing:,.2f}", w.evidence))
         except (StopIteration, *INVALID):
             notes[src] = "缺估值、汇率或本金无法核对"
     return rows, notes

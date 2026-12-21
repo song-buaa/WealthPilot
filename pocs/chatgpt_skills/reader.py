@@ -64,6 +64,11 @@ def read_investment_performance(path, portfolio_id, arguments, *, database_contr
                 from backend.services.portfolio_history.period_inputs import _account_aliases
                 result = supplement(broker_reference_path, portfolio_id, request, result, references,
                                     aliases=_account_aliases(session, portfolio_id))
+                if request.dimension in ("all", "portfolio") and not (request.account_ref or request.instrument_ref):
+                    from backend.services.portfolio_history.decision_reference import project
+                    from pathlib import Path
+                    result = result.model_copy(update={"decision_reference": project(
+                        session, portfolio_id, Path(broker_reference_path).parent, result)})
             return result.model_dump(mode="json")
 
 

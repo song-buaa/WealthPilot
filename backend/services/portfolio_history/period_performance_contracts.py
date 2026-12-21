@@ -5,7 +5,7 @@ from decimal import Decimal
 import re
 from typing import Annotated, Literal, Union
 
-from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, JsonValue, model_validator
 
 
 def _decimal_input(value):
@@ -486,3 +486,4 @@ class PerformanceResult(Contract):
     issues: tuple[str, ...] = ()
     conditional_estimates: tuple[ConditionalEstimate, ...] = Field(default=(), exclude_if=lambda rows: not rows)
     broker_reference: tuple[BrokerReference, ...] = Field(default=(), exclude_if=lambda refs: not refs)
+    decision_reference: dict[str, JsonValue] | None = Field(default=None, exclude_if=lambda value: value is None)

@@ -17,6 +17,7 @@ class AssetMark:
     detail: str
     categories: dict[str, Decimal]
     complete: bool = True
+    evidence_refs: tuple[str, ...] = ()
 
 
 def _number(value):
@@ -40,7 +41,7 @@ def bank_mark(session, pid, source, day, owners):
     ).all()
     if len(items) != len(BANK_ITEMS[source]):
         return None
-    total, notes = Decimal(0), []
+    total, notes, refs = Decimal(0), [], []
     for item in items:
         # WealthService writes manual registration clocks in local Mini time.
         records = session.query(WealthItemSnapshot).filter(
@@ -51,6 +52,7 @@ def bank_mark(session, pid, source, day, owners):
         record = records.first()
         if record is None:
             return None
+        refs.append(f"wealth_item_snapshot:{record.id}")
         amount = _number(record.value)
         note = (f"登记余额 {record.value_as_of}（录入 {_bjt(record.created_at):%m-%d %H:%M} BJT），"
                 "沿用登记人民币等值")
@@ -87,7 +89,7 @@ def bank_mark(session, pid, source, day, owners):
             return None
         total += amount
         notes.append(note)
-    return AssetMark(total, "；".join(notes) + "；银行流水未核验", {"CASH": total})
+    return AssetMark(total, "；".join(notes) + "；银行流水未核验", {"CASH": total}, evidence_refs=tuple(refs))
 
 
 def _market_day(value):
@@ -150,7 +152,7 @@ def _manual_guojin_mark(session, run, receipt, native, day):
     valuation_day = max(market_days) if market_days else _market_day(cash_at)
     return valuation_day, AssetMark(sum(categories.values()), detail, dict(categories),
                                                   bool(cash_known and not missing and receipt.get("complete") is True
-                                                       and len(receipt.get("manual_inventory", ())) == count))
+                                                       and len(receipt.get("manual_inventory", ())) == count), (f"Run {run.id}",))
 
 
 def guojin_mark(session, pid, owner, day):
@@ -161,7 +163,7 @@ def guojin_mark(session, pid, owner, day):
     for window in book.reviewed:
         for as_of, amount in ((window.opening_date, window.opening), (window.closing_date, window.closing)):
             if day - 5*DAY <= as_of < day:
-                choices.append((as_of, True, AssetMark(amount, f"已审核对账单 {as_of}，仅资产估值", {})))
+                choices.append((as_of, True, AssetMark(amount, f"已审核对账单 {as_of}，仅资产估值", {}, evidence_refs=window.evidence)))
     for run in runs(session, pid, "GUOJIN", native, day-5*DAY, day).limit(24):
         try:
             receipt = json.loads(run.context_json)
@@ -195,7 +197,7 @@ def guojin_mark(session, pid, owner, day):
                     categories[h.economic_asset_class or "OTHER"] += h.market_value
             choices.append((stamp.date(), False, AssetMark(
                 amount, f"最近原生资产观察 {stamp:%Y-%m-%d %H:%M} BJT（Run {run.id}）；"
-                        "持仓完整性及期间本金未核验", dict(categories))))
+                        "持仓完整性及期间本金未核验", dict(categories), evidence_refs=(f"Run {run.id}",))))
         except INVALID:
             continue
     return max(choices, key=lambda entry: entry[:2])[2] if choices else None
@@ -210,7 +212,7 @@ def broker_mark(session, pid, folder, source, owner, day, rates):
         categories = defaultdict(Decimal)
         for key, (quantity, price) in values.items():
             categories["BTC" if key == "BTC:CRYPTO" else "CASH"] += quantity * price * rate
-        return AssetMark(sum(categories.values()), f"现货库存 {run.finished_at:%Y-%m-%d %H:%M} UTC，USDT 按美元平价", dict(categories))
+        return AssetMark(sum(categories.values()), f"现货库存 {run.finished_at:%Y-%m-%d %H:%M} UTC，USDT 按美元平价", dict(categories), evidence_refs=(f"Run {run.id}",))
 
     daily = max((d for d in book.daily if day-5*DAY <= d.day < day), key=lambda d: d.day, default=None)
     if daily is None:
@@ -223,7 +225,7 @@ def broker_mark(session, pid, folder, source, owner, day, rates):
                 categories["BTC" if key == "BTC:CRYPTO" else lot.category or "OTHER"] += lot.value * rate
     except INVALID:
         pass  # A qualified NAV remains useful without a usable category split.
-    return AssetMark(daily.nav * rate, f"券商纽约日结 {daily.day}，按边界参考汇率折算", dict(categories))
+    return AssetMark(daily.nav * rate, f"券商纽约日结 {daily.day}，按边界参考汇率折算", dict(categories), evidence_refs=(daily.sha,))
 
 
 def marks(session, pid, folder, owners, day, rates):

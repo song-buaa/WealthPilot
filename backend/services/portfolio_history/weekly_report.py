@@ -49,10 +49,13 @@ def scope(rows):
 
 
 def priced(session, pid, folder, period, data, owners, rows, r0, r1):
+    return priced_sources(session, pid, folder, period, data, owners, (row.source for row in rows), r0, r1)
+
+
+def priced_sources(session, pid, folder, period, data, owners, sources, r0, r1):
     from .estimate_archive import read_tiger_sales
     output, refs, missing = [], [], []
-    for row in rows:
-        src = row.source
+    for src in sources:
         native, book = owners[src]
         try:
             a, first = endpoint(session, pid, folder, src, (native, book), period.start)
