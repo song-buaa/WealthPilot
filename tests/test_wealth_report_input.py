@@ -69,3 +69,29 @@ def test_corrupt_source_fails_closed(archive):
     (root / "2026-12-21/v000001/report.md").write_text("tampered")
     with pytest.raises(service.ReportError, match="CORRUPT"):
         report_input.read_report_input(folder, 7, date(2026, 12, 21))
+
+
+
+def test_actual_frozen_input_gate_partial_and_missing(archive, tmp_path):
+    from backend.services.weekly_investment.report_workflow import ReportWorkflow, ReportWorkflowError
+
+    folder, _ = archive
+    capture(folder, "2026-12-20", publish=False)
+    root = tmp_path / "report-workflow"
+    root.mkdir(mode=0o700)
+    with closing(ReportWorkflow(root, 7)) as workflow:
+        workflow.source_reader = lambda kind, cutoff: report_input.read_report_input(folder, 7, cutoff)
+        end = date(2026, 12, 20)
+        qualified = workflow.qualify_source("wealth", end)
+        assert qualified["binding"]["quality"] == "PARTIAL"
+        doc = report_input.read_report_input(folder, 7, end)["document"]
+        doc["evidence"] = qualified["required_evidence"]
+        doc["metrics"] = qualified["required_metrics"]
+        draft = workflow.preview("wealth", end, doc)
+        args = "wealth", end, draft["revision"], draft["fingerprint"]
+        assert workflow.confirm(*args, confirmed=True, confirmation="Isolated fixture")["status"] == "CONFIRMED"
+        assert workflow.publish_confirmed(*args)["status"] == "ARCHIVED"
+        with pytest.raises(ReportWorkflowError, match="REPORT_SOURCE_MISSING"):
+            workflow.preview("wealth", date(2026, 12, 21), doc)
+        assert workflow.latest("wealth", date(2026, 12, 21)) is None
+        assert service.query(folder, 7, date="2026-12-20")["status"] == "CAPTURED"

@@ -3,6 +3,7 @@ import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from datetime import date
 
 from mcp import Client
 import pytest
@@ -10,6 +11,7 @@ import pytest
 from backend.services.weekly_investment.report_workflow import ReportWorkflow
 from pocs.chatgpt_skills.server import create_server
 from pocs.chatgpt_skills import report_workflow
+from tests.test_report_workflow import synthetic_source
 
 
 def test_report_workflow_protocol(tmp_path, monkeypatch):
@@ -30,10 +32,12 @@ def test_report_workflow_protocol(tmp_path, monkeypatch):
         config.write_text(json.dumps({**payload, **overrides}))
         config.chmod(0o600)
 
+    source = synthetic_source("wealth", date.fromisoformat(location["cutoff"]))
+
     def source_input(source_folder, service, kind, cutoff, client):
         assert source_folder == folder and service.portfolio_id == 7
         assert kind == "wealth" and cutoff.isoformat() == location["cutoff"]
-        return {"status": "READY", "document": document}
+        return source
 
     monkeypatch.setattr(report_workflow, "report_input", source_input)
 
@@ -66,7 +70,13 @@ def test_report_workflow_protocol(tmp_path, monkeypatch):
 
             assert (await client.call_tool("get_report_workflow", dict(location, portfolio_id=8))).is_error
             assert (await call("get_report_workflow", **location))["status"] == "MISSING"
-            assert (await call("get_report_workflow", **location, view="input"))["document"] == document
+            input_data = await call("get_report_workflow", **location, view="input")
+            qualification = input_data["source_qualification"]
+            assert qualification["status"] == "QUALIFIED"
+            assert qualification["binding"]["portfolio_id"] == 7
+            assert (await client.call_tool("preview_report_workflow", dict(location, document=document))).is_error
+            document["evidence"] = qualification["required_evidence"]
+            document["metrics"] = qualification["required_metrics"]
             assert (await client.call_tool("get_report_workflow", dict(location, view="input", revision=1))).is_error
             draft = await call("preview_report_workflow", **location, document=document)
             assert draft["status"] == "REVIEWING" and draft["document"] == document
@@ -127,7 +137,7 @@ seed_period_contract(Path(sys.argv[1]), qualified_account=True)
         "WEALTHPILOT_DB_PATH": str(folder / "shared.db"),
     })
     config = folder / "report-workflow.json"
-    config.write_text(json.dumps(dict(root=str(root), portfolio_id=7, enable_writes=False)))
+    config.write_text(json.dumps(dict(root=str(root), portfolio_id=7, enable_writes=True)))
     config.chmod(0o600)
     settings = SimpleNamespace(real_config=str(folder / "config.json"), mock_database=None,
                                portfolio_id=7, business_python=python, web_base_url="")
@@ -143,12 +153,34 @@ seed_period_contract(Path(sys.argv[1]), qualified_account=True)
             assert data["period"]["end_exclusive"] == "2026-01-11"
             assert len(data["metrics"]["report"]["sources"]) == 6
             assert data["input_digest"] and data["evidence"]
+            assert data["source_qualification"]["status"] == "QUALIFIED"
             assert (await client.call_tool("get_report_workflow", dict(arguments, portfolio_id=8))).is_error
             assert (await client.call_tool("get_report_workflow", dict(arguments, view="formal"))).is_error is False
+            qualification = data["source_qualification"]
+            repeat = await client.call_tool("get_report_workflow", arguments)
+            second = repeat.structured_content or json.loads(repeat.content[0].text)
+            assert second["source_qualification"] == qualification
+            document = dict(markdown="Synthetic reader report, UNKNOWN retained", charts=[],
+                            metrics=qualification["required_metrics"],
+                            evidence=qualification["required_evidence"], template_version="2")
+            location = dict(kind="investment", cutoff="2026-01-11")
+            from copy import deepcopy
+            wrong = deepcopy(document)
+            wrong["metrics"]["report"]["portfolio"]["net_investment_gain"] = {"status": "KNOWN", "value": 999}
+            rejected = await client.call_tool("preview_report_workflow", dict(location, document=wrong))
+            assert rejected.is_error and "REPORT_SOURCE_METRICS_MISMATCH" in str(rejected.content)
+            preview = await client.call_tool("preview_report_workflow", dict(location, document=document))
+            assert not preview.is_error, preview.content
+            draft = preview.structured_content or json.loads(preview.content[0].text)
+            approved = await client.call_tool("commit_report_workflow", dict(location, revision=draft["revision"],
+                fingerprint=draft["fingerprint"], confirmed=True, confirmation="Fixture confirmation"))
+            assert not approved.is_error, approved.content
+            result = approved.structured_content or json.loads(approved.content[0].text)
+            assert result["status"] == "ARCHIVED"
 
     asyncio.run(run())
     assert database.read_bytes() == before
-    assert not list(root.iterdir())
+    assert (root / "investment/2026-01-11/v000001/record.json").is_file()
 
 
 def test_cutover_preserves_history_and_blocks_legacy_new_write(tmp_path):

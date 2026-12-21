@@ -17,6 +17,8 @@ BJT = ZoneInfo("Asia/Shanghai")
 SCHEMA = "wealthpilot.report-workflow.v2"
 MAX_DOCUMENT = 1024 * 1024
 KINDS = {"investment", "wealth", "review", "plan"}
+SOURCE_KINDS = {"investment", "wealth"}
+SOURCE_BINDING = "report_source_binding"
 
 
 class ReportWorkflowError(ValueError):
@@ -53,6 +55,70 @@ def period(kind, cutoff):
     return result
 
 
+def source_qualification(kind, portfolio_id, cutoff, source):
+    """Build a deterministic binding from the authenticated owner's read result.
+
+    An absent closing observation cannot authorize a formal report. An actual
+    partial closing observation can, even when the opening or submetrics lack
+    evidence. The caller must preserve the authoritative evidence list and
+    structured metrics in the reviewed document; narrative and presentation remain editable.
+    """
+    target = period(kind, cutoff)
+    if cutoff > datetime.now(BJT).date():
+        raise ReportWorkflowError("REPORT_PERIOD_NOT_CLOSED")
+    if kind not in SOURCE_KINDS or not isinstance(source, dict) or source.get("period") != target:
+        raise ReportWorkflowError("REPORT_SOURCE_PERIOD_MISMATCH")
+    if kind == "wealth":
+        if source.get("status") != "READY" or not isinstance(source.get("document"), dict):
+            raise ReportWorkflowError("REPORT_SOURCE_MISSING")
+        document = source["document"]
+        evidence = document["evidence"]
+        metrics = document["metrics"]
+        quality = metrics["quality"]
+        closing = [ref for ref in evidence if ref.get("kind") == "wealth_observation"
+                   and ref.get("business_date") == cutoff.isoformat()]
+        if (len(closing) != 1 or closing[0].get("source_status") not in {"CAPTURED", "ARCHIVED"}
+                or not re.fullmatch(r"[a-f0-9]{64}", str(closing[0].get("snapshot_sha256", "")))):
+            raise ReportWorkflowError("REPORT_SOURCE_MISSING")
+        source_digest = digest(source)
+    else:
+        metrics = source["metrics"]
+        primary = metrics["report"]
+        boundary = primary.get("closing_boundary")
+        expected = {"start": target["start"], "end": target["end_exclusive"]}
+        if (primary.get("requested_period") != expected or primary.get("effective_period") != expected
+                or primary.get("period_in_progress") is not False):
+            raise ReportWorkflowError("REPORT_SOURCE_PERIOD_MISMATCH")
+        if (not boundary or boundary.get("business_date") != cutoff.isoformat()
+                or boundary.get("status") not in {"COMPLETE", "PARTIAL", "KNOWN", "ESTIMATE", "ESTIMATED"}
+                or not re.fullmatch(r"[a-f0-9]{64}", str(boundary.get("evidence_sha256", "")))):
+            raise ReportWorkflowError("REPORT_SOURCE_MISSING")
+        evidence = source["evidence"]
+        source_digest = digest({key: value for key, value in source.items()
+                                if key not in {"observed_at", "input_digest"}})
+        if source.get("input_digest") != source_digest:
+            raise ReportWorkflowError("REPORT_SOURCE_INVALID")
+        opening = primary.get("opening_boundary")
+        if opening and opening.get("business_date") != target["start"]:
+            raise ReportWorkflowError("REPORT_SOURCE_PERIOD_MISMATCH")
+        complete = all(
+            (result.get("opening_boundary") or {}).get("status") == "COMPLETE"
+            and (result.get("closing_boundary") or {}).get("status") == "COMPLETE"
+            and all(metric.get("status") == "KNOWN" for metric in result["portfolio"].values())
+            and all(row.get("coverage") == "COMPLETE" and row.get("principal_coverage") == "COMPLETE"
+                    and row.get("attribution_coverage") == "COMPLETE" for row in result["sources"])
+            for result in source["metrics"].values()
+        )
+        quality = "COMPLETE" if complete else "PARTIAL"
+    if (quality not in {"COMPLETE", "PARTIAL"} or not isinstance(evidence, list) or not evidence
+            or any(not isinstance(ref, dict) or ref.get("kind") == SOURCE_BINDING for ref in evidence)):
+        raise ReportWorkflowError("REPORT_SOURCE_INVALID")
+    binding = dict(kind=SOURCE_BINDING, report_kind=kind, portfolio_id=portfolio_id,
+                   cutoff=cutoff.isoformat(), period=target, source_digest=source_digest, quality=quality)
+    return dict(status="QUALIFIED", binding=binding, required_evidence=[*evidence, binding],
+                required_metrics={**metrics, "source_quality": quality})
+
+
 class WorkflowFiles(ReportFiles):
     NAME_PATTERN = r"(?:draft\.json|confirmation\.json|record\.json|\.pending-[a-f0-9]{32})"
 
@@ -63,6 +129,29 @@ class ReportWorkflow(Archive):
     The surrounding application supplies a pre-provisioned private archive root
     and decides whether writes are allowed. No scheduler or data access lives here.
     """
+
+    source_reader = None
+
+    def qualify_source(self, kind, cutoff):
+        if cutoff > datetime.now(BJT).date():
+            raise ReportWorkflowError("REPORT_PERIOD_NOT_CLOSED")
+        if self.source_reader is None:
+            raise ReportWorkflowError("REPORT_SOURCE_UNAVAILABLE")
+        try:
+            source = self.source_reader(kind, cutoff)
+            return source_qualification(kind, self.portfolio_id, cutoff, source)
+        except (KeyError, TypeError, AttributeError):
+            raise ReportWorkflowError("REPORT_SOURCE_INVALID") from None
+
+    def _validate_source(self, kind, cutoff, document):
+        if kind not in SOURCE_KINDS:
+            return None
+        qualified = self.qualify_source(kind, cutoff)
+        if digest(document["evidence"]) != digest(qualified["required_evidence"]):
+            raise ReportWorkflowError("REPORT_SOURCE_BINDING_MISMATCH")
+        if digest(document["metrics"]) != digest(qualified["required_metrics"]):
+            raise ReportWorkflowError("REPORT_SOURCE_METRICS_MISMATCH")
+        return qualified["binding"]
 
     @contextmanager
     def _files(self, kind, cutoff, revision, create=False):
@@ -152,6 +241,7 @@ class ReportWorkflow(Archive):
         with self.files.locked():
             head = self.latest(kind, cutoff)
             parent = head["fingerprint"] if head else None
+            self._validate_source(kind, cutoff, document)
             if kind == "plan":
                 self._dependencies(kind, cutoff, document)
             if (head and head["document"] == document
@@ -206,10 +296,13 @@ class ReportWorkflow(Archive):
                     return entry
                 if self.latest(kind, cutoff)["fingerprint"] != fingerprint:
                     raise ReportWorkflowError("VERSION_CONFLICT")
+                binding = self._validate_source(kind, cutoff, entry["document"])
                 self._dependencies(kind, cutoff, entry["document"])
                 receipt = dict(fingerprint=fingerprint, confirmation_sha256=text_hash,
                                confirmed_at=datetime.now(BJT).isoformat(),
                                attribution="CLIENT_ATTESTED_EXPLICIT_USER_CONFIRMATION")
+                if binding is not None:
+                    receipt["source_binding"] = binding
                 receipt["sha256"] = digest(receipt)
                 self._write(files, "confirmation.json", receipt)
             return self.read(kind, cutoff, revision)
@@ -225,5 +318,12 @@ class ReportWorkflow(Archive):
             with self._files(kind, cutoff, revision) as files:
                 draft = self._read(files, "draft.json")
                 confirmation = self._read(files, "confirmation.json")
+                if kind in SOURCE_KINDS:
+                    # A durable, qualified confirmation can be retried after a
+                    # storage failure even if newer evidence has since arrived.
+                    bindings = [ref for ref in draft["document"]["evidence"]
+                                if isinstance(ref, dict) and ref.get("kind") == SOURCE_BINDING]
+                    if len(bindings) != 1 or bindings[0] != confirmation.get("source_binding"):
+                        raise ReportWorkflowError("REPORT_SOURCE_CONFIRMATION_REQUIRED")
                 self._write(files, "record.json", {"draft": draft, "confirmation": confirmation})
             return self.read(kind, cutoff, revision)

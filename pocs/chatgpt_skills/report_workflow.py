@@ -12,7 +12,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, ValidationError
 
 from backend.services.weekly_investment.archive import DEFAULT_QUOTA, HEX, ReportFiles
-from backend.services.weekly_investment.report_workflow import ReportWorkflow, ReportWorkflowError
+from backend.services.weekly_investment.report_workflow import ReportWorkflow, ReportWorkflowError, SOURCE_KINDS, source_qualification
 from .position_store import StoreError
 
 Kind = Literal["investment", "wealth", "review", "plan"]
@@ -26,6 +26,9 @@ ERRORS = frozenset({
     "REPORT_ARCHIVE_CAPACITY", "CORRUPT_REPORT", "CORRUPT_CONFIRMATION", "CORRUPT_ARCHIVE",
     "INVALID_DOCUMENT", "CONFIRMED_NOT_ARCHIVED", "VERSION_CONFLICT", "FORMAL_DEPENDENCY_REQUIRED",
     "EXPLICIT_CONFIRMATION_REQUIRED", "CONFIRMATION_MISMATCH", "CONFIRMATION_REQUIRED",
+    "REPORT_PERIOD_NOT_CLOSED", "REPORT_SOURCE_PERIOD_MISMATCH", "REPORT_SOURCE_MISSING",
+    "REPORT_SOURCE_INVALID", "REPORT_SOURCE_UNAVAILABLE", "REPORT_SOURCE_BINDING_MISMATCH",
+    "REPORT_SOURCE_CONFIRMATION_REQUIRED", "REPORT_SOURCE_METRICS_MISMATCH",
 })
 
 
@@ -141,6 +144,8 @@ def report_input(folder, service, kind, cutoff, client):
 
 
 def register(server, service, metadata, *, write_enabled, folder, client):
+    service.source_reader = lambda kind, cutoff: report_input(folder, service, kind, cutoff, client)
+
     def guarded(fn):
         @wraps(fn)
         def invoke(*args, **kwargs):
@@ -167,7 +172,16 @@ def register(server, service, metadata, *, write_enabled, folder, client):
         if view == "input":
             if revision is not None:
                 raise ToolError("REPORT_WORKFLOW_INVALID_ARGUMENTS")
-            return report_input(folder, service, kind, day, client)
+            source = report_input(folder, service, kind, day, client)
+            if kind not in SOURCE_KINDS:
+                return source
+            try:
+                qualification = source_qualification(kind, service.portfolio_id, day, source)
+            except ReportWorkflowError as exc:
+                qualification = dict(status="INELIGIBLE", reason=str(exc))
+            except (KeyError, TypeError, AttributeError):
+                raise ToolError("REPORT_SOURCE_INVALID") from None
+            return {**source, "source_qualification": qualification}
         if revision is None:
             result = service.latest(kind, day, formal_only=view == "formal")
         else:
@@ -185,6 +199,9 @@ def register(server, service, metadata, *, write_enabled, folder, client):
                     "metrics, chart values, evidence and template version that the user will see. For revisions, "
                     "read the current draft and supply its exact expected_parent fingerprint. Show the full "
                     "business content and fingerprint; do not automatically confirm a draft or treat it as formal. "
+                    "For investment and wealth, read view=input first. Only source_qualification.status=QUALIFIED "
+                    "permits preview; copy required_evidence and required_metrics exactly to document.evidence and "
+                    "document.metrics, preserving authoritative values, UNKNOWN and source coverage. "
                     "A scheduled task may prepare a draft only. No sync, research, policy change or trading.")
     @guarded
     def preview_report_workflow(kind: Kind, cutoff: Cutoff, document: Document,
@@ -196,7 +213,8 @@ def register(server, service, metadata, *, write_enabled, folder, client):
         read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False),
         description="Archive only the specified revision and fingerprint after the user actually reviews the "
                     "complete business content and explicitly confirms it in a new message. Pass confirmed=true "
-                    "and the exact user confirmation text; confirmation is client-attested. Never infer "
+                    "and the exact user confirmation text; confirmation is client-attested. Investment and wealth "
+                    "source qualification is rechecked at first confirmation; changed evidence requires a new preview. Never infer "
                     "confirmation or commit during an unattended task. If publication fails, read the same draft "
                     "and retry only the identical confirmation for the same fingerprint. No sync or trading.")
     @guarded

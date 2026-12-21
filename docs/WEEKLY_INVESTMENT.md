@@ -46,6 +46,8 @@ Backend 复用既有调度器和日状态绑定。默认关闭。发布门禁通
 
 第一阶段保留原周度工具的 V1.1 指引和模板，旧自动收益按原合同读取。第二阶段经 PM 核准切换后，使用 V2 输入返回的 [SOP](../backend/services/weekly_investment/assets/SOP.v2.md)、[复盘模板](../backend/services/weekly_investment/assets/review-template.v2.md)或[计划模板](../backend/services/weekly_investment/assets/plan-template.v2.md)。V2 正式依赖仅采用同组合、同 cutoff、最新 ARCHIVED 版本。旧自动收益仅作历史证据，禁止用旧入口替代 V2 确认。切换前由有权限的应用 Chat 核对原任务、准确目标会话、时区和重复项，保留原配置。确认冻结证据、读取、确认、失败重试和回退可用后才由 PM 协调切换。不得停底层冻结。回退时先停新推送并核对当周是否已有稿件，保留所有版本和确认记录。
 
+**R1/R2 输入资格**：在真实业务周期结束后调用 `get_report_workflow(view=input)`。仅 `source_qualification.status=QUALIFIED` 时可预览。将 `required_evidence` 和 `required_metrics` 原样作为 `document.evidence` 与 `document.metrics`，保留 PARTIAL 的明确限制及所有 UNKNOWN。缺少期末事实或来源验证失败只呈现状态，不创建可正式归档稿。证据更新时重新读取并生成新候选，等 PO 明确确认后提交。
+
 **R3 原生任务文案**（组合评估 Chat，每周日北京时间 00:30，只拟稿）
 
 > 对刚结束的北京时间周日到周六生成一份投资复盘初稿。以今天 00:00 为 cutoff，读取周度 SOP、复盘模板和 review 输入索引。核对同周计划、实际成交及交收、配置、风险与决策质量，披露时点和覆盖。按引用实读正式收益全文，尚未归档时收益仅列待确认参考。只展示初稿，不自动确认、归档、启动研究、同步、下单或启动新计划。用户要求定稿时重新核验最新收益版本和指纹，更新收益章节后完整预览，等待明确确认。
