@@ -80,3 +80,18 @@ def test_version_and_dependencies(workflow):
     second = dict(kind="review", cutoff=SUNDAY.isoformat(), fingerprint=review["fingerprint"])
     assert workflow.preview("plan", SUNDAY, document([ref, second]))["status"] == "REVIEWING"
     assert workflow.read("review", SUNDAY, 1)["status"] == "REVIEWING"
+
+
+def test_plan_rejects_review_of_superseded_investment(workflow):
+    investment = finish(workflow, "investment", SUNDAY, document())
+    old = dict(kind="investment", cutoff=SUNDAY.isoformat(), fingerprint=investment["fingerprint"])
+    review = finish(workflow, "review", SUNDAY, document([old]))
+    revision = workflow.preview("investment", SUNDAY, document(text="new"),
+                                expected_parent=investment["fingerprint"])
+    args = "investment", SUNDAY, revision["revision"], revision["fingerprint"]
+    workflow.confirm(*args, confirmed=True, confirmation="new approved")
+    workflow.publish_confirmed(*args)
+    refs = [dict(kind="investment", cutoff=SUNDAY.isoformat(), fingerprint=revision["fingerprint"]),
+            dict(kind="review", cutoff=SUNDAY.isoformat(), fingerprint=review["fingerprint"])]
+    with pytest.raises(ReportWorkflowError, match="FORMAL_DEPENDENCY_REQUIRED"):
+        workflow.preview("plan", SUNDAY, document(refs))

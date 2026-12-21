@@ -170,14 +170,20 @@ class ReportWorkflow(Archive):
     def _dependencies(self, kind, cutoff, document):
         if kind not in {"review", "plan"}:
             return
-        needed = ["investment"] if kind == "review" else ["investment", "review"]
-        for ref_kind in needed:
-            formal = self.latest(ref_kind, cutoff, formal_only=True)
-            if formal is None or not any(
-                    isinstance(ref, dict) and ref.get("kind") == ref_kind
-                    and ref.get("cutoff") == cutoff.isoformat()
-                    and ref.get("fingerprint") == formal["fingerprint"]
-                    for ref in document["evidence"]):
+        def references(doc, formal):
+            return any(
+                isinstance(ref, dict) and ref.get("kind") == formal["kind"]
+                and ref.get("cutoff") == cutoff.isoformat()
+                and ref.get("fingerprint") == formal["fingerprint"]
+                for ref in doc["evidence"])
+
+        investment = self.latest("investment", cutoff, formal_only=True)
+        if investment is None or not references(document, investment):
+            raise ReportWorkflowError("FORMAL_DEPENDENCY_REQUIRED")
+        if kind == "plan":
+            review = self.latest("review", cutoff, formal_only=True)
+            if (review is None or not references(document, review)
+                    or not references(review["document"], investment)):
                 raise ReportWorkflowError("FORMAL_DEPENDENCY_REQUIRED")
 
     def confirm(self, kind, cutoff, revision, fingerprint, *, confirmed, confirmation):
