@@ -61,7 +61,7 @@ def read_config(folder, portfolio_id):
 def configured(settings):
     if not settings.real_config or getattr(settings, "mock_database", None):
         return None, False
-    data = read_config(Path(settings.real_config).parent, settings.portfolio_id)
+    data = read_config(Path(settings.real_config).parent, getattr(settings, "portfolio_id", None))
     if data is None:
         return None, False
     try:

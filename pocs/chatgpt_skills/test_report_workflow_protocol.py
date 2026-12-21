@@ -206,3 +206,9 @@ def test_cutover_labels_only_new_automatic_wealth_evidence(tmp_path, monkeypatch
     result = read_archive(folder, 7)
     assert "report_authority" not in result["items"][0]
     assert result["items"][1]["report_authority"] == "SYSTEM_EVIDENCE_ONLY"
+
+
+def test_unconfigured_legacy_settings_without_portfolio_id(tmp_path):
+    settings = SimpleNamespace(real_config=str(tmp_path.resolve() / "wealth.json"),
+                               mock_database=None)
+    assert report_workflow.configured(settings) == (None, False)
