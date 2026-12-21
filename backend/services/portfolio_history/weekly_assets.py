@@ -17,6 +17,9 @@ class AssetMark:
     detail: str
     categories: dict[str, Decimal]
     complete: bool = True
+    evidence_refs: tuple[str, ...] = ()
+    native_balances: dict[str, Decimal] | None = None
+    fx_rates: dict[str, Decimal] | None = None
 
 
 def _number(value):
@@ -40,8 +43,24 @@ def bank_mark(session, pid, source, day, owners):
     ).all()
     if len(items) != len(BANK_ITEMS[source]):
         return None
-    total, notes = Decimal(0), []
+    total, notes, refs = Decimal(0), [], []
+    native_balances, fx_rates = defaultdict(Decimal), {}
+    native_complete = True
+    from .bank_history_reference import cmb_historical_reference, hsbc_historical_reference
     for item in items:
+        if source == "CMB_CHAOCHAOBAO":
+            historical = cmb_historical_reference(session, item, cutoff)
+            if historical is not None and historical.get("amount") is not None:
+                amount = _number(historical["amount"])
+                if amount < 0:
+                    return None
+                total += amount
+                native_balances["CNY"] += amount
+                fx_rates["CNY"] = Decimal(1)
+                refs.extend([historical["audit_ref"], *historical["observed_receipt_hashes"]])
+                notes.append(f"招行原确认锚点 {historical['confirmed_at']}，截至边界已观察通知 {historical['observation_count']} 条，"
+                             f"已应用 {len(historical['applied'])}、待核 {len(historical['pending']) + len(historical['withheld'])}；流水未完整核验")
+                continue
         # WealthService writes manual registration clocks in local Mini time.
         records = session.query(WealthItemSnapshot).filter(
             WealthItemSnapshot.item_id == item.id, WealthItemSnapshot.value_as_of < day,
@@ -51,26 +70,41 @@ def bank_mark(session, pid, source, day, owners):
         record = records.first()
         if record is None:
             return None
+        refs.append(f"wealth_item_snapshot:{record.id}")
         amount = _number(record.value)
         note = (f"登记余额 {record.value_as_of}（录入 {_bjt(record.created_at):%m-%d %H:%M} BJT），"
                 "沿用登记人民币等值")
         if source == "HSBC_ONE":
-            from .hsbc_statement_update import snapshot_basis
-            bank = snapshot_basis(session, item, record.id)
-            if bank:
-                when = bank.get("last_observed_at")
-                when = datetime.fromisoformat(when).astimezone(BJT).strftime("%m-%d %H:%M BJT") if when else "无后续通知"
-                basis = (f"汇丰人工确认 {bank['balance_date']}" if bank.get("balance_source") == "USER_CONFIRMED_CALIBRATION"
-                         else f"汇丰结单 {bank['statement_date']}")
-                note = (f"{basis}；观察 {when}；"
-                        f"价值状态 {bank['quality']}（录入 {_bjt(record.created_at):%m-%d %H:%M} BJT）")
-                if bank["issues"]:
-                    note += "；" + "、".join(bank["issues"])
-                if any(c["maturity_date"] and c["maturity_date"] < day.isoformat() for c in bank["components"]):
-                    note += "；截止日前定存到期流转未核"
+            historical = hsbc_historical_reference(session, item, record, cutoff)
+            if historical is not None:
+                amounts = defaultdict(Decimal)
+                for component in historical["components"]:
+                    amounts[component["currency"]] += _number(component["amount"])
+                try:
+                    quotes = {currency: (day-DAY, None, Decimal(1)) if currency == "CNY" else
+                              fx(session, pid, owners, day-DAY, currency=currency) for currency in amounts}
+                    total += sum(amount * quotes[currency][2] for currency, amount in amounts.items())
+                    for currency, amount in amounts.items():
+                        native_balances[currency] += amount
+                        fx_rates[currency] = quotes[currency][2]
+                    refs.extend([historical["audit_ref"], historical["receipt_sha256"]])
+                    note = f"汇丰历史登记分量 {record.value_as_of}，原质量 {historical['recorded_quality']}；" + "、".join(
+                        f"{currency} 汇率日 {quote[0]}" for currency, quote in sorted(quotes.items()))
+                    notes.append(note + "；" + "、".join(historical["issues"]) + "；通知及本金覆盖未证")
+                    continue
+                except ValueError:
+                    pass
+            from .hsbc_statement_update import is_managed
+            if is_managed(session, item):
+                native_complete = False
+                if amount < 0:
+                    return None
                 total += amount
-                notes.append(note)
+                notes.append(note + "；历史币种分量、到期流转或汇率未充分核验")
                 continue
+            # A simple manually registered single-currency balance remains usable
+            # only if the current item is exactly the historically selected record.
+            native_complete = False
         if (_bjt(item.updated_at) < cutoff and item.value_as_of == record.value_as_of
                 and _number(item.current_value) == amount and item.original_value is not None):
             native = _number(item.original_value)
@@ -80,14 +114,24 @@ def bank_mark(session, pid, source, day, owners):
                 try:
                     rate_day, _, rate = fx(session, pid, owners, day-DAY, currency=item.currency)
                     amount = native * rate
+                    if source == "HSBC_ONE":
+                        native_complete = True
+                        native_balances[item.currency] += native
+                        fx_rates[item.currency] = rate
                     note += f"，按 {rate_day} 汇率 {rate} 折算"
                 except ValueError:
                     note += f"，沿用登记折算（汇率日 {item.fx_rate_date or '未知'}）"
         if amount < 0:
             return None
         total += amount
+        if source == "CMB_CHAOCHAOBAO":
+            native_balances["CNY"] += amount
+            fx_rates["CNY"] = Decimal(1)
         notes.append(note)
-    return AssetMark(total, "；".join(notes) + "；银行流水未核验", {"CASH": total})
+    return AssetMark(total, "；".join(notes) + "；银行流水未核验", {"CASH": total},
+                     complete=False, evidence_refs=tuple(refs),
+                     native_balances=dict(native_balances) if native_complete else None,
+                     fx_rates=fx_rates if native_complete else None)
 
 
 def _market_day(value):
@@ -150,7 +194,7 @@ def _manual_guojin_mark(session, run, receipt, native, day):
     valuation_day = max(market_days) if market_days else _market_day(cash_at)
     return valuation_day, AssetMark(sum(categories.values()), detail, dict(categories),
                                                   bool(cash_known and not missing and receipt.get("complete") is True
-                                                       and len(receipt.get("manual_inventory", ())) == count))
+                                                       and len(receipt.get("manual_inventory", ())) == count), (f"Run {run.id}",))
 
 
 def guojin_mark(session, pid, owner, day):
@@ -161,7 +205,7 @@ def guojin_mark(session, pid, owner, day):
     for window in book.reviewed:
         for as_of, amount in ((window.opening_date, window.opening), (window.closing_date, window.closing)):
             if day - 5*DAY <= as_of < day:
-                choices.append((as_of, True, AssetMark(amount, f"已审核对账单 {as_of}，仅资产估值", {})))
+                choices.append((as_of, True, AssetMark(amount, f"已审核对账单 {as_of}，仅资产估值", {}, evidence_refs=window.evidence)))
     for run in runs(session, pid, "GUOJIN", native, day-5*DAY, day).limit(24):
         try:
             receipt = json.loads(run.context_json)
@@ -195,7 +239,7 @@ def guojin_mark(session, pid, owner, day):
                     categories[h.economic_asset_class or "OTHER"] += h.market_value
             choices.append((stamp.date(), False, AssetMark(
                 amount, f"最近原生资产观察 {stamp:%Y-%m-%d %H:%M} BJT（Run {run.id}）；"
-                        "持仓完整性及期间本金未核验", dict(categories))))
+                        "持仓完整性及期间本金未核验", dict(categories), evidence_refs=(f"Run {run.id}",))))
         except INVALID:
             continue
     return max(choices, key=lambda entry: entry[:2])[2] if choices else None
@@ -210,7 +254,7 @@ def broker_mark(session, pid, folder, source, owner, day, rates):
         categories = defaultdict(Decimal)
         for key, (quantity, price) in values.items():
             categories["BTC" if key == "BTC:CRYPTO" else "CASH"] += quantity * price * rate
-        return AssetMark(sum(categories.values()), f"现货库存 {run.finished_at:%Y-%m-%d %H:%M} UTC，USDT 按美元平价", dict(categories))
+        return AssetMark(sum(categories.values()), f"现货库存 {run.finished_at:%Y-%m-%d %H:%M} UTC，USDT 按美元平价", dict(categories), evidence_refs=(f"Run {run.id}",))
 
     daily = max((d for d in book.daily if day-5*DAY <= d.day < day), key=lambda d: d.day, default=None)
     if daily is None:
@@ -223,7 +267,7 @@ def broker_mark(session, pid, folder, source, owner, day, rates):
                 categories["BTC" if key == "BTC:CRYPTO" else lot.category or "OTHER"] += lot.value * rate
     except INVALID:
         pass  # A qualified NAV remains useful without a usable category split.
-    return AssetMark(daily.nav * rate, f"券商纽约日结 {daily.day}，按边界参考汇率折算", dict(categories))
+    return AssetMark(daily.nav * rate, f"券商纽约日结 {daily.day}，按边界参考汇率折算", dict(categories), evidence_refs=(daily.sha,))
 
 
 def marks(session, pid, folder, owners, day, rates):

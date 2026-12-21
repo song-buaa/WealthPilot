@@ -52,6 +52,8 @@ def _performance(session, pid, folder, start, cutoff, at, *, detailed):
                            aliases=_account_aliases(session, pid)).model_dump(mode="json")
     for key in ("conditional_estimates", "broker_reference"):
         payload[key] = decorated.get(key, [])
+    from .decision_reference import project
+    payload["decision_reference"] = project(session, pid, folder, result)
     return payload
 
 
@@ -121,7 +123,8 @@ def read_inputs(session, pid, folder, cutoff, *, at=None):
                  "opening_boundary": result["opening_boundary"], "closing_boundary": result["closing_boundary"],
                  "evidence_refs": result["evidence_refs"],
                  "conditional_evidence": [row["evidence_sha256"] for row in result["conditional_estimates"]],
-                 "broker_evidence": [row["source_sha256"] for row in result["broker_reference"]]}
+                 "broker_evidence": [row["source_sha256"] for row in result["broker_reference"]],
+                 "decision_reference_digest": (result.get("decision_reference") or {}).get("evidence_digest")}
                 for label, result in results.items()]
     if candidate and candidate["status"] == "CANDIDATE_ONLY":
         metadata = candidate["metadata"]

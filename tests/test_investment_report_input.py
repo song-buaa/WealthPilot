@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from backend.services.portfolio_history import report_input as report, period_performance as performance
+from backend.services.portfolio_history import report_input as report, period_performance as performance, decision_reference as decision
 from tests.test_period_performance import cash, inputs
 
 
@@ -40,6 +40,8 @@ def test_projection_is_read_only_and_preserves_qualification(tmp_path, monkeypat
     monkeypatch.setattr(performance, '_period_source', lambda: SimpleNamespace(read_period_inputs=loader))
     monkeypatch.setattr(report, 'read_period_inputs', loader)
     monkeypatch.setattr(report, '_account_aliases', lambda *_: {})
+    monkeypatch.setattr(decision, 'bound_books', lambda *_: {})
+    monkeypatch.setattr(decision, 'marks', lambda *_: {})
     with engine.connect() as conn, Session(bind=conn, join_transaction_mode='rollback_only') as session:
         with pytest.raises(ValueError, match='READ_SNAPSHOT_REQUIRED'):
             report.read_inputs(session, 1, tmp_path, cutoff, at=observed)
@@ -81,6 +83,8 @@ def test_cumulative_limit_does_not_hide_primary_and_old_report_is_candidate(tmp_
     monkeypatch.setattr(performance, '_period_source', lambda: SimpleNamespace(read_period_inputs=loader))
     monkeypatch.setattr(report, 'read_period_inputs', loader)
     monkeypatch.setattr(report, '_account_aliases', lambda *_: {})
+    monkeypatch.setattr(decision, 'bound_books', lambda *_: {})
+    monkeypatch.setattr(decision, 'marks', lambda *_: {})
     monkeypatch.setattr(report, '_weekly_candidate', lambda *_: {
         'status': 'CANDIDATE_ONLY', 'markdown': 'Legacy evidence',
         'metadata': {'record_id': 'legacy', 'version': 2, 'sha256': 'a'*64}})

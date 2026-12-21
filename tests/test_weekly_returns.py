@@ -224,3 +224,11 @@ def test_sunday_render_and_archive_with_late_evidence(tmp_path, monkeypatch):
                 body += page["markdown"]
             assert sha256(body.encode()).hexdigest() == first["metadata"]["sha256"]
         assert recent["performances"][-1]["metadata"]["sha256"] == row["metadata"]["sha256"]
+
+
+def test_gross_class_requires_historical_consistency():
+    for old,new,expected in [('UNKNOWN','EQUITY','UNCLASSIFIED'),('EQUITY','FIXED_INCOME','UNCLASSIFIED'),('EQUITY',None,'UNCLASSIFIED'),('EQUITY','EQUITY','EQUITY')]:
+        a = {'ABC:US': wr.Lot(D(2),D(10),old,'security')}
+        b = {'ABC:US': wr.Lot(D(2),D(11),new,'security')}
+        row, = wr.contributions(a,b,[],[],D(1),D(1))
+        assert row[1] == expected and row[4] == D(2)

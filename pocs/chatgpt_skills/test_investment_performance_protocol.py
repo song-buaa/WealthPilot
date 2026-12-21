@@ -127,13 +127,16 @@ publish(folder, Evidence(version=1, portfolio_id=7, source="IBKR", account_ref=r
             first = await read(limit=1)
             assert tuple(row["source"] for row in first["sources"]) == SOURCES
             assert "conditional_estimates" not in first
+            assert "decision_reference" not in first
             assert await read(limit=1, include_broker_reference=False) == first
             enriched = await read(limit=1, include_broker_reference=True)
             estimate, = enriched.pop("conditional_estimates")
             assert enriched == first
             assert estimate["performance"]["net_investment_gain"]["value"] == "11.567891"
             assert estimate["performance"]["net_investment_gain"]["status"] == "ESTIMATED"
-            assert "conditional_estimates" not in await read(account_ref="wealth:6", include_broker_reference=True)
+            filtered = await read(account_ref="wealth:6", include_broker_reference=True)
+            assert "conditional_estimates" not in filtered
+            assert "decision_reference" not in filtered
             assert first["portfolio"]["net_investment_gain"]["status"] == "UNKNOWN"
             assert first["portfolio"]["net_investment_gain"]["value"] is None
             if qualified_account:

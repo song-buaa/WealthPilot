@@ -48,6 +48,7 @@ class Row:
     closing: D
     flows: tuple
     observed: str
+    evidence_refs: tuple[str, ...] = ()
 
 
 def returns(rows, period):
@@ -189,7 +190,8 @@ def spot_row(session, pid, native, book, period, rates, events):
         return sum(q*p for q, p in shot.values()) * rates(day)[2]
     return Row(book.source, nav(shots[-1], period.start-DAY), nav(shots[0], period.end-DAY), (),
                f"现货 {opening.finished_at:%m/%d %H:%M}–{closing.finished_at:%m/%d %H:%M} UTC，"
-               f"{len(shots)} 次库存一致，假设无遗漏钱包净流，USDT 按美元平价")
+               f"{len(shots)} 次库存一致，假设无遗漏钱包净流，USDT 按美元平价",
+               tuple(f"Run {run.id}" for run in snapshots if run.finished_at >= opening.finished_at))
 
 
 def account_rows(session, pid, period, owners, events, rates):
@@ -210,7 +212,7 @@ def account_rows(session, pid, period, owners, events, rates):
                 continue
             flows = principal(book, period, w, rates, owned)
             rows.append(Row(src, w.opening*rates(period.start-DAY)[2], w.closing*rates(period.end-DAY)[2],
-                            flows, f"纽约 {w.opening_date}–{w.closing_date}，美元净值 {w.opening:,.2f} → {w.closing:,.2f}"))
+                            flows, f"纽约 {w.opening_date}–{w.closing_date}，美元净值 {w.opening:,.2f} → {w.closing:,.2f}", w.evidence))
         except (StopIteration, *INVALID):
             notes[src] = "缺估值、汇率或本金无法核对"
     return rows, notes
@@ -259,7 +261,7 @@ def flex_lots(folder, day, native, book, mapping):
             broker="snowball", con_id=x.get("conid"), isin=x.get("isin"), listing_symbol=key,
             listing_market=key.split(":")[-1], primary_exchange=listing, currency=x.get("currency"),
             broker_security_type=x.get("assetCategory"), stock_type=x.get("subCategory"), vehicle_type_hint=None))
-        category = product.economic_asset_class if product else mapping.get(symbol)
+        category = product.economic_asset_class if product else mapping.get((x.get("conid"), key, "USD"), "UNCLASSIFIED")
         lots[key] = Lot(D(x.get("position")), D(x.get("markPrice")),
                         "UNKNOWN" if conflict else category, x.get("conid"))
     return lots, item.sha
@@ -270,7 +272,15 @@ def endpoint(session, pid, folder, source, owner, cutoff):
     run = runs(session, pid, source, native, cutoff-7*DAY, cutoff).first()
     if source == "IBKR":
         day = max(r.day for r in book.daily if r.day < cutoff)
-        mapping = {r.raw_symbol: r.economic_asset_class for r in inventory(session, run)} if run else {}
+        mapping = {}
+        for holding in inventory(session, run) if run else ():
+            raw = json.loads(holding.raw_data_json or "{}")
+            conid = raw.get("con_id")
+            if conid and holding.economic_asset_class:
+                identity = (str(conid), holding.symbol, holding.currency)
+                previous = mapping.setdefault(identity, holding.economic_asset_class)
+                if previous != holding.economic_asset_class:
+                    mapping[identity] = "UNCLASSIFIED"
         return flex_lots(folder, day, native, book, mapping)
     if not run or run.finished_at < utc(cutoff-DAY):
         raise ValueError("ENDPOINT_MISSING")
@@ -331,6 +341,8 @@ def contributions(start, end, events, sales, rate0, rate1):
             old = a.value if a else ZERO
             change = (b.value-old+proceeds)*rate1
             category = "BTC" if key == "BTC:CRYPTO" else b.category
+            if category not in {"EQUITY", "FIXED_INCOME", "GOLD", "CASH", "OTHER", "BTC", "ALTERNATIVE"} or (a and a.category != b.category):
+                category = "UNCLASSIFIED"
             result.append((key, category, old*rate0, b.value*rate1, change, buys*rate1, basis))
     return result
 
