@@ -1,27 +1,37 @@
 """Isolated R3/R4 consumption on real calendar boundaries, synthetic bodies only."""
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import date, timedelta, datetime
 
 import pytest
 
 from backend.services.weekly_investment.report_workflow import ReportWorkflow, ReportWorkflowError
 from backend.services.weekly_investment.weekly_context import weekly_context
+from tests.test_report_workflow import bind, synthetic_source
 
 END = date(2026, 12, 20)
 
 
 @pytest.fixture
-def reports(tmp_path):
+def reports(tmp_path, monkeypatch):
+    from backend.services.weekly_investment import report_workflow
+
+    class FixtureClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2027, 1, 4, tzinfo=tz)
+
+    monkeypatch.setattr(report_workflow, "datetime", FixtureClock)
     root = tmp_path.resolve() / "reports"
     root.mkdir(mode=0o700)
     with closing(ReportWorkflow(root, 1, 8 * 1024**2)) as workflow:
+        workflow.source_reader = synthetic_source
         yield workflow
 
 
 def preview(w, kind, end, evidence, parent=None):
     doc = dict(markdown="# 合成报告", metrics={"quality": "PARTIAL"}, charts=[],
                evidence=evidence, template_version="2.0")
-    item = w.preview(kind, end, doc, expected_parent=parent)
+    item = w.preview(kind, end, bind(w, kind, end, doc), expected_parent=parent)
     return kind, end, item["revision"], item["fingerprint"]
 
 
