@@ -9,8 +9,10 @@ from hashlib import sha256
 from .daily_state import BANK_ITEMS, SOURCES
 from .period_performance_contracts import PeriodInputsV1
 from .period_inputs import read_period_inputs
+from .period_performance import _metric, _principal_flows, _returns
+from collections import defaultdict
 from .weekly_assets import marks
-from .weekly_returns import DAY, INVALID, account_rows, bound_books, fx, returns
+from .weekly_returns import DAY, INVALID, Row, account_rows, bound_books, fx, returns
 from .weekly_report import priced_sources
 from backend.services.weekly_investment.report_workflow import canonical
 
@@ -47,6 +49,118 @@ def _bank_approximation(source, opening, closing, events):
                 "PRINCIPAL_AND_FX_NOT_CERTIFIED_BY_ZERO_APPROXIMATION"]}
 
 
+def _reviewed_rows(period, owners, rows):
+    """Prefer an exact previously accepted CNY window to a later proxy calculation."""
+    selected = {row.source: row for row in rows}
+    for source, (_, book) in owners.items():
+        window = next((w for w in getattr(book, "reviewed", ()) if w.period == period), None)
+        if window is not None:
+            selected[source] = Row(source, window.opening, window.closing,
+                                   tuple((flow.day, flow.amount) for flow in window.flows),
+                                   f"已审核人民币期间估算 {window.opening_date}–{window.closing_date}",
+                                   window.evidence)
+    return list(selected.values())
+
+
+def _qualified_mark_row(source, period, account, before, after, raw):
+    if account.principal_coverage != "COMPLETE" or before is None or after is None:
+        return None
+    if source in BANK_ITEMS:
+        if before.native_balances is None or after.native_balances is None:
+            return None
+    elif not before.complete or not after.complete or before.evidence_refs == after.evidence_refs:
+        return None
+    refs = {account.account_ref}
+    flows, issues = _principal_flows(raw.events, refs, refs, set(), True)
+    if issues or any(e.cny_amount is None or e.quality == "UNKNOWN" or e.business_date is None
+                     or not period.start <= e.business_date < period.end for e in flows):
+        return None
+    return Row(source, before.amount, after.amount, tuple((e.business_date, e.cny_amount) for e in flows),
+               "同期间已证本金及参考净值；估值按实际观察时间", tuple(sorted(set(
+                   [*before.evidence_refs, *after.evidence_refs, *(e.event_ref for e in flows)]))))
+
+
+def _manual_guojin_row(account, before, after, raw):
+    """Estimate only the market-value change of one unchanged confirmed manual book."""
+    if (before is None or after is None or not before.complete or not after.complete
+            or not before.manual_anchor or before.manual_anchor != after.manual_anchor
+            or before.valuation_day is None or after.valuation_day is None
+            or before.valuation_day >= after.valuation_day
+            or any(e.account_ref == account.account_ref for e in raw.events)):
+        return None
+    return Row("GUOJIN", before.amount, after.amount, (),
+               f"同一人工确认持仓及现金锚点，实际行情日 {before.valuation_day}–{after.valuation_day}；期间无登记活动",
+               tuple(sorted({before.manual_anchor, *before.evidence_refs, *after.evidence_refs})),
+               ("ASSUMES_NO_UNRECORDED_MANUAL_ACCOUNT_ACTIVITY", "MANUAL_CASH_AND_INVENTORY_ANCHOR_UNCHANGED"))
+
+
+def _full_portfolio(period, rows, raw):
+    # Account-level conditional amounts alone cannot prove portfolio principal.
+    coverage = {s.source: s.accounts for s in raw.sources}
+    if any(s.identity_coverage != "COMPLETE" for s in raw.sources):
+        return None
+    if set(coverage) != set(SOURCES) or set(row.source for row in rows) != set(SOURCES):
+        return None
+    if any(len(accounts) != 1 or accounts[0].principal_coverage != "COMPLETE" for accounts in coverage.values()):
+        return None
+    refs = {accounts[0].account_ref for accounts in coverage.values()}
+    # Cross-period transfers require evidence of carried in-transit value. No
+    # in-transit approximation is introduced in this diagnostic projection.
+    for row in rows:
+        ref = coverage[row.source][0].account_ref
+        events, issues = _principal_flows(raw.events, {ref}, refs, set(), True)
+        actual, estimated = defaultdict(Decimal), defaultdict(Decimal)
+        if issues or any(e.cny_amount is None or e.quality == "UNKNOWN" or e.business_date is None for e in events):
+            return None
+        for e in events:
+            actual[e.business_date] += e.cny_amount
+        for day, amount in row.flows:
+            estimated[day] += amount
+        # Use a tight, scale-aware rounding tolerance, never a missing or opposite leg.
+        if actual.keys() != estimated.keys() or any(
+                actual[day] * estimated[day] < 0 or abs(actual[day] - estimated[day]) > min(Decimal(30), max(Decimal(1), abs(actual[day])*Decimal('0.001')))
+                for day in actual):
+            return None
+    external, issues = _principal_flows(raw.events, refs, refs, set(), False)
+    if issues or any(e.cny_amount is None or e.quality == "UNKNOWN" or e.business_date is None
+                     or not period.start <= e.business_date < period.end for e in external):
+        return None
+    return _returns(_metric(sum(r.opening for r in rows), "ESTIMATED"),
+                    _metric(sum(r.closing for r in rows), "ESTIMATED"), external, period, ())
+
+
+def _portfolio_reference(accounts, period, rows, raw):
+    """Aggregate only independently supported, same-period CNY gain amounts.
+
+    A partial amount has no combined Dietz denominator. Bank local-interest
+    approximations do not certify principal or a foreign-currency return.
+    """
+    included, excluded = [], []
+    for account in accounts:
+        source = account["source"]
+        estimate = account.get("conditional_estimate")
+        gain = (estimate or {}).get("performance", {}).get("net_investment_gain", {})
+        if (estimate and estimate["source_coverage"] == "BOUND_ACCOUNT"
+                and gain.get("value") is not None and gain.get("status") == "ESTIMATED"):
+            included.append({"source": source, "value": gain["value"], "qualification": "CONDITIONAL_ESTIMATE"})
+        elif source == "CMB_CHAOCHAOBAO" and account.get("bank_approximation") and not account.get("scope_limitation"):
+            included.append({"source": source, "value": "0", "qualification": "PO_APPROVED_ZERO_RETURN_APPROXIMATION"})
+        else:
+            excluded.append({"source": source, "reason": account.get("reason") or "CNY_RETURN_OR_PRINCIPAL_UNPROVEN"})
+    full = _full_portfolio(period, rows, raw)
+    has_measured_estimate = any(row["qualification"] == "CONDITIONAL_ESTIMATE" for row in included)
+    return {"period": period.model_dump(mode="json"), "currency": "CNY",
+            "full_six_source_net_gain": full.net_investment_gain.model_dump(mode="json") if full else {"status": "UNKNOWN", "value": None},
+            "full_six_source_modified_dietz": full.modified_dietz.model_dump(mode="json") if full else {"status": "UNKNOWN", "value": None},
+            "full_six_source_performance": full.model_dump(mode="json") if full else None,
+            "covered_gain_subtotal": {"status": "PARTIAL" if has_measured_estimate else "UNKNOWN",
+                "value": str(sum((Decimal(row["value"]) for row in included), Decimal(0))) if has_measured_estimate else None,
+                "included": included, "excluded": excluded,
+                "modified_dietz": {"status": "UNKNOWN", "value": None},
+                "qualification": "SUM_OF_SAME_PERIOD_ACCOUNT_GAIN_ESTIMATES_ONLY"},
+            "reason": "RECONCILED_SAME_PERIOD_EXTERNAL_PRINCIPAL" if full else "SIX_SOURCE_PRINCIPAL_AND_COMPARABLE_CNY_RETURN_NOT_PROVEN"}
+
+
 def project(session, pid, folder, result):
     period = result.effective_period
     if period is None:
@@ -63,7 +177,17 @@ def project(session, pid, folder, result):
         ctx.prec = 60
         opening = marks(session, pid, folder, owners, period.start, rates)
         closing = marks(session, pid, folder, owners, period.end, rates)
-        rows, notes = account_rows(session, pid, period, owners, raw.events, rates)
+        partial_rows = {}
+        rows, notes = account_rows(session, pid, period, owners, raw.events, rates, partial_rows=partial_rows, folder=folder)
+        rows = _reviewed_rows(period, owners, rows)
+        covered = {s.source: s.accounts for s in raw.sources}
+        for source in SOURCES:
+            if len(covered[source]) == 1 and not any(r.source == source for r in rows):
+                candidate = _qualified_mark_row(source, period, covered[source][0], opening.get(source), closing.get(source), raw)
+                if candidate is None and source == "GUOJIN":
+                    candidate = _manual_guojin_row(covered[source][0], opening.get(source), closing.get(source), raw)
+                if candidate is not None:
+                    rows.append(candidate)
         accounts = []
         for source in SOURCES:
             before, after = opening.get(source), closing.get(source)
@@ -72,10 +196,11 @@ def project(session, pid, folder, result):
             if row is not None:
                 conditional = {"qualification": "CONDITIONAL_ESTIMATE", "currency": "CNY",
                                "performance": returns([row], period).model_dump(mode="json"),
-                               "account_ref": owners[source][1].account_ref,
+                               "account_ref": owners[source][1].account_ref if source in owners else source_accounts[source][0],
                                "source_coverage": "ACCOUNT_ONLY" if len(source_accounts[source]) != 1 else "BOUND_ACCOUNT",
                                "basis": row.observed, "evidence_refs": list(row.evidence_refs),
-                               "assumptions": ["RECENT_REFERENCE_FX", "EXISTING_PRINCIPAL_RECONCILIATION"]}
+                               "period": period.model_dump(mode="json"),
+                               "assumptions": list(row.assumptions) if row.assumptions else ["RECENT_REFERENCE_FX", "EXISTING_PRINCIPAL_RECONCILIATION"]}
             account = {"source": source, "account_refs": list(source_accounts[source]),
                        "reference_account_ref": owners[source][1].account_ref if source in owners else None,
                        "opening": _mark(before), "closing": _mark(after),
@@ -85,6 +210,13 @@ def project(session, pid, folder, result):
             if source in BANK_ITEMS:
                 owned = [e for e in raw.events if e.account_ref in source_accounts[source]]
                 account["bank_approximation"] = _bank_approximation(source, before, after, owned)
+            if source in partial_rows and conditional is None:
+                effective, partial = partial_rows[source]
+                account["partial_period_estimate"] = {"qualification": "CONDITIONAL_ESTIMATE_PARTIAL_PERIOD",
+                    "period": effective.model_dump(mode="json"), "currency": "CNY",
+                    "account_ref": owners[source][1].account_ref,
+                    "performance": returns([partial], effective).model_dump(mode="json"),
+                    "basis": partial.observed, "evidence_refs": list(partial.evidence_refs)}
             if len(source_accounts[source]) > 1:
                 for key in ("opening", "closing"):
                     if account[key]["value"] is not None:
@@ -126,7 +258,7 @@ def project(session, pid, folder, result):
         coverage = {"opening_sources": [s for s in SOURCES if s in opening],
                     "closing_sources": [s for s in SOURCES if s in closing],
                     "conditional_return_sources": [r.source for r in rows if len(source_accounts[r.source]) == 1],
-                    "conditional_account_refs": [owners[r.source][1].account_ref for r in rows]}
+                    "conditional_account_refs": [owners[r.source][1].account_ref if r.source in owners else source_accounts[r.source][0] for r in rows]}
     if not opening and not closing and not rows and not prices:
         return None
     reference_totals = {}
@@ -136,7 +268,8 @@ def project(session, pid, folder, result):
                                   "value": str(sum((Decimal(m["value"]) for m in known), Decimal(0))) if known else None,
                                   "covered_sources": len(known)}
     payload = {"period": period.model_dump(mode="json"), "currency": "CNY", "accounts": accounts,
-               "coverage": coverage, "reference_asset_totals": reference_totals, "gross_price_contributions": prices,
+               "coverage": coverage, "reference_asset_totals": reference_totals,
+               "decision_portfolio": _portfolio_reference(accounts, period, rows, raw), "gross_price_contributions": prices,
                "gross_category_contributions": {k: {"value": str(v), "quality": "PARTIAL",
                                                         "qualification": "COVERED_GROSS_PRICE_ONLY"}
                                                 for k, v in sorted(categories.items())},

@@ -49,6 +49,7 @@ class Row:
     flows: tuple
     observed: str
     evidence_refs: tuple[str, ...] = ()
+    assumptions: tuple[str, ...] = ()
 
 
 def returns(rows, period):
@@ -59,8 +60,13 @@ def returns(rows, period):
         raise ValueError("INVALID_SUBTOTAL")
     if len({r.source for r in rows}) != len(rows):
         raise ValueError("DUPLICATE_SOURCE")
-    return _returns(_metric(sum(r.opening for r in rows), "ESTIMATED"),
-                    _metric(sum(r.closing for r in rows), "ESTIMATED"), events, period, ())
+    result = _returns(_metric(sum(r.opening for r in rows), "ESTIMATED"),
+                      _metric(sum(r.closing for r in rows), "ESTIMATED"), events, period, ())
+    if not events:
+        # An empty conditional flow list is a scoped assumption, not a formal
+        # proof that the account had no unrecorded principal movement.
+        return result.model_copy(update={"net_external_flow": _metric(ZERO, "ESTIMATED", "CONDITIONAL_NO_RECORDED_FLOW")})
+    return result
 
 
 def runs(session, pid, source, native, start, end):
@@ -169,13 +175,70 @@ def spot_value(session, run):
     return values
 
 
-def spot_row(session, pid, native, book, period, rates, events):
+def _spot_funding_bridge(opening, closing, funding, events, rates):
+    """Verify the account's inventory and value only receipted Spot deposits."""
+    quantities = defaultdict(lambda: ZERO, {k: q for k, (q, _) in opening.items()})
+    deposits = {f["source_event_id"]: f for f in funding["facts"]}
+    if len(deposits) != len(funding["facts"]):
+        raise ValueError("SPOT_DEPOSIT_DUPLICATE")
+    flows = []
+    for fact in deposits.values():
+        amount = D(fact["native_amount"])
+        day = date.fromisoformat(fact["business_date"])
+        quantities["USDT:CRYPTO"] += amount
+        flows.append((day, amount * rates(day)[2]))
+    seen = set()
+    for event in events:
+        if event.quality != "FACT" or event.event_ref in seen:
+            raise ValueError("SPOT_EVENT_UNVERIFIED")
+        seen.add(event.event_ref)
+        if event.kind == "CASH_TRANSFER":
+            fact = deposits.get(event.source_event_id)
+            if (not fact or event.currency != "USDT" or event.native_amount != D(fact["native_amount"])
+                    or event.business_date != date.fromisoformat(fact["business_date"])):
+                raise ValueError("SPOT_DEPOSIT_CONFLICT")
+            continue
+        if (event.kind != "EXECUTION" or event.instrument_ref != "BTC:CRYPTO"
+                or event.currency not in ("USD", "USDT") or event.native_amount is None
+                or event.commission_currency not in (None, "BTC")
+                or not event.source_event_id):
+            raise ValueError("SPOT_MOVEMENT_UNVERIFIED")
+        delta = _quantity_delta(event)
+        if delta is None:
+            raise ValueError("SPOT_QUANTITY_UNVERIFIED")
+        quantities["BTC:CRYPTO"] += delta
+        quantities["USDT:CRYPTO"] += event.native_amount
+    if any(abs(quantities[k] - closing.get(k, (ZERO, ZERO))[0]) > D("0.00000001")
+           for k in quantities.keys() | closing.keys()):
+        raise ValueError("SPOT_INVENTORY_BRIDGE_MISMATCH")
+    return tuple(sorted(flows))
+
+
+def spot_row(session, pid, native, book, period, rates, events, *, folder=None):
     snapshots = runs(session, pid, book.source, native, period.start-DAY, period.end).all()
     opening = next(r for r in snapshots if r.finished_at < utc(period.start))
     closing = snapshots[0]
     if closing.finished_at < utc(period.end-DAY):
         return None
     shots = [spot_value(session, run) for run in snapshots if run.finished_at >= opening.finished_at]
+    def nav(shot, day):
+        return sum(q*p for q, p in shot.values()) * rates(day)[2]
+
+    if folder is not None:
+        from .spot_wallet_archive import read_wallet_window, spot_account_funding
+        window = read_wallet_window(folder, book, period.start, period.end)
+        if window is not None:
+            funding = spot_account_funding(window, period.start, period.end)
+            if funding is None:
+                return None
+            flows = _spot_funding_bridge(shots[-1], shots[0], funding, events, rates)
+            refs = (funding["evidence_sha256"], *(f"Run {r.id}" for r in snapshots))
+            if window.get("snapshot_sha256"):
+                refs += (window["snapshot_sha256"],)
+            return Row(book.source, nav(shots[-1], period.start-DAY), nav(shots[0], period.end-DAY),
+                       flows, f"现货库存与已证充值/成交勾稽；估值时点 {opening.finished_at}–{closing.finished_at} UTC",
+                       refs, ("SPOT_ALLOWED_ROUTES_ONLY", "ACCOUNT_DEPOSITS_ORIGIN_UNKNOWN",
+                              "ACTUAL_INVENTORY_QUANTITY_BRIDGE", "USDT_USD_PARITY_REFERENCE"))
     # No zero-flow inference from two isolated endpoints or unbridged inventory changes.
     if len({(r.finished_at + timedelta(hours=8)).date() for r in snapshots}) < (period.end-period.start).days+1:
         return None
@@ -186,29 +249,35 @@ def spot_row(session, pid, native, book, period, rates, events):
     if len({tuple(sorted((k, v[0]) for k, v in shot.items())) for shot in shots}) != 1:
         return None
 
-    def nav(shot, day):
-        return sum(q*p for q, p in shot.values()) * rates(day)[2]
     return Row(book.source, nav(shots[-1], period.start-DAY), nav(shots[0], period.end-DAY), (),
                f"现货 {opening.finished_at:%m/%d %H:%M}–{closing.finished_at:%m/%d %H:%M} UTC，"
                f"{len(shots)} 次库存一致，假设无遗漏钱包净流，USDT 按美元平价",
                tuple(f"Run {run.id}" for run in snapshots if run.finished_at >= opening.finished_at))
 
 
-def account_rows(session, pid, period, owners, events, rates):
+def account_rows(session, pid, period, owners, events, rates, *, partial_rows=None, folder=None):
     rows, notes = [], {}
     for src, (native, book) in owners.items():
         owned = [e for e in events if e.account_ref == book.account_ref]
         try:
             if src == "BINANCE_SPOT":
-                row = spot_row(session, pid, native, book, period, rates, owned)
+                row = spot_row(session, pid, native, book, period, rates, owned, folder=folder)
                 if row:
                     rows.append(row)
+                else:
+                    notes[src] = "缺连续现货库存或可核验钱包本金覆盖"
                 continue
             w = daily_window(book, period)
             if not w:
+                notes[src] = "缺覆盖请求期间的券商日结及有证本金；不将沿用净值视为零收益"
                 continue
             if w.period != period:
                 notes[src] = f"日结仅至 {w.closing_date}，未纳入整段"
+                if partial_rows is not None and w.period.start == period.start:
+                    within = [e for e in owned if e.business_date is None or w.period.start <= e.business_date < w.period.end]
+                    partial, _ = account_rows(session, pid, w.period, {src: (native, book)}, within, rates, folder=folder)
+                    if partial:
+                        partial_rows[src] = (w.period, partial[0])
                 continue
             flows = principal(book, period, w, rates, owned)
             rows.append(Row(src, w.opening*rates(period.start-DAY)[2], w.closing*rates(period.end-DAY)[2],
@@ -227,6 +296,35 @@ class Lot:
     @property
     def value(self):
         return self.quantity * self.price
+
+
+def _flex_london_classification(row, day):
+    """Resolve the two USD Treasury ETFs as of the Flex statement, never from today's inventory."""
+    from backend.services.execution_batch.trusted_instruments import TRUSTED_INSTRUMENTS
+    from backend.services.instruments.verified_classifications import find_verified_classification
+    from .sources import instrument
+
+    for alias in ("IB01", "CBU3"):
+        trusted = TRUSTED_INSTRUMENTS[alias]
+        if (row.get("conid") != str(trusted.con_id) and row.get("isin") != trusted.isin
+                and row.get("symbol") not in {trusted.symbol, trusted.local_symbol}):
+            continue
+        verified, conflict = find_verified_classification(con_id=row.get("conid"), isin=row.get("isin"))
+        if (conflict or not verified or trusted.verification_status != "VERIFIED"
+                or row.get("conid") != str(trusted.con_id) or row.get("isin") != trusted.isin
+                or row.get("reportDate") not in (day.isoformat(), day.strftime("%Y%m%d"))
+                or row.get("listingExchange") != trusted.primary_exchange
+                or row.get("subCategory") != trusted.stock_type
+                or verified.vehicle_type != "ETF" or verified.economic_asset_class != "FIXED_INCOME"
+                or any(datetime.fromisoformat(stamp).date() > day
+                       for stamp in (trusted.verified_at, verified.verified_at))):
+            return None, True
+        try:
+            _, canonical, _, _ = instrument(row)
+        except ValueError:
+            return None, True
+        return (canonical, verified.economic_asset_class), False
+    return None, False
 
 
 def flex_lots(folder, day, native, book, mapping):
@@ -255,15 +353,18 @@ def flex_lots(folder, day, native, book, mapping):
             continue
         listing = x.get("listingExchange")
         key = symbol + ":" + ("US" if listing in {"NASDAQ", "NYSE", "ARCA", "AMEX", "BATS"} else str(listing))
-        if key in lots:
-            raise ValueError("LISTING_COLLISION")
         product, conflict = find_verified_listing(SimpleNamespace(
             broker="snowball", con_id=x.get("conid"), isin=x.get("isin"), listing_symbol=key,
             listing_market=key.split(":")[-1], primary_exchange=listing, currency=x.get("currency"),
             broker_security_type=x.get("assetCategory"), stock_type=x.get("subCategory"), vehicle_type_hint=None))
         category = product.economic_asset_class if product else mapping.get((x.get("conid"), key, "USD"), "UNCLASSIFIED")
+        london, rejected = _flex_london_classification(x.attrib, day)
+        if london:
+            key, category = london
+        if key in lots:
+            raise ValueError("LISTING_COLLISION")
         lots[key] = Lot(D(x.get("position")), D(x.get("markPrice")),
-                        "UNKNOWN" if conflict else category, x.get("conid"))
+                        "UNKNOWN" if conflict or rejected else category, x.get("conid"))
     return lots, item.sha
 
 
@@ -357,5 +458,5 @@ def period_data(session, pid, folder, owners, period, rates):
     result = calculate_period_performance(inputs, request, period, period)
     valid = {(s.source, a.account_ref) for s in inputs.sources for a in s.accounts}
     scoped = {k: pair for k, pair in owners.items() if (k, pair[1].account_ref) in valid}
-    rows, notes = account_rows(session, pid, period, scoped, inputs.events, rates)
+    rows, notes = account_rows(session, pid, period, scoped, inputs.events, rates, folder=folder)
     return inputs, result, rows, notes

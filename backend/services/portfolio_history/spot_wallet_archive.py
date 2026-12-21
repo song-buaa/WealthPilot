@@ -1,0 +1,220 @@
+"""Bound private Spot movement observations, independent of formal PeriodInputs."""
+from datetime import datetime, timedelta, timezone
+import base64
+from hashlib import sha256
+import json
+import os
+import tempfile
+from pathlib import Path
+
+from backend.services.broker_sync.binance.client import SPOT_TRANSFER_TYPES
+from .broker_reference import _read
+from .daily_state import boundary
+from .sources import dumps
+from .period_estimates import owner_digest
+
+
+def _routes():
+    yield "deposit", "/sapi/v1/capital/deposit/hisrec", False
+    yield "withdraw", "/sapi/v1/capital/withdraw/history", False
+    for kind in sorted(SPOT_TRANSFER_TYPES):
+        yield kind, "/sapi/v1/asset/transfer", True
+
+
+def _path(folder, book, end):
+    return Path(folder) / f"binance-spot-wallet-{book.owner_digest}-{end.isoformat()}.json"
+
+
+def _rows(pages, transfer):
+    """Verify terminal evidence from the exact returned pages, including total-only zero."""
+    output = []
+    if not 1 <= len(pages) <= 20:
+        raise ValueError("SPOT_WALLET_PAGE_LIMIT")
+    total = pages[0].get("total") if transfer and isinstance(pages[0], dict) else None
+    for index, page in enumerate(pages):
+        if transfer:
+            if not isinstance(page, dict) or type(total) is not int or total < 0 or page.get("total") != total:
+                raise ValueError("SPOT_WALLET_TOTAL_INVALID")
+            rows = page.get("rows", [] if total == 0 else None)
+            size = 100
+        else:
+            rows, size = page, 1000
+        if not isinstance(rows, list) or len(rows) > size or any(not isinstance(r, dict) for r in rows):
+            raise ValueError("SPOT_WALLET_PAGE_INVALID")
+        output.extend(rows)
+        terminal = len(output) == total if transfer else len(rows) < size
+        if terminal != (index == len(pages)-1) or (not terminal and len(rows) != size):
+            raise ValueError("SPOT_WALLET_TERMINAL_UNVERIFIED")
+    return output
+
+
+def collect(client, start, end):
+    lower = int(boundary(start).timestamp()) * 1000
+    upper = int(boundary(end).timestamp()) * 1000 - 1
+    if not 0 < upper-lower < 30*86400000:
+        raise ValueError("SPOT_WALLET_WINDOW_INVALID")
+    result = {}
+    for label, path, transfer in _routes():
+        pages = []
+        count = 0
+        for page in range(1, 21):
+            params = dict(startTime=lower, endTime=upper)
+            params.update(dict(type=label, current=page, size=100) if transfer else
+                          dict(offset=(page-1)*1000, limit=1000))
+            response = client.get(path, params)
+            pages.append(response)
+            if transfer:
+                count += len(response.get("rows", []))
+                if count == response.get("total"):
+                    break
+            elif len(response) < 1000:
+                break
+        _rows(pages, transfer)
+        result[label] = pages
+    return result
+
+
+def archive(folder, book, client, *, end):
+    """Called only from the bound successful cron entry; keep one immutable page set per day."""
+    path = _path(folder, book, end)
+    if path.exists():
+        return
+    start = end - timedelta(days=29)
+    original = client.transport
+    receipts = []
+    def capture(route, query, headers):
+        status, response_headers, body = original(route, query, headers)
+        if route != "/api/v3/time":
+            receipts.append(dict(path=route, status=status, sha256=sha256(body).hexdigest(),
+                                 body_b64=base64.b64encode(body).decode()))
+        return status, response_headers, body
+    client.transport = capture
+    try:
+        pages = collect(client, start, end)
+    finally:
+        client.transport = original
+    _publish(path, book, start, end, pages, receipts, datetime.now(timezone.utc))
+
+
+def _verified_receipts(pages, receipts):
+    expected = [(route, page) for label, route, _ in _routes() for page in pages[label]]
+    if len(expected) != len(receipts):
+        raise ValueError("SPOT_WALLET_RECEIPT_COUNT")
+    for (route, page), receipt in zip(expected, receipts):
+        raw = base64.b64decode(receipt["body_b64"], validate=True)
+        if (receipt["path"] != route or receipt["status"] != 200
+                or sha256(raw).hexdigest() != receipt["sha256"] or json.loads(raw) != page):
+            raise ValueError("SPOT_WALLET_RECEIPT_MISMATCH")
+
+
+def _publish(path, book, start, end, pages, receipts, fetched_at, snapshot=None):
+    _verified_receipts(pages, receipts)
+    payload = dumps(dict(owner=book.owner_digest, account_ref=book.account_ref, portfolio_id=book.portfolio_id,
+                         start=start.isoformat(), end=end.isoformat(), pages=pages, receipts=receipts,
+                         snapshot=snapshot, fetched_at=fetched_at.isoformat()))
+    # Atomic no-overwrite publication prevents two writers from replacing evidence.
+    fd, temporary = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf8") as stream:
+            stream.write(dumps(dict(payload=payload, sha256=sha256(payload.encode()).hexdigest())))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def import_observed_wallet(folder, book, native_account, bundle):
+    """Explicit approved evidence-only ingestion; no database or provider calls."""
+    from datetime import date
+    if (book.source != "BINANCE_SPOT" or book.owner_digest != owner_digest(book.portfolio_id, book.source, native_account, book.account_ref)
+            or bundle["owner_uid_sha256"] != sha256(native_account.encode()).hexdigest()):
+        raise ValueError("SPOT_WALLET_OWNER_MISMATCH")
+    start, end = date.fromisoformat(bundle["start"]), date.fromisoformat(bundle["end"])
+    if not 0 < (end-start).days <= 29:
+        raise ValueError("SPOT_WALLET_WINDOW_INVALID")
+    snapshots = [r for r in bundle["receipts"] if r["label"] == "snapshot"]
+    if len(snapshots) > 1:
+        raise ValueError("SPOT_WALLET_SNAPSHOT_MISMATCH")
+    snapshot = snapshots[0] if snapshots else None
+    if snapshot:
+        raw = base64.b64decode(snapshot["body_b64"], validate=True)
+        if (snapshot["path"] != "/sapi/v1/accountSnapshot" or snapshot["status"] != 200
+                or sha256(raw).hexdigest() != snapshot["sha256"] or json.loads(raw).get("code") != 200):
+            raise ValueError("SPOT_WALLET_SNAPSHOT_MISMATCH")
+    receipts = [r for r in bundle["receipts"] if r["label"] != "snapshot"]
+    pages = {label: [] for label, _, _ in _routes()}
+    for receipt in receipts:
+        pages[receipt["label"]].append(json.loads(base64.b64decode(receipt["body_b64"], validate=True)))
+    for label, _, transfer in _routes():
+        _rows(pages[label], transfer)
+    observed = [datetime.fromisoformat(r["observed_at"]) for r in receipts]
+    if any(t < boundary(end) for t in observed):
+        raise ValueError("SPOT_WALLET_OBSERVATION_UNVERIFIED")
+    _verified_receipts(pages, receipts)
+    path = _path(folder, book, end)
+    if path.exists():
+        outer = json.loads(_read(path)); existing = json.loads(outer["payload"])
+        if (sha256(outer["payload"].encode()).hexdigest() != outer["sha256"]
+                or existing["owner"] != book.owner_digest or existing["pages"] != pages
+                or existing["start"] != start.isoformat() or existing["end"] != end.isoformat()
+                or [r["sha256"] for r in existing["receipts"]] != [r["sha256"] for r in receipts]
+                or existing.get("snapshot") != snapshot):
+            raise ValueError("SPOT_WALLET_ARCHIVE_CONFLICT")
+        return False
+    _publish(path, book, start, end, pages, receipts, max(observed), snapshot)
+    return True
+
+
+def read_wallet_window(folder, book, start, end):
+    """Return a single spanning verified page set and its explicit limited route scope."""
+    if book.source != "BINANCE_SPOT" or end <= start:
+        return None
+    for path in sorted(Path(folder).glob(f"binance-spot-wallet-{book.owner_digest}-*.json"), reverse=True):
+        outer = json.loads(_read(path))
+        payload = outer['payload']
+        digest = sha256(payload.encode()).hexdigest()
+        if digest != outer['sha256']:
+            raise ValueError("SPOT_WALLET_HASH_MISMATCH")
+        data = json.loads(payload)
+        if (data['owner'] != book.owner_digest or data['account_ref'] != book.account_ref
+                or data['portfolio_id'] != book.portfolio_id):
+            raise ValueError("SPOT_WALLET_OWNER_MISMATCH")
+        if not data['start'] <= start.isoformat() < end.isoformat() <= data['end']:
+            continue
+        if datetime.fromisoformat(data['fetched_at']) < boundary(end):
+            raise ValueError("SPOT_WALLET_OBSERVATION_UNVERIFIED")
+        if set(data['pages']) != {label for label, _, _ in _routes()}:
+            raise ValueError("SPOT_WALLET_ROUTES_INCOMPLETE")
+        _verified_receipts(data["pages"], data["receipts"])
+        return dict(start=data['start'], end=data['end'], fetched_at=data['fetched_at'], evidence_sha256=digest,
+                    rows={label: _rows(data['pages'][label], transfer) for label, _, transfer in _routes()},
+                    scope="SPOT_ALLOWED_ROUTES_ONLY", coverage="REFERENCE_PARTIAL",
+                    snapshot_sha256=(data.get("snapshot") or {}).get("sha256"))
+    return None
+
+
+def spot_account_funding(window, start, end):
+    """Account-only deposit reference; fail closed on unqualified withdrawals/transfers.
+
+    A quantity bridge is still required before using these facts for an account
+    return, and the portfolio transfer scope remains unknown.
+    """
+    from backend.services.broker_sync.binance.period_history import normalize_spot_deposits
+    if (window is None or not window['start'] <= start.isoformat() < end.isoformat() <= window['end']
+            or any(rows for label, rows in window['rows'].items() if label != 'deposit')):
+        return None
+    facts, issues = normalize_spot_deposits(json.dumps(window['rows']['deposit']), start, end,
+                                             usdt_cny_by_day={})
+    if any(i not in {'BINANCE_DEPOSIT_SCOPE_REQUIRES_RECONCILIATION', 'BINANCE_DEPOSIT_FX_UNPROVEN'} for i in issues):
+        return None
+    # Do not infer zero when a non-Spot/ambiguous deposit was discarded.
+    lower, upper = int(boundary(start).timestamp())*1000, int(boundary(end).timestamp())*1000
+    if any(r.get('walletType') != 0 or r.get('transferType') != 0 or r.get('status') != 1
+           or type(r.get('completeTime')) is not int for r in window['rows']['deposit']):
+        return None
+    if len(facts) != sum(lower <= r['completeTime'] < upper for r in window['rows']['deposit']):
+        return None
+    return dict(facts=facts, evidence_sha256=window['evidence_sha256'],
+                scope='SPOT_ACCOUNT_ONLY', portfolio_transfer_scope='UNKNOWN',
+                quality='REFERENCE_PARTIAL')
