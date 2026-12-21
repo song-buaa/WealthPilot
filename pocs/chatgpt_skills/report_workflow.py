@@ -33,23 +33,39 @@ class ConfigFile(ReportFiles):
     NAME_PATTERN = r"report-workflow\.json"
 
 
-def configured(settings):
-    if not settings.real_config or getattr(settings, "mock_database", None):
-        return None, False
-    folder = Path(settings.real_config).parent
+def read_config(folder, portfolio_id):
+    """Validate the existing private configuration, including the optional cutover date."""
+    folder = Path(folder)
     config = folder / CONFIG_NAME
     if not config.is_absolute() or not os.path.lexists(config):
-        return None, False
+        return None
     try:
         with closing(ConfigFile(folder, 8192)) as files:
             data = json.loads(files.bounded_read(CONFIG_NAME, 8192))
         expected_root = folder.parent / "data/report-workflow"
-        if (not isinstance(data, dict) or set(data) != {"root", "portfolio_id", "enable_writes"}
-                or type(data["portfolio_id"]) is not int or data["portfolio_id"] != settings.portfolio_id
+        required = {"root", "portfolio_id", "enable_writes"}
+        if (not isinstance(data, dict) or not required <= set(data) <= required | {"activation_cutoff"}
+                or type(data["portfolio_id"]) is not int or data["portfolio_id"] != portfolio_id
                 or type(data["enable_writes"]) is not bool or data["root"] != str(expected_root)
                 or expected_root.resolve(strict=True) != expected_root):
             raise ValueError
-        return ReportWorkflow(expected_root, settings.portfolio_id, DEFAULT_QUOTA), data["enable_writes"]
+        cutoff = data.get("activation_cutoff")
+        if cutoff is not None:
+            if not isinstance(cutoff, str) or date.fromisoformat(cutoff).isoformat() != cutoff:
+                raise ValueError
+        return {**data, "activation_cutoff": cutoff}
+    except (StoreError, OSError, ValueError, RuntimeError):
+        raise ValueError("REPORT_WORKFLOW_CONFIG_INVALID") from None
+
+
+def configured(settings):
+    if not settings.real_config or getattr(settings, "mock_database", None):
+        return None, False
+    data = read_config(Path(settings.real_config).parent, settings.portfolio_id)
+    if data is None:
+        return None, False
+    try:
+        return ReportWorkflow(data["root"], settings.portfolio_id, DEFAULT_QUOTA), data["enable_writes"]
     except (StoreError, OSError, ValueError, RuntimeError):
         raise ValueError("REPORT_WORKFLOW_CONFIG_INVALID") from None
 

@@ -41,6 +41,11 @@ def test_report_workflow_protocol(tmp_path, monkeypatch):
         async with Client(create_server(settings), mode="legacy") as client:
             baseline = {t.name: t for t in (await client.list_tools()).tools}
         configure(False)
+        assert report_workflow.read_config(folder, 7)["activation_cutoff"] is None
+        configure(False, activation_cutoff=None)
+        assert report_workflow.read_config(folder, 7)["activation_cutoff"] is None
+        configure(False, activation_cutoff="2027-01-03")
+        assert report_workflow.read_config(folder, 7)["activation_cutoff"] == "2027-01-03"
         async with Client(create_server(settings), mode="legacy") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
             assert set(tools) == set(baseline) | {"get_report_workflow"}
@@ -86,6 +91,10 @@ def test_report_workflow_protocol(tmp_path, monkeypatch):
             assert (await call("commit_report_workflow", **args)) == saved
             assert (await call("get_report_workflow", **location)) == saved
 
+        for value in ("2026-02-30", "20261221", "2026-12-21T00:00:00", False, 20261221):
+            configure(True, activation_cutoff=value)
+            with pytest.raises(ValueError, match="REPORT_WORKFLOW_CONFIG_INVALID"):
+                create_server(settings)
         configure(True, portfolio_id=8)
         with pytest.raises(ValueError, match="REPORT_WORKFLOW_CONFIG_INVALID"):
             create_server(settings)
