@@ -171,11 +171,12 @@ class ReportWorkflow(Archive):
         if kind not in {"review", "plan"}:
             return
         def references(doc, formal):
-            return any(
-                isinstance(ref, dict) and ref.get("kind") == formal["kind"]
-                and ref.get("cutoff") == cutoff.isoformat()
-                and ref.get("fingerprint") == formal["fingerprint"]
-                for ref in doc["evidence"])
+            matching = [
+                ref for ref in doc["evidence"]
+                if isinstance(ref, dict) and ref.get("kind") == formal["kind"]
+                and ref.get("cutoff") == cutoff.isoformat()]
+            return (len(matching) == 1
+                    and matching[0].get("fingerprint") == formal["fingerprint"])
 
         investment = self.latest("investment", cutoff, formal_only=True)
         if investment is None or not references(document, investment):
