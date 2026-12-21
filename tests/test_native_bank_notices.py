@@ -194,3 +194,17 @@ def test_cmb_new_cash_templates_reject_unbound_or_incomplete_messages():
         assert parse_cmb_cash(prefix + body, when(19, 16), "a", "cash", "1234") is None
     assert parse_cmb_cash(prefix.replace("1234", "9999") + "银联入账人民币20.00元，余额20.00元（测试）",
                           when(19, 16), "a", "cash", "1234") is None
+
+
+def test_cmb_verified_wechat_and_insurer_cash_debit_only():
+    wechat = "【招商银行】您账户1234于12月20日18:26在财付通-微信支付-扫二维码付款快捷支付8.00元，余额0.00"
+    insurer = "【招商银行】您账户1234于2026年12月21日16:41:47扣款人民币50.00，商户：太平人寿保险有限公司，余额人民币0.00。"
+    a = parse_cmb_cash(wechat, when(20, 19), "w", "cash", "1234")
+    b = parse_cmb_cash(insurer, when(21, 17), "i", "cash", "1234")
+    assert a.kind == b.kind == "EXTERNAL_OUT"
+    assert b.business_at.second == 47 and b.balance_after == 0
+    assert project_amount(Decimal("2000"), when(19), [a, b, a, b], liability=False)["amount"] == 1942
+    for malformed in (insurer.replace("扣款", "预计扣款"), insurer.replace("扣款", "扣款失败"),
+                      insurer.replace("太平人寿保险有限公司", "其他保险公司"),
+                      insurer.replace("1234", "9999"), insurer.replace("2026", "2027")):
+        assert parse_cmb_cash(malformed, when(21, 17), "x", "cash", "1234") is None
