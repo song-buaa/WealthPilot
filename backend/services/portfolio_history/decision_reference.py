@@ -29,7 +29,10 @@ def _bank_approximation(source, opening, closing, events):
     return {"qualification": "PO_APPROVED_ZERO_RETURN_APPROXIMATION", "quality": "ESTIMATED",
             "currency": "CNY" if source == "CMB_CHAOCHAOBAO" else "NATIVE_CURRENCIES",
             "native_investment_gain": "0", "principal_flow": None, "modified_dietz": None,
-            "fx_effect_cny": None, "observed_activity": [event.model_dump(mode="json") for event in events],
+            "fx_effect_cny": None, "observed_activity": [event.model_dump(mode="json", include={
+                "event_ref", "kind", "account_ref", "business_date", "event_at", "date_precision", "currency",
+                "native_amount", "cny_amount", "quality", "transfer_scope", "matched_transfer_leg_ref"})
+                for event in events],
             "assumptions": ["IGNORE_ROUTINE_CASH_MANAGEMENT_INTEREST",
                 "PRINCIPAL_AND_FX_NOT_CERTIFIED_BY_ZERO_APPROXIMATION"]}
 
@@ -59,6 +62,8 @@ def project(session, pid, folder, result):
             if row is not None:
                 conditional = {"qualification": "CONDITIONAL_ESTIMATE", "currency": "CNY",
                                "performance": returns([row], period).model_dump(mode="json"),
+                               "account_ref": owners[source][1].account_ref,
+                               "source_coverage": "ACCOUNT_ONLY" if len(source_accounts[source]) != 1 else "BOUND_ACCOUNT",
                                "basis": row.observed, "evidence_refs": list(row.evidence_refs),
                                "assumptions": ["RECENT_REFERENCE_FX", "EXISTING_PRINCIPAL_RECONCILIATION"]}
             account = {"source": source, "account_refs": list(source_accounts[source]),
@@ -93,13 +98,25 @@ def project(session, pid, folder, result):
                                    "quality": "ESTIMATED", "qualification": "GROSS_PRICE_ONLY",
                                    "basis": basis, "evidence_refs": sorted(set(refs)),
                                    "assumptions": ["GROSS_PRICE_EFFECT_EXCLUDES_FEES_AND_INCOME", "UNOBSERVED_INTRAPERIOD_ACTIVITY_NOT_CERTIFIED"]})
-        categories = {}
+        categories, instruments = {}, {}
         for part in prices:
             category = part['category']
-            categories[category] = categories.get(category, Decimal(0)) + Decimal(part['gross_price_contribution'])
+            instrument = part['instrument_ref']
+            gain = Decimal(part['gross_price_contribution'])
+            categories[category] = categories.get(category, Decimal(0)) + gain
+            instruments[instrument] = instruments.get(instrument, Decimal(0)) + gain
+        for account in accounts:
+            estimate = account['conditional_estimate']
+            matches = [p for p in prices if p['source'] == account['source']]
+            if estimate and matches:
+                gain = estimate['performance']['net_investment_gain']['value']
+                if gain is not None:
+                    account['unallocated_diagnostic_difference'] = str(Decimal(gain) - sum(
+                        (Decimal(p['gross_price_contribution']) for p in matches), Decimal(0)))
         coverage = {"opening_sources": [s for s in SOURCES if s in opening],
                     "closing_sources": [s for s in SOURCES if s in closing],
-                    "conditional_return_sources": [r.source for r in rows]}
+                    "conditional_return_sources": [r.source for r in rows if len(source_accounts[r.source]) == 1],
+                    "conditional_account_refs": [owners[r.source][1].account_ref for r in rows]}
     if not opening and not closing and not rows and not prices:
         return None
     reference_totals = {}
@@ -110,7 +127,12 @@ def project(session, pid, folder, result):
                                   "covered_sources": len(known)}
     payload = {"period": period.model_dump(mode="json"), "currency": "CNY", "accounts": accounts,
                "coverage": coverage, "reference_asset_totals": reference_totals, "gross_price_contributions": prices,
-               "gross_category_contributions": {k: str(v) for k, v in sorted(categories.items())},
+               "gross_category_contributions": {k: {"value": str(v), "quality": "PARTIAL",
+                                                        "qualification": "COVERED_GROSS_PRICE_ONLY"}
+                                                for k, v in sorted(categories.items())},
+               "gross_instrument_ranking": [{"instrument_ref": k, "gross_price_contribution": str(v),
+                                             "quality": "PARTIAL", "qualification": "COVERED_GROSS_PRICE_ONLY"}
+                                             for k, v in sorted(instruments.items(), key=lambda item: (-item[1], item[0]))],
                "price_contribution_gaps": missing, "formal_evidence_digest": result.evidence_digest,
                "qualification": "REFERENCE_AND_CONDITIONAL_ONLY"}
     return {**payload, "evidence_digest": sha256(canonical(payload)).hexdigest()}

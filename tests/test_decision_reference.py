@@ -29,5 +29,8 @@ def test_reference_does_not_promote_formal_returns_or_principal(monkeypatch):
     assert bank['native_investment_gain'] == '0' and bank['principal_flow'] is None
     assert bank['fx_effect_cny'] is None and bank['currency'] == 'NATIVE_CURRENCIES'
     assert out['accounts'][2]['opening']['status'] == 'UNKNOWN'
-    assert out['gross_category_contributions']['EQUITY'] == '10'
+    assert out['gross_category_contributions']['EQUITY']['value'] == '10'
+    assert out['gross_category_contributions']['EQUITY']['quality'] == 'PARTIAL'
+    assert out['gross_instrument_ranking'][0]['instrument_ref'] == 'ABC:US'
+    assert out['accounts'][0]['unallocated_diagnostic_difference'] == '-5'
     assert out['gross_price_contributions'][0]['qualification'] == 'GROSS_PRICE_ONLY'
