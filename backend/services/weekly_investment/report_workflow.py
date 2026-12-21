@@ -152,6 +152,8 @@ class ReportWorkflow(Archive):
         with self.files.locked():
             head = self.latest(kind, cutoff)
             parent = head["fingerprint"] if head else None
+            if kind == "plan":
+                self._dependencies(kind, cutoff, document)
             if (head and head["document"] == document
                     and expected_parent in (parent, head["parent"])):
                 return head
@@ -159,8 +161,6 @@ class ReportWorkflow(Archive):
                 raise ReportWorkflowError("CONFIRMED_NOT_ARCHIVED")
             if expected_parent != parent:
                 raise ReportWorkflowError("VERSION_CONFLICT")
-            if kind == "plan":
-                self._dependencies(kind, cutoff, document)
             revision = head["revision"] + 1 if head else 1
             draft = dict(schema=SCHEMA, portfolio_id=self.portfolio_id, kind=kind,
                          cutoff=cutoff.isoformat(), period=period(kind, cutoff),
