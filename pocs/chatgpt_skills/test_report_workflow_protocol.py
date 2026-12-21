@@ -30,7 +30,7 @@ def test_report_workflow_protocol(tmp_path, monkeypatch):
         config.write_text(json.dumps({**payload, **overrides}))
         config.chmod(0o600)
 
-    def source_input(source_folder, service, kind, cutoff):
+    def source_input(source_folder, service, kind, cutoff, client):
         assert source_folder == folder and service.portfolio_id == 7
         assert kind == "wealth" and cutoff.isoformat() == location["cutoff"]
         return {"status": "READY", "document": document}
@@ -94,3 +94,49 @@ def test_report_workflow_protocol(tmp_path, monkeypatch):
             create_server(settings)
 
     asyncio.run(run())
+
+
+def test_investment_input_uses_bound_reader(tmp_path):
+    """Real MCP -> business Worker -> R1 query, using disposable six-source evidence."""
+    import os
+    import subprocess
+
+    python = os.environ["WP_BUSINESS_PYTHON"]
+    repo = Path(__file__).resolve().parents[2]
+    folder = tmp_path.resolve() / "config"
+    folder.mkdir(mode=0o700)
+    root = folder.parent / "data/report-workflow"
+    root.mkdir(parents=True, mode=0o700)
+    subprocess.run([python, "-c", """
+from pathlib import Path
+import sys
+from tests.test_investment_performance_mcp_reader import seed_period_contract
+seed_period_contract(Path(sys.argv[1]), qualified_account=True)
+""", str(folder)], cwd=repo, check=True, env={
+        **os.environ, "PYTHONPATH": os.pathsep.join((str(repo), str(repo / "backend"))),
+        "PYTHON_DOTENV_DISABLED": "1", "PUBLIC_DEMO_MODE": "false",
+        "WEALTHPILOT_DB_PATH": str(folder / "shared.db"),
+    })
+    config = folder / "report-workflow.json"
+    config.write_text(json.dumps(dict(root=str(root), portfolio_id=7, enable_writes=False)))
+    config.chmod(0o600)
+    settings = SimpleNamespace(real_config=str(folder / "config.json"), mock_database=None,
+                               portfolio_id=7, business_python=python, web_base_url="")
+    database = folder / "shared.db"
+    before = database.read_bytes()
+
+    async def run():
+        async with Client(create_server(settings), mode="legacy") as client:
+            arguments = dict(kind="investment", cutoff="2026-01-11", view="input")
+            result = await client.call_tool("get_report_workflow", arguments)
+            assert not result.is_error, result.content
+            data = result.structured_content or json.loads(result.content[0].text)
+            assert data["period"]["end_exclusive"] == "2026-01-11"
+            assert len(data["metrics"]["report"]["sources"]) == 6
+            assert data["input_digest"] and data["evidence"]
+            assert (await client.call_tool("get_report_workflow", dict(arguments, portfolio_id=8))).is_error
+            assert (await client.call_tool("get_report_workflow", dict(arguments, view="formal"))).is_error is False
+
+    asyncio.run(run())
+    assert database.read_bytes() == before
+    assert not list(root.iterdir())

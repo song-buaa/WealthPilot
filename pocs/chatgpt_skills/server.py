@@ -437,7 +437,7 @@ def create_server(settings):
         weekly_investment.register(server, weekly, security_meta, write_enabled=weekly_writes)
     if workflow is not None:
         report_workflow.register(server, workflow, security_meta, write_enabled=workflow_writes,
-                                 folder=Path(settings.real_config).parent)
+                                 folder=Path(settings.real_config).parent, client=client)
     if getattr(settings, "enable_daily_wealth_report", False):
         if not settings.real_config or getattr(settings, "mock_database", None):
             raise ValueError("DAILY_WEALTH_REPORT_REQUIRES_BOUND_PORTFOLIO")

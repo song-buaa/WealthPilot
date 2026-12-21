@@ -110,7 +110,9 @@ class ProtectedTools:
         return await super().call_tool(name, arguments, context)
 
 
-def report_input(folder, service, kind, cutoff):
+def report_input(folder, service, kind, cutoff, client):
+    if kind == "investment":
+        return client.call("read_investment_report_input", {"cutoff": cutoff.isoformat()})
     if kind == "wealth":
         from backend.services.daily_wealth.report_input import read_report_input
 
@@ -122,7 +124,7 @@ def report_input(folder, service, kind, cutoff):
     raise ToolError("REPORT_WORKFLOW_INPUT_UNAVAILABLE")
 
 
-def register(server, service, metadata, *, write_enabled, folder):
+def register(server, service, metadata, *, write_enabled, folder, client):
     def guarded(fn):
         @wraps(fn)
         def invoke(*args, **kwargs):
@@ -149,7 +151,7 @@ def register(server, service, metadata, *, write_enabled, folder):
         if view == "input":
             if revision is not None:
                 raise ToolError("REPORT_WORKFLOW_INVALID_ARGUMENTS")
-            return report_input(folder, service, kind, day)
+            return report_input(folder, service, kind, day, client)
         if revision is None:
             result = service.latest(kind, day, formal_only=view == "formal")
         else:

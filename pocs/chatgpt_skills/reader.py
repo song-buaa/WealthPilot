@@ -68,6 +68,17 @@ def read_investment_performance(path, portfolio_id, arguments, *, database_contr
 
 
 
+def read_investment_report_input(path, portfolio_id, arguments, *, database_contract):
+    from backend.services.portfolio_history.report_input import read_report_inputs
+
+    if set(arguments) != {"cutoff"} or not isinstance(arguments["cutoff"], str):
+        raise ReadError("INVALID_PERIOD")
+    cutoff = date.fromisoformat(arguments["cutoff"])
+    if cutoff.isoformat() != arguments["cutoff"]:
+        raise ReadError("INVALID_PERIOD")
+    return read_report_inputs(path, portfolio_id, cutoff, database_contract=database_contract)
+
+
 def read_tradability(path, portfolio_id, arguments, *, database_contract=None, synthetic=False):
     from backend.services.instruments.tradability import query
     with readonly_snapshot(path,database_contract) as connection:
