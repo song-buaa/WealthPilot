@@ -3,11 +3,16 @@ from contextlib import closing
 from copy import deepcopy
 from datetime import timedelta
 import json
+import os
+import stat
+from types import SimpleNamespace
 
 import pytest
 
 from backend.services.daily_wealth import service as s
 from tests.test_daily_wealth_render import view
+from backend.services.weekly_investment.archive import Archive
+from pocs.chatgpt_skills.position_store import StoreError
 
 
 @pytest.fixture
@@ -132,6 +137,73 @@ def test_symlink_and_quota_fail_closed(archive, tmp_path):
         a.quota = 1
         with pytest.raises(s.ReportError, match="CAPACITY"):
             a.capture("2026-12-21", source("2026-12-21"))
+
+
+def test_finder_metadata_counted_without_changing_original_weekly_policy(archive, caplog):
+    folder, root = archive
+    with closing(s.open_archive(folder, 7)) as a:
+        a.capture("2026-12-20", source())
+        first = a.publish("2026-12-20")
+        baseline = a._used(a.files.fd)
+        for path in (root / ".DS_Store", root / "2026-12-20/.DS_Store"):
+            path.write_bytes(b"Finder metadata")
+            path.chmod(0o644)
+        # Reproduce the original shared scanner, which remains strict.
+        with closing(Archive(root, 7)) as weekly:
+            with pytest.raises(StoreError, match="RESULT_STORAGE_UNSAFE"):
+                weekly._used(weekly.files.fd)
+        assert a._used(a.files.fd) == baseline + 2 * len(b"Finder metadata")
+        a.quota = baseline + 2 * len(b"Finder metadata")
+        a.capacity(0)
+        with pytest.raises(s.ReportError, match="DAILY_WEALTH_CAPACITY"):
+            a.capacity(1, stage="capture")
+        assert "stage=capture code=DAILY_WEALTH_CAPACITY" in caplog.text
+        a.quota = 64 * 1024**2
+        a.capture("2026-12-22", source("2026-12-22"))
+        assert a.publish("2026-12-22")["status"] == "ARCHIVED"
+        assert a.read_record("2026-12-20") == first
+        assert a.read_record("2026-12-21") is None
+    assert (root / ".DS_Store").read_bytes() == b"Finder metadata"
+    assert stat.S_IMODE((root / ".DS_Store").stat().st_mode) == 0o644
+
+
+@pytest.mark.parametrize("kind", ["directory", "symlink", "hardlink", "fifo", "other-file", "other-dir", "owner"])
+def test_finder_exception_never_weakens_storage_guards(archive, monkeypatch, caplog, kind):
+    folder, root = archive
+    path = root / ".DS_Store"
+    if kind == "directory":
+        path.mkdir(mode=0o700)
+    elif kind == "symlink":
+        path.symlink_to(root / "absent")
+    elif kind == "hardlink":
+        other = root / "other"
+        other.touch(mode=0o600)
+        os.link(other, path)
+    elif kind == "fifo":
+        os.mkfifo(path, mode=0o600)
+    elif kind == "other-file":
+        path = root / "not-finder"
+        path.touch(mode=0o644)
+    elif kind == "other-dir":
+        path = root / "unsafe-directory"
+        path.mkdir(mode=0o755)
+    else:
+        path.touch(mode=0o644)
+        original_stat = os.stat
+
+        def different_owner(name, *args, **kwargs):
+            info = original_stat(name, *args, **kwargs)
+            if name == ".DS_Store" and kwargs.get("dir_fd") is not None:
+                return SimpleNamespace(st_mode=info.st_mode, st_uid=os.getuid() + 1,
+                                       st_nlink=info.st_nlink, st_size=info.st_size)
+            return info
+
+        monkeypatch.setattr(os, "stat", different_owner)
+    with closing(s.open_archive(folder, 7)) as a:
+        with pytest.raises(StoreError, match="RESULT_STORAGE_UNSAFE"):
+            a.capacity(0, stage="publish")
+    assert "stage=publish code=RESULT_STORAGE_UNSAFE" in caplog.text
+    assert str(root) not in caplog.text
 
 
 def test_interrupted_publication_recovers_same_capture_and_stopped_job_still_reads(archive, monkeypatch):

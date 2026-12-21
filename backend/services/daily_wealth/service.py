@@ -12,12 +12,13 @@ import logging
 import os
 from pathlib import Path
 import re
+import stat
 
 from app.asset_views import MAX_PAYLOAD
 from app.shared_sqlite import load_contract, private_file
 from backend.services.portfolio_history.daily_state import BJT, boundary, pending_window
 from backend.services.weekly_investment.archive import Archive, ReportFiles
-from pocs.chatgpt_skills.position_store import StoreError
+from pocs.chatgpt_skills.position_store import PositionStore, StoreError
 
 LOG = logging.getLogger(__name__)
 SCHEMA = "wealthpilot.daily-wealth-report.v1"
@@ -123,10 +124,43 @@ class DailyArchive(Archive):
             except (FileNotFoundError, UnicodeError, KeyError, TypeError, ValueError):
                 raise ReportError("DAILY_WEALTH_CORRUPT") from None
 
-    def capacity(self, additional):
-        available = os.fstatvfs(self.files.fd)
-        if self._used(self.files.fd) + additional > self.quota or additional > available.f_bavail * available.f_frsize:
-            raise ReportError("DAILY_WEALTH_CAPACITY")
+    def _used(self, directory):
+        """Count Finder metadata without opening it or relaxing business-file checks."""
+        total = 0
+        for name in os.listdir(directory):
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if name == ".DS_Store":
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or info.st_nlink != 1):
+                    raise StoreError("RESULT_STORAGE_UNSAFE")
+                total += info.st_size
+            elif stat.S_ISDIR(info.st_mode):
+                nested = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                try:
+                    PositionStore._check(os.fstat(nested), directory=True)
+                    total += self._used(nested)
+                finally:
+                    os.close(nested)
+            else:
+                PositionStore._check(info)
+                total += info.st_size
+        return total
+
+    def capacity(self, additional, *, stage="preflight"):
+        try:
+            available = os.fstatvfs(self.files.fd)
+            if (self._used(self.files.fd) + additional > self.quota
+                    or additional > available.f_bavail * available.f_frsize):
+                raise ReportError("DAILY_WEALTH_CAPACITY")
+        except StoreError:
+            LOG.warning("Daily wealth capacity failed: stage=%s code=RESULT_STORAGE_UNSAFE", stage)
+            raise
+        except ReportError:
+            LOG.warning("Daily wealth capacity failed: stage=%s code=DAILY_WEALTH_CAPACITY", stage)
+            raise
+        except OSError:
+            LOG.warning("Daily wealth capacity failed: stage=%s code=DAILY_WEALTH_STORAGE_IO", stage)
+            raise
 
     def capture(self, day, view, *, revision=1, approval=None):
         """First durable write is the immutable source, before rendering attempts."""
@@ -157,7 +191,7 @@ class DailyArchive(Archive):
             raw = encoded(capture)
             if len(raw) > MAX_PAYLOAD:
                 raise ReportError("DAILY_WEALTH_CAPTURE_TOO_LARGE")
-            self.capacity(len(raw))
+            self.capacity(len(raw), stage="capture")
             with self.directory(self.parts(day, revision), create=True) as fd:
                 self._at(fd, DailyFiles).write_bytes("capture.json", raw, immutable=True)
             if self.read_capture(day, revision) != capture:
@@ -187,7 +221,7 @@ class DailyArchive(Archive):
                           business_boundary=boundary(day_value(day)).isoformat())
             record["metadata_sha256"] = sha256(encoded(record)).hexdigest()
             raw = encoded(record)
-            self.capacity(len(body) + len(raw))
+            self.capacity(len(body) + len(raw), stage="publish")
             with self.directory(self.parts(day, revision)) as fd:
                 files = self._at(fd, DailyFiles)
                 try:
