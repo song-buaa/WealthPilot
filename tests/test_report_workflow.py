@@ -95,3 +95,12 @@ def test_plan_rejects_review_of_superseded_investment(workflow):
             dict(kind="review", cutoff=SUNDAY.isoformat(), fingerprint=review["fingerprint"])]
     with pytest.raises(ReportWorkflowError, match="FORMAL_DEPENDENCY_REQUIRED"):
         workflow.preview("plan", SUNDAY, document(refs))
+
+
+def test_preview_retry_does_not_create_another_version(workflow):
+    first = workflow.preview("wealth", SUNDAY, document())
+    assert workflow.preview("wealth", SUNDAY, document()) == first
+    revised = workflow.preview("wealth", SUNDAY, document(text="revised"),
+                              expected_parent=first["fingerprint"])
+    assert workflow.preview("wealth", SUNDAY, document(text="revised"),
+                            expected_parent=first["fingerprint"]) == revised

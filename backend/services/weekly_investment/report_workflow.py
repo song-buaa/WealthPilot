@@ -152,6 +152,9 @@ class ReportWorkflow(Archive):
         with self.files.locked():
             head = self.latest(kind, cutoff)
             parent = head["fingerprint"] if head else None
+            if (head and head["document"] == document
+                    and expected_parent in (parent, head["parent"])):
+                return head
             if head and head["status"] == "CONFIRMED":
                 raise ReportWorkflowError("CONFIRMED_NOT_ARCHIVED")
             if expected_parent != parent:
