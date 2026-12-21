@@ -21,7 +21,7 @@ LOG = logging.getLogger(__name__)
 LABELS = ("本周", "本月以来", "最近30天", "本年以来", "最近365天", "上周", "最近四周")
 HEADINGS = ("投资绩效总览", "本周组合整体收益", "本周账户收益分析", "本周资产类别及标的收益贡献",
             "本周收益与投资策略的关系", "其他周期收益简评", "关键绩效发现及数据说明")
-CLASSES = dict(EQUITY="股票及权益基金", FIXED_INCOME="固收", GOLD="黄金", BTC="BTC", CASH="现金", OTHER="其他")
+CLASSES = dict(EQUITY="股票及权益基金", FIXED_INCOME="固收", GOLD="黄金", BTC="BTC", CASH="现金", OTHER="其他", UNCLASSIFIED="未分类")
 DASH = "—"
 
 

@@ -34,3 +34,12 @@ def test_reference_does_not_promote_formal_returns_or_principal(monkeypatch):
     assert out['gross_instrument_ranking'][0]['instrument_ref'] == 'ABC:US'
     assert out['accounts'][0]['unallocated_diagnostic_difference'] == '-5'
     assert out['gross_price_contributions'][0]['qualification'] == 'GROSS_PRICE_ONLY'
+
+
+def test_bank_fx_kept_separate_from_native_zero():
+    opening = AssetMark(D(80),'opening',{},False,native_balances={'HKD': D(100)},fx_rates={'HKD':D('0.8')})
+    closing = AssetMark(D(170),'closing',{},False,native_balances={'HKD': D(200)},fx_rates={'HKD':D('0.85')})
+    bank = ref._bank_approximation('HSBC_ONE',opening,closing,[])
+    assert bank['native_investment_gain'] == '0'
+    assert bank['opening_exposure_fx_reference_cny'] == '5.00'
+    assert bank['fx_effect_cny'] is None and bank['principal_flow'] is None

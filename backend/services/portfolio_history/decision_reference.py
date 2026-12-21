@@ -20,16 +20,26 @@ def _mark(mark):
         return {"status": "UNKNOWN", "value": None}
     return {"status": "ESTIMATED" if mark.complete else "PARTIAL", "value": str(mark.amount),
             "currency": "CNY", "basis": mark.detail, "evidence_refs": list(mark.evidence_refs),
+            "native_balances": {k: str(v) for k,v in mark.native_balances.items()} if mark.native_balances else None,
+            "fx_rates": {k: str(v) for k,v in mark.fx_rates.items()} if mark.fx_rates else None,
             "categories": {key: str(value) for key, value in sorted(mark.categories.items())}}
 
 
 def _bank_approximation(source, opening, closing, events):
     if opening is None or closing is None:
         return None
+    fx_reference = None
+    if opening.native_balances is not None and opening.fx_rates is not None and closing.fx_rates is not None:
+        currencies = set(opening.native_balances)
+        if currencies <= opening.fx_rates.keys() and currencies <= closing.fx_rates.keys():
+            fx_reference = str(sum((opening.native_balances[c] * (closing.fx_rates[c] - opening.fx_rates[c])
+                                    for c in currencies), Decimal(0)))
     return {"qualification": "PO_APPROVED_ZERO_RETURN_APPROXIMATION", "quality": "ESTIMATED",
             "currency": "CNY" if source == "CMB_CHAOCHAOBAO" else "NATIVE_CURRENCIES",
             "native_investment_gain": "0", "principal_flow": None, "modified_dietz": None,
-            "fx_effect_cny": None, "observed_activity": [event.model_dump(mode="json", include={
+            "fx_effect_cny": None, "opening_exposure_fx_reference_cny": fx_reference,
+            "opening_exposure_fx_qualification": "ESTIMATED_OPENING_EXPOSURE_ONLY" if fx_reference is not None else "UNKNOWN",
+            "observed_activity": [event.model_dump(mode="json", include={
                 "event_ref", "kind", "account_ref", "business_date", "event_at", "date_precision", "currency",
                 "native_amount", "cny_amount", "quality", "transfer_scope", "matched_transfer_leg_ref"})
                 for event in events],

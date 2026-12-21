@@ -261,7 +261,7 @@ def flex_lots(folder, day, native, book, mapping):
             broker="snowball", con_id=x.get("conid"), isin=x.get("isin"), listing_symbol=key,
             listing_market=key.split(":")[-1], primary_exchange=listing, currency=x.get("currency"),
             broker_security_type=x.get("assetCategory"), stock_type=x.get("subCategory"), vehicle_type_hint=None))
-        category = product.economic_asset_class if product else mapping.get(symbol)
+        category = product.economic_asset_class if product else mapping.get((x.get("conid"), key, "USD"), "UNCLASSIFIED")
         lots[key] = Lot(D(x.get("position")), D(x.get("markPrice")),
                         "UNKNOWN" if conflict else category, x.get("conid"))
     return lots, item.sha
@@ -272,7 +272,15 @@ def endpoint(session, pid, folder, source, owner, cutoff):
     run = runs(session, pid, source, native, cutoff-7*DAY, cutoff).first()
     if source == "IBKR":
         day = max(r.day for r in book.daily if r.day < cutoff)
-        mapping = {r.raw_symbol: r.economic_asset_class for r in inventory(session, run)} if run else {}
+        mapping = {}
+        for holding in inventory(session, run) if run else ():
+            raw = json.loads(holding.raw_data_json or "{}")
+            conid = raw.get("con_id")
+            if conid and holding.economic_asset_class:
+                identity = (str(conid), holding.symbol, holding.currency)
+                previous = mapping.setdefault(identity, holding.economic_asset_class)
+                if previous != holding.economic_asset_class:
+                    mapping[identity] = "UNCLASSIFIED"
         return flex_lots(folder, day, native, book, mapping)
     if not run or run.finished_at < utc(cutoff-DAY):
         raise ValueError("ENDPOINT_MISSING")
@@ -333,6 +341,8 @@ def contributions(start, end, events, sales, rate0, rate1):
             old = a.value if a else ZERO
             change = (b.value-old+proceeds)*rate1
             category = "BTC" if key == "BTC:CRYPTO" else b.category
+            if category not in {"EQUITY", "FIXED_INCOME", "GOLD", "CASH", "OTHER", "BTC", "ALTERNATIVE"} or (a and a.category != b.category):
+                category = "UNCLASSIFIED"
             result.append((key, category, old*rate0, b.value*rate1, change, buys*rate1, basis))
     return result
 
