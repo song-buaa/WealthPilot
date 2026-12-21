@@ -215,3 +215,98 @@ def test_live_private_native_disable_is_consumed_without_restart(tmp_path):
     for malformed in ("null", "[]", '"unexpected"'):
         path.write_text(malformed)
         assert runtime._native_source("native_sms_source", {"enabled": True}) is None
+
+
+def test_reviewed_pension_payment_and_bounded_refund(tmp_path, monkeypatch):
+    from backend.services.portfolio_history.native_bank_binding import read_reference, record_fact
+    from backend.services.portfolio_history.native_bank_notices import Notice
+    from backend.services import wealth_service
+    engine = create_engine("sqlite:///" + str(tmp_path / "premium.sqlite"))
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine)
+    boundary = datetime(2026, 12, 18, 15, tzinfo=ZoneInfo("Asia/Shanghai"))
+    with factory.begin() as db:
+        db.execute(text(DDL))
+        db.add(Portfolio(id=1, name="fixture"))
+        db.add(WealthItem(id=6, portfolio_id=1, kind="ASSET", name="cash", item_type="bank_cash",
+                          category="cash_deposits", currency="CNY", current_value=1000,
+                          original_value=1000, value_as_of=boundary.date()))
+        db.add(WealthItem(id=11, portfolio_id=1, kind="ASSET", name="pension",
+                          item_type="pension_insurance", category="retirement_long_term", currency="CNY",
+                          current_value=2000, original_value=2000, value_as_of=boundary.date(),
+                          included_in_net_worth=False))
+    def anchor(item_id, amount, scope):
+        with factory() as db:
+            item = db.get(WealthItem, item_id)
+            identity, version = registered_bank_identity(item), _version(item)
+        with factory() as db:
+            return confirm_baseline(db, portfolio_id=1, item_id=item_id, expected_identity=identity,
+                                    expected_version=version, amount=Decimal(amount), confirmed_at=boundary,
+                                    confirmation_ref="reviewed-fixture", scope=scope)["key"]
+    cash = anchor(6, "1000", "CMB_COMBINED")
+    pension = anchor(11, "2000", "PENSION_PREMIUM")
+    with pytest.raises(ValueError, match="PENSION_PREMIUM_BASELINE_EXISTS"):
+        anchor(11, "2000", "REFERENCE_ONLY")
+    with factory.begin() as db:
+        db.add(WealthItem(id=12, portfolio_id=1, kind="ASSET", name="linked pension",
+                          item_type="pension_insurance", category="retirement_long_term", currency="CNY",
+                          current_value=2000, original_value=2000, value_as_of=boundary.date(),
+                          included_in_net_worth=False, already_investment_accounted=True))
+    with pytest.raises(ValueError, match="IDENTITY_UNVERIFIED|SCOPE_UNVERIFIED"):
+        anchor(12, "2000", "PENSION_PREMIUM")
+    at = boundary.replace(hour=16)
+    def write(base, fact, **kwargs):
+        with factory() as db:
+            return record_fact(db, portfolio_id=1, baseline_ref=base, fact=fact, **kwargs)
+    def pair(ref, amount, *, refund_of=None, at=at):
+        reverse = refund_of is not None
+        cash_fact = Notice("EXTERNAL_IN" if reverse else "EXTERNAL_OUT", Decimal(amount), at, ref, "wealth:6")
+        cash_key = write(cash, cash_fact)["key"]
+        premium = Notice("EXTERNAL_OUT" if reverse else "EXTERNAL_IN", Decimal(amount), at, ref,
+                         "wealth:11", obligation_ref=refund_of)
+        return premium, dict(premium_cash_ref=cash_key, premium_confirmation_ref="reviewed-event")
+    def amount():
+        with factory() as db:
+            item = db.get(WealthItem, 11)
+            assert item.current_value == 2000
+            view = wealth_service._item_to_dict(item, db)
+            assert view["bank_balance"]["amount_semantics"] == "cumulative_paid_premium"
+            assert not view["effective_included_in_net_worth"]
+            assert view["current_value"] == float(read_reference(db, item, pension)["amount"])
+            return view["current_value"]
+    payment, proof = pair("pay", "50")
+    assert amount() == 2000
+    with pytest.raises(ValueError, match="EVIDENCE_REQUIRED"):
+        write(pension, payment)
+    assert not write(pension, payment, **proof)["replayed"]
+    assert write(pension, payment, **proof)["replayed"] and amount() == 2050
+    monkeypatch.setattr(wealth_service, "get_session", factory)
+    totals = wealth_service._manual_totals(1)
+    assert totals["pension_benefit_value"] == 4050
+    assert totals["non_investment_assets"] == 950
+    with factory() as db:
+        retirement = wealth_service.get_retirement_overview(db, 1, position_quality=lambda _: None)
+        item = retirement["pillars"][2]["items"][0]
+        assert item["registered_amount_cny_minor"] == 205000
+        assert item["amount_semantics"] == "cumulative_paid_premium"
+        assert "INSURANCE_CASH_VALUE_UNKNOWN" in item["issues"]
+        from pocs.chatgpt_skills.contracts import RegisteredRetirementItem
+        RegisteredRetirementItem.model_validate(item)
+        from backend.services.portfolio_history.daily_state import _confirmed_manual_basis
+        source = wealth_service._item_to_dict(db.get(WealthItem, 11), db)
+        assert _confirmed_manual_basis(source)["current_value"] == 2000
+    unrelated, unrelated_proof = pair("unrelated", "5", refund_of="missing")
+    with pytest.raises(ValueError, match="REFUND_UNMATCHED"):
+        write(pension, unrelated, **unrelated_proof)
+    refund, refund_proof = pair("refund", "20", refund_of="pay")
+    assert not write(pension, refund, **refund_proof)["replayed"]
+    assert write(pension, refund, **refund_proof)["replayed"] and amount() == 2030
+    too_much, too_much_proof = pair("over", "31", refund_of="pay")
+    with pytest.raises(ValueError, match="EXCEEDS_PAYMENT"):
+        write(pension, too_much, **too_much_proof)
+    rest, rest_proof = pair("rest", "30", refund_of="pay")
+    assert not write(pension, rest, **rest_proof)["replayed"] and amount() == 2000
+    assert write(pension, rest, **rest_proof)["replayed"]
+    early, early_proof = pair("early", "5", at=boundary.replace(hour=14))
+    with pytest.raises(ValueError, match="EVIDENCE_REQUIRED"):
+        write(pension, early, **early_proof)

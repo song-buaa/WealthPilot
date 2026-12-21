@@ -228,7 +228,7 @@ def _hsbc_balance(session, item):
 
 
 def _native_bank_reference(session, item):
-    if session is None or (item.id != 6 and item.kind != "LIABILITY"):
+    if session is None or (item.id != 6 and item.kind != "LIABILITY" and item.item_type != "pension_insurance"):
         return None
     from backend.services.portfolio_history.native_bank_binding import current_reference
     return current_reference(session, item)
@@ -313,6 +313,8 @@ def _item_to_dict(item: WealthItem, session=None) -> dict[str, Any]:
                                                "observation_count", "upcoming") if k in reference}
         if amount is not None:
             details.update(reference_amount=float(amount), registered_amount=float(reference["registered_amount"]))
+            if reference.get("scope") == "PENSION_PREMIUM":
+                details["amount_semantics"] = "cumulative_paid_premium"
             if reference.get("scope") != "LOAN_ESTIMATE":
                 details["confirmed_amount"] = float(reference["baseline_amount"])
             else:
@@ -323,7 +325,7 @@ def _item_to_dict(item: WealthItem, session=None) -> dict[str, Any]:
                 result["updated_at"] = reference["confirmed_at"]
         result.update(bank_balance=details, balance_quality=reference["quality"], review_required=True,
                       quality_issues=[*result["quality_issues"], "BANK_EVENT_COVERAGE_PARTIAL"])
-        if amount is not None and reference.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL", "LOAN_ESTIMATE"}:
+        if amount is not None and reference.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL", "LOAN_ESTIMATE", "PENSION_PREMIUM"}:
             # The single existing row represents the amount; keep its separately
             # confirmed principal or source-currency basis available.
             result.update(current_value=float(amount), stored_current_value=item.current_value,
@@ -377,8 +379,10 @@ def get_retirement_overview(session, portfolio_id: int, *, position_quality) -> 
     items = []
     with use_stored_valuation():
         for row in registered:
-            item = _item_to_dict(row)
+            item = _item_to_dict(row, session=session) if row.item_type == "pension_insurance" else _item_to_dict(row)
             pillar, semantics, limitations = _RETIREMENT_TYPES[row.item_type]
+            if (item.get("bank_balance") or {}).get("scope") == "PENSION_PREMIUM":
+                semantics, limitations = "cumulative_paid_premium", ("INSURANCE_CASH_VALUE_UNKNOWN",)
             issues = list(item["quality_issues"]) + list(limitations)
             if item["freshness"] == "suggested_update":
                 issues.append("BALANCE_UPDATE_SUGGESTED")
@@ -568,9 +572,12 @@ def update_item(portfolio_id: int, item_id: int, payload: dict[str, Any]) -> dic
         from backend.services.portfolio_history.hang_seng_cn import managed
         if managed(session, item):
             raise ValueError("HANG_SENG_SMS_MANAGED")
+        from backend.services.portfolio_history.native_bank_binding import premium_managed
+        if premium_managed(session, item):
+            raise ValueError("PENSION_PREMIUM_MANAGED")
 
         if reference := _native_bank_reference(session, item):
-            if reference.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL", "LOAN_ESTIMATE"} and reference.get("amount") is not None:
+            if reference.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL", "LOAN_ESTIMATE", "PENSION_PREMIUM"} and reference.get("amount") is not None:
                 proposed = payload.get("original_value", payload.get("current_value"))
                 if (proposed is not None and round(float(proposed), 2) == round(float(reference["amount"]), 2)
                         and round(float(proposed), 2) != round(float(item.current_value), 2)):
@@ -621,6 +628,9 @@ def delete_item(portfolio_id: int, item_id: int) -> None:
         from backend.services.portfolio_history.hang_seng_cn import managed
         if managed(session, item):
             raise ValueError("HANG_SENG_SMS_MANAGED")
+        from backend.services.portfolio_history.native_bank_binding import premium_managed
+        if premium_managed(session, item):
+            raise ValueError("PENSION_PREMIUM_MANAGED")
 
         # SQLite does not necessarily enforce ON DELETE CASCADE in older local DBs.
         session.query(WealthItemSnapshot).filter_by(item_id=item.id).delete()
@@ -655,7 +665,7 @@ def _manual_totals(portfolio_id: int) -> dict[str, float]:
         liability_categories: dict[str, float] = {}
         bank_quality = None
         native_quality = []
-        native_asset_adjustment = native_liability_adjustment = 0.0
+        native_asset_adjustment = native_liability_adjustment = native_pension_adjustment = 0.0
         for item in items:
             effective = item.included_in_net_worth and not item.already_investment_accounted
             value = item.current_value
@@ -666,9 +676,11 @@ def _manual_totals(portfolio_id: int) -> dict[str, float]:
                 bank_quality = {k: bank[k] for k in ("quality", "statement_date", "issues")}
             if reference := _native_bank_reference(session, item):
                 native_quality.append(dict(asset_ref=f"wealth:{item.id}", quality=reference["quality"]))
-                if reference.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL", "LOAN_ESTIMATE"} and reference.get("amount") is not None:
+                if reference.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL", "LOAN_ESTIMATE", "PENSION_PREMIUM"} and reference.get("amount") is not None:
+                    adjustment = float(reference["amount"]) - float(value or 0)
+                    if reference.get("scope") == "PENSION_PREMIUM":
+                        native_pension_adjustment += adjustment
                     if effective:
-                        adjustment = float(reference["amount"]) - float(value or 0)
                         if item.kind == "ASSET":
                             native_asset_adjustment += adjustment
                         else:
@@ -715,7 +727,8 @@ def _manual_totals(portfolio_id: int) -> dict[str, float]:
             **({"hsbc_wealth_quality": bank_quality} if bank_quality else {}),
             **({"native_wealth_quality": native_quality,
                 "native_asset_adjustment": native_asset_adjustment,
-                "native_liability_adjustment": native_liability_adjustment} if native_quality else {}),
+                "native_liability_adjustment": native_liability_adjustment,
+                "native_pension_adjustment": native_pension_adjustment} if native_quality else {}),
         }
     finally:
         session.close()
@@ -758,7 +771,7 @@ def _current_totals(portfolio_id: int) -> dict[str, Any]:
         "liability_categories": manual["liability_categories"],
         **({"hsbc_wealth_quality": manual["hsbc_wealth_quality"]} if "hsbc_wealth_quality" in manual else {}),
         **({key: manual[key] for key in ("native_wealth_quality", "native_asset_adjustment",
-                                        "native_liability_adjustment")} if "native_wealth_quality" in manual else {}),
+                                        "native_liability_adjustment", "native_pension_adjustment")} if "native_wealth_quality" in manual else {}),
     }
 
 
@@ -770,6 +783,7 @@ def _record_aggregate_snapshot(portfolio_id: int, totals: dict[str, Any] | None 
         totals = dict(totals)
         assets = totals.get("native_asset_adjustment", 0)
         liabilities = totals.get("native_liability_adjustment", 0)
+        totals["pension_benefit_value"] -= totals.get("native_pension_adjustment", 0)
         totals["total_assets"] -= assets
         totals["non_investment_assets"] -= assets
         totals["total_liabilities"] -= liabilities
