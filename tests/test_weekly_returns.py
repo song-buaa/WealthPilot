@@ -251,3 +251,13 @@ def test_spot_deposit_and_base_fee_quantity_bridge():
         wr._spot_funding_bridge(opening, closing, funding, [event, duplicate], rates)
     with pytest.raises(ValueError):
         wr._spot_funding_bridge(opening, closing, funding, [], rates)
+
+    receipt = PeriodEvent(event_ref="deposit", source_event_id=wr._opaque("BINANCE_SPOT", "spot", "deposit:1"),
+                          account_ref="spot", kind="CASH_TRANSFER", business_date=START,
+                          cny_amount=None, quality="FACT", currency="USDT", native_amount=D(10),
+                          direction="IN")
+    assert wr._spot_funding_bridge(opening, closing, funding, [event, receipt], rates) == ((START, D(70)),)
+    with pytest.raises(ValueError):
+        wr._spot_funding_bridge(opening, closing, funding, [event, receipt.model_copy(update={"native_amount": D(11)})], rates)
+    with pytest.raises(ValueError):
+        wr._spot_funding_bridge(opening, closing, funding, [event, receipt, receipt.model_copy(update={"event_ref": "other"})], rates)

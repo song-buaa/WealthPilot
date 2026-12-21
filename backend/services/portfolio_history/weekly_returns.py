@@ -12,7 +12,7 @@ from services.broker_sync.models import PositionSnapshotRun as Run, PositionSnap
 from .daily_state import BJT, BROKERS
 from .period_estimates import daily_window, load, owner_digest
 from .period_events import PRINCIPAL_KINDS
-from .period_inputs import _account_aliases, read_period_inputs
+from .period_inputs import _account_aliases, _opaque, read_period_inputs
 from .period_performance import _metric, _returns, _quantity_delta, calculate_period_performance
 from .period_performance_contracts import Period, PeriodEvent, PeriodInputsV1, PerformanceRequest
 
@@ -187,16 +187,19 @@ def _spot_funding_bridge(opening, closing, funding, events, rates):
         day = date.fromisoformat(fact["business_date"])
         quantities["USDT:CRYPTO"] += amount
         flows.append((day, amount * rates(day)[2]))
-    seen = set()
+    seen, seen_deposits = set(), set()
     for event in events:
         if event.quality != "FACT" or event.event_ref in seen:
             raise ValueError("SPOT_EVENT_UNVERIFIED")
         seen.add(event.event_ref)
         if event.kind == "CASH_TRANSFER":
-            fact = deposits.get(event.source_event_id)
-            if (not fact or event.currency != "USDT" or event.native_amount != D(fact["native_amount"])
+            matched = [f for key, f in deposits.items()
+                       if event.source_event_id == _opaque("BINANCE_SPOT", event.account_ref, key)]
+            fact = matched[0] if len(matched) == 1 else None
+            if (not fact or fact["source_event_id"] in seen_deposits or event.direction != "IN" or event.currency != "USDT" or event.native_amount != D(fact["native_amount"])
                     or event.business_date != date.fromisoformat(fact["business_date"])):
                 raise ValueError("SPOT_DEPOSIT_CONFLICT")
+            seen_deposits.add(fact["source_event_id"])
             continue
         if (event.kind != "EXECUTION" or event.instrument_ref != "BTC:CRYPTO"
                 or event.currency not in ("USD", "USDT") or event.native_amount is None
