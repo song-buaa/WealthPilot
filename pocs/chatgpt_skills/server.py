@@ -274,9 +274,10 @@ def _register_investment_performance(server, client, security_meta):
 
 
 def create_server(settings):
-    from pocs.chatgpt_skills import execution_plan, weekly_investment
+    from pocs.chatgpt_skills import execution_plan, report_workflow, weekly_investment
 
     weekly, weekly_writes = weekly_investment.configured(settings)
+    workflow, workflow_writes = report_workflow.configured(settings)
     client = BusinessClient(settings)
     analysis_settings = SimpleNamespace(**vars(settings))
     analysis_settings.business_python = getattr(settings, "analysis_business_python", None) or getattr(settings, "business_python", "")
@@ -292,6 +293,8 @@ def create_server(settings):
             analysis_client.close()
             if weekly is not None:
                 weekly.archive.close()
+            if workflow is not None:
+                workflow.close()
     prepare_config = getattr(settings, "prepare_config", None)
     period_performance = _period_performance_available(settings)
     if settings.real_config:
@@ -392,6 +395,11 @@ def create_server(settings):
     if weekly is not None:
         instructions.append(weekly_investment.INSTRUCTIONS)
     server_type = weekly_investment.WeeklyProtectedServer if weekly is not None else MCPServer
+    if workflow is not None:
+        class WorkflowProtectedServer(report_workflow.ProtectedTools, server_type):
+            pass
+
+        server_type = WorkflowProtectedServer
     manual_wealth_config = getattr(settings, "manual_wealth_config", None) if settings.real_config else None
     statements_enabled = getattr(settings, "enable_hsbc_statement", False) is True
     if statements_enabled and not manual_wealth_config:
@@ -427,6 +435,9 @@ def create_server(settings):
     security_meta = {"securitySchemes": [{"type": "noauth"}]}  # Private Tunnel supplies access control.
     if weekly is not None:
         weekly_investment.register(server, weekly, security_meta, write_enabled=weekly_writes)
+    if workflow is not None:
+        report_workflow.register(server, workflow, security_meta, write_enabled=workflow_writes,
+                                 folder=Path(settings.real_config).parent)
     if getattr(settings, "enable_daily_wealth_report", False):
         if not settings.real_config or getattr(settings, "mock_database", None):
             raise ValueError("DAILY_WEALTH_REPORT_REQUIRES_BOUND_PORTFOLIO")
