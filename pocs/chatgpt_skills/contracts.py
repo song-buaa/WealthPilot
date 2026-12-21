@@ -60,7 +60,7 @@ class RegisteredRetirementItem(RetirementRecord):
     last_verified_at: str
     freshness: Literal["latest", "suggested_update", "long_unupdated"]
     amount_semantics: Literal["personal_account_balance", "registered_account_value",
-                              "registered_product_or_account_value", "unknown"]
+                              "registered_product_or_account_value", "cumulative_paid_premium", "unknown"]
     deduplication: Literal["amount_link_only", "no_link_recorded"]
 
 

@@ -116,6 +116,10 @@ def _inventory(session, pid):
             from backend.services.portfolio_history.hang_seng_cn import managed
             if managed(session, item):
                 reason = "HANG_SENG_SMS_MANAGED"
+        if not reason and item.item_type == "pension_insurance":
+            from backend.services.portfolio_history.native_bank_binding import premium_managed
+            if premium_managed(session, item):
+                reason = "PENSION_PREMIUM_MANAGED"
         result[ref] = item, reason
     return result
 

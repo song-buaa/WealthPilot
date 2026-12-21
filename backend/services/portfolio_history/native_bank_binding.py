@@ -20,7 +20,7 @@ PREFIX = "native-bank-baseline:"
 def confirm_baseline(session, *, portfolio_id, item_id, expected_identity, expected_version,
                      amount, confirmed_at, confirmation_ref, scope="REFERENCE_ONLY"):
     """Keep the existing wealth row/history and record the approved boundary."""
-    if confirmed_at.utcoffset() is None or not confirmation_ref or amount < 0 or scope not in {"REFERENCE_ONLY", "CMB_COMBINED", "LOAN_PRINCIPAL", "LOAN_ESTIMATE"}:
+    if confirmed_at.utcoffset() is None or not confirmation_ref or amount < 0 or scope not in {"REFERENCE_ONLY", "CMB_COMBINED", "LOAN_PRINCIPAL", "LOAN_ESTIMATE", "PENSION_PREMIUM"}:
         raise ValueError("NATIVE_BANK_BASELINE_INVALID")
     if session.in_transaction():
         raise ValueError("NATIVE_BANK_STORAGE_UNAVAILABLE")
@@ -40,13 +40,22 @@ def confirm_baseline(session, *, portfolio_id, item_id, expected_identity, expec
             raise ValueError("NATIVE_BANK_IDENTITY_UNVERIFIED")
         if (scope == "CMB_COMBINED" and (item.id != 6 or item.kind != "ASSET" or item.item_type != "bank_cash")
                 or scope == "LOAN_PRINCIPAL" and item.kind != "LIABILITY"
-                or scope == "LOAN_ESTIMATE" and (item.id != 14 or item.kind != "LIABILITY")):
+                or scope == "LOAN_ESTIMATE" and (item.id != 14 or item.kind != "LIABILITY")
+                or scope == "PENSION_PREMIUM" and (item.kind != "ASSET" or item.item_type != "pension_insurance"
+                                                  or item.included_in_net_worth
+                                                  or confirmed_at.date() != item.value_as_of)):
             raise ValueError("NATIVE_BANK_SCOPE_UNVERIFIED")
         args = dict(pid=portfolio_id, key=key)
         if saved := session.execute(text("SELECT receipt_json FROM manual_wealth_receipts "
                                          "WHERE portfolio_id=:pid AND preview_id=:key"), args).scalar():
             session.rollback()
             return {**json.loads(saved), "replayed": True}
+        if scope == "PENSION_PREMIUM" and session.execute(text(
+                "SELECT 1 FROM manual_wealth_receipts WHERE portfolio_id=:pid AND preview_id LIKE :prefix "
+                "AND json_extract(receipt_json,'$.item_id')=:item "
+                "AND json_extract(receipt_json,'$.scope')='PENSION_PREMIUM'"),
+                dict(pid=portfolio_id, prefix=PREFIX+"%", item=item.id)).first():
+            raise ValueError("PENSION_PREMIUM_BASELINE_EXISTS")
         registered = Decimal(str(item.current_value)).quantize(Decimal("0.01"))
         if _version(item) != expected_version or (scope != "LOAN_ESTIMATE" and registered != amount):
             raise ValueError("NATIVE_BANK_BASELINE_VERSION_CONFLICT")
@@ -67,7 +76,7 @@ def confirm_baseline(session, *, portfolio_id, item_id, expected_identity, expec
 EVENT_PREFIX = "native-bank-event:"
 
 
-def record_fact(session, *, portfolio_id, baseline_ref, fact):
+def record_fact(session, *, portfolio_id, baseline_ref, fact, premium_cash_ref=None, premium_confirmation_ref=None):
     """Append a normalized observation to the existing audit journal.
 
     Only an established confirmation and matching registered identity can
@@ -100,6 +109,14 @@ def record_fact(session, *, portfolio_id, baseline_ref, fact):
                        observed_at=fact.observed_at.isoformat() if fact.observed_at else None,
                        obligation_ref=fact.obligation_ref,
                        balance_after=None if fact.balance_after is None else str(fact.balance_after))
+        if base.get("scope") == "PENSION_PREMIUM":
+            if (not premium_cash_ref or not premium_confirmation_ref
+                    or fact.kind not in {"EXTERNAL_IN", "EXTERNAL_OUT"}
+                    or fact.business_at <= datetime.fromisoformat(base["boundary"])):
+                raise ValueError("PENSION_PREMIUM_EVIDENCE_REQUIRED")
+            content.update(premium_cash_ref=premium_cash_ref, premium_confirmation_ref=premium_confirmation_ref)
+        elif premium_cash_ref is not None or premium_confirmation_ref is not None:
+            raise ValueError("PENSION_PREMIUM_SCOPE_INVALID")
         fingerprint = sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
         key = EVENT_PREFIX + sha256(json.dumps([baseline_ref, fact.source_ref]).encode()).hexdigest()
         args = dict(pid=portfolio_id, key=key)
@@ -109,6 +126,8 @@ def record_fact(session, *, portfolio_id, baseline_ref, fact):
                 raise ValueError("NATIVE_BANK_SOURCE_CONFLICT")
             session.rollback()
             return {**json.loads(saved[1]), "replayed": True}
+        if base.get("scope") == "PENSION_PREMIUM":
+            _validate_premium(session, portfolio_id, base, fact, premium_cash_ref)
         record = dict(content, key=key, status="OBSERVED", items=[])
         session.execute(text("INSERT INTO manual_wealth_receipts "
                              "(portfolio_id,preview_id,fingerprint,committed_at,receipt_json) "
@@ -120,6 +139,47 @@ def record_fact(session, *, portfolio_id, baseline_ref, fact):
     except Exception:
         session.rollback()
         raise
+
+
+def _validate_premium(session, portfolio_id, base, fact, cash_ref):
+    """Bind an explicitly reviewed policy event to exactly one existing cash fact."""
+    def receipt(key):
+        raw = session.execute(text("SELECT receipt_json FROM manual_wealth_receipts "
+                                   "WHERE portfolio_id=:pid AND preview_id=:key"),
+                              dict(pid=portfolio_id, key=key)).scalar()
+        return json.loads(raw) if raw else {}
+
+    cash = receipt(cash_ref)
+    cash_base = receipt(cash.get("baseline_ref"))
+    opposite = "EXTERNAL_OUT" if fact.kind == "EXTERNAL_IN" else "EXTERNAL_IN"
+    if (not cash_ref.startswith(EVENT_PREFIX) or cash.get("status") != "OBSERVED"
+            or cash_base.get("scope") != "CMB_COMBINED" or cash.get("kind") != opposite
+            or cash.get("source_ref") != fact.source_ref
+            or cash.get("amount") is None or Decimal(cash["amount"]) != fact.amount
+            or datetime.fromisoformat(cash["business_at"]) != fact.business_at
+            or cash.get("observed_at") != (fact.observed_at.isoformat() if fact.observed_at else None)
+            or cash.get("time_precision") != fact.time_precision):
+        raise ValueError("PENSION_PREMIUM_CASH_UNVERIFIED")
+    # A cash fact may fund only one reviewed pension event, even across baselines.
+    prior = [json.loads(raw) for (raw,) in session.execute(text(
+        "SELECT receipt_json FROM manual_wealth_receipts WHERE portfolio_id=:pid AND preview_id LIKE :prefix "
+        "AND json_extract(receipt_json,'$.premium_cash_ref') IS NOT NULL"),
+        dict(pid=portfolio_id, prefix=EVENT_PREFIX+"%"))]
+    if any(row["source_ref"] == fact.source_ref for row in prior):
+        raise ValueError("PENSION_PREMIUM_CASH_ALREADY_BOUND")
+    if fact.kind == "EXTERNAL_IN":
+        if fact.obligation_ref is not None:
+            raise ValueError("PENSION_PREMIUM_PAYMENT_INVALID")
+        return
+    payments = [row for row in prior if row["baseline_ref"] == base["key"]
+                and row["kind"] == "EXTERNAL_IN" and row["source_ref"] == fact.obligation_ref]
+    if len(payments) != 1 or datetime.fromisoformat(payments[0]["business_at"]) > fact.business_at:
+        raise ValueError("PENSION_PREMIUM_REFUND_UNMATCHED")
+    refunded = sum((Decimal(row["amount"]) for row in prior if row["baseline_ref"] == base["key"]
+                    and row["kind"] == "EXTERNAL_OUT" and row["obligation_ref"] == fact.obligation_ref),
+                   Decimal(0))
+    if refunded + fact.amount > Decimal(payments[0]["amount"]):
+        raise ValueError("PENSION_PREMIUM_REFUND_EXCEEDS_PAYMENT")
 
 
 def read_reference(session, item, baseline_ref):
@@ -186,3 +246,12 @@ def current_reference(session, item):
     if result is not None:
         result["audit_ref"] = key
     return result
+
+
+def premium_managed(session, item):
+    """Protect the original premium anchor from generic wealth mutation."""
+    return item.item_type == "pension_insurance" and _available(session) and bool(session.execute(text(
+        "SELECT 1 FROM manual_wealth_receipts WHERE portfolio_id=:pid AND preview_id LIKE :prefix "
+        "AND json_extract(receipt_json,'$.item_id')=:item "
+        "AND json_extract(receipt_json,'$.scope')='PENSION_PREMIUM'"),
+        dict(pid=item.portfolio_id, prefix=PREFIX+"%", item=item.id)).first())
