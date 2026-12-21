@@ -17,7 +17,18 @@ ARCHIVE_ERRORS = frozenset({
 def read_archive(folder, portfolio_id, **filters):
     from backend.services.daily_wealth.service import query
 
-    return query(folder, portfolio_id, **filters)
+    result = query(folder, portfolio_id, **filters)
+    from .report_workflow import read_config
+
+    config = read_config(folder, portfolio_id)
+    cutover = config.get("activation_cutoff") if config else None
+    if cutover:
+        if result.get("status") == "ARCHIVED" and result.get("business_date", "") >= cutover:
+            result["report_authority"] = "SYSTEM_EVIDENCE_ONLY"
+        for item in result.get("items", []):
+            if item["business_date"] >= cutover:
+                item["report_authority"] = "SYSTEM_EVIDENCE_ONLY"
+    return result
 
 
 def register(server, settings, metadata):

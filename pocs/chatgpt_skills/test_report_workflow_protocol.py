@@ -149,3 +149,60 @@ seed_period_contract(Path(sys.argv[1]), qualified_account=True)
     asyncio.run(run())
     assert database.read_bytes() == before
     assert not list(root.iterdir())
+
+
+def test_cutover_preserves_history_and_blocks_legacy_new_write(tmp_path):
+    import os
+    folder = tmp_path.resolve() / "config"
+    folder.mkdir(mode=0o700)
+    root = folder.parent / "data/report-workflow"
+    root.mkdir(parents=True, mode=0o700)
+    weekly = folder.parent / "weekly"
+    weekly.mkdir(mode=0o700)
+    configs = {
+        "report-workflow.json": dict(root=str(root), portfolio_id=7, enable_writes=True,
+                                      activation_cutoff="2026-12-20"),
+        "weekly-investment.json": dict(root=str(weekly), portfolio_id=7, enable_writes=True),
+    }
+    for name, value in configs.items():
+        path = folder / name
+        path.write_text(json.dumps(value))
+        path.chmod(0o600)
+    settings = SimpleNamespace(real_config=str(folder / "wealth.json"), mock_database=None,
+                               portfolio_id=7, business_python=os.environ["WP_BUSINESS_PYTHON"],
+                               web_base_url="")
+
+    async def run():
+        async with Client(create_server(settings), mode="legacy") as client:
+            post = await client.call_tool("preview_weekly_investment_record", dict(
+                year=2026, week=51, record_type="review", markdown="synthetic"))
+            assert post.is_error and "REPORT_WORKFLOW_V2_REQUIRED" in str(post.content)
+            pre = await client.call_tool("preview_weekly_investment_record", dict(
+                year=2026, week=50, record_type="review", markdown="synthetic"))
+            assert not pre.is_error
+            result = await client.call_tool("get_weekly_investment_records",
+                                            dict(view="period", year=2026, week=51))
+            assert not result.is_error
+            payload = result.structured_content or json.loads(result.content[0].text)
+            assert payload["post_cutover_automatic_performance_authority"] == "SYSTEM_EVIDENCE_ONLY"
+    asyncio.run(run())
+
+
+def test_cutover_labels_only_new_automatic_wealth_evidence(tmp_path, monkeypatch):
+    from backend.services.daily_wealth import service
+    from pocs.chatgpt_skills.daily_wealth import read_archive
+
+    folder = tmp_path.resolve() / "config"
+    folder.mkdir(mode=0o700)
+    root = folder.parent / "data/report-workflow"
+    root.mkdir(parents=True, mode=0o700)
+    config = folder / "report-workflow.json"
+    config.write_text(json.dumps(dict(root=str(root), portfolio_id=7,
+                                      enable_writes=True, activation_cutoff="2026-12-20")))
+    config.chmod(0o600)
+    monkeypatch.setattr(service, "query", lambda *args, **kwargs: {
+        "status": "OK", "items": [{"business_date": "2026-12-19"},
+                                      {"business_date": "2026-12-20"}]})
+    result = read_archive(folder, 7)
+    assert "report_authority" not in result["items"][0]
+    assert result["items"][1]["report_authority"] == "SYSTEM_EVIDENCE_ONLY"

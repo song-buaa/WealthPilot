@@ -434,7 +434,8 @@ def create_server(settings):
     overview.settings = settings
     security_meta = {"securitySchemes": [{"type": "noauth"}]}  # Private Tunnel supplies access control.
     if weekly is not None:
-        weekly_investment.register(server, weekly, security_meta, write_enabled=weekly_writes)
+        weekly_investment.register(server, weekly, security_meta, write_enabled=weekly_writes,
+                                   workflow_folder=Path(settings.real_config).parent)
     if workflow is not None:
         report_workflow.register(server, workflow, security_meta, write_enabled=workflow_writes,
                                  folder=Path(settings.real_config).parent, client=client)
