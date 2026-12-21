@@ -37,6 +37,15 @@ def parse_cmb_cash(body, received, source_ref, account_ref, suffix):
         return None
     account = re.escape(suffix)
     prefix = rf"【招商银行】您账户{account}于(\d{{2}})月(\d{{2}})日(\d{{2}}):(\d{{2}})"
+    # A named insurer debit is cash evidence only. The bank notice does not
+    # identify an individual policy, so it cannot establish premium ownership.
+    insurance = (rf"【招商银行】您账户{account}于(\d{{4}})年(\d{{2}})月(\d{{2}})日"
+                 rf"(\d{{2}}):(\d{{2}}):(\d{{2}})扣款人民币{_MONEY}，商户：太平人寿保险有限公司，余额人民币{_MONEY}。")
+    if m := re.fullmatch(insurance, body):
+        at = datetime(*map(int, m.groups()[:6]), tzinfo=received.tzinfo)
+        if at > received or Decimal(m[7]) <= 0:
+            return None
+        return Notice("EXTERNAL_OUT", Decimal(m[7]), at, source_ref, account_ref, Decimal(m[8]))
     # The balance is optional in older debit messages. A merchant remark may
     # contain nested full-width parentheses, but must still be one balanced
     # outer remark without unrelated trailing text.
@@ -59,7 +68,7 @@ def parse_cmb_cash(body, received, source_ref, account_ref, suffix):
                       source_ref, account_ref, Decimal(m[7]) if m[7] is not None else None)
     for event, kind in (
         (rf"入账{_MONEY}元，余额{_MONEY}元（[^，。/（）]+/余额宝提现）", "EXTERNAL_IN"),
-        (rf"在支付宝-[^，。\r\n]+快捷支付{_MONEY}元，余额{_MONEY}", "EXTERNAL_OUT"),
+        (rf"在(?:支付宝-|财付通-微信支付-)[^，。\r\n]+快捷支付{_MONEY}元，余额{_MONEY}", "EXTERNAL_OUT"),
         (rf"实时转至他行人民币{_MONEY}，余额{_MONEY}，收款人[^，。]+", "EXTERNAL_OUT"),
         (rf"收款{_MONEY}元，余额{_MONEY}，备注：.+", "EXTERNAL_IN"),
         (rf"入账(?:款项|工资)，人民币{_MONEY}(?:，余额人民币{_MONEY})?。?", "EXTERNAL_IN"),
