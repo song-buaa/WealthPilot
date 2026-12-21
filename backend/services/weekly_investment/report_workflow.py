@@ -4,13 +4,12 @@ The original automatic observations are evidence inputs. This store owns only
 user-facing report versions and their explicit confirmation, not source facts.
 """
 from contextlib import contextmanager
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 import json
 import os
 import re
 from zoneinfo import ZoneInfo
-from datetime import datetime
 
 from .archive import Archive, ReportFiles
 
@@ -157,6 +156,8 @@ class ReportWorkflow(Archive):
                 raise ReportWorkflowError("CONFIRMED_NOT_ARCHIVED")
             if expected_parent != parent:
                 raise ReportWorkflowError("VERSION_CONFLICT")
+            if kind == "plan":
+                self._dependencies(kind, cutoff, document)
             revision = head["revision"] + 1 if head else 1
             draft = dict(schema=SCHEMA, portfolio_id=self.portfolio_id, kind=kind,
                          cutoff=cutoff.isoformat(), period=period(kind, cutoff),
