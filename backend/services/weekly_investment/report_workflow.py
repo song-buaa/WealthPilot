@@ -155,7 +155,7 @@ class ReportWorkflow(Archive):
             if kind == "plan":
                 self._dependencies(kind, cutoff, document)
             if (head and head["document"] == document
-                    and expected_parent in (parent, head["parent"])):
+                    and expected_parent == head["parent"]):
                 return head
             if head and head["status"] == "CONFIRMED":
                 raise ReportWorkflowError("CONFIRMED_NOT_ARCHIVED")
