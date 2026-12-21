@@ -35,7 +35,7 @@ def test_guojin_reviewed_close_is_valuation_only_and_does_not_backfill_previous_
     monkeypatch.setattr(assets, "runs", lambda *args: SimpleNamespace(limit=lambda _limit: ()))
     book = SimpleNamespace(reviewed=[SimpleNamespace(
         opening_date=date(2026, 11, 30), closing_date=date(2026, 12, 12),
-        opening=Decimal(100), closing=Decimal(90),
+        opening=Decimal(100), closing=Decimal(90), evidence=("a"*64,),
     )])
     owner = "bound", book
     assert assets.guojin_mark(None, 1, owner, date(2026, 12, 6)) is None

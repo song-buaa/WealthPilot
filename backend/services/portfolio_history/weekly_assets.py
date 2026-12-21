@@ -57,8 +57,9 @@ def bank_mark(session, pid, source, day, owners):
                 total += amount
                 native_balances["CNY"] += amount
                 fx_rates["CNY"] = Decimal(1)
-                refs.append(historical["audit_ref"])
-                notes.append(f"招行原确认锚点 {historical['confirmed_at']}，截至边界已观察通知 {historical['observation_count']} 条；流水未完整核验")
+                refs.extend([historical["audit_ref"], *historical["observed_receipt_hashes"]])
+                notes.append(f"招行原确认锚点 {historical['confirmed_at']}，截至边界已观察通知 {historical['observation_count']} 条，"
+                             f"已应用 {len(historical['applied'])}、待核 {len(historical['pending']) + len(historical['withheld'])}；流水未完整核验")
                 continue
         # WealthService writes manual registration clocks in local Mini time.
         records = session.query(WealthItemSnapshot).filter(
@@ -86,30 +87,24 @@ def bank_mark(session, pid, source, day, owners):
                     for currency, amount in amounts.items():
                         native_balances[currency] += amount
                         fx_rates[currency] = quotes[currency][2]
-                    refs.append(historical["audit_ref"])
-                    note = f"汇丰历史登记分量 {record.value_as_of}；" + "、".join(
+                    refs.extend([historical["audit_ref"], historical["receipt_sha256"]])
+                    note = f"汇丰历史登记分量 {record.value_as_of}，原质量 {historical['recorded_quality']}；" + "、".join(
                         f"{currency} 汇率日 {quote[0]}" for currency, quote in sorted(quotes.items()))
-                    notes.append(note + "；通知及本金覆盖未证")
+                    notes.append(note + "；" + "、".join(historical["issues"]) + "；通知及本金覆盖未证")
                     continue
                 except ValueError:
                     pass
-            native_complete = False
-            from .hsbc_statement_update import snapshot_basis
-            bank = snapshot_basis(session, item, record.id)
-            if bank:
-                when = bank.get("last_observed_at")
-                when = datetime.fromisoformat(when).astimezone(BJT).strftime("%m-%d %H:%M BJT") if when else "无后续通知"
-                basis = (f"汇丰人工确认 {bank['balance_date']}" if bank.get("balance_source") == "USER_CONFIRMED_CALIBRATION"
-                         else f"汇丰结单 {bank['statement_date']}")
-                note = (f"{basis}；观察 {when}；"
-                        f"价值状态 {bank['quality']}（录入 {_bjt(record.created_at):%m-%d %H:%M} BJT）")
-                if bank["issues"]:
-                    note += "；" + "、".join(bank["issues"])
-                if any(c["maturity_date"] and c["maturity_date"] < day.isoformat() for c in bank["components"]):
-                    note += "；截止日前定存到期流转未核"
+            from .hsbc_statement_update import is_managed
+            if is_managed(session, item):
+                native_complete = False
+                if amount < 0:
+                    return None
                 total += amount
-                notes.append(note)
+                notes.append(note + "；历史币种分量、到期流转或汇率未充分核验")
                 continue
+            # A simple manually registered single-currency balance remains usable
+            # only if the current item is exactly the historically selected record.
+            native_complete = False
         if (_bjt(item.updated_at) < cutoff and item.value_as_of == record.value_as_of
                 and _number(item.current_value) == amount and item.original_value is not None):
             native = _number(item.original_value)
@@ -119,6 +114,10 @@ def bank_mark(session, pid, source, day, owners):
                 try:
                     rate_day, _, rate = fx(session, pid, owners, day-DAY, currency=item.currency)
                     amount = native * rate
+                    if source == "HSBC_ONE":
+                        native_complete = True
+                        native_balances[item.currency] += native
+                        fx_rates[item.currency] = rate
                     note += f"，按 {rate_day} 汇率 {rate} 折算"
                 except ValueError:
                     note += f"，沿用登记折算（汇率日 {item.fx_rate_date or '未知'}）"

@@ -70,6 +70,8 @@ def test_bank_references_only_use_available_bound_receipts(tmp_path):
         result = cmb_historical_reference(db, cmb, cutoff)
         assert result['amount'] == Decimal('110')
         assert result['applied'] == ['eligible']
+        assert len(result['observed_receipt_hashes']) == 2
+        assert all(len(h) == 64 for h in result['observed_receipt_hashes'])
         assert result['withheld'] == ['unobserved']
         assert result['observation_count'] == 2
         assert result['quality'] == 'REFERENCE_PARTIAL'
@@ -78,7 +80,18 @@ def test_bank_references_only_use_available_bound_receipts(tmp_path):
         reference = hsbc_historical_reference(db, hsbc, snapshot, cutoff)
         assert reference['components'][0]['amount'] == '100'
         assert reference['quality'] == 'REFERENCE_PARTIAL'
+        assert len(reference['receipt_sha256']) == 64
         assert hsbc_historical_reference(db, hsbc, snapshot, cutoff.replace(day=18)) is None
         assert hsbc_historical_reference(db, hsbc, snapshot, cutoff.replace(year=2027, month=1, day=11)) is None
         assert cmb.current_value == hsbc.current_value == 100
         assert db.execute(text('SELECT count(*) FROM manual_wealth_receipts')).scalar() == 7
+        # Same projected total and observation count, different immutable
+        # evidence bytes must change the decision source fingerprint.
+        prior_hashes = result['observed_receipt_hashes']
+        raw = db.execute(text("SELECT receipt_json FROM manual_wealth_receipts WHERE portfolio_id=1 AND preview_id=:key"), {'key':'native-bank-event:eligible'}).scalar_one()
+        changed = json.loads(raw)
+        changed['source_ref'] = 'different-equal-cash-evidence'
+        db.execute(text("UPDATE manual_wealth_receipts SET receipt_json=:raw WHERE portfolio_id=1 AND preview_id=:key"), {'raw':json.dumps(changed), 'key':'native-bank-event:eligible'})
+        latest = cmb_historical_reference(db,cmb,cutoff)
+        assert latest['amount'] == result['amount'] and latest['observation_count'] == result['observation_count']
+        assert latest['observed_receipt_hashes'] != prior_hashes

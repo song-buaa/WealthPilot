@@ -1,6 +1,7 @@
 """Read-only, as-of bank references for report valuation, never period cash flows."""
 from datetime import date, datetime
 from decimal import Decimal
+from hashlib import sha256
 import json
 
 from sqlalchemy import text
@@ -47,7 +48,7 @@ def cmb_historical_reference(session, item, cutoff):
             or base.get("identity") != registered_bank_identity(item)
             or base.get("previous_version") != _version(item)):
         return None
-    events, withheld = [], []
+    events, withheld, consumed = [], [], set()
     for raw, recorded in session.execute(text(
             "SELECT receipt_json, committed_at FROM manual_wealth_receipts WHERE portfolio_id=:pid "
             "AND preview_id LIKE :prefix AND json_extract(receipt_json,'$.baseline_ref')=:key"),
@@ -59,6 +60,7 @@ def cmb_historical_reference(session, item, cutoff):
                 or row.get("item_id") != item.id or not _before(row.get("observed_at"), cutoff)):
             withheld.append(row["source_ref"])
             continue
+        consumed.add(sha256(raw.encode()).hexdigest())
         events.append(Notice(row["kind"], Decimal(row["amount"]), _clock(row["business_at"]),
                              row["source_ref"], row["account_ref"],
                              Decimal(row["balance_after"]) if row["balance_after"] is not None else None,
@@ -69,6 +71,7 @@ def cmb_historical_reference(session, item, cutoff):
                 scope="CMB_COMBINED", currency="CNY", baseline_amount=initial,
                 confirmed_at=base["boundary"], committed_at=committed, audit_ref=base["key"],
                 observation_count=len(events), withheld=sorted(withheld),
+                observed_receipt_hashes=sorted(consumed),
                 cutoff=cutoff.isoformat(), issues=["BANK_NOTICE_COVERAGE_UNVERIFIED"])
 
 
@@ -108,5 +111,5 @@ def hsbc_historical_reference(session, item, snapshot, cutoff):
         if not amount.is_finite() or amount < 0 or not component.get("currency"):
             return None
     return dict(bank, quality="REFERENCE_PARTIAL", recorded_quality=bank["quality"],
-                audit_ref=proof["key"], committed_at=receipt[1], cutoff=cutoff.isoformat(),
+                audit_ref=proof["key"], receipt_sha256=sha256(receipt[0].encode()).hexdigest(), committed_at=receipt[1], cutoff=cutoff.isoformat(),
                 snapshot_id=snapshot.id, issues=sorted(set(bank["issues"]) | {"BANK_NOTICE_COVERAGE_UNVERIFIED"}))
