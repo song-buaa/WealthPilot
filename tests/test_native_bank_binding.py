@@ -245,6 +245,15 @@ def test_reviewed_pension_payment_and_bounded_refund(tmp_path, monkeypatch):
                                     confirmation_ref="reviewed-fixture", scope=scope)["key"]
     cash = anchor(6, "1000", "CMB_COMBINED")
     pension = anchor(11, "2000", "PENSION_PREMIUM")
+    with pytest.raises(ValueError, match="PENSION_PREMIUM_BASELINE_EXISTS"):
+        anchor(11, "2000", "REFERENCE_ONLY")
+    with factory.begin() as db:
+        db.add(WealthItem(id=12, portfolio_id=1, kind="ASSET", name="linked pension",
+                          item_type="pension_insurance", category="retirement_long_term", currency="CNY",
+                          current_value=2000, original_value=2000, value_as_of=boundary.date(),
+                          included_in_net_worth=False, already_investment_accounted=True))
+    with pytest.raises(ValueError, match="IDENTITY_UNVERIFIED|SCOPE_UNVERIFIED"):
+        anchor(12, "2000", "PENSION_PREMIUM")
     at = boundary.replace(hour=16)
     def write(base, fact, **kwargs):
         with factory() as db:
@@ -273,7 +282,7 @@ def test_reviewed_pension_payment_and_bounded_refund(tmp_path, monkeypatch):
     assert write(pension, payment, **proof)["replayed"] and amount() == 2050
     monkeypatch.setattr(wealth_service, "get_session", factory)
     totals = wealth_service._manual_totals(1)
-    assert totals["pension_benefit_value"] == 2050
+    assert totals["pension_benefit_value"] == 4050
     assert totals["non_investment_assets"] == 950
     with factory() as db:
         retirement = wealth_service.get_retirement_overview(db, 1, position_quality=lambda _: None)

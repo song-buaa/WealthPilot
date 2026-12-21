@@ -42,7 +42,7 @@ def confirm_baseline(session, *, portfolio_id, item_id, expected_identity, expec
                 or scope == "LOAN_PRINCIPAL" and item.kind != "LIABILITY"
                 or scope == "LOAN_ESTIMATE" and (item.id != 14 or item.kind != "LIABILITY")
                 or scope == "PENSION_PREMIUM" and (item.kind != "ASSET" or item.item_type != "pension_insurance"
-                                                  or item.included_in_net_worth
+                                                  or item.included_in_net_worth or item.already_investment_accounted
                                                   or confirmed_at.date() != item.value_as_of)):
             raise ValueError("NATIVE_BANK_SCOPE_UNVERIFIED")
         args = dict(pid=portfolio_id, key=key)
@@ -50,11 +50,11 @@ def confirm_baseline(session, *, portfolio_id, item_id, expected_identity, expec
                                          "WHERE portfolio_id=:pid AND preview_id=:key"), args).scalar():
             session.rollback()
             return {**json.loads(saved), "replayed": True}
-        if scope == "PENSION_PREMIUM" and session.execute(text(
+        if session.execute(text(
                 "SELECT 1 FROM manual_wealth_receipts WHERE portfolio_id=:pid AND preview_id LIKE :prefix "
                 "AND json_extract(receipt_json,'$.item_id')=:item "
-                "AND json_extract(receipt_json,'$.scope')='PENSION_PREMIUM'"),
-                dict(pid=portfolio_id, prefix=PREFIX+"%", item=item.id)).first():
+                "AND (:new_scope='PENSION_PREMIUM' OR json_extract(receipt_json,'$.scope')='PENSION_PREMIUM')"),
+                dict(pid=portfolio_id, prefix=PREFIX+"%", item=item.id, new_scope=scope)).first():
             raise ValueError("PENSION_PREMIUM_BASELINE_EXISTS")
         registered = Decimal(str(item.current_value)).quantize(Decimal("0.01"))
         if _version(item) != expected_version or (scope != "LOAN_ESTIMATE" and registered != amount):
