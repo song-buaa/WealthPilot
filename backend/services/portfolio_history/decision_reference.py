@@ -292,6 +292,13 @@ def project(session, pid, folder, result):
                 except INVALID:
                     pass
         rows = _reviewed_rows(period, owners, rows)
+        # If the source has no qualified period return, show both actual fresh
+        # frozen observations instead of making a stale broker NAV look flat.
+        # The partial asset reference is still not a qualified net return.
+        for source, (first, last) in snapshots.items():
+            if (first and last and first.run_id != last.run_id
+                    and not any(row.source == source for row in rows)):
+                opening[source], closing[source] = first.mark, last.mark
         covered = {s.source: s.accounts for s in raw.sources}
         for source in SOURCES:
             if len(covered[source]) == 1 and not any(r.source == source for r in rows):
