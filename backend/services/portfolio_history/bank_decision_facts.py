@@ -24,6 +24,8 @@ from .weekly_returns import boundary, fx
 def _result(source):
     return dict(source=source, qualification="REFERENCE_PARTIAL", principal_flow=None,
                 observed_flows=[], reconciled_observed_flow=None, native_balance_bridge=None,
+                prior_period_adjustment=None, prior_period_adjustment_flows=[], corrected_opening_reference=None,
+                original_opening_reference=None, original_closing_reference=None,
                 opening_exposure_fx_reference_cny=None, flow_fx_reference_cny=None,
                 evidence_refs=[], reasons=["BANK_NOTICE_COVERAGE_UNVERIFIED"],
                 assumptions=["NOTICE_FACTS_ONLY", "IGNORE_ROUTINE_CASH_MANAGEMENT_INTEREST",
@@ -44,9 +46,14 @@ def _cmb(session, item, period, result):
         result['evidence_refs'].extend(before['observed_receipt_hashes'])
     selected = set(after['observed_receipt_hashes'])
     applied = set(after['applied'])
-    seen = set()
-    for raw, in session.execute(text(
-        "SELECT receipt_json FROM manual_wealth_receipts WHERE portfolio_id=:pid "
+    opening_applied = set(before['applied']) if before else set()
+    same_anchor = before is not None and before['audit_ref'] == after['audit_ref']
+    new_applied = applied - opening_applied
+    matched_applied = set()
+    seen = {}
+    conflict = False
+    for raw, committed_at in session.execute(text(
+        "SELECT receipt_json, committed_at FROM manual_wealth_receipts WHERE portfolio_id=:pid "
         "AND preview_id LIKE :prefix AND json_extract(receipt_json,'$.baseline_ref')=:anchor"),
         dict(pid=item.portfolio_id, prefix=EVENT_PREFIX+'%', anchor=after['audit_ref'])):
         digest = sha256(raw.encode()).hexdigest()
@@ -54,30 +61,64 @@ def _cmb(session, item, period, result):
             continue
         row = json.loads(raw)
         when = _clock(row['business_at'])
-        if (not start <= when < end or row['kind'] not in {'EXTERNAL_IN', 'EXTERNAL_OUT'}
-                or row['source_ref'] in seen):
+        if row['kind'] not in {'EXTERNAL_IN', 'EXTERNAL_OUT'}:
             continue
-        seen.add(row['source_ref'])
+        ref = row['source_ref']
+        if ref in seen:
+            conflict |= seen[ref] != digest
+            continue
+        seen[ref] = digest
         amount = Decimal(row['amount']) * (1 if row['kind'] == 'EXTERNAL_IN' else -1)
-        result['observed_flows'].append(dict(event_ref=digest, business_date=when.astimezone(BJT).date().isoformat(),
-            event_at=when.isoformat() if row['time_precision'] == 'MINUTE' else None,
-            date_precision=row['time_precision'], currency='CNY', native_amount=amount, cny_amount=amount,
-            applied_to_closing=row['source_ref'] in applied, transfer_scope='UNKNOWN', evidence_refs=[digest]))
+        fact = dict(event_ref=digest, business_date=when.astimezone(BJT).date().isoformat(),
+                    event_at=when.isoformat() if row['time_precision'] == 'MINUTE' else None,
+                    date_precision=row['time_precision'], currency='CNY', native_amount=amount, cny_amount=amount,
+                    applied_to_closing=ref in applied, transfer_scope='UNKNOWN', evidence_refs=[digest])
+        if start <= when < end:
+            result['observed_flows'].append(fact)
+            if ref in new_applied:
+                matched_applied.add(ref)
+        elif same_anchor and when < start and ref in new_applied:
+            observed = _clock(row.get('observed_at'))
+            committed = _clock(committed_at)
+            # A pre-period business fact was not available at the opening.
+            # Either observation or durable receipt must have arrived during
+            # the period, and both must be strictly before its close.
+            if (observed and committed and observed < end and committed < end
+                    and (start <= observed or start <= committed)):
+                result['prior_period_adjustment_flows'].append(dict(fact,
+                    observed_at=observed.isoformat(), committed_at=committed.isoformat()))
+                matched_applied.add(ref)
+    if conflict:
+        result['reasons'].append('CMB_SOURCE_IDENTITY_CONFLICT')
+        return
+
     if after['pending'] or after['withheld'] or (before and (before['pending'] or before['withheld'])):
         result['reasons'].append('CMB_PENDING_OR_WITHHELD_NOTICES')
         return
     if before is None or before['audit_ref'] != after['audit_ref']:
         return
     flows = result['observed_flows']
+    prior = result['prior_period_adjustment_flows']
     delta = after['amount'] - before['amount']
     result['native_balance_bridge'] = {'CNY': delta}
+    result['original_opening_reference'] = before['amount']
+    result['original_closing_reference'] = after['amount']
+    current_total = sum((f['native_amount'] for f in flows), Decimal(0))
+    adjustment = sum((f['native_amount'] for f in prior), Decimal(0))
     if (all(f['applied_to_closing'] for f in flows)
-            and set(before['applied']) <= applied
-            and len(applied - set(before['applied'])) == len(flows)
-            and sum((f['native_amount'] for f in flows), Decimal(0)) == delta):
-        # This is a replay check, not independent confirmation of full coverage.
-        if flows:
-            result['reconciled_observed_flow'] = delta
+            and opening_applied <= applied
+            and new_applied == matched_applied
+            and len(new_applied) == len(flows) + len(prior)
+            and current_total + adjustment == delta
+            and before['amount'] + adjustment >= 0):
+        # The late evidence adjusts the reference opening only. It is not
+        # period principal and does not revise the archived boundary.
+        if prior:
+            result['prior_period_adjustment'] = adjustment
+            result['corrected_opening_reference'] = before['amount'] + adjustment
+            result['assumptions'].append('LATE_PRIOR_PERIOD_EVIDENCE_CORRECTS_REFERENCE_OPENING_ONLY')
+        if flows or prior:
+            result['reconciled_observed_flow'] = current_total
     else:
         result['reasons'].append('CMB_PERIOD_REPLAY_NOT_RECONCILED')
 
@@ -218,7 +259,8 @@ def bank_decision_facts(session, pid, source, period, *, owners, period_events=(
         _cmb(session, item, period, result)
     else:
         _hsbc(session, item, period, owners, period_events, opening, closing, result)
-    result['observed_flows'].sort(key=lambda f: (f['business_date'], f['event_ref']))
+    for key in ('observed_flows', 'prior_period_adjustment_flows'):
+        result[key].sort(key=lambda f: (f['business_date'], f['event_ref']))
     for key in ('evidence_refs', 'reasons', 'assumptions'):
         result[key] = sorted(set(result[key]))
     return result

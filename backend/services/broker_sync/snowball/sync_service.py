@@ -83,17 +83,21 @@ class SnowballSyncService:
         """拉取持仓 → 转换为统一 Position 列表。"""
         snapshot_time = datetime.now(timezone.utc)
         if self._source_channel == "ibkr":
+            self._source_metadata = {"ibkr_fetch_stage": "account_download"}
             account_info = self._client.get_account_info()
+            self._source_metadata["ibkr_fetch_stage"] = "validation"
             if account_info.get("account_id") != self.account_id:
                 raise RuntimeError("IBKR_SYNC_ACCOUNT_MISMATCH")
+            self._source_metadata["ibkr_fetch_stage"] = "position_read"
             raw_positions = self._client.get_positions()
+            self._source_metadata["ibkr_fetch_stage"] = "validation"
             if raw_positions is None:
                 raise ValueError("INCOMPLETE_SOURCE")
             if not raw_positions and not account_info.get("account_snapshot_complete"):
                 raise ValueError("EMPTY_SOURCE_REQUIRES_REVIEW")
             if not account_info.get("cash_balances"):
                 raise ValueError("INCOMPLETE_SOURCE")
-            self._source_metadata = {"complete":True, "source":"ibkr_account_download",
+            self._source_metadata = {"ibkr_fetch_stage":"validation", "complete":True, "source":"ibkr_account_download",
                 "positions_as_of":None, "cash_as_of":account_info.get("cash_as_of"),
                 "queried_at":account_info.get("account_queried_at"),
                 "time_evidence":{"positions_as_of":"IBKR_PORTFOLIO_TIME_UNSUPPORTED",
@@ -102,11 +106,13 @@ class SnowballSyncService:
                 "price_as_of":None, "issues":["BROKER_VALUATION_TIME_UNKNOWN"] if raw_positions else []}
             if account_info.get("native_net_liquidation"):
                 self._source_metadata["native_net_liquidation"] = account_info["native_net_liquidation"]
-            return self.adapter.to_positions(
+            positions = self.adapter.to_positions(
                 raw_positions,
                 account_info.get("cash_balances", []),
                 snapshot_time,
             )
+            self._source_metadata.pop("ibkr_fetch_stage")
+            return positions
 
         resp = self._client.get_position_list()
 

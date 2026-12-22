@@ -64,7 +64,9 @@ def _bank_observed_row(source, before, after, facts):
     flows = tuple((date.fromisoformat(t["business_date"]), t["cny_amount"]) for t in transfers)
     if sum((amount for _, amount in flows), Decimal(0)) != facts["reconciled_observed_flow"]:
         return None
-    residual = after.amount-before.amount-facts["reconciled_observed_flow"]
+    corrected = facts.get("corrected_opening_reference")
+    opening_value = before.amount if corrected is None else corrected
+    residual = after.amount-opening_value-facts["reconciled_observed_flow"]
     expected = Decimal(0)
     if source == "HSBC_ONE":
         if facts["opening_exposure_fx_reference_cny"] is None or facts["flow_fx_reference_cny"] is None:
@@ -72,10 +74,13 @@ def _bank_observed_row(source, before, after, facts):
         expected = facts["opening_exposure_fx_reference_cny"] + facts["flow_fx_reference_cny"]
     if abs(residual-expected) > Decimal("0.02"):
         return None
-    return Row(source, before.amount, after.amount, flows,
-               "已观察银行通知与历史登记回放勾稽；PO批准本币利息零近似；本金覆盖仍为条件",
-               tuple(facts["evidence_refs"]), tuple(facts["assumptions"])+
-               ("OBSERVED_BANK_FLOWS_RECONCILED_NOT_FULL_COVERAGE",))
+    assumptions = tuple(facts["assumptions"])+("OBSERVED_BANK_FLOWS_RECONCILED_NOT_FULL_COVERAGE",)
+    description = "已观察银行通知与历史登记回放勾稽；PO批准本币利息零近似；本金覆盖仍为条件"
+    if corrected is not None and corrected != before.amount:
+        assumptions += ("LATE_PRIOR_PERIOD_CASH_ADJUSTS_DECISION_OPENING_ONLY",)
+        description += "；已证前期迟到流水单列修正本期估算期初，原冻结保留"
+    return Row(source, opening_value, after.amount, flows, description,
+               tuple(facts["evidence_refs"]), assumptions)
 
 
 def _bank_row_with_observations(source, before, after, facts, generic, events):
@@ -100,7 +105,8 @@ def _bank_row_with_observations(source, before, after, facts, generic, events):
             for day, amount in flows:
                 result[day] += amount
             return dict(result)
-        if daily(generic.flows) == daily(observed.flows):
+        if (daily(generic.flows) == daily(observed.flows)
+                and (generic.opening, generic.closing) == (observed.opening, observed.closing)):
             return generic
     return observed
 

@@ -177,3 +177,18 @@ def test_same_amount_different_bank_evidence_id_cannot_certify_full_portfolio():
     rows[bank]=Row("CMB_CHAOCHAOBAO",D(100),D(200),((p.start,D(100)),),"independent",
                    assumptions=("OBSERVED_BANK_FLOWS_RECONCILED_NOT_FULL_COVERAGE",))
     assert ref._full_portfolio(p,rows,raw) is None
+
+
+def test_late_prior_period_bank_flow_corrects_only_decision_opening():
+    p=Period(start=date(2026,12,21),end=date(2026,12,22))
+    before=AssetMark(D("9443.51"),"frozen",{},False)
+    after=AssetMark(D("9458.05"),"frozen",{},False)
+    facts={"reconciled_observed_flow":D("20.04"),"corrected_opening_reference":D("9438.01"),
+           "observed_flows":[dict(business_date=p.start.isoformat(),cny_amount=D("-100")),
+                             dict(business_date=p.start.isoformat(),cny_amount=D("120.04"))],
+           "evidence_refs":["old","late"],"assumptions":[]}
+    row=ref._bank_observed_row("CMB_CHAOCHAOBAO",before,after,facts)
+    assert row.opening==D("9438.01") and before.amount==D("9443.51")
+    result=ref.returns([row],p)
+    assert result.net_external_flow.value==D("20.04") and result.net_investment_gain.value==0
+    assert "LATE_PRIOR_PERIOD_CASH_ADJUSTS_DECISION_OPENING_ONLY" in row.assumptions

@@ -258,6 +258,10 @@ class PositionSnapshotRepository:
                          "account_response_at", "account_update_time", "history_query", "history_coverage",
                          "history_reason_code", "flex_history_query", "trade_confirmation_query", "price_as_of", "price_time_basis", "asset_price_times", "source")
                          if k in source_metadata})
+            # Retain only a fixed IBKR fetch phase, never provider exception text.
+            stage = source_metadata.get("ibkr_fetch_stage")
+            if run.broker == "snowball" and stage in ("account_download", "position_read", "validation"):
+                meta["ibkr_fetch_stage"] = stage
         for key in ("history_query", "flex_history_query", "trade_confirmation_query"):
             if isinstance(meta.get(key), dict) and "committed" in meta[key]:
                 meta[key] = {**meta[key], "committed": False,

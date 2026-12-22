@@ -105,3 +105,43 @@ def test_hsbc_observed_leg_requires_exact_receipt_time_and_component_bridge(monk
         assert not result['observed_flows']
         assert result['reconciled_observed_flow'] is None
         assert 'HSBC_NOTICE_NOT_AVAILABLE_AT_BOUNDARY' in result['reasons']
+
+
+def test_cmb_late_prior_business_day_reconciles_only_reference_opening(monkeypatch):
+    period = Period(start=date(2026, 12, 21), end=date(2026, 12, 22))
+    opening = dict(audit_ref='anchor', observed_receipt_hashes=[], amount=Decimal('100'), applied=[], pending=[], withheld=[])
+    closing = dict(opening, observed_receipt_hashes=[], amount=Decimal('127.50'), applied=['in', 'out', 'late'])
+    monkeypatch.setattr(bank, 'cmb_historical_reference', lambda s, i, cutoff: opening if cutoff.astimezone(bank.BJT).date() == period.start else closing)
+    rows = [('in', 'EXTERNAL_IN', '80.75', '21T14:10:00', '21T14:11:00'),
+            ('out', 'EXTERNAL_OUT', '50', '21T12:00:00', '21T12:01:00'),
+            ('late', 'EXTERNAL_OUT', '3.25', '20T10:00:00', '20T10:01:00')]
+    def clock(value):
+        return '2026-12-' + value + '+08:00'
+    engine = create_engine('sqlite://')
+    with Session(engine) as session:
+        session.execute(text(DDL))
+        for ref, kind, amount, business, observed in rows:
+            raw = json.dumps(dict(baseline_ref='anchor', source_ref=ref, kind=kind, amount=amount,
+                       business_at=clock(business), observed_at=clock(observed), time_precision='MINUTE'))
+            closing['observed_receipt_hashes'].append(sha256(raw.encode()).hexdigest())
+            session.execute(text('INSERT INTO manual_wealth_receipts VALUES (1,:key,:key,:at,:raw)'),
+                dict(key=bank.EVENT_PREFIX+ref, at=clock('21T19:00:00'), raw=raw))
+        result = bank._result('CMB_CHAOCHAOBAO')
+        bank._cmb(session, SimpleNamespace(portfolio_id=1), period, result)
+        assert result['original_opening_reference'] == Decimal('100')
+        assert result['original_closing_reference'] == Decimal('127.50')
+        assert result['prior_period_adjustment'] == Decimal('-3.25')
+        assert result['corrected_opening_reference'] == Decimal('96.75')
+        assert result['reconciled_observed_flow'] == Decimal('30.75')
+        assert len(result['observed_flows']) == 2
+        assert result['prior_period_adjustment_flows'][0]['business_date'] == '2026-12-20'
+        assert result['principal_flow'] is None
+        assert result['qualification'] == 'REFERENCE_PARTIAL'
+        # A receipt already available before opening cannot explain a late adjustment.
+        session.execute(text('UPDATE manual_wealth_receipts SET committed_at=:at WHERE preview_id=:key'),
+                        dict(at=clock('20T19:00:00'), key=bank.EVENT_PREFIX+'late'))
+        result = bank._result('CMB_CHAOCHAOBAO')
+        bank._cmb(session, SimpleNamespace(portfolio_id=1), period, result)
+        assert result['corrected_opening_reference'] is None
+        assert result['reconciled_observed_flow'] is None
+        assert 'CMB_PERIOD_REPLAY_NOT_RECONCILED' in result['reasons']
