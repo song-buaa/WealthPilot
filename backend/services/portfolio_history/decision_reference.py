@@ -12,6 +12,7 @@ from .period_inputs import read_period_inputs
 from .period_performance import _metric, _principal_flows, _returns
 from collections import defaultdict
 from .weekly_assets import marks
+from .decision_snapshot import broker_observation
 from .weekly_returns import DAY, INVALID, Row, account_rows, bound_books, fx, returns
 from .weekly_report import priced_sources
 from backend.services.weekly_investment.report_workflow import canonical
@@ -97,12 +98,25 @@ def _manual_guojin_row(account, before, after, raw):
 def _full_portfolio(period, rows, raw):
     # Account-level conditional amounts alone cannot prove portfolio principal.
     coverage = {s.source: s.accounts for s in raw.sources}
-    if any(s.identity_coverage != "COMPLETE" for s in raw.sources):
-        return None
     if set(coverage) != set(SOURCES) or set(row.source for row in rows) != set(SOURCES):
         return None
-    if any(len(accounts) != 1 or accounts[0].principal_coverage != "COMPLETE" for accounts in coverage.values()):
+    if any(len(accounts) != 1 for accounts in coverage.values()):
         return None
+    strict = all(s.identity_coverage == "COMPLETE" and
+                 s.accounts[0].principal_coverage == "COMPLETE" for s in raw.sources)
+    if not strict:
+        # A real independent conditional cash/quantity bridge can qualify
+        # decision returns, but it cannot repair a changed account scope.
+        formal = {s.source: s for s in raw.sources}
+        if any(not row.principal_reconciled and formal[row.source].accounts[0].principal_coverage != "COMPLETE"
+               for row in rows):
+            return None
+        expected = {source: accounts[0].account_ref for source, accounts in coverage.items()}
+        for state in (getattr(raw, "opening_boundary", None), getattr(raw, "closing_boundary", None)):
+            if state is None or {s.source: a.account_ref for s in state.payload.sources for a in s.accounts} != expected:
+                return None
+            if any(len(s.accounts) != 1 for s in state.payload.sources):
+                return None
     refs = {accounts[0].account_ref for accounts in coverage.values()}
     # Cross-period transfers require evidence of carried in-transit value. No
     # in-transit approximation is introduced in this diagnostic projection.
@@ -165,7 +179,8 @@ def project(session, pid, folder, result):
     period = result.effective_period
     if period is None:
         return None
-    raw = PeriodInputsV1.model_validate(read_period_inputs(session, pid, period.start, period.end))
+    document = read_period_inputs(session, pid, period.start, period.end)
+    raw = PeriodInputsV1.model_validate(document)
     if raw.portfolio_id != pid:
         raise ValueError("PORTFOLIO_MISMATCH")
     source_accounts = {s.source: tuple(a.account_ref for a in s.accounts) for s in raw.sources}
@@ -177,6 +192,18 @@ def project(session, pid, folder, result):
         ctx.prec = 60
         opening = marks(session, pid, folder, owners, period.start, rates)
         closing = marks(session, pid, folder, owners, period.end, rates)
+        snapshots = {}
+        for source in ("IBKR", "TIGER"):
+            if source in owners:
+                first = broker_observation(session, pid, source, owners[source],
+                                           document.get("opening_boundary"), period.start)
+                last = broker_observation(session, pid, source, owners[source],
+                                          document.get("closing_boundary"), period.end)
+                snapshots[source] = (first, last)
+                if first and first.net_value_certified:
+                    opening[source] = first.mark
+                if last and last.net_value_certified:
+                    closing[source] = last.mark
         partial_rows = {}
         rows, notes = account_rows(session, pid, period, owners, raw.events, rates, partial_rows=partial_rows, folder=folder)
         rows = _reviewed_rows(period, owners, rows)
@@ -209,6 +236,16 @@ def project(session, pid, folder, result):
                        "reference_account_ref": owners[source][1].account_ref if source in owners else None,
                        "opening": _mark(before), "closing": _mark(after),
                        "conditional_estimate": conditional, "reason": notes.get(source)}
+            if source in snapshots:
+                first, last = snapshots[source]
+                account["daily_snapshot_reference"] = {
+                    "opening": _mark(first.mark if first else None),
+                    "closing": _mark(last.mark if last else None),
+                    "quality": "ESTIMATED" if first and last and first.net_value_certified
+                               and last.net_value_certified else "PARTIAL",
+                    "qualification": "FROZEN_ACCOUNT_OBSERVATIONS_NOT_A_PRINCIPAL_PROOF",
+                    "same_observation": bool(first and last and first.run_id == last.run_id),
+                }
             if source in (*BANK_ITEMS, "BINANCE_SPOT"):
                 account["not_applicable"] = ["SECURITIES_MARGIN_FINANCING", "SECURITIES_SETTLEMENT"]
             if source in BANK_ITEMS:

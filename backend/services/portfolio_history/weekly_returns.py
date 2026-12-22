@@ -50,6 +50,7 @@ class Row:
     observed: str
     evidence_refs: tuple[str, ...] = ()
     assumptions: tuple[str, ...] = ()
+    principal_reconciled: bool = False
 
 
 def returns(rows, period):
@@ -241,7 +242,7 @@ def spot_row(session, pid, native, book, period, rates, events, *, folder=None):
             return Row(book.source, nav(shots[-1], period.start-DAY), nav(shots[0], period.end-DAY),
                        flows, f"现货库存与已证充值/成交勾稽；估值时点 {opening.finished_at}–{closing.finished_at} UTC",
                        refs, ("SPOT_ALLOWED_ROUTES_ONLY", "ACCOUNT_DEPOSITS_ORIGIN_UNKNOWN",
-                              "ACTUAL_INVENTORY_QUANTITY_BRIDGE", "USDT_USD_PARITY_REFERENCE"))
+                              "ACTUAL_INVENTORY_QUANTITY_BRIDGE", "USDT_USD_PARITY_REFERENCE"), principal_reconciled=True)
     # No zero-flow inference from two isolated endpoints or unbridged inventory changes.
     if len({(r.finished_at + timedelta(hours=8)).date() for r in snapshots}) < (period.end-period.start).days+1:
         return None
