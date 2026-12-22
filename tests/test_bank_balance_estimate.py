@@ -52,3 +52,36 @@ def test_late_prior_adjustment_only_changes_decision_opening():
     assert returns([row], P).net_investment_gain.value == 0
     facts['corrected_opening_reference'] = None
     assert bank_balance_estimate('CMB_CHAOCHAOBAO',P,before,after,facts,endpoints_qualified=True)[0] is None
+
+
+def test_hsbc_late_import_original_notice_updates_reference_only(monkeypatch):
+    import json
+    from datetime import datetime
+    from hashlib import sha256
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from types import SimpleNamespace
+    from backend.services.portfolio_history import bank_decision_facts
+    from backend.services.portfolio_history.bank_balance_estimate import hsbc_notice_replay
+    from backend.services.portfolio_history.models import HistoryEvent, HistoryImport, PERIOD_NAMESPACE
+    endpoint = dict(recorded_quality='USER_CONFIRMED', issues=['BANK_NOTICE_COVERAGE_UNVERIFIED'],
+        balance_date='2026-12-18', statement_date='2026-12-18', components=[dict(kind='SAVINGS',currency='HKD',amount='100')],
+        applied=[sha256(b'already-applied').hexdigest()])
+    monkeypatch.setattr(bank_decision_facts, '_hsbc_endpoint', lambda *a: endpoint)
+    engine=create_engine('sqlite://')
+    HistoryImport.__table__.create(engine); HistoryEvent.__table__.create(engine)
+    before=mark({'HKD':'100'},{'HKD':'.8'})
+    with Session(engine) as s:
+        monkeypatch.setattr(s,'get',lambda *a: SimpleNamespace(portfolio_id=1))
+        for i, (identity, native) in enumerate([('already-applied','2'),('new-in','3'),('new-out','-3.02')]):
+            raw=dict(kind='CASH_TRANSFER',currency='HKD',business_date='2026-12-21',observed_at='2026-12-21T12:00:00+08:00',
+                native_amount=native,direction='OUT' if native.startswith('-') else 'IN',economic_id=identity)
+            s.add(HistoryImport(id=str(i),portfolio_id=1,broker='HSBC_ONE',account_id='wealth:7',source=PERIOD_NAMESPACE+'hsbc-gmail',
+                digest=str(i),imported_at='2026-12-22T08:00:00+08:00',coverage_start='2026-12-21',coverage_end='2026-12-22',evidence_json='{}'))
+            s.add(HistoryEvent(portfolio_id=1,broker='HSBC_ONE',account_id='wealth:7',kind='event',external_id=str(i),instrument_key='',symbol='',
+                currency='HKD',executed_at='2026-12-21',import_id=str(i),payload_json=json.dumps(raw)))
+        s.flush()
+        revised, flows, reasons=hsbc_notice_replay(s,1,date(2026,12,22),before,read_at=datetime.fromisoformat('2026-12-22T09:00:00+08:00'))
+        assert not reasons and len(flows)==2
+        assert revised.native_balances['HKD']==D('99.98') and before.native_balances['HKD']==100
+        assert revised.amount==D('79.984')

@@ -150,3 +150,95 @@ def bank_balance_estimate(source, period, opening, closing, facts, *,
                '银行两端参考余额与已知资金事实，原币利息零近似；未证差额仅作估算',
                tuple(sorted(evidence)), tuple(detail['assumptions']) +
                ('OBSERVED_BANK_FLOWS_RECONCILED_NOT_FULL_COVERAGE',)), detail
+
+
+def hsbc_notice_replay(session, pid, day, mark, *, read_at):
+    """Extend the exact immutable HSBC baseline with subsequent observed notices.
+
+    Late-imported facts can refine this decision observation if the original
+    notice was received before the boundary. No archived balance is revised.
+    Return (reference mark, observed legs, reasons); unavailable is explicit.
+    """
+    from dataclasses import replace
+    from hashlib import sha256
+    import json
+    from app.models import WealthItem
+    from .bank_decision_facts import _hsbc_endpoint
+    from .bank_history_reference import _clock
+    from .models import HistoryEvent, HistoryImport, PERIOD_NAMESPACE
+    from .period_inputs import _opaque
+    from .weekly_returns import boundary
+
+    item = session.get(WealthItem, 7)
+    if not _valid_mark(mark) or item is None or item.portfolio_id != pid:
+        return None, (), ('HSBC_HISTORICAL_COMPONENTS_UNAVAILABLE',)
+    endpoint = _hsbc_endpoint(session, item, day)
+    if (not endpoint or endpoint['recorded_quality'] == 'GAP_OR_STALE'
+            or set(endpoint['issues']) - {'BANK_NOTICE_COVERAGE_UNVERIFIED'}):
+        return None, (), ('HSBC_HISTORICAL_COMPONENTS_UNQUALIFIED',)
+    components = endpoint['components']
+    savings = [c for c in components if c.get('kind') == 'SAVINGS' and c['currency'] == 'HKD']
+    if len(savings) != 1:
+        return None, (), ('HSBC_HKD_SAVINGS_SCOPE_UNVERIFIED',)
+    balance_day = date.fromisoformat(endpoint.get('balance_date', endpoint['statement_date']))
+    baseline_time = _clock(endpoint.get('last_observed_at'))
+    absorbed = set(endpoint.get('applied', ()))
+    components_total = defaultdict(Decimal)
+    for component in components:
+        components_total[component['currency']] += Decimal(component['amount'])
+    if dict(components_total) != mark.native_balances:
+        return None, (), ('HSBC_MARK_COMPONENT_MISMATCH',)
+    cutoff = boundary(day)
+    rows = session.query(HistoryEvent, HistoryImport).join(HistoryImport, HistoryEvent.import_id == HistoryImport.id).filter(
+        HistoryEvent.portfolio_id == pid, HistoryImport.portfolio_id == pid,
+        HistoryEvent.broker == 'HSBC_ONE', HistoryImport.broker == 'HSBC_ONE',
+        HistoryEvent.account_id == 'wealth:7', HistoryImport.account_id == 'wealth:7',
+        HistoryImport.source == PERIOD_NAMESPACE+'hsbc-gmail').limit(1001).all()
+    if len(rows) > 1000:
+        return None, (), ('HSBC_NOTICE_SCAN_LIMIT',)
+    seen, flows = {}, []
+    for row, receipt in rows:
+        raw = json.loads(row.payload_json)
+        if raw.get('kind') != 'CASH_TRANSFER' or raw.get('currency') != 'HKD':
+            continue
+        business = date.fromisoformat(raw['business_date'])
+        observed, imported = _clock(raw.get('observed_at')), _clock(receipt.imported_at)
+        if not balance_day <= business < day or not observed or observed >= cutoff or not imported or imported > read_at:
+            continue
+        native = Decimal(raw['native_amount'])
+        ref = _opaque('HSBC_ONE', 'wealth:7', raw['kind'], raw['economic_id'])
+        if not native.is_finite() or not native or raw.get('direction') not in {'IN','OUT'} or (native > 0) != (raw['direction']=='IN'):
+            return None, (), ('HSBC_NOTICE_DIRECTION_UNVERIFIED',)
+        signature = (business, native, raw.get('source_event_id'))
+        if ref in seen:
+            if seen[ref] != signature:
+                return None, (), ('HSBC_NOTICE_IDENTITY_CONFLICT',)
+            continue
+        seen[ref] = signature
+        if sha256(raw['economic_id'].encode()).hexdigest() in absorbed:
+            continue
+        if business == balance_day or (baseline_time is not None and observed <= baseline_time):
+            # A same-day or overlap notice might already be part of the balance.
+            return None, (), ('HSBC_NOTICE_BASELINE_OVERLAP_UNVERIFIED',)
+        refs = [receipt.id, receipt.digest, sha256(row.payload_json.encode()).hexdigest()]
+        flows.append(dict(event_ref=ref, business_date=business.isoformat(), event_at=None,
+            date_precision='DATE', currency='HKD', native_amount=native, cny_amount=None,
+            observed_at=observed.isoformat(), committed_at=imported.isoformat(),
+            transfer_scope='UNKNOWN', evidence_refs=refs))
+    daily = defaultdict(Decimal)
+    for e in flows:
+        daily[e['business_date']] += e['native_amount']
+    balance = Decimal(savings[0]['amount'])
+    for business in sorted(daily):
+        balance += daily[business]
+        if balance < 0:
+            return None, (), ('HSBC_NOTICE_NEGATIVE_SAVINGS_UNVERIFIED',)
+    native = dict(mark.native_balances)
+    native['HKD'] += balance - Decimal(savings[0]['amount'])
+    refs = set(mark.evidence_refs)
+    for flow in flows:
+        refs.update(flow['evidence_refs'])
+    value = sum((amount*mark.fx_rates[c] for c,amount in native.items()), ZERO)
+    corrected_mark = replace(mark, amount=value, native_balances=native, categories={'CASH':value},
+                             detail=mark.detail+'；历史通知仅修正决策参考余额', evidence_refs=tuple(sorted(refs)))
+    return corrected_mark, tuple(sorted(flows,key=lambda e:(e['business_date'],e['event_ref']))), ()
