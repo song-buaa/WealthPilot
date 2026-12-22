@@ -137,3 +137,44 @@ def unchanged_ibkr_row(period, book, first, last, events):
                              *(r.sha for r in days.values())})),
                ("BROKER_NET_LIQUIDATION_BJT_OBSERVATION", "NO_NET_PRINCIPAL_REPORTED_AND_INVENTORY_CASH_UNCHANGED",
                 "UNOBSERVED_OFFSETTING_MOVEMENTS_NOT_CERTIFIED"), principal_reconciled=True)
+
+
+def tiger_cash_row(period, first, last, evidence, rates, events=()):
+    """Conditional account return only when the independent cash ledger reconciles."""
+    from .weekly_returns import Row
+    if not first or not last or first.run_id == last.run_id or evidence is None or evidence['unresolved']:
+        return None
+    native = evidence["cash_changes"]
+    currencies = first.cash.keys() | last.cash.keys() | native.keys()
+    if any(abs(last.cash.get(ccy, Decimal(0)) - first.cash.get(ccy, Decimal(0))
+               - native.get(ccy, Decimal(0))) > Decimal("0.01") for ccy in currencies):
+        return None
+    changed = {symbol for symbol in first.positions.keys() | last.positions.keys()
+               if first.positions.get(symbol, 0) != last.positions.get(symbol, 0)}
+    traded = {item["symbol"]+":US" for item in evidence["entries"]
+              if item["kind"] in {"SALE_CREDIT", "BUY_DEBIT"} and item.get("symbol")}
+    if not changed <= traded:
+        return None
+    principals = [(date.fromisoformat(item["business_date"]), item["currency"], Decimal(item["amount"]))
+                  for item in evidence["principal"]]
+    from .period_events import PRINCIPAL_KINDS
+    for event in events:
+        if event.kind in PRINCIPAL_KINDS and not event.included_in_event_ref:
+            if (event.quality == "UNKNOWN" or event.native_amount is None
+                    or principals.count((event.business_date, event.currency, event.native_amount)) != 1):
+                return None
+    flows = tuple((day, amount*rates(day, currency=ccy)[2]) for day, ccy, amount in principals)
+    if any(not period.start <= day < period.end for day, _ in flows):
+        return None
+    exact_nav = first.net_value_certified and last.net_value_certified
+    assumptions = ("COMPLETE_ACCOUNT_CASH_LEDGER_AND_SIGNED_BALANCE_BRIDGE",
+                   "ACTUAL_BJT_PREBOUNDARY_OBSERVATIONS", "NATIVE_DATE_CASH_EVENT_CONDITIONAL",
+                   "ACCOUNT_PRINCIPAL_SCOPE_ONLY")
+    if not exact_nav:
+        assumptions += ("NET_ASSET_APPROXIMATED_FROM_SECURITIES_AND_SIGNED_CASH",
+                        "UNOBSERVED_ACCRUALS_AND_SETTLEMENT_MAY_AFFECT_ESTIMATE")
+    return Row("TIGER", first.mark.amount, last.mark.amount, flows,
+               "两日界账户观察及原币现金逐笔勾稽；同次券商净值" if exact_nav else
+               "两日界证券市值及有符号现金估算净资产，已核现金逐笔勾稽；应计及结算未独立核实",
+               tuple(sorted({*first.mark.evidence_refs, *last.mark.evidence_refs, *evidence["evidence_sha256"]})),
+               assumptions, principal_reconciled=exact_nav)

@@ -12,7 +12,8 @@ from .period_inputs import read_period_inputs
 from .period_performance import _metric, _principal_flows, _returns
 from collections import defaultdict
 from .weekly_assets import marks
-from .decision_snapshot import broker_observation, unchanged_ibkr_row
+from .decision_snapshot import broker_observation, unchanged_ibkr_row, tiger_cash_row
+from .tiger_cash_bridge import read_tiger_cash_bridge
 from .weekly_returns import DAY, INVALID, Row, account_rows, bound_books, fx, returns
 from .weekly_report import priced_sources
 from backend.services.weekly_investment.report_workflow import canonical
@@ -214,6 +215,26 @@ def project(session, pid, folder, result):
             if observed is not None:
                 rows = [row for row in rows if row.source != "IBKR"] + [observed]
                 notes.pop("IBKR", None)
+        if "TIGER" in snapshots and len(source_accounts["TIGER"]) == 1:
+            from datetime import datetime, timezone
+            from .period_inputs import _account_aliases
+            first, last = snapshots["TIGER"]
+            _, book = owners["TIGER"]
+            if first and last and first.run_id != last.run_id:
+                try:
+                    first_at = datetime.fromisoformat(first.observed_at).replace(tzinfo=timezone.utc)
+                    last_at = datetime.fromisoformat(last.observed_at).replace(tzinfo=timezone.utc)
+                    evidence = read_tiger_cash_bridge(folder, pid, book.account_ref,
+                                                      _account_aliases(session, pid), first_at, last_at)
+                    observed = tiger_cash_row(period, first, last, evidence,
+                                             lambda day, currency: fx(session, pid, owners, day, currency=currency),
+                                             [event for event in raw.events if event.account_ref == book.account_ref])
+                    if observed is not None:
+                        rows = [row for row in rows if row.source != "TIGER"] + [observed]
+                        opening["TIGER"], closing["TIGER"] = first.mark, last.mark
+                        notes.pop("TIGER", None)
+                except INVALID:
+                    pass
         rows = _reviewed_rows(period, owners, rows)
         covered = {s.source: s.accounts for s in raw.sources}
         for source in SOURCES:
