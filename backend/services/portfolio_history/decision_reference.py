@@ -201,10 +201,11 @@ def project(session, pid, folder, result):
                 last = broker_observation(session, pid, source, owners[source],
                                           document.get("closing_boundary"), period.end)
                 snapshots[source] = (first, last)
-                if first and first.net_value_certified:
-                    opening[source] = first.mark
-                if last and last.net_value_certified:
-                    closing[source] = last.mark
+                if not any(w.period == period for w in getattr(owners[source][1], "reviewed", ())):
+                    if first and first.net_value_certified:
+                        opening[source] = first.mark
+                    if last and last.net_value_certified:
+                        closing[source] = last.mark
         partial_rows = {}
         rows, notes = account_rows(session, pid, period, owners, raw.events, rates, partial_rows=partial_rows, folder=folder)
         if "IBKR" in snapshots and len(source_accounts["IBKR"]) == 1:
@@ -220,7 +221,8 @@ def project(session, pid, folder, result):
             from .period_inputs import _account_aliases
             first, last = snapshots["TIGER"]
             _, book = owners["TIGER"]
-            if first and last and first.run_id != last.run_id:
+            if (first and last and first.run_id != last.run_id
+                    and not any(w.period == period for w in getattr(book, "reviewed", ()))):
                 try:
                     first_at = datetime.fromisoformat(first.observed_at).replace(tzinfo=timezone.utc)
                     last_at = datetime.fromisoformat(last.observed_at).replace(tzinfo=timezone.utc)

@@ -72,3 +72,23 @@ def test_ibkr_requires_no_reported_flow_on_all_overlapping_dates():
     assert ds.unchanged_ibkr_row(period,book,first,obs(2,"2026-12-21T14:00:00",101,D(21)),[]) is None
     book.daily.pop()
     assert ds.unchanged_ibkr_row(period,book,first,last,[]) is None
+
+
+def test_tiger_account_cash_bridge_uses_outflow_and_no_second_fx_deduction():
+    from backend.services.portfolio_history.weekly_assets import AssetMark
+    period=Period(start=date(2026,12,21),end=date(2026,12,22))
+    first=ds.BrokerObservation(AssetMark(D(1000),"partial",{},False,("a",)),1,
+                               {"HKD":D(100),"USD":D(0)},{"META:US":D(10)},"2026-12-20T14:00:00",False)
+    last=ds.BrokerObservation(AssetMark(D(1020),"partial",{},False,("b",)),2,
+                              {"HKD":D(120),"USD":D(0)},{"META:US":D(8)},"2026-12-21T14:00:00",False)
+    ev={"cash_changes":{"HKD":D(20),"USD":D(0)}, "unresolved":[],
+        "entries":[{"kind":"SALE_CREDIT","symbol":"META"}],
+        "principal":[{"business_date":"2026-12-21","currency":"HKD","amount":"-100"}],
+        "evidence_sha256":["c"]}
+    rates=lambda day,currency:(day,None,D(".85"))
+    row=ds.tiger_cash_row(period,first,last,ev,rates)
+    assert row.flows==((period.start,D(-85)),)
+    assert ref.returns([row],period).net_investment_gain.value==105
+    assert not row.principal_reconciled
+    ev["unresolved"].append("conflict")
+    assert ds.tiger_cash_row(period,first,last,ev,rates) is None
