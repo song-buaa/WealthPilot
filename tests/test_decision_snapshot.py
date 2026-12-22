@@ -112,3 +112,23 @@ def test_tiger_account_cash_bridge_uses_outflow_and_no_second_fx_deduction():
     assert ds.tiger_cash_row(period,first,last,ev,rates,[verified.model_copy(update={"source_event_id":"unrelated"})]) is None
     ev["unresolved"].append("conflict")
     assert ds.tiger_cash_row(period,first,last,ev,rates) is None
+
+
+def test_ibkr_funded_native_observations_require_exact_cash_bridge_and_clock():
+    from backend.services.portfolio_history.weekly_assets import AssetMark
+    from backend.services.portfolio_history.period_performance_contracts import PeriodEvent
+    from datetime import timezone
+    p=Period(start=date(2026,12,21),end=date(2026,12,22))
+    first=ds.BrokerObservation(AssetMark(D(1000),'nav',{},True,('a',)),1,{'HKD':D(0)}, {'ABC:US':D(1)},'2026-12-20T14:00:00',True)
+    last=ds.BrokerObservation(AssetMark(D(1090),'nav',{},True,('b',)),2,{'HKD':D(100)}, {'ABC:US':D(1)},'2026-12-21T14:00:00',True)
+    event=PeriodEvent(event_ref='in',account_ref='a',kind='CASH_TRANSFER',source_event_id='native-id',
+        business_date=p.start,event_at=datetime(2026,12,21,1,tzinfo=timezone.utc),quality='FACT',
+        currency='HKD',native_amount=D(100),cny_amount=None,transfer_scope='UNKNOWN')
+    rate=lambda day,currency:(day,None,D('.85'))
+    row=ds.ibkr_funded_cash_row(p,first,last,[event],rate)
+    assert row.flows == ((p.start,D(85)),)
+    assert ref.returns([row],p).net_investment_gain.value==5
+    assert ds.ibkr_funded_cash_row(p,first,last,[event,event],rate) is None
+    assert ds.ibkr_funded_cash_row(p,first,last,[event.model_copy(update={'native_amount':D(99)})],rate) is None
+    assert ds.ibkr_funded_cash_row(p,first,last,[event.model_copy(update={'event_at':None})],rate) is None
+    assert ds.ibkr_funded_cash_row(p,first,first,[event],rate) is None

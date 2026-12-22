@@ -143,6 +143,56 @@ def unchanged_ibkr_row(period, book, first, last, events):
                 "UNOBSERVED_OFFSETTING_MOVEMENTS_NOT_CERTIFIED"), principal_reconciled=True)
 
 
+
+def ibkr_funded_cash_row(period, first, last, events, rates):
+    """Use independent native NAVs and a dated, signed, same-account cash bridge.
+
+    A transfer's counterparty can remain unknown at the account level. The
+    matching identity and complete portfolio principal are adjudicated separately.
+    """
+    from .weekly_returns import Row
+    if (not first or not last or first.run_id == last.run_id
+            or not first.net_value_certified or not last.net_value_certified
+            or first.positions != last.positions or not events):
+        return None
+    from datetime import datetime, timezone
+    first_at = datetime.fromisoformat(first.observed_at).replace(tzinfo=timezone.utc)
+    last_at = datetime.fromisoformat(last.observed_at).replace(tzinfo=timezone.utc)
+    if not first_at < last_at:
+        return None
+    changes, flows, refs, seen = defaultdict(Decimal), [], set(), set()
+    for event in events:
+        if event.included_in_event_ref:
+            continue
+        if (event.kind not in {'CASH_TRANSFER', 'EXTERNAL_CASH', 'FEE', 'TAX',
+                               'INCOME_TAX', 'DIVIDEND', 'INTEREST', 'FINANCING_INTEREST'}
+                or event.quality != 'FACT' or not event.source_event_id
+                or event.source_event_id in seen or event.event_at is None
+                or not first_at < event.event_at <= last_at
+                or event.business_date is None or not period.start <= event.business_date < period.end
+                or not event.currency or event.native_amount is None or not event.native_amount):
+            return None
+        seen.add(event.source_event_id)
+        refs.update((event.event_ref, *event.evidence_refs))
+        changes[event.currency] += event.native_amount
+        if event.kind in {'CASH_TRANSFER', 'EXTERNAL_CASH'}:
+            amount = event.cny_amount
+            if amount is None:
+                amount = event.native_amount * rates(event.business_date, currency=event.currency)[2]
+            if amount * event.native_amount <= 0:
+                return None
+            flows.append((event.business_date, amount))
+    currencies = first.cash.keys() | last.cash.keys() | changes.keys()
+    if not flows or any(abs(last.cash.get(c, Decimal(0)) - first.cash.get(c, Decimal(0))
+                            - changes[c]) > Decimal('0.01') for c in currencies):
+        return None
+    return Row('IBKR', first.mark.amount, last.mark.amount, tuple(flows),
+               '独立账户净资产观察及实际带日期本金与原币现金逐笔勾稽；组合对手资格独立核验',
+               tuple(sorted({*first.mark.evidence_refs, *last.mark.evidence_refs, *refs})),
+               ('BROKER_NET_LIQUIDATION_BJT_OBSERVATION', 'ACTUAL_SIGNED_CASH_BRIDGE',
+                'UNOBSERVED_OFFSETTING_MOVEMENTS_NOT_CERTIFIED'), principal_reconciled=True)
+
+
 def tiger_cash_row(period, first, last, evidence, rates, events=()):
     """Conditional account return only when the independent cash ledger reconciles."""
     from .weekly_returns import Row

@@ -14,7 +14,7 @@ from collections import defaultdict
 from datetime import date, datetime, timezone
 from pydantic_core import to_jsonable_python
 from .weekly_assets import marks
-from .decision_snapshot import broker_observation, unchanged_ibkr_row, tiger_cash_row
+from .decision_snapshot import broker_observation, unchanged_ibkr_row, ibkr_funded_cash_row, tiger_cash_row
 from .tiger_cash_bridge import read_tiger_cash_bridge
 from .bank_decision_facts import bank_decision_facts
 from .bank_balance_estimate import BANK_CONFLICTS, bank_balance_estimate, hsbc_notice_replay
@@ -308,6 +308,12 @@ def project(session, pid, folder, result):
             first, last = snapshots["IBKR"]
             owned = [event for event in raw.events if event.account_ref == book.account_ref]
             observed = unchanged_ibkr_row(period, book, first, last, owned)
+            if observed is None:
+                try:
+                    observed = ibkr_funded_cash_row(period, first, last, owned,
+                        lambda day, currency: fx(session, pid, owners, day, currency=currency))
+                except INVALID:
+                    pass
             if observed is not None:
                 rows = [row for row in rows if row.source != "IBKR"] + [observed]
                 notes.pop("IBKR", None)
