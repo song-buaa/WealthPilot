@@ -11,12 +11,13 @@ from .period_performance_contracts import PeriodInputsV1
 from .period_inputs import read_period_inputs
 from .period_performance import _metric, _principal_flows, _returns
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime, timezone
 from pydantic_core import to_jsonable_python
 from .weekly_assets import marks
 from .decision_snapshot import broker_observation, unchanged_ibkr_row, tiger_cash_row
 from .tiger_cash_bridge import read_tiger_cash_bridge
 from .bank_decision_facts import bank_decision_facts
+from .bank_balance_estimate import bank_balance_estimate, hsbc_notice_replay
 from .weekly_returns import DAY, INVALID, Row, account_rows, bound_books, fx, returns
 from .weekly_report import priced_sources
 from backend.services.weekly_investment.report_workflow import canonical
@@ -303,7 +304,6 @@ def project(session, pid, folder, result):
                 rows = [row for row in rows if row.source != "IBKR"] + [observed]
                 notes.pop("IBKR", None)
         if "TIGER" in snapshots and len(source_accounts["TIGER"]) == 1:
-            from datetime import datetime, timezone
             from .period_inputs import _account_aliases
             first, last = snapshots["TIGER"]
             _, book = owners["TIGER"]
@@ -351,11 +351,41 @@ def project(session, pid, folder, result):
             try:
                 facts = bank_decision_facts(session, pid, source, period, owners=owners,
                                             period_events=raw.events, opening=before, closing=after)
-                bank_facts[source] = to_jsonable_python(facts)
+                if source == "HSBC_ONE":
+                    read_at = datetime.now(timezone.utc)
+                    revised_before, prior_notices, initial_reasons = hsbc_notice_replay(
+                        session, pid, period.start, before, read_at=read_at)
+                    revised_after, final_notices, final_reasons = hsbc_notice_replay(
+                        session, pid, period.end, after, read_at=read_at)
+                    if revised_before is not None and revised_after is not None:
+                        before, after = revised_before, revised_after
+                        opening[source], closing[source] = before, after
+                        by_ref = {e['event_ref']: e for e in facts['observed_flows']}
+                        for e in final_notices:
+                            if period.start.isoformat() <= e['business_date'] < period.end.isoformat():
+                                by_ref.setdefault(e['event_ref'], e)
+                        facts['observed_flows'] = list(by_ref.values())
+                    else:
+                        facts['reasons'].extend((*initial_reasons, *final_reasons))
                 generic = next((row for row in rows if row.source == source), None)
                 candidate = _bank_row_with_observations(
                     source, before, after, facts, generic,
                     [event for event in raw.events if event.account_ref in source_accounts[source]])
+                # The PO-approved residual is an account decision approximation,
+                # never a substitute for proof of the portfolio external flow.
+                if candidate is None or not candidate.principal_reconciled:
+                    owned = [e for e in raw.events if e.account_ref in source_accounts[source]]
+                    # Non-routine bank income or fees need their own consistent treatment.
+                    qualified = (before is not None and after is not None
+                                 and before.native_balances is not None and after.native_balances is not None
+                                 and not any(e.kind in ('FEE', 'DIVIDEND', 'INTEREST', 'TAX', 'FX_CONVERSION') for e in owned))
+                    estimated, detail = bank_balance_estimate(source, period, before, after, facts,
+                        endpoints_qualified=qualified,
+                        fx_lookup=lambda day, currency: fx(session, pid, owners, day, currency=currency)[2])
+                    facts['balance_implied_reference'] = detail
+                    if estimated is not None:
+                        candidate = estimated
+                bank_facts[source] = to_jsonable_python(facts)
                 rows = [row for row in rows if row.source != source]
                 if candidate is not None:
                     rows.append(candidate)
