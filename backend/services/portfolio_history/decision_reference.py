@@ -11,9 +11,12 @@ from .period_performance_contracts import PeriodInputsV1
 from .period_inputs import read_period_inputs
 from .period_performance import _metric, _principal_flows, _returns
 from collections import defaultdict
+from datetime import date
+from pydantic_core import to_jsonable_python
 from .weekly_assets import marks
 from .decision_snapshot import broker_observation, unchanged_ibkr_row, tiger_cash_row
 from .tiger_cash_bridge import read_tiger_cash_bridge
+from .bank_decision_facts import bank_decision_facts
 from .weekly_returns import DAY, INVALID, Row, account_rows, bound_books, fx, returns
 from .weekly_report import priced_sources
 from backend.services.weekly_investment.report_workflow import canonical
@@ -49,6 +52,30 @@ def _bank_approximation(source, opening, closing, events):
                 for event in events],
             "assumptions": ["IGNORE_ROUTINE_CASH_MANAGEMENT_INTEREST",
                 "PRINCIPAL_AND_FX_NOT_CERTIFIED_BY_ZERO_APPROXIMATION"]}
+
+
+def _bank_observed_row(source, before, after, facts):
+    """Only observed, reconciled bank legs under the approved interest approximation."""
+    if before is None or after is None or facts["reconciled_observed_flow"] is None:
+        return None
+    transfers = facts["observed_flows"]
+    if not transfers or any(t["cny_amount"] is None for t in transfers):
+        return None
+    flows = tuple((date.fromisoformat(t["business_date"]), t["cny_amount"]) for t in transfers)
+    if sum((amount for _, amount in flows), Decimal(0)) != facts["reconciled_observed_flow"]:
+        return None
+    residual = after.amount-before.amount-facts["reconciled_observed_flow"]
+    expected = Decimal(0)
+    if source == "HSBC_ONE":
+        if facts["opening_exposure_fx_reference_cny"] is None or facts["flow_fx_reference_cny"] is None:
+            return None
+        expected = facts["opening_exposure_fx_reference_cny"] + facts["flow_fx_reference_cny"]
+    if abs(residual-expected) > Decimal("0.02"):
+        return None
+    return Row(source, before.amount, after.amount, flows,
+               "已观察银行通知与历史登记回放勾稽；PO批准本币利息零近似；本金覆盖仍为条件",
+               tuple(facts["evidence_refs"]), tuple(facts["assumptions"])+
+               ("OBSERVED_BANK_FLOWS_RECONCILED_NOT_FULL_COVERAGE",))
 
 
 def _reviewed_rows(period, owners, rows):
@@ -250,6 +277,22 @@ def project(session, pid, folder, result):
                     candidate = _manual_guojin_row(covered[source][0], opening.get(source), closing.get(source), raw)
                 if candidate is not None:
                     rows.append(candidate)
+        bank_facts = {}
+        for source in BANK_ITEMS:
+            if len(source_accounts[source]) != 1:
+                continue
+            before, after = opening.get(source), closing.get(source)
+            try:
+                facts = bank_decision_facts(session, pid, source, period, owners=owners,
+                                            period_events=raw.events, opening=before, closing=after)
+                bank_facts[source] = to_jsonable_python(facts)
+                if not any(row.source == source for row in rows):
+                    candidate = _bank_observed_row(source, before, after, facts)
+                    if candidate is not None:
+                        rows.append(candidate)
+            except INVALID:
+                bank_facts[source] = {"qualification": "REFERENCE_PARTIAL",
+                                      "reasons": ["BANK_OBSERVATIONS_UNAVAILABLE"]}
         accounts = []
         for source in SOURCES:
             before, after = opening.get(source), closing.get(source)
@@ -282,6 +325,7 @@ def project(session, pid, folder, result):
             if source in BANK_ITEMS:
                 owned = [e for e in raw.events if e.account_ref in source_accounts[source]]
                 account["bank_approximation"] = _bank_approximation(source, before, after, owned)
+                account["bank_funding_reference"] = bank_facts.get(source)
             if source in partial_rows and conditional is None:
                 effective, partial = partial_rows[source]
                 account["partial_period_estimate"] = {"qualification": "CONDITIONAL_ESTIMATE_PARTIAL_PERIOD",
