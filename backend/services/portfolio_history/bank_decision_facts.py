@@ -132,7 +132,7 @@ def _hsbc_endpoint(session, item, day):
     return hsbc_historical_reference(session, item, snapshot, boundary(day)) if snapshot else None
 
 
-def _hsbc(session, item, period, owners, period_events, opening, closing, result):
+def _hsbc(session, item, period, owners, period_events, opening, closing, result, *, include_late_observed=False):
     before = _hsbc_endpoint(session, item, period.start)
     after = _hsbc_endpoint(session, item, period.end)
     end = boundary(period.end)
@@ -154,9 +154,14 @@ def _hsbc(session, item, period, owners, period_events, opening, closing, result
         day = raw.get('business_date')
         if not day or not period.start.isoformat() <= day < period.end.isoformat():
             continue
-        if not _before(raw.get('observed_at'), end) or not _before(receipt.imported_at, end):
+        if not _before(raw.get('observed_at'), end):
             result['reasons'].append('HSBC_NOTICE_NOT_AVAILABLE_AT_BOUNDARY')
             continue
+        late = not _before(receipt.imported_at, end)
+        if late:
+            result['reasons'].append('HSBC_NOTICE_NOT_AVAILABLE_AT_BOUNDARY')
+            if not include_late_observed:
+                continue
         if raw.get('kind') != 'CASH_TRANSFER' or raw.get('currency') != 'HKD':
             continue
         native = Decimal(raw['native_amount'])
@@ -186,6 +191,7 @@ def _hsbc(session, item, period, owners, period_events, opening, closing, result
         result['evidence_refs'].extend(refs)
         result['observed_flows'].append(dict(event_ref=event_ref, business_date=day, event_at=None,
             date_precision='DATE', native_amount=native, currency='HKD', cny_amount=amount_cny,
+            observed_at=raw.get('observed_at'), committed_at=receipt.imported_at, late_evidence=late,
             transfer_scope=event.transfer_scope if event else 'UNKNOWN',
             matched_transfer_leg_ref=event.matched_transfer_leg_ref if event else None,
             applied_to_closing=after is not None and sha256(raw['economic_id'].encode()).hexdigest() in after.get('applied', []),
@@ -240,7 +246,8 @@ def _hsbc(session, item, period, owners, period_events, opening, closing, result
         result['assumptions'].append('FX_ESTIMATED_OPENING_EXPOSURE_AND_OBSERVED_LEGS_ONLY')
 
 
-def bank_decision_facts(session, pid, source, period, *, owners, period_events=(), opening=None, closing=None):
+def bank_decision_facts(session, pid, source, period, *, owners, period_events=(), opening=None, closing=None,
+                        include_late_observed=False):
     """Return observed legs and conditional reconciliation, never formal principal.
 
     Amounts are Decimal (CNY fields in yuan), dates are BJT, and end is exclusive.
@@ -258,7 +265,8 @@ def bank_decision_facts(session, pid, source, period, *, owners, period_events=(
     if source == 'CMB_CHAOCHAOBAO':
         _cmb(session, item, period, result)
     else:
-        _hsbc(session, item, period, owners, period_events, opening, closing, result)
+        _hsbc(session, item, period, owners, period_events, opening, closing, result,
+              include_late_observed=include_late_observed)
     for key in ('observed_flows', 'prior_period_adjustment_flows'):
         result[key].sort(key=lambda f: (f['business_date'], f['event_ref']))
     for key in ('evidence_refs', 'reasons', 'assumptions'):

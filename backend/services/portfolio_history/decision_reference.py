@@ -11,12 +11,13 @@ from .period_performance_contracts import PeriodInputsV1
 from .period_inputs import read_period_inputs
 from .period_performance import _metric, _principal_flows, _returns
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime, timezone
 from pydantic_core import to_jsonable_python
 from .weekly_assets import marks
 from .decision_snapshot import broker_observation, unchanged_ibkr_row, tiger_cash_row
 from .tiger_cash_bridge import read_tiger_cash_bridge
 from .bank_decision_facts import bank_decision_facts
+from .bank_balance_estimate import BANK_CONFLICTS, bank_balance_estimate, hsbc_notice_replay
 from .weekly_returns import DAY, INVALID, Row, account_rows, bound_books, fx, returns
 from .weekly_report import priced_sources
 from backend.services.weekly_investment.report_workflow import canonical
@@ -147,18 +148,37 @@ def _qualified_mark_row(source, period, account, before, after, raw):
                    [*before.evidence_refs, *after.evidence_refs, *(e.event_ref for e in flows)]))))
 
 
-def _manual_guojin_row(account, before, after, raw):
-    """Estimate only the market-value change of one unchanged confirmed manual book."""
+def _manual_guojin_row(account, before, after, raw, period):
+    """PO-approved manual ledger: the absence of a posted cash movement is zero
+    only inside the user-maintained inventory and cash scope."""
     if (before is None or after is None or not before.complete or not after.complete
-            or not before.manual_anchor or before.manual_anchor != after.manual_anchor
+            or not before.manual_anchor or not after.manual_anchor
             or before.valuation_day is None or after.valuation_day is None
-            or before.valuation_day >= after.valuation_day
-            or any(e.account_ref == account.account_ref for e in raw.events)):
+            or before.valuation_day > after.valuation_day):
         return None
-    return Row("GUOJIN", before.amount, after.amount, (),
-               f"同一人工确认持仓及现金锚点，实际行情日 {before.valuation_day}–{after.valuation_day}；期间无登记活动",
-               tuple(sorted({before.manual_anchor, *before.evidence_refs, *after.evidence_refs})),
-               ("ASSUMES_NO_UNRECORDED_MANUAL_ACCOUNT_ACTIVITY", "MANUAL_CASH_AND_INVENTORY_ANCHOR_UNCHANGED"))
+    if (not before.latest_manual_prices or not after.latest_manual_prices
+            or getattr(raw, "opening_boundary", None) is None
+            or getattr(raw, "closing_boundary", None) is None):
+        return None
+    events = [event for event in raw.events if event.account_ref == account.account_ref]
+    from .period_events import PRINCIPAL_KINDS
+    flows, refs = [], {before.manual_anchor, after.manual_anchor, *before.evidence_refs, *after.evidence_refs}
+    for event in events:
+        if getattr(event, "kind", None) is None:
+            return None
+        if event.kind not in PRINCIPAL_KINDS or event.included_in_event_ref:
+            continue
+        if (event.kind not in ("CASH_TRANSFER", "EXTERNAL_CASH") or event.quality == "UNKNOWN"
+                or event.business_date is None or event.cny_amount is None
+                or not period.start <= event.business_date < period.end):
+            return None
+        flows.append((event.business_date, event.cny_amount))
+        refs.add(event.event_ref)
+    return Row("GUOJIN", before.amount, after.amount, tuple(flows),
+               f"人工维护持仓与现金，按实际历史行情日 {before.valuation_day}–{after.valuation_day}；已登记本金优先，未登记本金按零估算",
+               tuple(sorted(refs)),
+               ("PO_MANUAL_LEDGER_ASSUMPTION", "ASSUMES_NO_UNRECORDED_MANUAL_ACCOUNT_ACTIVITY"),
+               principal_reconciled=True)
 
 
 def _full_portfolio(period, rows, raw):
@@ -231,10 +251,18 @@ def _portfolio_reference(accounts, period, rows, raw):
             excluded.append({"source": source, "reason": account.get("reason") or "CNY_RETURN_OR_PRINCIPAL_UNPROVEN"})
     full = _full_portfolio(period, rows, raw)
     has_measured_estimate = any(row["qualification"] == "CONDITIONAL_ESTIMATE" for row in included)
+    all_account_estimates = (len(included) == len(SOURCES)
+                             and all(row['qualification'] == 'CONDITIONAL_ESTIMATE' for row in included))
+    account_sum = sum((Decimal(row['value']) for row in included), Decimal(0)) if all_account_estimates else None
+    portfolio_gain = full.net_investment_gain.value if full else None
     return {"period": period.model_dump(mode="json"), "currency": "CNY",
             "full_six_source_net_gain": full.net_investment_gain.model_dump(mode="json") if full else {"status": "UNKNOWN", "value": None},
             "full_six_source_modified_dietz": full.modified_dietz.model_dump(mode="json") if full else {"status": "UNKNOWN", "value": None},
             "full_six_source_performance": full.model_dump(mode="json") if full else None,
+            "six_account_gain_sum": {"status": "ESTIMATED" if account_sum is not None else "UNKNOWN",
+                "value": str(account_sum) if account_sum is not None else None,
+                "qualification": "ACCOUNT_GAIN_SUM_NOT_EXTERNAL_PRINCIPAL_PROOF",
+                "difference_vs_portfolio": str(account_sum-portfolio_gain) if account_sum is not None and portfolio_gain is not None else None},
             "covered_gain_subtotal": {"status": "PARTIAL" if has_measured_estimate else "UNKNOWN",
                 "value": str(sum((Decimal(row["value"]) for row in included), Decimal(0))) if has_measured_estimate else None,
                 "included": included, "excluded": excluded,
@@ -284,7 +312,6 @@ def project(session, pid, folder, result):
                 rows = [row for row in rows if row.source != "IBKR"] + [observed]
                 notes.pop("IBKR", None)
         if "TIGER" in snapshots and len(source_accounts["TIGER"]) == 1:
-            from datetime import datetime, timezone
             from .period_inputs import _account_aliases
             first, last = snapshots["TIGER"]
             _, book = owners["TIGER"]
@@ -308,10 +335,24 @@ def project(session, pid, folder, result):
         # If the source has no qualified period return, show both actual fresh
         # frozen observations instead of making a stale broker NAV look flat.
         # The partial asset reference is still not a qualified net return.
+        stale_references = {}
         for source, (first, last) in snapshots.items():
-            if (first and last and first.run_id != last.run_id
-                    and not any(row.source == source for row in rows)):
+            if any(row.source == source for row in rows):
+                continue
+            if first and last and first.run_id != last.run_id:
                 opening[source], closing[source] = first.mark, last.mark
+            elif period.end-period.start == DAY:
+                # Old broker-native NAV may still be informative, but cannot
+                # stand in for an independent Beijing-day endpoint.
+                stale_references[source] = {'opening': _mark(opening.get(source)),
+                                            'closing': _mark(closing.get(source)),
+                                            'qualification': 'OLDER_BROKER_REFERENCE_NOT_DAILY_NET_ASSET'}
+                opening.pop(source, None)
+                closing.pop(source, None)
+                if first:
+                    opening[source] = first.mark
+                if last and (not first or first.run_id != last.run_id):
+                    closing[source] = last.mark
         covered = {s.source: s.accounts for s in raw.sources}
         for source in SOURCES:
             if len(covered[source]) == 1 and not any(r.source == source for r in rows):
@@ -321,9 +362,10 @@ def project(session, pid, folder, result):
                     continue
                 candidate = _qualified_mark_row(source, period, covered[source][0], opening.get(source), closing.get(source), raw)
                 if candidate is None and source == "GUOJIN":
-                    candidate = _manual_guojin_row(covered[source][0], opening.get(source), closing.get(source), raw)
+                    candidate = _manual_guojin_row(covered[source][0], opening.get(source), closing.get(source), raw, period)
                 if candidate is not None:
                     rows.append(candidate)
+                    notes.pop(source, None)
         bank_facts = {}
         for source in BANK_ITEMS:
             if len(source_accounts[source]) != 1:
@@ -331,15 +373,70 @@ def project(session, pid, folder, result):
             before, after = opening.get(source), closing.get(source)
             try:
                 facts = bank_decision_facts(session, pid, source, period, owners=owners,
-                                            period_events=raw.events, opening=before, closing=after)
-                bank_facts[source] = to_jsonable_python(facts)
+                                            period_events=raw.events, opening=before, closing=after, include_late_observed=True)
+                replay_verified = source != "HSBC_ONE"
+                if source == "HSBC_ONE":
+                    read_at = datetime.now(timezone.utc)
+                    revised_before, prior_notices, initial_reasons = hsbc_notice_replay(
+                        session, pid, period.start, before, read_at=read_at)
+                    revised_after, final_notices, final_reasons = hsbc_notice_replay(
+                        session, pid, period.end, after, read_at=read_at)
+                    if revised_before is not None and revised_after is not None:
+                        replay_verified = True
+                        before, after = revised_before, revised_after
+                        opening[source], closing[source] = before, after
+                        by_ref = {e['event_ref']: e for e in facts['observed_flows']}
+                        for e in final_notices:
+                            if period.start.isoformat() <= e['business_date'] < period.end.isoformat():
+                                by_ref.setdefault(e['event_ref'], e)
+                        facts['observed_flows'] = list(by_ref.values())
+                    else:
+                        facts['reasons'].extend((*initial_reasons, *final_reasons))
                 generic = next((row for row in rows if row.source == source), None)
                 candidate = _bank_row_with_observations(
                     source, before, after, facts, generic,
                     [event for event in raw.events if event.account_ref in source_accounts[source]])
+                # The PO-approved residual is an account decision approximation,
+                # never a substitute for proof of the portfolio external flow.
+                conflict = bool(BANK_CONFLICTS.intersection(facts['reasons'])) or not replay_verified
+                if conflict:
+                    candidate = None
+                if candidate is None or candidate is not generic:
+                    owned = [e for e in raw.events if e.account_ref in source_accounts[source]]
+                    # A known principal leg remains a dated fact even if overall
+                    # coverage is incomplete. Do not treat it as implied residual.
+                    existing = {e['event_ref'] for e in facts['observed_flows']}
+                    principal = [e for e in owned if e.kind in ('CASH_TRANSFER', 'EXTERNAL_CASH')
+                                 and not e.included_in_event_ref]
+                    unrepresented = [e for e in principal if e.event_ref not in existing]
+                    conflicting_sources = bool(existing and unrepresented)
+                    if not existing:
+                        for e in unrepresented:
+                            if (e.quality != 'UNKNOWN' and e.currency and e.native_amount is not None
+                                    and e.business_date is not None and period.start <= e.business_date < period.end):
+                                facts['observed_flows'].append(dict(event_ref=e.event_ref,
+                                    business_date=e.business_date.isoformat(), currency=e.currency,
+                                    native_amount=e.native_amount, cny_amount=e.cny_amount,
+                                    transfer_scope=e.transfer_scope, evidence_refs=list(e.evidence_refs)))
+                            else:
+                                conflicting_sources = True
+                    # Non-routine bank income or fees need their own consistent treatment.
+                    qualified = (not conflict and not conflicting_sources and before is not None and after is not None
+                                 and not (source == 'CMB_CHAOCHAOBAO' and
+                                          'CMB_SAME_ANCHOR_UNAVAILABLE' in facts['reasons'])
+                                 and before.native_balances is not None and after.native_balances is not None
+                                 and not any(e.kind in ('FEE', 'DIVIDEND', 'INTEREST', 'FINANCING_INTEREST', 'TAX', 'FX_CONVERSION') for e in owned))
+                    estimated, detail = bank_balance_estimate(source, period, before, after, facts,
+                        endpoints_qualified=qualified,
+                        fx_lookup=lambda day, currency: fx(session, pid, owners, day, currency=currency)[2])
+                    facts['balance_implied_reference'] = detail
+                    if estimated is not None:
+                        candidate = estimated
+                bank_facts[source] = to_jsonable_python(facts)
                 rows = [row for row in rows if row.source != source]
                 if candidate is not None:
                     rows.append(candidate)
+                    notes.pop(source, None)
                 elif generic is not None:
                     notes[source] = "独立银行通知与通用本金资格未充分一致，暂不计算账户收益"
             except INVALID:
@@ -364,6 +461,8 @@ def project(session, pid, folder, result):
                        "reference_account_ref": owners[source][1].account_ref if source in owners else None,
                        "opening": _mark(before), "closing": _mark(after),
                        "conditional_estimate": conditional, "reason": notes.get(source)}
+            if source in stale_references:
+                account['older_broker_reference'] = stale_references[source]
             if source in snapshots:
                 first, last = snapshots[source]
                 account["daily_snapshot_reference"] = {

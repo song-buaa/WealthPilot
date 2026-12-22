@@ -94,15 +94,20 @@ def test_bank_approximation_alone_does_not_create_zero_portfolio_subtotal():
 
 
 def test_same_manual_anchor_and_new_market_observation_qualifies_only_conditional_guojin():
-    before=AssetMark(D(100),'manual',{},True,('Run 1',),manual_anchor='a'*64,valuation_day=date(2026,12,18))
-    after=AssetMark(D(110),'manual',{},True,('Run 2',),manual_anchor='a'*64,valuation_day=date(2026,12,21))
-    row=ref._manual_guojin_row(N(account_ref='g'),before,after,N(events=[]))
+    before=AssetMark(D(100),'manual',{},True,('Run 1',),manual_anchor='a'*64,valuation_day=date(2026,12,18),latest_manual_prices=True)
+    after=AssetMark(D(110),'manual',{},True,('Run 2',),manual_anchor='a'*64,valuation_day=date(2026,12,21),latest_manual_prices=True)
+    period=Period(start=date(2026,12,21),end=date(2026,12,22))
+    state=N(events=[],opening_boundary=True,closing_boundary=True)
+    row=ref._manual_guojin_row(N(account_ref='g'),before,after,state,period)
     assert row.opening==100 and row.closing==110 and row.flows==()
     assert 'ASSUMES_NO_UNRECORDED_MANUAL_ACCOUNT_ACTIVITY' in row.assumptions
     result=ref.returns([row],Period(start=date(2026,12,21),end=date(2026,12,22)))
     assert result.net_external_flow.status=='ESTIMATED'
-    assert ref._manual_guojin_row(N(account_ref='g'),before,after,N(events=[N(account_ref='g')])) is None
-    assert ref._manual_guojin_row(N(account_ref='g'),before,before,N(events=[])) is None
+    assert ref._manual_guojin_row(N(account_ref='g'),before,after,N(events=[N(account_ref='g')],opening_boundary=True,closing_boundary=True),period) is None
+    weekend=ref._manual_guojin_row(N(account_ref='g'),before,before,state,period)
+    assert weekend.flows==() and weekend.opening==weekend.closing
+    assert 'PO_MANUAL_LEDGER_ASSUMPTION' in weekend.assumptions
+    assert ref._manual_guojin_row(N(account_ref='g'),before,after,N(events=[],opening_boundary=None,closing_boundary=True),period) is None
 
 
 def test_bound_spot_failure_cannot_reenter_generic_mark_estimate(monkeypatch):
@@ -207,3 +212,66 @@ def test_late_only_bank_adjustment_never_becomes_current_generic_gain():
     assert ref.returns([row],p).net_investment_gain.value==0
     facts["reconciled_observed_flow"]=None
     assert ref._bank_row_with_observations("CMB_CHAOCHAOBAO",before,after,facts,generic,[]) is None
+
+
+def test_bank_complete_principal_retains_actual_date_in_project(monkeypatch):
+    from tests.test_period_performance import event
+    from backend.services.portfolio_history.bank_decision_facts import _result
+    start, end = date(2026, 12, 13), date(2026, 12, 20)
+    period = Period(start=start, end=end)
+    wire = inputs({'bank1':[cash(100)]}, {'bank1':[cash(120)]},
+        [event('deposit','CASH_TRANSFER',20,account='bank1',day=start,
+               currency='CNY',native_amount='20',transfer_scope='EXTERNAL')], start=start,end=end)
+    monkeypatch.setattr(ref,'read_period_inputs',lambda *_:wire)
+    monkeypatch.setattr(ref,'bound_books',lambda *_:{})
+    monkeypatch.setattr(ref,'account_rows',lambda *_,**kw:([],{}))
+    monkeypatch.setattr(ref,'marks',lambda s,p,f,o,day,r:{'CMB_CHAOCHAOBAO':AssetMark(
+        D(100 if day==start else 120),'mark',{},False,('evidence',),
+        {'CNY':D(100 if day==start else 120)},{'CNY':D(1)})})
+    monkeypatch.setattr(ref,'bank_decision_facts',lambda *a,**kw:_result('CMB_CHAOCHAOBAO'))
+    monkeypatch.setattr(ref,'fx',lambda *a,**kw:(start,None,D(1)))
+    def forbidden(*a,**kw):
+        raise AssertionError('verified principal must retain original date')
+    monkeypatch.setattr(ref,'bank_balance_estimate',forbidden)
+    out=ref.project(None,1,None,N(effective_period=period,evidence_digest='formal'))
+    cmb=next(a for a in out['accounts'] if a['source']=='CMB_CHAOCHAOBAO')
+    assert cmb['conditional_estimate']['performance']['net_external_flow']['value']=='20'
+    assert cmb['conditional_estimate']['performance']['net_investment_gain']['value']=='0'
+
+
+def test_daily_stale_ibkr_mark_is_not_a_second_net_asset(monkeypatch):
+    from backend.services.portfolio_history.decision_snapshot import BrokerObservation
+    start,end=date(2026,12,21),date(2026,12,22)
+    period=Period(start=start,end=end)
+    raw=inputs({'a':[cash(100)]},{'a':[cash(100)]},start=start,end=end)
+    monkeypatch.setattr(ref,'read_period_inputs',lambda *_:raw)
+    monkeypatch.setattr(ref,'bound_books',lambda *_:{'IBKR':('native',N(account_ref='a',reviewed=()))})
+    monkeypatch.setattr(ref,'marks',lambda *_:{'IBKR':AssetMark(D(100),'old NAV',{})})
+    observation=BrokerObservation(AssetMark(D(105),'old frozen observation',{},False),1,{},{},'2026-12-19T14:00:00',False)
+    monkeypatch.setattr(ref,'broker_observation',lambda *a: observation if a[-1]==start else None)
+    monkeypatch.setattr(ref,'account_rows',lambda *_,**kw:([],{}))
+    monkeypatch.setattr(ref,'priced_sources',lambda *_:([],[],[]))
+    out=ref.project(None,1,None,N(effective_period=period,evidence_digest='formal'))
+    account=out['accounts'][0]
+    assert account['opening']['value']=='105' and account['closing']['value'] is None
+    assert account['older_broker_reference']['closing']['value']=='100'
+    assert account['conditional_estimate'] is None
+
+
+def test_hsbc_replay_conflict_blocks_even_generic_formal_candidate(monkeypatch):
+    from backend.services.portfolio_history.bank_decision_facts import _result
+    start,end=date(2026,12,21),date(2026,12,22)
+    period=Period(start=start,end=end)
+    raw=inputs({'bank2':[cash(100)]},{'bank2':[cash(100)]},start=start,end=end)
+    fixed=AssetMark(D(100),'mark',{},False,('evidence',),{'HKD':D(125)},{'HKD':D('.8')})
+    monkeypatch.setattr(ref,'read_period_inputs',lambda *_:raw)
+    monkeypatch.setattr(ref,'bound_books',lambda *_:{})
+    monkeypatch.setattr(ref,'account_rows',lambda *_,**kw:([],{}))
+    monkeypatch.setattr(ref,'marks',lambda *a:{'HSBC_ONE':fixed})
+    monkeypatch.setattr(ref,'bank_decision_facts',lambda *a,**kw:_result('HSBC_ONE'))
+    monkeypatch.setattr(ref,'hsbc_notice_replay',lambda *a,**kw:(None,(),('HSBC_NOTICE_IDENTITY_CONFLICT',)))
+    monkeypatch.setattr(ref,'fx',lambda *a,**kw:(start,None,D(1)))
+    out=ref.project(None,1,None,N(effective_period=period,evidence_digest='formal'))
+    bank=next(a for a in out['accounts'] if a['source']=='HSBC_ONE')
+    assert bank['conditional_estimate'] is None
+    assert 'HSBC_NOTICE_IDENTITY_CONFLICT' in bank['bank_funding_reference']['reasons']

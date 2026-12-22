@@ -193,7 +193,7 @@ def _principal_flows(events, selected, owner_refs, transit_refs, account_boundar
     return flows, tuple(issues)
 
 
-def _returns(start, end, flows, period, issues):
+def _returns(start, end, flows, period, issues, *, midpoint_event_refs=frozenset()):
     flow_total = _sum((_event_value(event) for event in flows), reason="EXTERNAL_FLOW_UNVERIFIED")
     if issues:
         flow_total = _metric(None, "UNKNOWN", *flow_total.reasons, *issues)
@@ -205,8 +205,8 @@ def _returns(start, end, flows, period, issues):
             rate = _metric(None, "UNKNOWN", "FLOW_DATE_UNVERIFIED")
         else:
             days = Decimal((period.end - period.start).days)
-            weighted = sum((event.cny_amount * (period.end - event.business_date).days
-                            for event in flows), ZERO)
+            weighted = sum((event.cny_amount * (days / 2 if event.event_ref in midpoint_event_refs
+                            else (period.end - event.business_date).days) for event in flows), ZERO)
             denominator_scaled = start.value * days + weighted
             denominator = denominator_scaled / days
             if denominator <= ZERO or denominator.quantize(CENT, rounding=ROUND_HALF_UP) == ZERO:
