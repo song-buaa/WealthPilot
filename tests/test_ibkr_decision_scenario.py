@@ -34,7 +34,7 @@ def test_scenario_uses_two_historical_prices_and_separate_hypothetical_arrival(m
         return json.dumps(dict(payload=raw,sha256=sha256(raw.encode()).hexdigest())).encode()
     monkeypatch.setattr(service,'_read',lambda *_:archive())
     bank=PeriodEvent(event_ref='bank-out',source_type='HSBC_ONE',account_ref='wealth:7',kind='CASH_TRANSFER',
-        business_date=day,cny_amount=D(-85),native_amount=D(-100),currency='HKD',quality='FACT',transfer_scope='UNKNOWN',evidence_refs=['receipt'])
+        business_date=day,cny_amount=D(-85),native_amount=D(-100),currency='HKD',quality='FACT',transfer_scope='UNKNOWN',source_ref='receipt')
     rates=lambda _,c:D('.85') if c=='HKD' else D(7)
     a,b=service.read_scenarios(tmp_path,book,p,rates,[bank])
     assert a[0].opening==777 and a[0].closing==932 and a[0].flows==((day,D(85)),)

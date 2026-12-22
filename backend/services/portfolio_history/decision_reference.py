@@ -486,6 +486,8 @@ def project(session, pid, folder, result):
             if source == 'IBKR' and ibkr_scenarios:
                 account['decision_scenarios'] = [dict(qualification='DECISION_SCENARIO_NOT_ACTUAL_POSTING',
                     state=assumption['state'], performance=returns([scenario_row],period).model_dump(mode='json'),
+                    hypothetical_funding_weight='0.5' if scenario_row.midpoint_flow_indices else None,
+                    funding_event_time=None, timing_qualification='ARRIVAL_CLOCK_UNKNOWN',
                     evidence_refs=list(scenario_row.evidence_refs), assumptions=list(scenario_row.assumptions))
                     for scenario_row,assumption in ibkr_scenarios]
             if source in stale_references:

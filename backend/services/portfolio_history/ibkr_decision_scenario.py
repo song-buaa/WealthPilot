@@ -49,7 +49,7 @@ def read_scenarios(folder, book, period, rates, events):
     if (bank.source_type!='HSBC_ONE' or bank.account_ref!='wealth:7' or bank.kind!='CASH_TRANSFER'
             or bank.quality!='FACT' or bank.transfer_scope!='UNKNOWN' or bank.business_date!=period.start
             or bank.currency!=currency or bank.native_amount!=-principal or principal<=0
-            or not ({evidence['bank_receipt_ref'],evidence['bank_receipt_digest']} & set(bank.evidence_refs))):
+            or bank.source_ref != evidence['bank_receipt_ref']):
         raise ValueError('IBKR_SCENARIO_TRANSFER_UNVERIFIED')
     if any(e.account_ref==book.account_ref and not e.included_in_event_ref for e in events):
         # Later independently verified activity should use the normal return path.
