@@ -126,3 +126,22 @@ def test_conflicting_history_retries_once_at_fixed_cutoff():
     page = _observed_page(client,'history/subscriptionRecord',{'startTime':1,'endTime':10})
     assert page['total']==2 and len(page['rows'])==2
     assert all(call.args[1]['endTime']==10 for call in client.get.call_args_list)
+
+
+def test_frozen_earn_reference_keeps_exact_boundary_and_account():
+    from datetime import datetime, timezone
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session
+    from backend.services.broker_sync.binance.earn import read_boundary_reference
+    import json
+    engine=create_engine('sqlite://')
+    with engine.begin() as c:
+        c.execute(text('CREATE TABLE position_snapshot_runs (id INTEGER,portfolio_id INTEGER,broker TEXT,account_id TEXT,sync_source TEXT,status TEXT,context_json TEXT)'))
+        earn={'endpoints':{'position':{'status':'OBSERVED','rows':[dict(asset='USDT',totalAmount='2')],'observed_at':'2026-12-21T10:00:00+00:00'}}}
+        c.execute(text("INSERT INTO position_snapshot_runs VALUES(1,1,'binance','a','api','success',:raw)"),{'raw':json.dumps({'usdt_flexible_observation':earn})})
+    doc={'payload':{'sources':[{'source':'BINANCE_SPOT','accounts':[{'account_ref':'opaque','source_ref':'position-sync-run:1'}]}]}}
+    owner=('a',SimpleNamespace(account_ref='opaque'))
+    with Session(engine) as s:
+        assert read_boundary_reference(s,1,owner,doc,datetime(2026,12,21,16,tzinfo=timezone.utc))['earn_native_total']=='2'
+        assert read_boundary_reference(s,1,owner,doc,datetime(2026,12,21,8,tzinfo=timezone.utc))['earn_native_total'] is None
+        assert read_boundary_reference(s,1,('b',owner[1]),doc,datetime(2026,12,21,16,tzinfo=timezone.utc)) is None

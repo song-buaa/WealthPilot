@@ -95,3 +95,5 @@ BTCUSDT 报价与 1 分钟历史 K 线共用原 Binance 公开客户端。若网
 Round 02 候选：分页以稳定产品/申赎标识核对页内及跨页重叠；未知奖励身份保留原记录，不按同日同额合并。限流含前置时钟/身份请求，停止剩余可选请求并保留 Spot 既有事实。现有 `get_trade_and_sync_status` 的 `account_sync.earn` 显式分支提供授权账户的 stored USDT Flexible 观察、限定时间窗及缺口、已观察 Spot 原币与 Earn 原币参考、独立 `refresh_quote: true`（只读报价、缓存与退避，默认不访问供应商）。例：`{"request":{"account_sync":{"broker":"binance","earn":{"refresh_quote":true}}}}`。参考原币合计带非同一时刻及内部流待核资格，不能用来替代正式投资分母、交易可用资金或 PeriodInputs。本轮正式收益与共享资产端必须由原专业 Owner 批准；匿名奖励不造经济身份。
 
 当前持仓查询及公开资产汇总遇到已采集但未具备同边界/分类资格的非零 Earn 或采集缺证时，由原 `unvalued_source_assets` 标识 `BINANCE_EARN_VALUATION_RECONCILIATION_REQUIRED`，原 Spot 保持。原币参考余额不静默进入正式组合分母；匿名奖励及实际资金转移未获得完整证据时不自动写历史。合成原币双钱包守恒仅作条件复算，并非正式收益事实。
+
+4.7 决策参考仅从冻结中绑定的同一原账户 Run 读取 Earn，禁止事后回填旧日界。在取得两端独立观察及历史窗时做原币两钱包条件勾稽（与正式 BJT 日界收益资格不同）；任何余额和资金资格冲突保持 UNKNOWN。若活期非零或一端未知，原 Spot 的条件结果仍可单列，组合不能以此代表全账户完整收益。旧无 Earn 观察的冻结和返回默认不变。

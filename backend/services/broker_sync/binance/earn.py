@@ -113,8 +113,10 @@ def collect(client, *, start_ms=None, end_ms=None):
                 "retry_after_seconds": client.retry_after if reason == "BINANCE_RATE_LIMITED" else None,
                 "endpoints": {endpoint: {"status": "UNKNOWN", "reason": reason, "rows": None}
                               for endpoint in endpoints}}
-    end_ms = client.exchange_time_ms() if end_ms is None else end_ms
-    start_ms = end_ms - 30 * 86400000 + 1 if start_ms is None else start_ms
+    dynamic_end = end_ms is None
+    dynamic_start = start_ms is None
+    end_ms = client.exchange_time_ms() if dynamic_end else end_ms
+    start_ms = end_ms - 30 * 86400000 + 1 if dynamic_start else start_ms
     if type(start_ms) is not int or type(end_ms) is not int or not 0 < start_ms <= end_ms < start_ms + 30 * 86400000:
         raise ValueError("BINANCE_EARN_WINDOW_INVALID")
     window = {"startTime": start_ms, "endTime": end_ms}
@@ -125,6 +127,17 @@ def collect(client, *, start_ms=None, end_ms=None):
               "spot_observation": spot,
               "qualification": "OBSERVATION_ONLY", "endpoints": {}}
     for endpoint, params in queries.items():
+        if endpoint == "history/rewardsRecord" and dynamic_end:
+            # Freeze one cutoff after the position observation; all three
+            # histories use it, including any bounded retry.
+            cutoff = client.exchange_time_ms()
+            first = cutoff - 30 * 86400000 + 1 if dynamic_start else start_ms
+            if not 0 < first <= cutoff < first + 30 * 86400000:
+                raise ValueError("BINANCE_EARN_WINDOW_INVALID")
+            window.update(startTime=first, endTime=cutoff)
+            for name in queries:
+                if name.startswith("history/"):
+                    queries[name].update(window)
         try:
             page = _observed_page(client, endpoint, params)
             if endpoint == "list":
@@ -407,3 +420,83 @@ def reconcile_native(opening_spot, opening_earn, closing_spot, closing_earn, *, 
     return {"qualification": "CONDITIONAL_NATIVE_RECONCILIATION", "external_principal": "0",
             "native_reward": str(reward_total), "spot_delta": str(spot_delta), "earn_delta": str(earn_delta),
             "combined_opening": str(before_spot + before_earn), "combined_closing": str(after_spot + after_earn)}
+
+
+def read_boundary_reference(session, portfolio_id, owner, document, cutoff):
+    """Only consume the exact frozen original Run for an authorized Spot owner."""
+    from sqlalchemy import text
+
+    if document is None or owner is None:
+        return None
+    native, book = owner
+    accounts = [a for source in document['payload']['sources'] if source['source'] == 'BINANCE_SPOT'
+                for a in source['accounts'] if a['account_ref'] == book.account_ref]
+    if len(accounts) != 1:
+        return None
+    prefix, _, run_id = (accounts[0].get('source_ref') or '').rpartition(':')
+    if prefix != 'position-sync-run' or not run_id.isdecimal():
+        return None
+    raw = session.execute(text("SELECT context_json FROM position_snapshot_runs WHERE id=:id AND portfolio_id=:pid "
+        "AND broker='binance' AND account_id=:account AND status='success' AND sync_source='api'"),
+        dict(id=int(run_id), pid=portfolio_id, account=native)).scalar()
+    if raw is None:
+        return None
+    observation = json.loads(raw).get('usdt_flexible_observation')
+    if not isinstance(observation, dict):
+        return None
+    position = observation.get('endpoints', {}).get('position', {})
+    stamp = position.get('observed_at')
+    try:
+        observed = datetime.fromisoformat(stamp)
+    except (ValueError, TypeError):
+        observed = None
+    if not observed or observed.tzinfo is None or observed >= cutoff:
+        return {'run_id': int(run_id), 'qualification': 'UNKNOWN_BOUNDARY_OBSERVATION', 'earn_native_total': None}
+    value = public_observation(observation)
+    # Only the actual position observation is a boundary reference; history
+    # is not a posting and cannot establish formal cash or return coverage.
+    return {'run_id': int(run_id), 'qualification': 'EARN_BOUNDARY_REFERENCE_ONLY',
+            'observed_at': stamp, 'earn_native_total': value['earn_native_total'], 'spot_usdt': value.get('spot_usdt'),
+            'status': position.get('status'), 'position_evidence_sha256': position.get('page_sha256', []),
+            'formal_return_qualification': 'UNVERIFIED'}
+
+
+def reconcile_boundary_references(session, portfolio_id, owner, references):
+    """Reconcile two observed wallet rows only, never synthesize a formal day posting."""
+    from sqlalchemy import text
+
+    if set(references) != {'opening', 'closing'} or owner is None:
+        return None
+    before, after = references['opening'], references['closing']
+    if (before.get('run_id') == after.get('run_id') or any(x.get('earn_native_total') is None or
+            not x.get('spot_usdt') or not x.get('observed_at') for x in (before, after))):
+        return None
+    start = int(datetime.fromisoformat(before['observed_at']).timestamp() * 1000)
+    end = int(datetime.fromisoformat(after['observed_at']).timestamp() * 1000)
+    if start >= end:
+        return None
+    native, _ = owner
+    raw = session.execute(text("SELECT context_json FROM position_snapshot_runs WHERE id=:id AND portfolio_id=:pid "
+        "AND broker='binance' AND account_id=:account AND status='success' AND sync_source='api'"),
+        dict(id=after['run_id'], pid=portfolio_id, account=native)).scalar()
+    if raw is None:
+        return None
+    observed = json.loads(raw).get('usdt_flexible_observation', {})
+    window = observed.get('history_window_ms') or {}
+    if not window or not window['startTime'] <= start < end <= window['endTime']:
+        return {'qualification': 'UNKNOWN', 'reason': 'EARN_OBSERVATION_WINDOW_INCOMPLETE'}
+    histories = []
+    for endpoint in ('history/subscriptionRecord', 'history/redemptionRecord', 'history/rewardsRecord'):
+        page = observed.get('endpoints', {}).get(endpoint, {})
+        if page.get('status') not in {'OBSERVED', 'OBSERVED_EMPTY'} or any(type(row.get('time')) is not int for row in page.get('rows', [])):
+            return {'qualification': 'UNKNOWN', 'reason': 'EARN_HISTORY_COVERAGE_UNVERIFIED'}
+        histories.append([row for row in page['rows'] if start < row['time'] <= end])
+    def spot(value):
+        return _decimal(value['spot_usdt']['free']) + _decimal(value['spot_usdt']['locked'])
+    try:
+        bridge = reconcile_native(spot(before), before['earn_native_total'], spot(after), after['earn_native_total'],
+                                  subscriptions=histories[0], redemptions=histories[1], rewards=histories[2])
+    except (ValueError, KeyError, TypeError):
+        return {'qualification': 'UNKNOWN', 'reason': 'EARN_HISTORY_FIELDS_UNVERIFIED'}
+    return {**bridge, 'observation_window_ms': {'startTime': start, 'endTime': end},
+            'formal_return_qualification': 'UNVERIFIED'}
