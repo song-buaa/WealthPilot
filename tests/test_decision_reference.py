@@ -161,3 +161,19 @@ def test_fresh_paired_snapshot_references_replace_flat_stale_nav_without_awardin
     account=next(a for a in out["accounts"] if a["source"]=="TIGER")
     assert account["opening"]["value"]=="110" and account["closing"]["value"]=="120"
     assert account["opening"]["status"]=="PARTIAL" and account["conditional_estimate"] is None
+
+
+def test_same_amount_different_bank_evidence_id_cannot_certify_full_portfolio():
+    from backend.services.portfolio_history.period_performance_contracts import PeriodEvent
+    p=Period(start=date(2026,12,21),end=date(2026,12,22))
+    sources=[N(source=s,identity_coverage="COMPLETE",
+               accounts=(N(account_ref=str(i),principal_coverage="COMPLETE"),))
+             for i,s in enumerate(ref.SOURCES)]
+    bank=ref.SOURCES.index("CMB_CHAOCHAOBAO")
+    raw=N(sources=sources,events=[PeriodEvent(event_ref="other",kind="EXTERNAL_CASH",
+          account_ref=str(bank),business_date=p.start,quality="FACT",native_amount=D(100),
+          cny_amount=D(100),currency="CNY")])
+    rows=[Row(s,D(100),D(100),(),"verified") for s in ref.SOURCES]
+    rows[bank]=Row("CMB_CHAOCHAOBAO",D(100),D(200),((p.start,D(100)),),"independent",
+                   assumptions=("OBSERVED_BANK_FLOWS_RECONCILED_NOT_FULL_COVERAGE",))
+    assert ref._full_portfolio(p,rows,raw) is None

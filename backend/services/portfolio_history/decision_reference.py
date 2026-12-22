@@ -155,6 +155,8 @@ def _full_portfolio(period, rows, raw):
     coverage = {s.source: s.accounts for s in raw.sources}
     if set(coverage) != set(SOURCES) or set(row.source for row in rows) != set(SOURCES):
         return None
+    if any("OBSERVED_BANK_FLOWS_RECONCILED_NOT_FULL_COVERAGE" in row.assumptions for row in rows):
+        return None
     if any(len(accounts) != 1 for accounts in coverage.values()):
         return None
     strict = all(s.identity_coverage == "COMPLETE" and
