@@ -1481,6 +1481,21 @@ class IBKRBrokerAdapter(BrokerAdapter):
                 # accountDownloadEnd proves completion of this read, not the
                 # effective source time of each cached CashBalance fact.
                 info["account_queried_at"] = datetime.now(timezone.utc).isoformat()
+                # Preserve a single unambiguous account-level NetLiquidation in
+                # its supplied currency; the legacy scalar above is unchanged.
+                nav_rows = [item for item in values if item.tag == "NetLiquidation"]
+                native = [(item.currency, self._finite_number(item.value)) for item in nav_rows
+                          if isinstance(item.currency, str) and len(item.currency) == 3
+                          and item.currency.isascii() and item.currency.isalpha() and item.currency.isupper()]
+                if native and len(set(native)) == 1 and native[0][1] is not None:
+                    currency, amount = native[0]
+                    if all(item.currency in {currency, "BASE"} and self._finite_number(item.value) == amount
+                           for item in nav_rows):
+                        info["native_net_liquidation"] = {
+                            "amount": str(Decimal(str(amount))), "currency": currency, "scope": "ACCOUNT",
+                            "source": "IBKR_ACCOUNT_DOWNLOAD_NET_LIQUIDATION", "account_bound": True,
+                            "observed_at": info["account_queried_at"], "effective_at": None,
+                        }
                 info["cash_as_of"] = None
                 info["account_snapshot_complete"] = True  # awaited accountDownloadEnd above
                 return info

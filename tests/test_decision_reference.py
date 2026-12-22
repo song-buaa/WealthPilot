@@ -124,3 +124,86 @@ def test_bound_spot_failure_cannot_reenter_generic_mark_estimate(monkeypatch):
     out = ref.project(None, 1, None, N(effective_period=period, evidence_digest="formal"))
     spot = next(x for x in out["accounts"] if x["source"] == "BINANCE_SPOT")
     assert spot["conditional_estimate"] is None and spot["reason"] == "wallet conflict"
+
+
+def test_bank_observed_deposit_cannot_be_overridden_by_generic_zero_principal():
+    p = Period(start=date(2026,12,21), end=date(2026,12,22))
+    source="CMB_CHAOCHAOBAO"
+    before=AssetMark(D(100),"opening",{},False)
+    after=AssetMark(D(200),"closing",{},False)
+    generic=Row(source,D(100),D(200),(),"generic")
+    facts={"reconciled_observed_flow":D(100), "evidence_refs":["proof"], "assumptions":[],
+           "observed_flows":[dict(event_ref="notice",business_date=p.start.isoformat(),currency="CNY",
+                                  cny_amount=D(100),native_amount=D(100))]}
+    result=ref._bank_row_with_observations(source,before,after,facts,generic,[])
+    assert ref.returns([result],p).net_investment_gain.value==0
+    assert not result.principal_reconciled
+    facts["reconciled_observed_flow"]=None
+    assert ref._bank_row_with_observations(source,before,after,facts,generic,[]) is None
+
+
+def test_fresh_paired_snapshot_references_replace_flat_stale_nav_without_awarding_gain(monkeypatch):
+    from backend.services.portfolio_history.decision_snapshot import BrokerObservation
+    start,end=date(2026,12,21),date(2026,12,22)
+    period=Period(start=start,end=end)
+    raw=inputs({"b":[cash(100)]},{"b":[cash(100)]},start=start,end=end)
+    monkeypatch.setattr(ref,"read_period_inputs",lambda *_:raw)
+    book=N(account_ref="b",reviewed=())
+    monkeypatch.setattr(ref,"bound_books",lambda *_:{"TIGER":("native",book)})
+    monkeypatch.setattr(ref,"marks",lambda *_:{"TIGER":AssetMark(D(100),"old NAV",{})})
+    def observation(session,pid,source,owner,record,day):
+        return BrokerObservation(AssetMark(D(110 if day==start else 120),"snapshot",{},False),
+                                 1 if day==start else 2,{},{},"2026-12-20T14:00:00",False)
+    monkeypatch.setattr(ref,"broker_observation",observation)
+    monkeypatch.setattr(ref,"account_rows",lambda *_,**kw:([],{}))
+    monkeypatch.setattr(ref,"priced_sources",lambda *_:([],[],[]))
+    out=ref.project(None,1,None,N(effective_period=period,evidence_digest="formal"))
+    account=next(a for a in out["accounts"] if a["source"]=="TIGER")
+    assert account["opening"]["value"]=="110" and account["closing"]["value"]=="120"
+    assert account["opening"]["status"]=="PARTIAL" and account["conditional_estimate"] is None
+
+
+def test_same_amount_different_bank_evidence_id_cannot_certify_full_portfolio():
+    from backend.services.portfolio_history.period_performance_contracts import PeriodEvent
+    p=Period(start=date(2026,12,21),end=date(2026,12,22))
+    sources=[N(source=s,identity_coverage="COMPLETE",
+               accounts=(N(account_ref=str(i),principal_coverage="COMPLETE"),))
+             for i,s in enumerate(ref.SOURCES)]
+    bank=ref.SOURCES.index("CMB_CHAOCHAOBAO")
+    raw=N(sources=sources,events=[PeriodEvent(event_ref="other",kind="EXTERNAL_CASH",
+          account_ref=str(bank),business_date=p.start,quality="FACT",native_amount=D(100),
+          cny_amount=D(100),currency="CNY")])
+    rows=[Row(s,D(100),D(100),(),"verified") for s in ref.SOURCES]
+    rows[bank]=Row("CMB_CHAOCHAOBAO",D(100),D(200),((p.start,D(100)),),"independent",
+                   assumptions=("OBSERVED_BANK_FLOWS_RECONCILED_NOT_FULL_COVERAGE",))
+    assert ref._full_portfolio(p,rows,raw) is None
+
+
+def test_late_prior_period_bank_flow_corrects_only_decision_opening():
+    p=Period(start=date(2026,12,21),end=date(2026,12,22))
+    before=AssetMark(D("9443.51"),"frozen",{},False)
+    after=AssetMark(D("9458.05"),"frozen",{},False)
+    facts={"reconciled_observed_flow":D("20.04"),"corrected_opening_reference":D("9438.01"),
+           "observed_flows":[dict(business_date=p.start.isoformat(),cny_amount=D("-100")),
+                             dict(business_date=p.start.isoformat(),cny_amount=D("120.04"))],
+           "evidence_refs":["old","late"],"assumptions":[]}
+    row=ref._bank_observed_row("CMB_CHAOCHAOBAO",before,after,facts)
+    assert row.opening==D("9438.01") and before.amount==D("9443.51")
+    result=ref.returns([row],p)
+    assert result.net_external_flow.value==D("20.04") and result.net_investment_gain.value==0
+    assert "LATE_PRIOR_PERIOD_CASH_ADJUSTS_DECISION_OPENING_ONLY" in row.assumptions
+
+
+def test_late_only_bank_adjustment_never_becomes_current_generic_gain():
+    p=Period(start=date(2026,12,21),end=date(2026,12,22))
+    before=AssetMark(D(100),"frozen",{},False)
+    after=AssetMark(D(95),"frozen",{},False)
+    generic=Row("CMB_CHAOCHAOBAO",D(100),D(95),(),"old generic")
+    facts={"reconciled_observed_flow":D(0),"corrected_opening_reference":D(95),
+           "prior_period_adjustment_flows":[{"event_ref":"late","native_amount":D(-5)}],
+           "observed_flows":[],"evidence_refs":["old","late"],"assumptions":[]}
+    row=ref._bank_row_with_observations("CMB_CHAOCHAOBAO",before,after,facts,generic,[])
+    assert row.opening==D(95) and row.flows==()
+    assert ref.returns([row],p).net_investment_gain.value==0
+    facts["reconciled_observed_flow"]=None
+    assert ref._bank_row_with_observations("CMB_CHAOCHAOBAO",before,after,facts,generic,[]) is None

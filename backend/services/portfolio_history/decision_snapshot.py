@@ -1,0 +1,192 @@
+"""Decision-only observations pinned to the existing daily asset freeze."""
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date, timedelta
+from decimal import Decimal
+import json
+
+from services.broker_sync.models import PositionSnapshotRun
+from .daily_state import BROKERS, _instant
+from .weekly_assets import AssetMark, _number
+from .weekly_returns import DAY, INVALID, boundary, inventory, utc
+
+
+@dataclass(frozen=True)
+class BrokerObservation:
+    mark: AssetMark
+    run_id: int
+    cash: dict
+    positions: dict
+    observed_at: str
+    net_value_certified: bool
+
+
+def _reference_rate(quotes, currency, cutoff, day):
+    quote = quotes[currency]
+    rate = _number(quote["rate"])
+    fetched = _instant(quote["fetched_at"])
+    rate_day = date.fromisoformat(quote["rate_date"])
+    if (rate <= 0 or fetched is None or fetched >= cutoff
+            or quote.get("quality") not in {"current", "stale"} or not day-7*DAY <= rate_day < day):
+        raise ValueError("SNAPSHOT_FX_UNVERIFIED")
+    return rate
+
+
+def broker_observation(session, pid, source, owner, record, day):
+    """Reuse the specific successful account run named by the retained boundary.
+
+    An observation with signed broker cash and security market values is useful
+    even when native valuation clocks/settlement are incomplete. It is a
+    partial asset reference until a same-read native net value is retained.
+    """
+    if source not in ("IBKR", "TIGER") or not record:
+        return None
+    native, book = owner
+    cutoff = boundary(day)
+    try:
+        group, = [g for g in record["payload"]["sources"] if g["source"] == source]
+        account, = group["accounts"]
+        if account["account_ref"] != book.account_ref or account["source_coverage"] != "COMPLETE":
+            return None
+        prefix, _, identifier = account["source_ref"].rpartition(":")
+        if prefix != "position-sync-run" or not identifier.isdecimal():
+            return None
+        run = session.query(PositionSnapshotRun).filter_by(
+            id=int(identifier), portfolio_id=pid, account_id=native, status="success").one_or_none()
+        if (run is None or BROKERS.get(run.broker) != source or run.finished_at is None
+                or not utc(day)-timedelta(hours=36) <= run.finished_at < utc(day)):
+            return None
+        data = json.loads(run.context_json)
+        if (data.get("complete") is not True or data.get("source") !=
+                ("ibkr_account_download" if source == "IBKR" else "tiger_api")):
+            return None
+        rows = inventory(session, run)
+        if len(rows) != run.position_count or not rows:
+            return None
+        cash, positions, categories = {}, {}, defaultdict(Decimal)
+        quotes = data["fx"]
+        for item in rows:
+            ccy = item.currency
+            rate = _reference_rate(quotes, ccy, cutoff, day)
+            quantity, value = _number(item.quantity), _number(item.market_value)
+            if item.broker_security_type == "CASH":
+                if ccy in cash or ccy == "BASE" or value != quantity:
+                    return None
+                cash[ccy] = quantity
+                category = "CASH"
+            else:
+                price = _number(item.current_price)
+                ordinary = (item.vehicle_type in {"COMMON_STOCK", "ETF", "FUND", "BOND"}
+                            or item.vehicle_type == "ADR" and item.broker_security_type == "STK")
+                if (item.symbol in positions or quantity < 0 or price <= 0 or not ordinary
+                        or abs(quantity*price-value) > max(Decimal("0.01"), abs(value)*Decimal("0.001"))):
+                    return None
+                positions[item.symbol] = quantity
+                category = item.economic_asset_class or "UNCLASSIFIED"
+            categories[category] += value*rate
+        if not cash:
+            return None
+        amount = sum(categories.values(), Decimal(0))
+        native_nav = data.get("native_net_liquidation")
+        certified = False
+        if native_nav:
+            ccy = native_nav["currency"]
+            observed = _instant(native_nav["observed_at"])
+            expected = ("ACCOUNT", "IBKR_ACCOUNT_DOWNLOAD_NET_LIQUIDATION") if source == "IBKR" else (
+                "SEC_FUND", "TIGER_PRIME_SEGMENT_NET_LIQUIDATION")
+            effective = _instant(native_nav.get("effective_at"))
+            if (native_nav.get("account_bound") is not True
+                    or (native_nav.get("scope"), native_nav.get("source")) != expected
+                    or observed is None or not cutoff-timedelta(hours=36) <= observed < cutoff
+                    or (effective is not None and not cutoff-timedelta(hours=36) <= effective <= observed)
+                    or ccy not in quotes):
+                return None
+            amount = _number(native_nav["amount"])*_reference_rate(quotes, ccy, cutoff, day)
+            certified = True
+        msg = (f"日界冻结绑定 Run {run.id}，观察完成 {run.finished_at:%Y-%m-%d %H:%M:%S} UTC；"
+               + ("同次账户净资产（原币折算）" if certified else
+                  "证券市值加各币种有符号现金，融资/应计/结算未完全核验；参考估算"))
+        return BrokerObservation(
+            AssetMark(amount, msg, dict(categories), certified,
+                      (record["evidence_sha256"], f"Run {run.id}")),
+            run.id, cash, positions, run.finished_at.isoformat(), certified)
+    except INVALID:
+        return None
+
+
+def unchanged_ibkr_row(period, book, first, last, events):
+    """Conservative no-material-flow estimate from independent NAV and daily facts.
+
+    Gateway execution emptiness is insufficient. The daily provider observations
+    must cover both New York dates overlapping the BJT account observations and
+    report zero net principal; the signed cash and quantities must also agree.
+    """
+    from zoneinfo import ZoneInfo
+    from datetime import datetime, timezone
+    from .weekly_returns import Row
+    if (not first or not last or first.run_id == last.run_id
+            or not first.net_value_certified or not last.net_value_certified
+            or first.cash != last.cash or first.positions != last.positions or events):
+        return None
+    zone = ZoneInfo("America/New_York")
+    start = datetime.fromisoformat(first.observed_at).replace(tzinfo=timezone.utc).astimezone(zone).date()
+    end = datetime.fromisoformat(last.observed_at).replace(tzinfo=timezone.utc).astimezone(zone).date()
+    days = {r.day: r for r in book.daily if start <= r.day <= end}
+    if (set(days) != {start + i*DAY for i in range((end-start).days+1)}
+            or any(r.flow != 0 for r in days.values())):
+        return None
+    return Row("IBKR", first.mark.amount, last.mark.amount, (),
+               "同日界账户净资产；签名现金/持仓不变且纽约重叠日结无净本金；条件估算",
+               tuple(sorted({*first.mark.evidence_refs, *last.mark.evidence_refs,
+                             *(r.sha for r in days.values())})),
+               ("BROKER_NET_LIQUIDATION_BJT_OBSERVATION", "NO_NET_PRINCIPAL_REPORTED_AND_INVENTORY_CASH_UNCHANGED",
+                "UNOBSERVED_OFFSETTING_MOVEMENTS_NOT_CERTIFIED"), principal_reconciled=True)
+
+
+def tiger_cash_row(period, first, last, evidence, rates, events=()):
+    """Conditional account return only when the independent cash ledger reconciles."""
+    from .weekly_returns import Row
+    if not first or not last or first.run_id == last.run_id or evidence is None or evidence['unresolved']:
+        return None
+    native = evidence["cash_changes"]
+    currencies = first.cash.keys() | last.cash.keys() | native.keys()
+    if any(abs(last.cash.get(ccy, Decimal(0)) - first.cash.get(ccy, Decimal(0))
+               - native.get(ccy, Decimal(0))) > Decimal("0.01") for ccy in currencies):
+        return None
+    changed = {symbol for symbol in first.positions.keys() | last.positions.keys()
+               if first.positions.get(symbol, 0) != last.positions.get(symbol, 0)}
+    traded = {item["symbol"]+":US" for item in evidence["entries"]
+              if item["kind"] in {"SALE_CREDIT", "BUY_DEBIT"} and item.get("symbol")}
+    if not changed <= traded:
+        return None
+    principals = [(date.fromisoformat(item["business_date"]), item["currency"], Decimal(item["amount"]))
+                  for item in evidence["principal"]]
+    from .period_events import PRINCIPAL_KINDS
+    from .period_inputs import _opaque
+    used = set()
+    for event in events:
+        if event.kind in PRINCIPAL_KINDS and not event.included_in_event_ref:
+            matches = [item for item in evidence["principal"]
+                       if event.source_event_id == _opaque("TIGER", event.account_ref, item["event_ref"])]
+            if len(matches) != 1 or event.quality == "UNKNOWN":
+                return None
+            item = matches[0]
+            if (item["event_ref"] in used or event.business_date != date.fromisoformat(item["business_date"])
+                    or event.currency != item["currency"] or event.native_amount != Decimal(item["amount"])):
+                return None
+            used.add(item["event_ref"])
+    flows = tuple((day, amount*rates(day, currency=ccy)[2]) for day, ccy, amount in principals)
+    if any(not period.start <= day < period.end for day, _ in flows):
+        return None
+    exact_nav = first.net_value_certified and last.net_value_certified
+    assumptions = ("COMPLETE_ACCOUNT_CASH_LEDGER_AND_SIGNED_BALANCE_BRIDGE",
+                   "ACTUAL_BJT_PREBOUNDARY_OBSERVATIONS", "NATIVE_DATE_CASH_EVENT_CONDITIONAL",
+                   "ACCOUNT_PRINCIPAL_SCOPE_ONLY")
+    if not exact_nav:
+        assumptions += ("NET_ASSET_APPROXIMATED_FROM_SECURITIES_AND_SIGNED_CASH",
+                        "UNOBSERVED_ACCRUALS_AND_SETTLEMENT_MAY_AFFECT_ESTIMATE")
+    return Row("TIGER", first.mark.amount, last.mark.amount, flows,
+               "两日界账户观察及原币现金逐笔勾稽；同次券商净值" if exact_nav else
+               "两日界证券市值及有符号现金估算净资产，已核现金逐笔勾稽；应计及结算未独立核实",
+               tuple(sorted({*first.mark.evidence_refs, *last.mark.evidence_refs, *evidence["evidence_sha256"]})),
+               assumptions, principal_reconciled=exact_nav)

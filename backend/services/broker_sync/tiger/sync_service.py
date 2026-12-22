@@ -94,6 +94,7 @@ class TigerSyncService:
             if str(source_account) != self.account_id:
                 raise ValueError("MIXED_SNAPSHOT_SCOPE")
         assets = trade_client.get_prime_assets(account=self.account_id)
+        summary_observed_at = datetime.now(timezone.utc)
         observed = getattr(assets, "account", None) or getattr(assets, "account_id", None)
         if observed is None or not str(observed).strip():
             raise ValueError("SOURCE_ACCOUNT_UNPROVEN")
@@ -131,7 +132,7 @@ class TigerSyncService:
             value = getattr(assets, "update_timestamp", None)
             if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 10**12:
                 stamp = datetime.fromtimestamp(value/1000, timezone.utc)
-                if stamp <= datetime.now(timezone.utc):
+                if stamp <= summary_observed_at:
                     cash_time = stamp.isoformat()
         except (ValueError, OverflowError, OSError):
             pass
@@ -141,6 +142,23 @@ class TigerSyncService:
             "time_evidence":{"positions_as_of":"TIGER_3_5_8_POSITION_TIME_UNSUPPORTED",
                 "price_as_of":"TIGER_3_5_8_PRICE_TIME_UNSUPPORTED",
                 "cash_as_of":"TIGER_PORTFOLIO_ACCOUNT_UPDATE_TIMESTAMP" if cash_time else "TIGER_CASH_TIME_UNAVAILABLE"}}
+        # Tiger S consolidates SEC/FUND. F can repeat equity information and
+        # must not be added to the S net liquidation value.
+        currency = getattr(segment, "currency", None)
+        consolidated = getattr(segment, "consolidated_seg_types", None)
+        try:
+            nav = Decimal(str(getattr(segment, "net_liquidation", None)))
+        except (InvalidOperation, ValueError):
+            nav = None
+        if (nav is not None and nav.is_finite() and cash_time and getattr(segment, "category", None) == "S"
+                and isinstance(currency, str) and len(currency) == 3 and currency.isascii()
+                and currency.isalpha() and currency.isupper()
+                and isinstance(consolidated, (list, tuple)) and set(consolidated) == {"SEC", "FUND"}):
+            self._source_metadata["native_net_liquidation"] = {
+                "amount": str(nav), "currency": currency, "scope": "SEC_FUND",
+                "source": "TIGER_PRIME_SEGMENT_NET_LIQUIDATION", "account_bound": True,
+                "observed_at": summary_observed_at.isoformat(), "effective_at": cash_time,
+            }
         return positions
 
     def fetch_account_summary(self) -> dict:

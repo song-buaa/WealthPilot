@@ -75,3 +75,36 @@ def test_missing_cash_cannot_turn_holdings_refresh_into_cash_deletion(monkeypatc
     c.get_positions.return_value=[{'synthetic':'not converted'}]
     with pytest.raises(ValueError,match='INCOMPLETE_SOURCE'):
         SnowballSyncService(c).fetch_positions()
+
+
+def test_native_net_liquidation_is_forwarded_without_another_request(monkeypatch):
+    configure(monkeypatch); c=client()
+    nav=dict(amount='150.0',currency='USD',scope='ACCOUNT',source='IBKR_ACCOUNT_DOWNLOAD_NET_LIQUIDATION',
+             account_bound=True,observed_at='2026-12-01T12:00:00+00:00',effective_at=None)
+    c.get_account_info.return_value['native_net_liquidation']=nav
+    service=SnowballSyncService(c); service.fetch_positions()
+    assert service._source_metadata['native_net_liquidation']==nav
+    c.get_account_info.assert_called_once()
+
+
+@pytest.mark.parametrize('phase', ['account_download', 'position_read', 'validation'])
+def test_failed_ibkr_run_retains_only_fixed_fetch_stage(db_session, monkeypatch, phase):
+    import json
+    from services.broker_sync.models import PositionSnapshotRun
+    configure(monkeypatch); c=client(); service=SnowballSyncService(c); service.MAX_RETRIES=0
+    if phase == 'account_download':
+        c.get_account_info.side_effect=TimeoutError('PRIVATE_PROVIDER_DETAIL')
+    elif phase == 'position_read':
+        c.get_positions.side_effect=TimeoutError('PRIVATE_PROVIDER_DETAIL')
+    else:
+        c.get_account_info.return_value['account_id']='other'
+    with pytest.raises(ValueError,match='SYNC_SOURCE_FAILED'):
+        service.sync_and_persist(db_session)
+    run=db_session.query(PositionSnapshotRun).one()
+    metadata=json.loads(run.context_json)
+    assert run.status=='failed' and metadata['ibkr_fetch_stage']==phase
+    assert 'PRIVATE_PROVIDER_DETAIL' not in run.context_json and 'PRIVATE_PROVIDER_DETAIL' not in run.error_message
+    c.get_account_info.side_effect=None; c.get_positions.side_effect=None
+    c.get_account_info.return_value['account_id']='U1234567'
+    service.fetch_positions()
+    assert 'ibkr_fetch_stage' not in service._source_metadata

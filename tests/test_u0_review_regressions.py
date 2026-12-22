@@ -160,3 +160,24 @@ def test_r01_untyped_legacy_cash_requires_owner_evidence(db,ticker,asset_class):
         PositionSnapshotRepository(db).synchronize('tiger','fixture',lambda:[
             cash_position('tiger','fixture','USD',100,datetime.now(timezone.utc))],retries=0)
     assert facts(db)==before
+
+
+@pytest.mark.parametrize('currency,scope,amount,expected', [
+    ('USD', ['SEC', 'FUND'], 150, True),
+    ('BASE', ['SEC', 'FUND'], 150, False),
+    ('USD', ['SEC', 'FUND', 'FUT'], 150, False),
+    ('USD', ['SEC'], 150, False),
+    ('USD', ['SEC', 'FUND'], float('inf'), False),
+])
+def test_native_tiger_net_liquidation_from_same_summary(currency, scope, amount, expected):
+    from datetime import datetime, timezone
+    summary=assets(); summary.update_timestamp=int(datetime.now(timezone.utc).timestamp()*1000)
+    segment=summary.segments['S']; segment.currency=currency; segment.consolidated_seg_types=scope; segment.net_liquidation=amount
+    other=Segment();other.category='F';other.net_liquidation=9999;summary.add_segment(other)
+    sync=service([stock()],summary=summary); sync.fetch_positions()
+    assert ('native_net_liquidation' in sync._source_metadata) is expected
+    if expected:
+        nav=sync._source_metadata['native_net_liquidation']
+        assert nav['amount']=='150' and nav['currency']=='USD' and nav['scope']=='SEC_FUND'
+        assert nav['effective_at']==sync._source_metadata['cash_as_of']
+        assert datetime.fromisoformat(nav['observed_at'])>=datetime.fromisoformat(nav['effective_at'])
