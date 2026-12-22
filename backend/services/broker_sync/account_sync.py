@@ -153,12 +153,39 @@ def status(db, executor, query):
         last_good=receipt(last_good, ref) if last_good else None,
         run_data=_data(selected, published=bool(selected and selected.status == "success")),
         last_good_data=_data(last_good, published=True))
+    if getattr(query, "earn", None) is not None:
+        if broker != "binance":
+            raise ValueError("ACCOUNT_SYNC_SCOPE_MISMATCH")
+        from backend.services.broker_sync.binance.earn import public_observation, read_reference
+        window = dict(start_ms=int(query.earn.start.timestamp() * 1000),
+                      end_ms=int(query.earn.end.timestamp() * 1000) - 1) if query.earn.start else {}
+        if chosen is not None:
+            reference = {"run_id": chosen.id, "observation": context(chosen).get("usdt_flexible_observation")}
+        else:
+            reference = read_reference(db.connection(), pid, account, **window) or {}
+        item["usdt_flexible"] = public_observation(reference.get("observation"), **window)
+        item["usdt_flexible"]["run_id"] = reference.get("run_id")
+        item["usdt_flexible"]["freshness"] = reference.get("freshness", "STORED_OBSERVATION_ONLY")
     if query.execution_id:
         item["execution_coverage"] = (_execution(db, runs, selected, query.execution_id)
                                       if selected else {"status": "UNKNOWN"})
     partial = (not selected or item["run"]["state"] != "success"
                or item["run_data"]["quality"] != "current"
                or (query.execution_id and item["execution_coverage"]["status"] == "UNKNOWN"))
+    if getattr(query, "earn", None) is not None and query.earn.refresh_quote:
+        from backend.services.broker_sync.binance.earn import refresh_quote
+        db.rollback()  # explicit network read occurs outside the read snapshot
+        try:
+            item["usdt_flexible"]["live_quote"] = refresh_quote(account)
+        except ValueError as exc:
+            item["usdt_flexible"]["live_quote"] = {"status": "UNKNOWN", "reason": str(exc), "rows": None}
+    if getattr(query, "earn", None) is not None:
+        earned = item["usdt_flexible"]
+        partial = (partial or not earned.get("endpoints")
+                   or any(page["status"] not in {"OBSERVED", "OBSERVED_EMPTY"} for page in earned.get("endpoints", {}).values())
+                   or ("live_quote" in earned and earned["live_quote"]["status"] != "OBSERVED"))
     return dict(schema_version="wealthpilot.trade-sync.v1", synthetic=False,
         queried_at=datetime.now(timezone.utc).isoformat(), status="partial" if partial else "ok",
-        scope="Stored account sync runs and imported executions. No live refresh or trading operation.", items=[item])
+        scope=("Stored account sync runs and imported executions; explicitly requested read-only USDT Flexible quote. No sync or trading operation."
+               if getattr(query, "earn", None) is not None and query.earn.refresh_quote else
+               "Stored account sync runs and imported executions. No live refresh or trading operation."), items=[item])

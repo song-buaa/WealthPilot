@@ -3,6 +3,9 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
+from threading import Lock
+
+_QUOTE_LOCK = Lock()
 
 from .client import EARN_PREFIX, verify_spot_identity
 
@@ -19,8 +22,28 @@ def _decimal(value):
     return result
 
 
+def _identity(endpoint, row):
+    product = row.get("productId") or row.get("projectId")
+    if not isinstance(product, str) or not product:
+        return None
+    if endpoint in {"list", "position"}:
+        identity = product
+    elif endpoint == "history/subscriptionRecord":
+        identity = row.get("purchaseId")
+    elif endpoint == "history/redemptionRecord":
+        identity = row.get("redeemId")
+    else:
+        identity = row.get("rewardId")
+    if identity is None or isinstance(identity, bool) or not isinstance(identity, (str, int)) or not str(identity):
+        return None
+    return (endpoint, str(product or ""), str(identity))
+
+
 def _page(client, endpoint, params):
     rows, digests = [], []
+    identities = set()
+    identity_unverified = False
+    previous_unidentified = set()
     expected = None
     for current in range(1, 21):
         result = client.get(EARN_PREFIX + endpoint, {**params, "asset": "USDT", "current": current, "size": 100})
@@ -30,20 +53,46 @@ def _page(client, endpoint, params):
             expected = result["total"]
         if expected != result["total"] or expected < 0 or len(result["rows"]) > 100:
             raise ValueError("BINANCE_EARN_PAGE_CONFLICT")
+        unidentified_page = set()
         for row in result["rows"]:
             if not isinstance(row, dict) or row.get("asset") != "USDT":
                 raise ValueError("BINANCE_EARN_SCOPE_INVALID")
+            identity = _identity(endpoint, row)
+            if identity is None:
+                identity_unverified = True
+                fingerprint = json.dumps(row, sort_keys=True, separators=(",", ":"))
+                if fingerprint in previous_unidentified:
+                    raise ValueError("BINANCE_EARN_PAGE_CONFLICT")
+                unidentified_page.add(fingerprint)
+            elif identity in identities:
+                raise ValueError("BINANCE_EARN_PAGE_CONFLICT")
+            else:
+                identities.add(identity)
+        previous_unidentified.update(unidentified_page)
         digest = hashlib.sha256(json.dumps(result, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         if digest in digests:
             raise ValueError("BINANCE_EARN_PAGE_CONFLICT")
         digests.append(digest)
         rows.extend(result["rows"])
         if len(rows) == expected:
+            if identity_unverified and endpoint != "history/rewardsRecord":
+                raise ValueError("BINANCE_EARN_IDENTITY_UNVERIFIED")
             return {"status": "OBSERVED_EMPTY" if not rows else "OBSERVED", "rows": rows, "total": expected,
-                    "page_sha256": digests, "observed_at": datetime.now(timezone.utc).isoformat()}
+                    "page_sha256": digests, "identity_coverage": "UNVERIFIED" if identity_unverified else "UNIQUE_OBSERVED",
+                    "observed_at": datetime.now(timezone.utc).isoformat()}
         if len(rows) > expected or not result["rows"]:
             raise ValueError("BINANCE_EARN_PAGE_CONFLICT")
     raise ValueError("BINANCE_EARN_PAGE_LIMIT")
+
+
+def _observed_page(client, endpoint, params):
+    try:
+        return _page(client, endpoint, params)
+    except ValueError as exc:
+        if str(exc) != "BINANCE_EARN_PAGE_CONFLICT":
+            raise
+    # One bounded retry uses the identical fixed cutoff, never a moving window.
+    return _page(client, endpoint, params)
 
 
 def collect(client, *, start_ms=None, end_ms=None):
@@ -52,8 +101,18 @@ def collect(client, *, start_ms=None, end_ms=None):
     The data is a bounded observation, never a principal or cash mutation.
     A successful terminal empty page is different from a failed query.
     """
-    client.server_time()
-    verify_spot_identity(client.get("/api/v3/account", {"omitZeroBalances": "false"}), client.config.account_id)
+    endpoints = ("list", "position", "history/rewardsRecord", "history/subscriptionRecord", "history/redemptionRecord")
+    try:
+        client.server_time()
+        spot_response = client.get("/api/v3/account", {"omitZeroBalances": "false"})
+        verify_spot_identity(spot_response, client.config.account_id)
+    except ValueError as exc:
+        reason = str(exc)
+        return {"scope": "USDT_FLEXIBLE_ONLY", "qualification": "UNKNOWN", "source_time": None,
+                "history_window_ms": None, "rate_limited": reason == "BINANCE_RATE_LIMITED",
+                "retry_after_seconds": client.retry_after if reason == "BINANCE_RATE_LIMITED" else None,
+                "endpoints": {endpoint: {"status": "UNKNOWN", "reason": reason, "rows": None}
+                              for endpoint in endpoints}}
     end_ms = client.exchange_time_ms() if end_ms is None else end_ms
     start_ms = end_ms - 30 * 86400000 + 1 if start_ms is None else start_ms
     if type(start_ms) is not int or type(end_ms) is not int or not 0 < start_ms <= end_ms < start_ms + 30 * 86400000:
@@ -61,11 +120,13 @@ def collect(client, *, start_ms=None, end_ms=None):
     window = {"startTime": start_ms, "endTime": end_ms}
     queries = {"list": {}, "position": {}, "history/rewardsRecord": {**window, "type": "ALL"},
                "history/subscriptionRecord": window, "history/redemptionRecord": window}
+    spot = spot_reference(spot_response)
     result = {"scope": "USDT_FLEXIBLE_ONLY", "history_window_ms": window, "source_time": None,
+              "spot_observation": spot,
               "qualification": "OBSERVATION_ONLY", "endpoints": {}}
     for endpoint, params in queries.items():
         try:
-            page = _page(client, endpoint, params)
+            page = _observed_page(client, endpoint, params)
             if endpoint == "list":
                 for row in page["rows"]:
                     if not row.get("productId"):
@@ -75,7 +136,7 @@ def collect(client, *, start_ms=None, end_ms=None):
                     if not isinstance(tiers, dict):
                         raise ValueError("BINANCE_EARN_RESPONSE_INVALID")
                     for value in tiers.values():
-                        _decimal(value)
+                        _decimal(str(value))
             if endpoint == "position":
                 for row in page["rows"]:
                     _decimal(row.get("totalAmount"))
@@ -86,21 +147,263 @@ def collect(client, *, start_ms=None, end_ms=None):
                 break
     for endpoint in queries.keys() - result["endpoints"].keys():
         result["endpoints"][endpoint] = {"status": "UNKNOWN", "reason": "BINANCE_RATE_LIMITED", "rows": None}
+    result["rate_limited"] = any(page.get("reason") == "BINANCE_RATE_LIMITED" for page in result["endpoints"].values())
+    result["retry_after_seconds"] = client.retry_after if result["rate_limited"] else None
     return result
 
 
-def read_reference(connection, portfolio_id, account_id):
-    """Read latest original sync receipt under the already authorized account scope."""
+def read_reference(connection, portfolio_id, account_id, *, start_ms=None, end_ms=None):
+    """Read original successful Run receipts; choose disjoint history coverage.
+
+    A later failed endpoint never replaces its previous observation. Historical
+    query windows use the newest available covering page for each disjoint
+    interval. Anonymous rewards are not deduplicated across separate windows.
+    """
     from sqlalchemy import text
 
-    latest = True
+    observations = []
+    newest_run_id = None
     for run_id, raw in connection.execute(text(
         "SELECT id, context_json FROM position_snapshot_runs WHERE portfolio_id=:pid "
-        "AND broker='binance' AND account_id=:account AND sync_source='api' AND status='success' ORDER BY id DESC"),
+        "AND broker='binance' AND account_id=:account AND sync_source='api' AND status='success' ORDER BY id DESC LIMIT 90"),
             {"pid": portfolio_id, "account": account_id}):
+        if newest_run_id is None:
+            newest_run_id = run_id
         observed = json.loads(raw or "{}").get("usdt_flexible_observation")
-        if observed is not None:
-            return {"run_id": run_id, "observation": observed,
-                    "freshness": "OBSERVATION_TIME_ONLY" if latest else "LAST_GOOD_NOT_CURRENT"}
-        latest = False
-    return None
+        if isinstance(observed, dict):
+            observations.append((run_id, observed))
+    if not observations:
+        return None
+    run_id, latest = observations[0]
+    result = dict(latest, endpoints=dict(latest.get("endpoints", {})))
+    good = {"OBSERVED", "OBSERVED_EMPTY"}
+    for endpoint in ("list", "position"):
+        current = result["endpoints"].get(endpoint, {})
+        if current.get("status") in good:
+            continue
+        for prior_id, prior in observations[1:]:
+            prior_page = prior.get("endpoints", {}).get(endpoint, {})
+            if prior_page.get("status") in good:
+                result["endpoints"][endpoint] = {**prior_page, "status": "LAST_GOOD_NOT_CURRENT",
+                    "reason": current.get("reason") or "LATEST_OBSERVATION_UNAVAILABLE", "reference_run_id": prior_id}
+                # Asynchronous prior inventory may not be combined with current Spot.
+                if endpoint == "position":
+                    result["spot_observation"] = None
+                break
+    if start_ms is not None:
+        for endpoint in ("history/rewardsRecord", "history/subscriptionRecord", "history/redemptionRecord"):
+            remaining = start_ms
+            rows, refs, clocks, identities = [], [], [], set()
+            while remaining <= end_ms:
+                candidates = [(rid, obs, obs.get("endpoints", {}).get(endpoint, {}))
+                              for rid, obs in observations if obs.get("history_window_ms") and
+                              obs["history_window_ms"]["startTime"] <= remaining <= obs["history_window_ms"]["endTime"]]
+                candidate = next(((rid, obs, page) for rid, obs, page in candidates
+                                  if page.get("status") in good), None)
+                if candidate is None:
+                    break
+                rid, obs, page = candidate
+                stop = min(end_ms, obs["history_window_ms"]["endTime"])
+                # Clip before a newer covering observation becomes available.
+                for newer_id, newer in observations:
+                    if newer_id <= rid:
+                        break
+                    newer_window = newer.get("history_window_ms")
+                    if (newer_window and newer.get("endpoints", {}).get(endpoint, {}).get("status") in good
+                            and remaining < newer_window["startTime"] <= stop):
+                        stop = newer_window["startTime"] - 1
+                if any(type(row.get("time")) is not int for row in page["rows"]):
+                    break
+                for row in page["rows"]:
+                    if remaining <= row["time"] <= stop:
+                        identity = _identity(endpoint, row)
+                        if identity is not None and identity in identities:
+                            return {"run_id": run_id, "observation": {**result, "qualification": "UNKNOWN",
+                                "endpoints": {**result["endpoints"], endpoint: {"status": "UNKNOWN", "rows": None,
+                                "reason": "BINANCE_EARN_HISTORY_IDENTITY_CONFLICT"}}}, "freshness": "STORED_OBSERVATION_ONLY"}
+                        if identity is not None:
+                            identities.add(identity)
+                        rows.append(row)
+                refs.append(rid)
+                clocks.append(page.get("observed_at"))
+                remaining = stop + 1
+            if remaining > end_ms:
+                result["endpoints"][endpoint] = {"status": "OBSERVED" if rows else "OBSERVED_EMPTY", "rows": rows,
+                    "identity_coverage": "UNVERIFIED" if any(_identity(endpoint, row) is None for row in rows) else "UNIQUE_OBSERVED",
+                    "reference_run_ids": refs, "observed_at": min(clocks) if all(clocks) else None,
+                    "coverage_observation_clocks": clocks}
+            else:
+                result["endpoints"][endpoint] = {"status": "UNKNOWN_WINDOW_COVERAGE", "rows": None,
+                    "reason": "BINANCE_EARN_HISTORY_GAP"}
+        result["history_window_ms"] = {"startTime": start_ms, "endTime": end_ms}
+    return {"run_id": run_id, "observation": result, "freshness": ("STORED_OBSERVATION_ONLY" if run_id == newest_run_id else "LAST_GOOD_NOT_CURRENT")}
+
+
+def annual_reference(amount, product):
+    """Simple annual native reward estimate. Tier APRs apply only to each band."""
+    import re
+
+    principal = _decimal(amount)
+    base = _decimal(product["latestAnnualPercentageRate"])
+    tiers = []
+    raw_tiers = product.get("tierAnnualPercentageRate")
+    if not isinstance(raw_tiers, dict):
+        raise ValueError("BINANCE_EARN_TIERS_UNVERIFIED")
+    for label, raw_rate in raw_tiers.items():
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)USDT", label)
+        if not match:
+            raise ValueError("BINANCE_EARN_TIERS_UNVERIFIED")
+        lower, upper = map(_decimal, match.groups())
+        if upper <= lower:
+            raise ValueError("BINANCE_EARN_TIERS_UNVERIFIED")
+        tiers.append((lower, upper, _decimal(str(raw_rate))))
+    tiers.sort()
+    if any(current[0] < previous[1] for previous, current in zip(tiers, tiers[1:])):
+        raise ValueError("BINANCE_EARN_TIERS_UNVERIFIED")
+    bonus = sum((max(Decimal(0), min(principal, upper) - lower) * rate
+                 for lower, upper, rate in tiers), Decimal(0))
+    return {"amount": str(principal), "base_apr": str(base),
+            "annual_reference_reward": str(principal * base + bonus),
+            "qualification": "RATE_SCENARIO_NOT_REALIZED_REWARD"}
+
+
+def spot_reference(response):
+    rows = response.get("balances")
+    if not isinstance(rows, list):
+        return None
+    matches = [row for row in rows if isinstance(row, dict) and row.get("asset") == "USDT"]
+    if len(matches) != 1:
+        return None
+    try:
+        return {"free": str(_decimal(matches[0]["free"])), "locked": str(_decimal(matches[0]["locked"]))}
+    except (ValueError, KeyError):
+        return None
+
+
+def public_observation(observation, *, start_ms=None, end_ms=None):
+    """Project only documented business fields, never provider IDs or raw receipts."""
+    if not isinstance(observation, dict):
+        return {"status": "UNKNOWN", "reason": "BINANCE_EARN_OBSERVATION_UNAVAILABLE"}
+    fields = {
+        "list": ("asset", "productId", "latestAnnualPercentageRate", "tierAnnualPercentageRate", "minPurchaseAmount",
+                 "canPurchase", "canRedeem", "isSoldOut", "status", "subscriptionStartTime"),
+        "position": ("asset", "productId", "totalAmount", "canRedeem", "collateralAmount", "autoSubscribe",
+                     "yesterdayRealTimeRewards", "cumulativeBonusRewards", "cumulativeRealTimeRewards", "cumulativeTotalRewards"),
+        "history/rewardsRecord": ("asset", "projectId", "productId", "type", "rewards", "time"),
+        "history/subscriptionRecord": ("asset", "productId", "type", "amount", "time", "status", "sourceAccount", "amtFromSpot", "amtFromFunding"),
+        "history/redemptionRecord": ("asset", "projectId", "productId", "amount", "time", "status", "destAccount"),
+    }
+    window = observation.get("history_window_ms")
+    result = {"scope": "USDT_FLEXIBLE_ONLY", "qualification": observation.get("qualification", "UNKNOWN"),
+              "source_time": None, "history_window_ms": window, "endpoints": {},
+              "asset_valuation_qualification": "SEPARATE_REFERENCE_ONLY", "formal_return_qualification": "UNVERIFIED"}
+    for endpoint, allowed in fields.items():
+        page = observation.get("endpoints", {}).get(endpoint, {})
+        rows = page.get("rows")
+        status = page.get("status", "UNKNOWN")
+        if rows is not None and endpoint.startswith("history/") and start_ms is not None:
+            if (not window or not window["startTime"] <= start_ms <= end_ms <= window["endTime"]
+                    or any(type(row.get("time")) is not int for row in rows)):
+                rows, status = None, "UNKNOWN_WINDOW_COVERAGE"
+            else:
+                rows = [row for row in rows if start_ms <= row["time"] <= end_ms]
+        projected = None if rows is None else [{key: row[key] for key in allowed if key in row} for row in rows]
+        result["endpoints"][endpoint] = {"status": status, "observed_at": page.get("observed_at"),
+            "reason": page.get("reason"), "identity_coverage": page.get("identity_coverage"), "rows": projected,
+            "reference_run_ids": page.get("reference_run_ids"), "coverage_observation_clocks": page.get("coverage_observation_clocks")}
+    positions = result["endpoints"]["position"]["rows"]
+    result["spot_usdt"] = observation.get("spot_observation")
+    result["earn_native_total"] = (str(sum((_decimal(row["totalAmount"]) for row in positions), Decimal(0)))
+                                   if positions is not None else None)
+    result["combined_native_reference"] = None
+    if result["spot_usdt"] is not None and result["earn_native_total"] is not None:
+        spot = result["spot_usdt"]
+        result["combined_native_reference"] = str(_decimal(spot["free"]) + _decimal(spot["locked"]) + _decimal(result["earn_native_total"]))
+        result["combined_qualification"] = "ASYNCHRONOUS_WALLET_REFERENCE_TRANSFER_COVERAGE_UNVERIFIED"
+    result["earn_trade_available"] = None
+    result["earn_redeemable"] = None
+    result["earn_collateral_total"] = (str(sum((_decimal(row["collateralAmount"]) for row in positions), Decimal(0)))
+        if positions is not None and all("collateralAmount" in row for row in positions) else None)
+    return result
+
+
+def refresh_quote(account_id):
+    """Explicit quote-only opt-in; cache and source throttle are scoped to the bound account."""
+    from .client import BinanceReadonlyClient, configuration
+    from backend.services.market_data.cache import get_cached, set_cached
+
+    config = configuration()
+    if config.account_id != account_id:
+        raise ValueError("BINANCE_UID_MISMATCH")
+    key = 'binance:usdt-flexible:quote:' + hashlib.sha256(account_id.encode()).hexdigest()
+    if cached := get_cached(key):
+        return {**cached, "cache_hit": True}
+    if not _QUOTE_LOCK.acquire(blocking=False):
+        return {"status": "UNKNOWN", "reason": "BINANCE_EARN_QUOTE_BUSY", "rows": None}
+    try:
+        if cached := get_cached(key):
+            return {**cached, "cache_hit": True}
+        client = BinanceReadonlyClient(config, attempts=1)
+        try:
+            client.server_time()
+            verify_spot_identity(client.get("/api/v3/account", {"omitZeroBalances": "false"}), account_id)
+            page = _page(client, "list", {})
+            observed = public_observation({"endpoints": {"list": page}})["endpoints"]["list"]
+            for row in observed["rows"]:
+                annual_reference('0', row)
+            observed["cache_hit"] = False
+            set_cached(key, observed, 60)
+            return observed
+        except ValueError as exc:
+            failed = {"status": "UNKNOWN", "reason": str(exc), "rows": None, "cache_hit": False}
+            set_cached(key, failed, max(60, client.retry_after or 0) if str(exc) == "BINANCE_RATE_LIMITED" else 60)
+            return failed
+    finally:
+        _QUOTE_LOCK.release()
+
+
+
+def reconcile_native(opening_spot, opening_earn, closing_spot, closing_earn, *, subscriptions, redemptions, rewards):
+    """Conditional same-account native balance bridge from one covered observation.
+
+    Source identities and wallet scope must be supplied from the verified page.
+    Anonymous reward rows remain observations, never persistent economic IDs.
+    """
+    before_spot, before_earn, after_spot, after_earn = map(_decimal, (opening_spot, opening_earn, closing_spot, closing_earn))
+    spot_delta, earn_delta, reward_total = Decimal(0), Decimal(0), Decimal(0)
+    identities = set()
+    for endpoint, rows in (("history/subscriptionRecord", subscriptions), ("history/redemptionRecord", redemptions)):
+        for row in rows:
+            identity = _identity(endpoint, row)
+            if identity is None or identity in identities or row.get("asset") != "USDT":
+                return {"qualification": "UNKNOWN", "reason": "TRANSFER_IDENTITY_UNVERIFIED"}
+            identities.add(identity)
+            if row.get("status") == "FAILED":
+                continue
+            amount = _decimal(row["amount"])
+            if endpoint.endswith("subscriptionRecord"):
+                if (row.get("status") != "SUCCESS" or row.get("sourceAccount") != "SPOT"
+                        or _decimal(row.get("amtFromSpot", amount)) != amount
+                        or _decimal(row.get("amtFromFunding", "0")) != 0):
+                    return {"qualification": "UNKNOWN", "reason": "TRANSFER_TWO_WALLET_SCOPE_UNVERIFIED"}
+                spot_delta -= amount
+                earn_delta += amount
+            else:
+                if row.get("status") != "PAID" or row.get("destAccount") != "SPOT":
+                    return {"qualification": "UNKNOWN", "reason": "TRANSFER_TWO_WALLET_SCOPE_UNVERIFIED"}
+                spot_delta += amount
+                earn_delta -= amount
+    for row in rewards:
+        if row.get("asset") != "USDT" or row.get("type") not in {"REALTIME", "BONUS"}:
+            return {"qualification": "UNKNOWN", "reason": "REWARD_WALLET_UNVERIFIED"}
+        amount = _decimal(row["rewards"])
+        reward_total += amount
+        if row["type"] == "REALTIME":
+            earn_delta += amount
+        else:
+            spot_delta += amount
+    if (before_spot + spot_delta != after_spot or before_earn + earn_delta != after_earn):
+        return {"qualification": "UNKNOWN", "reason": "WALLET_BALANCE_BRIDGE_UNRECONCILED"}
+    return {"qualification": "CONDITIONAL_NATIVE_RECONCILIATION", "external_principal": "0",
+            "native_reward": str(reward_total), "spot_delta": str(spot_delta), "earn_delta": str(earn_delta),
+            "combined_opening": str(before_spot + before_earn), "combined_closing": str(after_spot + after_earn)}

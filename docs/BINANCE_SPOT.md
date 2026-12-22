@@ -91,3 +91,7 @@ BTCUSDT 报价与 1 分钟历史 K 线共用原 Binance 公开客户端。若网
 复用原签名GET客户端以及原账户身份校验，仅放行 USDT Flexible list、position、三类 history GET。原自然 Spot 同步成功路径追加独立源观察到原 Run metadata `usdt_flexible_observation`；单次历史窗口最多30天、有界分页，原币及源响应保留于原私域。后台参考入口 `earn.read_reference` 读取已授权账户的观察，旧 Run 显示 Last-good 语义。没有可用源时间时仅记录观察时钟。失败及限流不将 Earn 替换为零，也不否决已验证 Spot；限流停止剩余查询。
 
 本候选不把 Earn 余额当作 Spot 可用现金，不增加证券持仓或改变共享资产分母，也不将原始累计收益、申赎金额推导为外部本金或收益。公开合同、共享统计与 4.7 投影须按原治理另行联合验收；当前真实正持仓/收益/申赎样本缺失，不能宣称相关经济事件资格通过。
+
+Round 02 候选：分页以稳定产品/申赎标识核对页内及跨页重叠；未知奖励身份保留原记录，不按同日同额合并。限流含前置时钟/身份请求，停止剩余可选请求并保留 Spot 既有事实。现有 `get_trade_and_sync_status` 的 `account_sync.earn` 显式分支提供授权账户的 stored USDT Flexible 观察、限定时间窗及缺口、已观察 Spot 原币与 Earn 原币参考、独立 `refresh_quote: true`（只读报价、缓存与退避，默认不访问供应商）。例：`{"request":{"account_sync":{"broker":"binance","earn":{"refresh_quote":true}}}}`。参考原币合计带非同一时刻及内部流待核资格，不能用来替代正式投资分母、交易可用资金或 PeriodInputs。本轮正式收益与共享资产端必须由原专业 Owner 批准；匿名奖励不造经济身份。
+
+当前持仓查询及公开资产汇总遇到已采集但未具备同边界/分类资格的非零 Earn 或采集缺证时，由原 `unvalued_source_assets` 标识 `BINANCE_EARN_VALUATION_RECONCILIATION_REQUIRED`，原 Spot 保持。原币参考余额不静默进入正式组合分母；匿名奖励及实际资金转移未获得完整证据时不自动写历史。合成原币双钱包守恒仅作条件复算，并非正式收益事实。

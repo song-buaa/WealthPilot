@@ -678,7 +678,7 @@ def test_account_sync_opt_in_and_compatible_read_branch(monkeypatch):
                 tools = {tool.name: tool for tool in (await client.list_tools()).tools}
                 assert ("start_account_sync" in tools) == (enabled == "1")
                 read = "get_trade_and_sync_status"
-                assert tools[read].annotations.read_only_hint and not tools[read].annotations.open_world_hint
+                assert tools[read].annotations.read_only_hint and tools[read].annotations.open_world_hint == (enabled == "1")
                 assert not (await client.call_tool(read, {"request": {}})).is_error
                 assert calls[-1] == ("stored", read, {"order_id": None, "batch_id": None, "symbol": None, "limit": 10})
                 assert (await client.call_tool(read, {"request": {"account_sync": {"run_id": 5}, "symbol": "BTC"}})).is_error

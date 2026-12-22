@@ -139,6 +139,22 @@ class AccountSyncReceipt(BaseModel):
     reason_code: str | None
 
 
+class EarnReferenceQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    refresh_quote: bool = False
+    start: AwareDatetime | None = None
+    end: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def bounded(self):
+        from datetime import timedelta
+        if (self.start is None) != (self.end is None):
+            raise ValueError("EARN_WINDOW_REQUIRED")
+        if self.start is not None and not timedelta(0) < self.end - self.start <= timedelta(days=30):
+            raise ValueError("EARN_WINDOW_INVALID")
+        return self
+
+
 class AccountSyncQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
     broker: SyncBroker | None = None
@@ -146,11 +162,14 @@ class AccountSyncQuery(BaseModel):
     run_id: int | None = Field(default=None, gt=0, strict=True, le=9223372036854775807)
     request_id: str | None = Field(default=None, pattern=SYNC_REQUEST_PATTERN)
     execution_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._:-]{1,128}$")
+    earn: EarnReferenceQuery | None = None
 
     @model_validator(mode="after")
     def one_target(self):
         if sum(value is not None for value in (self.broker, self.account_ref, self.run_id, self.request_id)) != 1:
             raise ValueError("ACCOUNT_SYNC_SINGLE_SCOPE_REQUIRED")
+        if self.earn is not None and self.earn.refresh_quote and (self.run_id is not None or self.request_id is not None):
+            raise ValueError("EARN_REFRESH_CURRENT_SCOPE_REQUIRED")
         return self
 
 

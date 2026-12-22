@@ -363,11 +363,12 @@ class BinanceSyncService:
                 try:
                     earned = collect(self.client)
                     self.metadata["usdt_flexible_observation"] = earned
-                    self.market_data_limited = any(
-                        page.get("reason") == "BINANCE_RATE_LIMITED" for page in earned["endpoints"].values())
+                    self.market_data_limited = earned["rate_limited"]
                 except ValueError as exc:
+                    self.market_data_limited = str(exc) == "BINANCE_RATE_LIMITED"
                     self.metadata["usdt_flexible_observation"] = {
-                        "qualification": "UNKNOWN", "reason": str(exc), "scope": "USDT_FLEXIBLE_ONLY"}
+                        "qualification": "UNKNOWN", "reason": str(exc), "scope": "USDT_FLEXIBLE_ONLY",
+                        "rate_limited": self.market_data_limited, "retry_after_seconds": self.client.retry_after}
             return positions
 
         def reconcile(session, upsert, snapshots):

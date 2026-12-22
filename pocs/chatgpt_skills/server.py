@@ -701,14 +701,14 @@ def create_server(settings):
                     raise ToolError("ACCOUNT_SYNC_RESULT_UNCERTAIN_QUERY_REQUEST_ID") from None
                 raise ToolError(str(exc)) from None
 
-    @server.tool(meta=security_meta, annotations=ToolAnnotations(read_only_hint=True,destructive_hint=False,open_world_hint=False),
-        description="Read stored original order/fill and asset-sync coverage. Optional order_id/batch_id/canonical symbol, or latest ten orders. NEVER refresh broker or submit/cancel/retry. Distinguish filled from SYNC_PENDING/RUNNING/DELAYED/FAILED/UNVERIFIED/SYNCED; only SYNCED proves target coverage. UNKNOWN commission is not WhatIf fees. A later analysis needs a new prepare only if it requires a new view and refresh is authorized. Existing fixed views retain their original time. When account sync is enabled, the mutually exclusive account_sync branch reads stored account Runs and Last-good, including a specific run_id or request_id. Execution coverage comes from actual stored import evidence.")
+    @server.tool(meta=security_meta, annotations=ToolAnnotations(read_only_hint=True,destructive_hint=False,open_world_hint=account_sync_enabled),
+        description="Read stored original order/fill and asset-sync coverage. Optional order_id/batch_id/canonical symbol, or latest ten orders. Never sync or submit/cancel/retry. Only explicit account_sync.earn.refresh_quote=true may query current Binance USDT Flexible APR, with cache and rate limits. Distinguish filled from SYNC_PENDING/RUNNING/DELAYED/FAILED/UNVERIFIED/SYNCED; only SYNCED proves target coverage. UNKNOWN commission is not WhatIf fees. A later analysis needs a new prepare only if it requires a new view and refresh is authorized. Existing fixed views retain their original time. When account sync is enabled, the mutually exclusive account_sync branch reads stored account Runs and Last-good, including a specific run_id or request_id. Execution coverage comes from actual stored import evidence. For Binance USDT Flexible quote, held balance, and bounded stored rewards/subscriptions/redemptions, explicitly set account_sync.earn (optional start/end, end exclusive). It returns observation clocks and scope; never treats Earn as trading cash or investment return.")
     def get_trade_and_sync_status(request: TradeSyncMCPQuery) -> TradeSyncResult:
         if request.account_sync is not None:
             if not account_sync_enabled:
                 raise ToolError("ACCOUNT_SYNC_NOT_CONFIGURED")
             try:
-                result = prepare_client.account_sync("/status", request.account_sync.model_dump())
+                result = prepare_client.account_sync("/status", request.account_sync.model_dump(mode="json"))
                 return TradeSyncResult.model_validate(result)
             except ValidationError:
                 raise ToolError("ACCOUNT_SYNC_UNAVAILABLE") from None
