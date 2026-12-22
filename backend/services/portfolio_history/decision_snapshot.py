@@ -21,6 +21,17 @@ class BrokerObservation:
     net_value_certified: bool
 
 
+def _reference_rate(quotes, currency, cutoff, day):
+    quote = quotes[currency]
+    rate = _number(quote["rate"])
+    fetched = _instant(quote["fetched_at"])
+    rate_day = date.fromisoformat(quote["rate_date"])
+    if (rate <= 0 or fetched is None or fetched >= cutoff
+            or quote.get("quality") not in {"current", "stale"} or not day-7*DAY <= rate_day < day):
+        raise ValueError("SNAPSHOT_FX_UNVERIFIED")
+    return rate
+
+
 def broker_observation(session, pid, source, owner, record, day):
     """Reuse the specific successful account run named by the retained boundary.
 
@@ -56,15 +67,7 @@ def broker_observation(session, pid, source, owner, record, day):
         quotes = data["fx"]
         for item in rows:
             ccy = item.currency
-            quote = quotes[ccy]
-            rate = _number(quote["rate"])
-            fetched = _instant(quote["fetched_at"])
-            if (rate <= 0 or fetched is None or fetched >= cutoff
-                    or quote.get("quality") not in {"current", "stale"}):
-                return None
-            rate_day = date.fromisoformat(quote["rate_date"])
-            if not day-7*DAY <= rate_day < day:
-                return None
+            rate = _reference_rate(quotes, ccy, cutoff, day)
             quantity, value = _number(item.quantity), _number(item.market_value)
             if item.broker_security_type == "CASH":
                 if ccy in cash or ccy == "BASE" or value != quantity:
@@ -98,7 +101,7 @@ def broker_observation(session, pid, source, owner, record, day):
                     or (effective is not None and not cutoff-timedelta(hours=36) <= effective <= observed)
                     or ccy not in quotes):
                 return None
-            amount = _number(native_nav["amount"])*_number(quotes[ccy]["rate"])
+            amount = _number(native_nav["amount"])*_reference_rate(quotes, ccy, cutoff, day)
             certified = True
         msg = (f"日界冻结绑定 Run {run.id}，观察完成 {run.finished_at:%Y-%m-%d %H:%M:%S} UTC；"
                + ("同次账户净资产（原币折算）" if certified else
@@ -159,11 +162,19 @@ def tiger_cash_row(period, first, last, evidence, rates, events=()):
     principals = [(date.fromisoformat(item["business_date"]), item["currency"], Decimal(item["amount"]))
                   for item in evidence["principal"]]
     from .period_events import PRINCIPAL_KINDS
+    from .period_inputs import _opaque
+    used = set()
     for event in events:
         if event.kind in PRINCIPAL_KINDS and not event.included_in_event_ref:
-            if (event.quality == "UNKNOWN" or event.native_amount is None
-                    or principals.count((event.business_date, event.currency, event.native_amount)) != 1):
+            matches = [item for item in evidence["principal"]
+                       if event.source_event_id == _opaque("TIGER", event.account_ref, item["event_ref"])]
+            if len(matches) != 1 or event.quality == "UNKNOWN":
                 return None
+            item = matches[0]
+            if (item["event_ref"] in used or event.business_date != date.fromisoformat(item["business_date"])
+                    or event.currency != item["currency"] or event.native_amount != Decimal(item["amount"])):
+                return None
+            used.add(item["event_ref"])
     flows = tuple((day, amount*rates(day, currency=ccy)[2]) for day, ccy, amount in principals)
     if any(not period.start <= day < period.end for day, _ in flows):
         return None

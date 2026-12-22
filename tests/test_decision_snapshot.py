@@ -43,6 +43,13 @@ def test_pinned_snapshot_preserves_signed_cash_and_native_net_liquidation(monkey
     view = ds.broker_observation(session, 1, "TIGER", owner, record, day)
     assert view.mark.amount == 763 and view.net_value_certified
     assert view.mark.categories["CASH"] == -70
+    # Native NAV in a currency not present in holdings must still pass the same FX gate.
+    data["native_net_liquidation"]["currency"] = "HKD"
+    data["fx"]["HKD"] = {"rate": "0.85", "rate_date": "2026-12-22",
+                         "fetched_at": "2026-12-22T00:00:00+00:00", "quality": "current"}
+    run.context_json = json.dumps(data)
+    assert ds.broker_observation(session, 1, "TIGER", owner, record, day) is None
+    data["native_net_liquidation"]["currency"] = "USD"
     data["native_net_liquidation"]["observed_at"] = "2026-12-22T00:00:00+00:00"
     run.context_json = json.dumps(data)
     assert ds.broker_observation(session, 1, "TIGER", owner, record, day) is None
@@ -88,12 +95,20 @@ def test_tiger_account_cash_bridge_uses_outflow_and_no_second_fx_deduction():
                               {"HKD":D(120),"USD":D(0)},{"META:US":D(8)},"2026-12-21T14:00:00",False)
     ev={"cash_changes":{"HKD":D(20),"USD":D(0)}, "unresolved":[],
         "entries":[{"kind":"SALE_CREDIT","symbol":"META"}],
-        "principal":[{"business_date":"2026-12-21","currency":"HKD","amount":"-100"}],
+        "principal":[{"event_ref":"funding123","business_date":"2026-12-21","currency":"HKD","amount":"-100"}],
         "evidence_sha256":["c"]}
     rates=lambda day,currency:(day,None,D(".85"))
     row=ds.tiger_cash_row(period,first,last,ev,rates)
     assert row.flows==((period.start,D(-85)),)
     assert ref.returns([row],period).net_investment_gain.value==105
     assert not row.principal_reconciled
+    from backend.services.portfolio_history.period_inputs import _opaque
+    from backend.services.portfolio_history.period_performance_contracts import PeriodEvent
+    verified = PeriodEvent(event_ref="e1",account_ref="a",kind="CASH_TRANSFER",
+        source_event_id=_opaque("TIGER","a","funding123"), business_date=period.start,
+        native_amount=D(-100),currency="HKD",cny_amount=None,quality="FACT")
+    assert ds.tiger_cash_row(period,first,last,ev,rates,[verified])
+    assert ds.tiger_cash_row(period,first,last,ev,rates,[verified,verified.model_copy(update={"event_ref":"e2"})]) is None
+    assert ds.tiger_cash_row(period,first,last,ev,rates,[verified.model_copy(update={"source_event_id":"unrelated"})]) is None
     ev["unresolved"].append("conflict")
     assert ds.tiger_cash_row(period,first,last,ev,rates) is None
