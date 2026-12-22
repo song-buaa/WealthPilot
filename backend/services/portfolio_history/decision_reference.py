@@ -251,10 +251,18 @@ def _portfolio_reference(accounts, period, rows, raw):
             excluded.append({"source": source, "reason": account.get("reason") or "CNY_RETURN_OR_PRINCIPAL_UNPROVEN"})
     full = _full_portfolio(period, rows, raw)
     has_measured_estimate = any(row["qualification"] == "CONDITIONAL_ESTIMATE" for row in included)
+    all_account_estimates = (len(included) == len(SOURCES)
+                             and all(row['qualification'] == 'CONDITIONAL_ESTIMATE' for row in included))
+    account_sum = sum((Decimal(row['value']) for row in included), Decimal(0)) if all_account_estimates else None
+    portfolio_gain = full.net_investment_gain.value if full else None
     return {"period": period.model_dump(mode="json"), "currency": "CNY",
             "full_six_source_net_gain": full.net_investment_gain.model_dump(mode="json") if full else {"status": "UNKNOWN", "value": None},
             "full_six_source_modified_dietz": full.modified_dietz.model_dump(mode="json") if full else {"status": "UNKNOWN", "value": None},
             "full_six_source_performance": full.model_dump(mode="json") if full else None,
+            "six_account_gain_sum": {"status": "ESTIMATED" if account_sum is not None else "UNKNOWN",
+                "value": str(account_sum) if account_sum is not None else None,
+                "qualification": "ACCOUNT_GAIN_SUM_NOT_EXTERNAL_PRINCIPAL_PROOF",
+                "difference_vs_portfolio": str(account_sum-portfolio_gain) if account_sum is not None and portfolio_gain is not None else None},
             "covered_gain_subtotal": {"status": "PARTIAL" if has_measured_estimate else "UNKNOWN",
                 "value": str(sum((Decimal(row["value"]) for row in included), Decimal(0))) if has_measured_estimate else None,
                 "included": included, "excluded": excluded,
@@ -343,6 +351,7 @@ def project(session, pid, folder, result):
                     candidate = _manual_guojin_row(covered[source][0], opening.get(source), closing.get(source), raw, period)
                 if candidate is not None:
                     rows.append(candidate)
+                    notes.pop(source, None)
         bank_facts = {}
         for source in BANK_ITEMS:
             if len(source_accounts[source]) != 1:
@@ -373,12 +382,29 @@ def project(session, pid, folder, result):
                     [event for event in raw.events if event.account_ref in source_accounts[source]])
                 # The PO-approved residual is an account decision approximation,
                 # never a substitute for proof of the portfolio external flow.
-                if candidate is None or not candidate.principal_reconciled:
+                if candidate is None or candidate is not generic:
                     owned = [e for e in raw.events if e.account_ref in source_accounts[source]]
+                    # A known principal leg remains a dated fact even if overall
+                    # coverage is incomplete. Do not treat it as implied residual.
+                    existing = {e['event_ref'] for e in facts['observed_flows']}
+                    principal = [e for e in owned if e.kind in ('CASH_TRANSFER', 'EXTERNAL_CASH')
+                                 and not e.included_in_event_ref]
+                    unrepresented = [e for e in principal if e.event_ref not in existing]
+                    conflicting_sources = bool(existing and unrepresented)
+                    if not existing:
+                        for e in unrepresented:
+                            if (e.quality != 'UNKNOWN' and e.currency and e.native_amount is not None
+                                    and e.business_date is not None and period.start <= e.business_date < period.end):
+                                facts['observed_flows'].append(dict(event_ref=e.event_ref,
+                                    business_date=e.business_date.isoformat(), currency=e.currency,
+                                    native_amount=e.native_amount, cny_amount=e.cny_amount,
+                                    transfer_scope=e.transfer_scope, evidence_refs=list(e.evidence_refs)))
+                            else:
+                                conflicting_sources = True
                     # Non-routine bank income or fees need their own consistent treatment.
-                    qualified = (before is not None and after is not None
+                    qualified = (not conflicting_sources and before is not None and after is not None
                                  and before.native_balances is not None and after.native_balances is not None
-                                 and not any(e.kind in ('FEE', 'DIVIDEND', 'INTEREST', 'TAX', 'FX_CONVERSION') for e in owned))
+                                 and not any(e.kind in ('FEE', 'DIVIDEND', 'INTEREST', 'FINANCING_INTEREST', 'TAX', 'FX_CONVERSION') for e in owned))
                     estimated, detail = bank_balance_estimate(source, period, before, after, facts,
                         endpoints_qualified=qualified,
                         fx_lookup=lambda day, currency: fx(session, pid, owners, day, currency=currency)[2])
@@ -389,6 +415,7 @@ def project(session, pid, folder, result):
                 rows = [row for row in rows if row.source != source]
                 if candidate is not None:
                     rows.append(candidate)
+                    notes.pop(source, None)
                 elif generic is not None:
                     notes[source] = "独立银行通知与通用本金资格未充分一致，暂不计算账户收益"
             except INVALID:

@@ -212,3 +212,28 @@ def test_late_only_bank_adjustment_never_becomes_current_generic_gain():
     assert ref.returns([row],p).net_investment_gain.value==0
     facts["reconciled_observed_flow"]=None
     assert ref._bank_row_with_observations("CMB_CHAOCHAOBAO",before,after,facts,generic,[]) is None
+
+
+def test_bank_complete_principal_retains_actual_date_in_project(monkeypatch):
+    from tests.test_period_performance import event
+    from backend.services.portfolio_history.bank_decision_facts import _result
+    start, end = date(2026, 12, 13), date(2026, 12, 20)
+    period = Period(start=start, end=end)
+    wire = inputs({'bank1':[cash(100)]}, {'bank1':[cash(120)]},
+        [event('deposit','CASH_TRANSFER',20,account='bank1',day=start,
+               currency='CNY',native_amount='20',transfer_scope='EXTERNAL')], start=start,end=end)
+    monkeypatch.setattr(ref,'read_period_inputs',lambda *_:wire)
+    monkeypatch.setattr(ref,'bound_books',lambda *_:{})
+    monkeypatch.setattr(ref,'account_rows',lambda *_,**kw:([],{}))
+    monkeypatch.setattr(ref,'marks',lambda s,p,f,o,day,r:{'CMB_CHAOCHAOBAO':AssetMark(
+        D(100 if day==start else 120),'mark',{},False,('evidence',),
+        {'CNY':D(100 if day==start else 120)},{'CNY':D(1)})})
+    monkeypatch.setattr(ref,'bank_decision_facts',lambda *a,**kw:_result('CMB_CHAOCHAOBAO'))
+    monkeypatch.setattr(ref,'fx',lambda *a,**kw:(start,None,D(1)))
+    def forbidden(*a,**kw):
+        raise AssertionError('verified principal must retain original date')
+    monkeypatch.setattr(ref,'bank_balance_estimate',forbidden)
+    out=ref.project(None,1,None,N(effective_period=period,evidence_digest='formal'))
+    cmb=next(a for a in out['accounts'] if a['source']=='CMB_CHAOCHAOBAO')
+    assert cmb['conditional_estimate']['performance']['net_external_flow']['value']=='20'
+    assert cmb['conditional_estimate']['performance']['net_investment_gain']['value']=='0'
