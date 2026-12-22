@@ -325,6 +325,8 @@ def project(session, pid, folder, result):
             except INVALID:
                 bank_facts[source] = {"qualification": "REFERENCE_PARTIAL",
                                       "reasons": ["BANK_OBSERVATIONS_UNAVAILABLE"]}
+                rows = [row for row in rows if row.source != source]
+                notes[source] = "银行独立通知证据读取不可用"
         accounts = []
         for source in SOURCES:
             before, after = opening.get(source), closing.get(source)
