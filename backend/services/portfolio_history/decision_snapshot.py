@@ -73,8 +73,9 @@ def broker_observation(session, pid, source, owner, record, day):
                 category = "CASH"
             else:
                 price = _number(item.current_price)
-                if (item.symbol in positions or quantity < 0 or price <= 0
-                        or item.vehicle_type not in {"COMMON_STOCK", "ETF", "FUND", "BOND"}
+                ordinary = (item.vehicle_type in {"COMMON_STOCK", "ETF", "FUND", "BOND"}
+                            or item.vehicle_type == "ADR" and item.broker_security_type == "STK")
+                if (item.symbol in positions or quantity < 0 or price <= 0 or not ordinary
                         or abs(quantity*price-value) > max(Decimal("0.01"), abs(value)*Decimal("0.001"))):
                     return None
                 positions[item.symbol] = quantity

@@ -31,6 +31,11 @@ def test_pinned_snapshot_preserves_signed_cash_and_native_net_liquidation(monkey
     owner = ("native", N(account_ref="a"))
     view = ds.broker_observation(session, 1, "TIGER", owner, record, day)
     assert view.mark.amount == 770 and not view.mark.complete
+    holdings[1].vehicle_type = "ADR"
+    assert ds.broker_observation(session, 1, "TIGER", owner, record, day).mark.amount == 770
+    holdings[1].broker_security_type = "OPT"
+    assert ds.broker_observation(session, 1, "TIGER", owner, record, day) is None
+    holdings[1].broker_security_type = "STK"
     data["native_net_liquidation"] = {"amount": "109", "currency": "USD",
         "observed_at": "2026-12-21T13:59:00+00:00", "effective_at": None,
         "account_bound": True, "scope": "SEC_FUND", "source": "TIGER_PRIME_SEGMENT_NET_LIQUIDATION"}
