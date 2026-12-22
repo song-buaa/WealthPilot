@@ -103,3 +103,24 @@ def test_same_manual_anchor_and_new_market_observation_qualifies_only_conditiona
     assert result.net_external_flow.status=='ESTIMATED'
     assert ref._manual_guojin_row(N(account_ref='g'),before,after,N(events=[N(account_ref='g')])) is None
     assert ref._manual_guojin_row(N(account_ref='g'),before,before,N(events=[])) is None
+
+
+def test_bound_spot_failure_cannot_reenter_generic_mark_estimate(monkeypatch):
+    start, end = date(2026, 12, 13), date(2026, 12, 20)
+    period = Period(start=start, end=end)
+    book = N(account_ref="d", reviewed=())
+    raw = inputs({"d": [cash(100)]}, {"d": [cash(110)]}, start=start, end=end)
+    monkeypatch.setattr(ref, "read_period_inputs", lambda *_: raw)
+    monkeypatch.setattr(ref, "bound_books", lambda *_: {"BINANCE_SPOT": ("native", book)})
+    monkeypatch.setattr(ref, "marks", lambda *args: {"BINANCE_SPOT": AssetMark(D(100), "reference", {})})
+    monkeypatch.setattr(ref, "account_rows", lambda *args, **kwargs: ([], {"BINANCE_SPOT": "wallet conflict"}))
+    monkeypatch.setattr(ref, "priced_sources", lambda *args: ([], [], []))
+
+    def fallback(source, *args):
+        assert source != "BINANCE_SPOT", "bound wallet rejection must not fall back"
+        return None
+
+    monkeypatch.setattr(ref, "_qualified_mark_row", fallback)
+    out = ref.project(None, 1, None, N(effective_period=period, evidence_digest="formal"))
+    spot = next(x for x in out["accounts"] if x["source"] == "BINANCE_SPOT")
+    assert spot["conditional_estimate"] is None and spot["reason"] == "wallet conflict"

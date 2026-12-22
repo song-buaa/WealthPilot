@@ -183,6 +183,10 @@ def project(session, pid, folder, result):
         covered = {s.source: s.accounts for s in raw.sources}
         for source in SOURCES:
             if len(covered[source]) == 1 and not any(r.source == source for r in rows):
+                # A bound Spot account must pass its inventory/wallet evidence path.
+                # Generic endpoint eligibility cannot override contradictory wallet evidence.
+                if source == "BINANCE_SPOT" and source in owners:
+                    continue
                 candidate = _qualified_mark_row(source, period, covered[source][0], opening.get(source), closing.get(source), raw)
                 if candidate is None and source == "GUOJIN":
                     candidate = _manual_guojin_row(covered[source][0], opening.get(source), closing.get(source), raw)
