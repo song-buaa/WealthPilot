@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from hashlib import sha256
+from functools import lru_cache
 import json
 
 from app.models import WealthItem, WealthItemSnapshot
@@ -23,6 +24,7 @@ class AssetMark:
     fx_rates: dict[str, Decimal] | None = None
     manual_anchor: str | None = None
     valuation_day: date | None = None
+    latest_manual_prices: bool = False
 
 
 def _number(value):
@@ -142,6 +144,18 @@ def _market_day(value):
     return stamp.astimezone(BJT).date() if stamp else date.fromisoformat(value)
 
 
+@lru_cache(maxsize=256)
+def _latest_manual_session(market, day):
+    """Last completely finished market session before the BJT boundary."""
+    from .period_close import _VENUES
+    try:
+        import exchange_calendars as calendars
+        calendar = calendars.get_calendar(_VENUES[market][0])
+        return calendar.date_to_session(day-DAY, direction="previous").date()
+    except (ImportError, KeyError, ValueError, TypeError, OverflowError):
+        return None
+
+
 def _manual_guojin_mark(session, run, receipt, native, day):
     cutoff = boundary(day)
     confirmed = receipt.get("positions_as_of")
@@ -152,6 +166,7 @@ def _manual_guojin_mark(session, run, receipt, native, day):
     holdings = session.query(PositionSnapshot).filter_by(run_id=run.id, broker=run.broker, account_id=native)
     missing, count = 0, 0
     market_days = []
+    latest = True
     for holding in holdings:
         if holding.vehicle_type == "CASH" or holding.quantity == 0:
             continue
@@ -176,7 +191,9 @@ def _manual_guojin_mark(session, run, receipt, native, day):
             if rate <= 0:
                 missing += 1
                 continue
-        market_days.append(_market_day(price_at))
+        price_day = _market_day(price_at)
+        market_days.append(price_day)
+        latest = latest and price_day == _latest_manual_session((getattr(holding, "symbol", "") or "").rpartition(":")[2], day)
         categories[holding.economic_asset_class or "OTHER"] += holding.quantity * holding.current_price * rate
     cash_at = receipt.get("cash_as_of")
     cash = receipt.get("cash_balance_cny")
@@ -206,7 +223,8 @@ def _manual_guojin_mark(session, run, receipt, native, day):
                                     for row in receipt["manual_inventory"])
         anchor = sha256(json.dumps(facts, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
     return valuation_day, AssetMark(sum(categories.values()), detail, dict(categories), complete,
-                                    (f"Run {run.id}",), manual_anchor=anchor, valuation_day=valuation_day)
+                                    (f"Run {run.id}",), manual_anchor=anchor, valuation_day=valuation_day,
+                                    latest_manual_prices=bool(complete and latest))
 
 
 def guojin_mark(session, pid, owner, day):

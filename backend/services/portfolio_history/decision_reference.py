@@ -147,18 +147,37 @@ def _qualified_mark_row(source, period, account, before, after, raw):
                    [*before.evidence_refs, *after.evidence_refs, *(e.event_ref for e in flows)]))))
 
 
-def _manual_guojin_row(account, before, after, raw):
-    """Estimate only the market-value change of one unchanged confirmed manual book."""
+def _manual_guojin_row(account, before, after, raw, period):
+    """PO-approved manual ledger: the absence of a posted cash movement is zero
+    only inside the user-maintained inventory and cash scope."""
     if (before is None or after is None or not before.complete or not after.complete
-            or not before.manual_anchor or before.manual_anchor != after.manual_anchor
+            or not before.manual_anchor or not after.manual_anchor
             or before.valuation_day is None or after.valuation_day is None
-            or before.valuation_day >= after.valuation_day
-            or any(e.account_ref == account.account_ref for e in raw.events)):
+            or before.valuation_day > after.valuation_day):
         return None
-    return Row("GUOJIN", before.amount, after.amount, (),
-               f"同一人工确认持仓及现金锚点，实际行情日 {before.valuation_day}–{after.valuation_day}；期间无登记活动",
-               tuple(sorted({before.manual_anchor, *before.evidence_refs, *after.evidence_refs})),
-               ("ASSUMES_NO_UNRECORDED_MANUAL_ACCOUNT_ACTIVITY", "MANUAL_CASH_AND_INVENTORY_ANCHOR_UNCHANGED"))
+    if (not before.latest_manual_prices or not after.latest_manual_prices
+            or getattr(raw, "opening_boundary", None) is None
+            or getattr(raw, "closing_boundary", None) is None):
+        return None
+    events = [event for event in raw.events if event.account_ref == account.account_ref]
+    from .period_events import PRINCIPAL_KINDS
+    flows, refs = [], {before.manual_anchor, after.manual_anchor, *before.evidence_refs, *after.evidence_refs}
+    for event in events:
+        if getattr(event, "kind", None) is None:
+            return None
+        if event.kind not in PRINCIPAL_KINDS or event.included_in_event_ref:
+            continue
+        if (event.kind not in ("CASH_TRANSFER", "EXTERNAL_CASH") or event.quality == "UNKNOWN"
+                or event.business_date is None or event.cny_amount is None
+                or not period.start <= event.business_date < period.end):
+            return None
+        flows.append((event.business_date, event.cny_amount))
+        refs.add(event.event_ref)
+    return Row("GUOJIN", before.amount, after.amount, tuple(flows),
+               f"人工维护持仓与现金，按实际历史行情日 {before.valuation_day}–{after.valuation_day}；已登记本金优先，未登记本金按零估算",
+               tuple(sorted(refs)),
+               ("PO_MANUAL_LEDGER_ASSUMPTION", "ASSUMES_NO_UNRECORDED_MANUAL_ACCOUNT_ACTIVITY"),
+               principal_reconciled=True)
 
 
 def _full_portfolio(period, rows, raw):
@@ -321,7 +340,7 @@ def project(session, pid, folder, result):
                     continue
                 candidate = _qualified_mark_row(source, period, covered[source][0], opening.get(source), closing.get(source), raw)
                 if candidate is None and source == "GUOJIN":
-                    candidate = _manual_guojin_row(covered[source][0], opening.get(source), closing.get(source), raw)
+                    candidate = _manual_guojin_row(covered[source][0], opening.get(source), closing.get(source), raw, period)
                 if candidate is not None:
                     rows.append(candidate)
         bank_facts = {}

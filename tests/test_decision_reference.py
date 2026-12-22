@@ -94,15 +94,20 @@ def test_bank_approximation_alone_does_not_create_zero_portfolio_subtotal():
 
 
 def test_same_manual_anchor_and_new_market_observation_qualifies_only_conditional_guojin():
-    before=AssetMark(D(100),'manual',{},True,('Run 1',),manual_anchor='a'*64,valuation_day=date(2026,12,18))
-    after=AssetMark(D(110),'manual',{},True,('Run 2',),manual_anchor='a'*64,valuation_day=date(2026,12,21))
-    row=ref._manual_guojin_row(N(account_ref='g'),before,after,N(events=[]))
+    before=AssetMark(D(100),'manual',{},True,('Run 1',),manual_anchor='a'*64,valuation_day=date(2026,12,18),latest_manual_prices=True)
+    after=AssetMark(D(110),'manual',{},True,('Run 2',),manual_anchor='a'*64,valuation_day=date(2026,12,21),latest_manual_prices=True)
+    period=Period(start=date(2026,12,21),end=date(2026,12,22))
+    state=N(events=[],opening_boundary=True,closing_boundary=True)
+    row=ref._manual_guojin_row(N(account_ref='g'),before,after,state,period)
     assert row.opening==100 and row.closing==110 and row.flows==()
     assert 'ASSUMES_NO_UNRECORDED_MANUAL_ACCOUNT_ACTIVITY' in row.assumptions
     result=ref.returns([row],Period(start=date(2026,12,21),end=date(2026,12,22)))
     assert result.net_external_flow.status=='ESTIMATED'
-    assert ref._manual_guojin_row(N(account_ref='g'),before,after,N(events=[N(account_ref='g')])) is None
-    assert ref._manual_guojin_row(N(account_ref='g'),before,before,N(events=[])) is None
+    assert ref._manual_guojin_row(N(account_ref='g'),before,after,N(events=[N(account_ref='g')],opening_boundary=True,closing_boundary=True),period) is None
+    weekend=ref._manual_guojin_row(N(account_ref='g'),before,before,state,period)
+    assert weekend.flows==() and weekend.opening==weekend.closing
+    assert 'PO_MANUAL_LEDGER_ASSUMPTION' in weekend.assumptions
+    assert ref._manual_guojin_row(N(account_ref='g'),before,after,N(events=[],opening_boundary=None,closing_boundary=True),period) is None
 
 
 def test_bound_spot_failure_cannot_reenter_generic_mark_estimate(monkeypatch):
