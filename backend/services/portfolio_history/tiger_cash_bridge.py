@@ -1,6 +1,6 @@
 """Private SEC ledger cash bridge; booking clocks are conditional observations."""
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from hashlib import sha256
 import json
@@ -36,6 +36,11 @@ def _validate_page(rows, start, end):
         seen.add(key)
 
 
+def _stable(row):
+    return {k: row.get(k) for k in ('id', 'seg_type', 'business_date', 'timestamp', 'type',
+                                    'currency', 'amount', 'updated_at', 'desc', 'contract_name', 'account', 'account_id')}
+
+
 def read_tiger_cash_bridge(folder, portfolio_id, account_ref, aliases, opening_at, closing_at):
     """Read reconciled private pages covering both possible source date labels.
 
@@ -55,27 +60,34 @@ def read_tiger_cash_bridge(folder, portfolio_id, account_ref, aliases, opening_a
     try:
         pages = sorted(Path(folder).glob(f'tiger-sec-{owner}-*.json'))
         pages += sorted(Path(folder).glob(f'tiger-sec-window-{owner}-*.json'))
+        verified = []
         for path in pages:
             data, digest = _receipt(path, owner)
+            fetched = datetime.fromisoformat(data['fetched_at'])
+            if fetched.utcoffset() is None:
+                raise ValueError('TIGER_CASH_FETCH_CLOCK_UNVERIFIED')
+            verified.append((fetched, path, data, digest))
+        for fetched, path, data, digest in sorted(verified, key=lambda entry: entry[0]):
             last = date.fromisoformat(data['end'])
             first = date.fromisoformat(data['start']) if 'start' in data else last-timedelta(days=13)
             expected = (f'tiger-sec-window-{owner}-{first.isoformat()}-{last.isoformat()}.json' if 'start' in data
                         else f'tiger-sec-{owner}-{last.isoformat()}.json')
             if path.name != expected or first > last or last-first > timedelta(days=13):
                 raise ValueError('TIGER_CASH_WINDOW_UNVERIFIED')
-            covered = {d for d in required if first <= d <= last}
+            covered = {d for d in required if first <= d <= last and fetched >= min(
+                closing_at, datetime.combine(d + timedelta(days=1), time.min, NEW_YORK))}
             if not covered:
                 continue
             _validate_page(data['rows'], first, last)
-            rows = {row['id']: row for row in data['rows'] if _ledger_day(row['business_date']) in required}
+            rows = {row['id']: row for row in data['rows'] if _ledger_day(row['business_date']) in covered}
             if any(str(row[k]) != native[0] for row in rows.values() for k in ('account','account_id') if k in row):
                 raise ValueError('TIGER_CASH_OWNER_UNVERIFIED')
             # A later complete overlapping page cannot silently lose or alter a row.
-            if any(_ledger_day(row['business_date']) in covered and rows.get(key) != row
-                   for key, (row, _) in found.items()):
+            if any(_ledger_day(row['business_date']) in covered and
+                   (key not in rows or _stable(rows[key]) != _stable(row)) for key, (row, _) in found.items()):
                 raise ValueError('TIGER_CASH_PAGE_CONFLICT')
             for key, row in rows.items():
-                if key in found and found[key][0] != row:
+                if key in found and _stable(found[key][0]) != _stable(row):
                     raise ValueError('TIGER_CASH_PAGE_CONFLICT')
                 found.setdefault(key, (row, digest))
             evidence.add(digest); coverage |= covered
@@ -105,8 +117,10 @@ def read_tiger_cash_bridge(folder, portfolio_id, account_ref, aliases, opening_a
             amount = Decimal(item['amount']); kind = item['kind']; stamp = _instant(row['updated_at'], milliseconds=True)
             if kind == 'UNKNOWN' and row['type'] == '交易' and amount < 0 and re.fullmatch(r'买入-[A-Z][A-Z0-9.]{0,14}', row.get('desc') or ''):
                 kind = 'BUY_DEBIT'
+                item['symbol'] = row['desc'].split('-', 1)[1]
             elif kind == 'UNKNOWN' and row['type'] in {'平台费','结算费','佣金','证监会费','交易费'} and amount < 0 and re.fullmatch(r'买入-[A-Z][A-Z0-9.]{0,14}', row.get('desc') or ''):
                 kind = 'FEE'
+                item['symbol'] = row['desc'].split('-', 1)[1]
             if kind == 'UNKNOWN' or kind == 'FX_LEG' and not item['fx_pair_ref']:
                 unknown.append(item['event_ref'])
             if kind == 'CASH_TRANSFER':
