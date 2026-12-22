@@ -108,3 +108,32 @@ def broker_observation(session, pid, source, owner, record, day):
             run.id, cash, positions, run.finished_at.isoformat(), certified)
     except INVALID:
         return None
+
+
+def unchanged_ibkr_row(period, book, first, last, events):
+    """Conservative no-material-flow estimate from independent NAV and daily facts.
+
+    Gateway execution emptiness is insufficient. The daily provider observations
+    must cover both New York dates overlapping the BJT account observations and
+    report zero net principal; the signed cash and quantities must also agree.
+    """
+    from zoneinfo import ZoneInfo
+    from datetime import datetime, timezone
+    from .weekly_returns import Row
+    if (not first or not last or first.run_id == last.run_id
+            or not first.net_value_certified or not last.net_value_certified
+            or first.cash != last.cash or first.positions != last.positions or events):
+        return None
+    zone = ZoneInfo("America/New_York")
+    start = datetime.fromisoformat(first.observed_at).replace(tzinfo=timezone.utc).astimezone(zone).date()
+    end = datetime.fromisoformat(last.observed_at).replace(tzinfo=timezone.utc).astimezone(zone).date()
+    days = {r.day: r for r in book.daily if start <= r.day <= end}
+    if (set(days) != {start + i*DAY for i in range((end-start).days+1)}
+            or any(r.flow != 0 for r in days.values())):
+        return None
+    return Row("IBKR", first.mark.amount, last.mark.amount, (),
+               "同日界账户净资产；签名现金/持仓不变且纽约重叠日结无净本金；条件估算",
+               tuple(sorted({*first.mark.evidence_refs, *last.mark.evidence_refs,
+                             *(r.sha for r in days.values())})),
+               ("BROKER_NET_LIQUIDATION_BJT_OBSERVATION", "NO_NET_PRINCIPAL_REPORTED_AND_INVENTORY_CASH_UNCHANGED",
+                "UNOBSERVED_OFFSETTING_MOVEMENTS_NOT_CERTIFIED"), principal_reconciled=True)

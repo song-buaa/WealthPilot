@@ -12,7 +12,7 @@ from .period_inputs import read_period_inputs
 from .period_performance import _metric, _principal_flows, _returns
 from collections import defaultdict
 from .weekly_assets import marks
-from .decision_snapshot import broker_observation
+from .decision_snapshot import broker_observation, unchanged_ibkr_row
 from .weekly_returns import DAY, INVALID, Row, account_rows, bound_books, fx, returns
 from .weekly_report import priced_sources
 from backend.services.weekly_investment.report_workflow import canonical
@@ -206,6 +206,14 @@ def project(session, pid, folder, result):
                     closing[source] = last.mark
         partial_rows = {}
         rows, notes = account_rows(session, pid, period, owners, raw.events, rates, partial_rows=partial_rows, folder=folder)
+        if "IBKR" in snapshots and len(source_accounts["IBKR"]) == 1:
+            _, book = owners["IBKR"]
+            first, last = snapshots["IBKR"]
+            owned = [event for event in raw.events if event.account_ref == book.account_ref]
+            observed = unchanged_ibkr_row(period, book, first, last, owned)
+            if observed is not None:
+                rows = [row for row in rows if row.source != "IBKR"] + [observed]
+                notes.pop("IBKR", None)
         rows = _reviewed_rows(period, owners, rows)
         covered = {s.source: s.accounts for s in raw.sources}
         for source in SOURCES:

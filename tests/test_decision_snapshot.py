@@ -56,3 +56,19 @@ def test_six_conditional_bridges_require_same_registered_scope_and_real_principa
     assert full.modified_dietz.value == D(".01")
     rows[0] = Row(ref.SOURCES[0],D(100),D(101),(),"unverified")
     assert ref._full_portfolio(period, rows, raw) is None
+
+
+def test_ibkr_requires_no_reported_flow_on_all_overlapping_dates():
+    from backend.services.portfolio_history.weekly_assets import AssetMark
+    period = Period(start=date(2026, 12, 21), end=date(2026, 12, 22))
+    def obs(run, stamp, amount, cash=D(20)):
+        return ds.BrokerObservation(AssetMark(D(amount),"native",{},True,("ref",)),run,
+                                    {"USD":cash},{"ABC:US":D(1)},stamp,True)
+    first = obs(1,"2026-12-20T14:00:00",100)
+    last = obs(2,"2026-12-21T14:00:00",101)
+    book=N(daily=[N(day=date(2026,12,20),flow=D(0),sha="a"),
+                  N(day=date(2026,12,21),flow=D(0),sha="b")])
+    assert ds.unchanged_ibkr_row(period,book,first,last,[]).principal_reconciled
+    assert ds.unchanged_ibkr_row(period,book,first,obs(2,"2026-12-21T14:00:00",101,D(21)),[]) is None
+    book.daily.pop()
+    assert ds.unchanged_ibkr_row(period,book,first,last,[]) is None
