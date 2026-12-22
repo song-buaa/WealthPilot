@@ -43,6 +43,10 @@ def test_scenario_uses_two_historical_prices_and_separate_hypothetical_arrival(m
     assert returns([b[0]],p).net_investment_gain.value==70
     with pytest.raises(ValueError,match='TRANSFER_UNVERIFIED'):
         service.read_scenarios(tmp_path,book,p,rates,[bank.model_copy(update={'transfer_scope':'INTERNAL'})])
+    fee=PeriodEvent(event_ref='fee',account_ref='ib-account',kind='FEE',business_date=day,
+        native_amount=D(-5),currency='USD',quality='FACT',cny_amount=D(-35))
+    with pytest.raises(ValueError,match='NEW_ACTIVITY_REQUIRES_RECONCILIATION'):
+        service.read_scenarios(tmp_path,book,p,rates,[bank,fee])
     evidence['positions'][0]['closing_bar_end']='2026-12-21T16:15:00+00:00'
     with pytest.raises(ValueError,match='POSITION_INVALID'):
         service.read_scenarios(tmp_path,book,p,rates,[bank])

@@ -1,5 +1,5 @@
 """Read an explicitly approved, owner-bound historical IBKR scenario input."""
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime
 from decimal import Decimal
 from hashlib import sha256
 import json
@@ -51,8 +51,7 @@ def read_scenarios(folder, book, period, rates, events):
             or bank.currency!=currency or bank.native_amount!=-principal or principal<=0
             or not ({evidence['bank_receipt_ref'],evidence['bank_receipt_digest']} & set(bank.evidence_refs))):
         raise ValueError('IBKR_SCENARIO_TRANSFER_UNVERIFIED')
-    if any(e.account_ref==book.account_ref and e.kind in ('CASH_TRANSFER','EXTERNAL_CASH','SECURITY_TRANSFER','SCOPE_CHANGE','EXECUTION','FX_CONVERSION')
-           for e in events):
+    if any(e.account_ref==book.account_ref and not e.included_in_event_ref for e in events):
         # Later independently verified activity should use the normal return path.
         raise ValueError('IBKR_SCENARIO_NEW_ACTIVITY_REQUIRES_RECONCILIATION')
     opening_cash = {c:Decimal(v) for c,v in evidence['opening_cash'].items()}

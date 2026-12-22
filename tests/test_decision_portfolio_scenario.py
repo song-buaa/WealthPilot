@@ -31,6 +31,10 @@ def test_daily_scenario_requires_all_scope_and_cancels_reciprocal_flows_once():
     assert len(scenario['unclassified_flows'])==2
     assert scenario['difference_vs_account_gain_sum']=='0'
     assert external_flow_scenario(p,rows[:-1],raw,lambda *_:D(1)) is None
+    a2=a.model_copy(update={'event_ref':'a2','transfer_ref':'pair2','matched_transfer_leg_ref':'b2'})
+    b2=b.model_copy(update={'event_ref':'b2','transfer_ref':'pair2','matched_transfer_leg_ref':'a2'})
+    raw.events=[a,b,a2,b2,unknown]
+    assert external_flow_scenario(p,rows,raw,lambda *_:D(1)) is None
     raw.events=[a,unknown]
     assert external_flow_scenario(p,rows,raw,lambda *_:D(1)) is None
     raw.events=[a,b,unknown]

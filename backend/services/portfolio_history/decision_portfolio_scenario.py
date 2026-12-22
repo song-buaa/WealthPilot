@@ -40,7 +40,7 @@ def external_flow_scenario(period, rows, raw, rates, *, assumed_transfer=None):
     by_ref = {e.event_ref:e for e in relevant}
     if len(by_ref) != len(relevant):
         return None
-    removed, verified_external, matched, unresolved = set(), set(), [], []
+    removed, verified_external, matched, unresolved, matched_event_refs = set(), set(), [], [], set()
     for event in relevant:
         if not event.business_date or not period.start <= event.business_date < period.end:
             return None
@@ -62,8 +62,10 @@ def external_flow_scenario(period, rows, raw, rates, *, assumed_transfer=None):
                     or other.transfer_scope != 'INTERNAL' or event.business_date != other.business_date
                     or not _same_currency_transfer_pair([event, other])):
                 return None
-            if key in removed:
+            if event.event_ref in matched_event_refs:
                 continue
+            if key in removed:
+                return None
             other_amount = other.cny_amount
             if other_amount is None:
                 other_amount = other.native_amount * rates(other.business_date, other.currency)
@@ -74,6 +76,7 @@ def external_flow_scenario(period, rows, raw, rates, *, assumed_transfer=None):
             if len(counter) != 1 or counter[0] in removed or amount + other_amount != 0:
                 return None
             removed.update((key,counter[0]))
+            matched_event_refs.update((event.event_ref,other.event_ref))
             matched.append(sorted([event.event_ref,other.event_ref]))
         elif event.transfer_scope == 'EXTERNAL' or event.kind == 'EXTERNAL_CASH':
             if key in verified_external or key in removed:
@@ -124,8 +127,10 @@ def external_flow_scenario(period, rows, raw, rates, *, assumed_transfer=None):
     for row in rows:
         for i, flow in enumerate(row.flows):
             key=(row.source,i)
-            if key in removed:
+            if event.event_ref in matched_event_refs:
                 continue
+            if key in removed:
+                return None
             if i in row.midpoint_flow_indices:
                 midpoint.append(len(external))
             if key not in verified_external:
