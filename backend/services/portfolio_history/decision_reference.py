@@ -14,7 +14,9 @@ from collections import defaultdict
 from datetime import date, datetime, timezone
 from pydantic_core import to_jsonable_python
 from .weekly_assets import marks
-from .decision_snapshot import broker_observation, unchanged_ibkr_row, tiger_cash_row
+from .decision_portfolio_scenario import external_flow_scenario
+from .ibkr_decision_scenario import read_scenarios
+from .decision_snapshot import broker_observation, unchanged_ibkr_row, ibkr_funded_cash_row, tiger_cash_row
 from .tiger_cash_bridge import read_tiger_cash_bridge
 from .bank_decision_facts import bank_decision_facts
 from .bank_balance_estimate import BANK_CONFLICTS, bank_balance_estimate, hsbc_notice_replay
@@ -231,7 +233,7 @@ def _full_portfolio(period, rows, raw):
                     _metric(sum(r.closing for r in rows), "ESTIMATED"), external, period, ())
 
 
-def _portfolio_reference(accounts, period, rows, raw):
+def _portfolio_reference(accounts, period, rows, raw, *, scenario_rates=None):
     """Aggregate only independently supported, same-period CNY gain amounts.
 
     A partial amount has no combined Dietz denominator. Bank local-interest
@@ -255,10 +257,17 @@ def _portfolio_reference(accounts, period, rows, raw):
                              and all(row['qualification'] == 'CONDITIONAL_ESTIMATE' for row in included))
     account_sum = sum((Decimal(row['value']) for row in included), Decimal(0)) if all_account_estimates else None
     portfolio_gain = full.net_investment_gain.value if full else None
+    scenario = None
+    if full is None and scenario_rates is not None:
+        try:
+            scenario = external_flow_scenario(period, rows, raw, scenario_rates)
+        except INVALID:
+            pass
     return {"period": period.model_dump(mode="json"), "currency": "CNY",
             "full_six_source_net_gain": full.net_investment_gain.model_dump(mode="json") if full else {"status": "UNKNOWN", "value": None},
             "full_six_source_modified_dietz": full.modified_dietz.model_dump(mode="json") if full else {"status": "UNKNOWN", "value": None},
             "full_six_source_performance": full.model_dump(mode="json") if full else None,
+            "external_flow_scenario": scenario,
             "six_account_gain_sum": {"status": "ESTIMATED" if account_sum is not None else "UNKNOWN",
                 "value": str(account_sum) if account_sum is not None else None,
                 "qualification": "ACCOUNT_GAIN_SUM_NOT_EXTERNAL_PRINCIPAL_PROOF",
@@ -308,6 +317,12 @@ def project(session, pid, folder, result):
             first, last = snapshots["IBKR"]
             owned = [event for event in raw.events if event.account_ref == book.account_ref]
             observed = unchanged_ibkr_row(period, book, first, last, owned)
+            if observed is None:
+                try:
+                    observed = ibkr_funded_cash_row(period, first, last, owned,
+                        lambda day, currency: fx(session, pid, owners, day, currency=currency))
+                except INVALID:
+                    pass
             if observed is not None:
                 rows = [row for row in rows if row.source != "IBKR"] + [observed]
                 notes.pop("IBKR", None)
@@ -444,6 +459,13 @@ def project(session, pid, folder, result):
                                       "reasons": ["BANK_OBSERVATIONS_UNAVAILABLE"]}
                 rows = [row for row in rows if row.source != source]
                 notes[source] = "银行独立通知证据读取不可用"
+        ibkr_scenarios = ()
+        if 'IBKR' in owners and len(source_accounts['IBKR']) == 1 and not any(r.source == 'IBKR' for r in rows):
+            try:
+                ibkr_scenarios = read_scenarios(folder, owners['IBKR'][1], period,
+                    lambda day,currency: fx(session,pid,owners,day,currency=currency)[2], raw.events)
+            except INVALID:
+                pass
         accounts = []
         for source in SOURCES:
             before, after = opening.get(source), closing.get(source)
@@ -461,6 +483,13 @@ def project(session, pid, folder, result):
                        "reference_account_ref": owners[source][1].account_ref if source in owners else None,
                        "opening": _mark(before), "closing": _mark(after),
                        "conditional_estimate": conditional, "reason": notes.get(source)}
+            if source == 'IBKR' and ibkr_scenarios:
+                account['decision_scenarios'] = [dict(qualification='DECISION_SCENARIO_NOT_ACTUAL_POSTING',
+                    state=assumption['state'], performance=returns([scenario_row],period).model_dump(mode='json'),
+                    hypothetical_funding_weight='0.5' if scenario_row.midpoint_flow_indices else None,
+                    funding_event_time=None, timing_qualification='ARRIVAL_CLOCK_UNKNOWN',
+                    evidence_refs=list(scenario_row.evidence_refs), assumptions=list(scenario_row.assumptions))
+                    for scenario_row,assumption in ibkr_scenarios]
             if source in stale_references:
                 account['older_broker_reference'] = stale_references[source]
             if source in snapshots:
@@ -536,9 +565,23 @@ def project(session, pid, folder, result):
         reference_totals[side] = {"status": ("ESTIMATED" if len(known) == len(SOURCES) and all(m["status"] == "ESTIMATED" for m in known) else "PARTIAL") if known else "UNKNOWN",
                                   "value": str(sum((Decimal(m["value"]) for m in known), Decimal(0))) if known else None,
                                   "covered_sources": len(known)}
+    portfolio = _portfolio_reference(accounts, period, rows, raw,
+                   scenario_rates=lambda day,currency: fx(session,pid,owners,day,currency=currency)[2])
+    if ibkr_scenarios:
+        alternatives = []
+        for scenario_row, assumption in ibkr_scenarios:
+            try:
+                scenario = external_flow_scenario(period,[*rows,scenario_row],raw,
+                    lambda day,currency: fx(session,pid,owners,day,currency=currency)[2],assumed_transfer=assumption)
+                if scenario is not None:
+                    alternatives.append(scenario)
+            except INVALID:
+                pass
+        if len(alternatives)==len(ibkr_scenarios):
+            portfolio['decision_scenarios']=alternatives
     payload = {"period": period.model_dump(mode="json"), "currency": "CNY", "accounts": accounts,
                "coverage": coverage, "reference_asset_totals": reference_totals,
-               "decision_portfolio": _portfolio_reference(accounts, period, rows, raw), "gross_price_contributions": prices,
+               "decision_portfolio": portfolio, "gross_price_contributions": prices,
                "gross_category_contributions": {k: {"value": str(v), "quality": "PARTIAL",
                                                         "qualification": "COVERED_GROSS_PRICE_ONLY"}
                                                 for k, v in sorted(categories.items())},
