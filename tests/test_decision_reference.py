@@ -237,3 +237,22 @@ def test_bank_complete_principal_retains_actual_date_in_project(monkeypatch):
     cmb=next(a for a in out['accounts'] if a['source']=='CMB_CHAOCHAOBAO')
     assert cmb['conditional_estimate']['performance']['net_external_flow']['value']=='20'
     assert cmb['conditional_estimate']['performance']['net_investment_gain']['value']=='0'
+
+
+def test_daily_stale_ibkr_mark_is_not_a_second_net_asset(monkeypatch):
+    from backend.services.portfolio_history.decision_snapshot import BrokerObservation
+    start,end=date(2026,12,21),date(2026,12,22)
+    period=Period(start=start,end=end)
+    raw=inputs({'a':[cash(100)]},{'a':[cash(100)]},start=start,end=end)
+    monkeypatch.setattr(ref,'read_period_inputs',lambda *_:raw)
+    monkeypatch.setattr(ref,'bound_books',lambda *_:{'IBKR':('native',N(account_ref='a',reviewed=()))})
+    monkeypatch.setattr(ref,'marks',lambda *_:{'IBKR':AssetMark(D(100),'old NAV',{})})
+    observation=BrokerObservation(AssetMark(D(105),'old frozen observation',{},False),1,{},{},'2026-12-19T14:00:00',False)
+    monkeypatch.setattr(ref,'broker_observation',lambda *a: observation if a[-1]==start else None)
+    monkeypatch.setattr(ref,'account_rows',lambda *_,**kw:([],{}))
+    monkeypatch.setattr(ref,'priced_sources',lambda *_:([],[],[]))
+    out=ref.project(None,1,None,N(effective_period=period,evidence_digest='formal'))
+    account=out['accounts'][0]
+    assert account['opening']['value']=='105' and account['closing']['value'] is None
+    assert account['older_broker_reference']['closing']['value']=='100'
+    assert account['conditional_estimate'] is None

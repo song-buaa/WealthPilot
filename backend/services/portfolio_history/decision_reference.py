@@ -335,10 +335,24 @@ def project(session, pid, folder, result):
         # If the source has no qualified period return, show both actual fresh
         # frozen observations instead of making a stale broker NAV look flat.
         # The partial asset reference is still not a qualified net return.
+        stale_references = {}
         for source, (first, last) in snapshots.items():
-            if (first and last and first.run_id != last.run_id
-                    and not any(row.source == source for row in rows)):
+            if any(row.source == source for row in rows):
+                continue
+            if first and last and first.run_id != last.run_id:
                 opening[source], closing[source] = first.mark, last.mark
+            elif period.end-period.start == DAY:
+                # Old broker-native NAV may still be informative, but cannot
+                # stand in for an independent Beijing-day endpoint.
+                stale_references[source] = {'opening': _mark(opening.get(source)),
+                                            'closing': _mark(closing.get(source)),
+                                            'qualification': 'OLDER_BROKER_REFERENCE_NOT_DAILY_NET_ASSET'}
+                opening.pop(source, None)
+                closing.pop(source, None)
+                if first:
+                    opening[source] = first.mark
+                if last and (not first or first.run_id != last.run_id):
+                    closing[source] = last.mark
         covered = {s.source: s.accounts for s in raw.sources}
         for source in SOURCES:
             if len(covered[source]) == 1 and not any(r.source == source for r in rows):
@@ -440,6 +454,8 @@ def project(session, pid, folder, result):
                        "reference_account_ref": owners[source][1].account_ref if source in owners else None,
                        "opening": _mark(before), "closing": _mark(after),
                        "conditional_estimate": conditional, "reason": notes.get(source)}
+            if source in stale_references:
+                account['older_broker_reference'] = stale_references[source]
             if source in snapshots:
                 first, last = snapshots[source]
                 account["daily_snapshot_reference"] = {
