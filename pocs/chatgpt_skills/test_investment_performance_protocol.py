@@ -131,6 +131,10 @@ publish(folder, Evidence(version=1, portfolio_id=7, source="IBKR", account_ref=r
             assert await read(limit=1, include_broker_reference=False) == first
             enriched = await read(limit=1, include_broker_reference=True)
             estimate, = enriched.pop("conditional_estimates")
+            decision = enriched.pop("decision_reference")
+            assert decision["decision_portfolio"]["full_six_source_net_gain"]["status"] == "UNKNOWN"
+            assert all(row["source_coverage"] == "ACCOUNT_ONLY" for row in
+                       (a["conditional_estimate"] for a in decision["accounts"] if a["conditional_estimate"]))
             assert enriched == first
             assert estimate["performance"]["net_investment_gain"]["value"] == "11.567891"
             assert estimate["performance"]["net_investment_gain"]["status"] == "ESTIMATED"

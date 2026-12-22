@@ -125,6 +125,11 @@ def refresh(session, source, account, provider):
             from .tiger_hsbc import refresh as refresh_tiger_hsbc
             refresh_tiger_hsbc(session, folder, book, account, provider, end)
             return
+        elif source == "BINANCE_SPOT":
+            from .daily_state import BJT
+            from .spot_wallet_archive import archive
+            archive(folder, book, provider, end=datetime.now(BJT).date())
+            return
         elif source == "IBKR" and provider and provider.receipt.get("committed") and provider.report:
             updated = flex_days(book, provider.report.body, account)
         else:

@@ -393,5 +393,9 @@ class BinanceSyncService:
         def metadata():
             return {**self.metadata, "retry_after_seconds": self.client.retry_after}
 
-        return PositionSnapshotRepository(db).synchronize("binance", self.account_id, fetch,
+        run_id = PositionSnapshotRepository(db).synchronize("binance", self.account_id, fetch,
             triggered_by=triggered_by, metadata=metadata, reconcile=reconcile, retries=0, observed_rows_only=True)
+        if triggered_by == "cron" and self.metadata.get("complete") and not self.market_data_limited:
+            from backend.services.portfolio_history.estimate_archive import refresh
+            refresh(db, "BINANCE_SPOT", self.account_id, self.client)
+        return run_id

@@ -17,7 +17,7 @@ def test_reference_does_not_promote_formal_returns_or_principal(monkeypatch):
     monkeypatch.setattr(ref, 'read_period_inputs', lambda *_: inputs({'a': [cash(100)]}, {'a': [cash(110)]}, start=start, end=end))
     monkeypatch.setattr(ref, 'bound_books', lambda *_: {'IBKR': ('opaque', book)})
     monkeypatch.setattr(ref, 'marks', lambda s,p,f,o,day,r: {key:AssetMark(D(100 if day == start else 110), 'historical reference', {}) for key in ('IBKR','CMB_CHAOCHAOBAO','HSBC_ONE')})
-    monkeypatch.setattr(ref, 'account_rows', lambda *_: ([Row('IBKR',D(100),D(110),((start,D(5)),),'verified references')], {}))
+    monkeypatch.setattr(ref, 'account_rows', lambda *_, **kw: ([Row('IBKR',D(100),D(110),((start,D(5)),),'verified references')], {}))
     monkeypatch.setattr(ref, 'fx', lambda *args:(start,None,D(7)))
     monkeypatch.setattr(ref, 'priced_sources', lambda *_:([('ABC:US','EQUITY',D(100),D(110),D(10),D(0),'price bridge')],['b'*64],[]))
     out = ref.project(None,1,None,result)
@@ -43,3 +43,84 @@ def test_bank_fx_kept_separate_from_native_zero():
     assert bank['native_investment_gain'] == '0'
     assert bank['opening_exposure_fx_reference_cny'] == '5.00'
     assert bank['fx_effect_cny'] is None and bank['principal_flow'] is None
+
+
+def test_full_portfolio_requires_six_qualified_sources_and_cancels_matched_transfer():
+    from backend.services.portfolio_history.period_performance_contracts import PeriodEvent
+    p = Period(start=date(2026,12,13), end=date(2026,12,20))
+    sources = [N(source=s, identity_coverage='COMPLETE', accounts=(N(account_ref=str(i), principal_coverage='COMPLETE'),))
+               for i,s in enumerate(ref.SOURCES)]
+    day = p.start
+    def event(id, account, amount, **fields):
+        return PeriodEvent(event_ref=id, account_ref=account, kind='CASH_TRANSFER', business_date=day,
+                           cny_amount=D(amount),native_amount=D(amount),currency='CNY',quality='FACT',**fields)
+    a=event('a','0','-10',transfer_scope='INTERNAL',transfer_ref='pair',matched_transfer_leg_ref='b',counterparty_account_ref='1')
+    b=event('b','1','10',transfer_scope='INTERNAL',transfer_ref='pair',matched_transfer_leg_ref='a',counterparty_account_ref='0')
+    rows=[Row(s,D(100),D(105)+ (D(-10) if i==0 else D(10) if i==1 else D(0)),
+              ((day,D(-10)),) if i==0 else ((day,D(10)),) if i==1 else (), 'test') for i,s in enumerate(ref.SOURCES)]
+    raw=N(sources=sources, events=(a,b))
+    full=ref._full_portfolio(p,rows,raw)
+    assert full.net_external_flow.value==0 and full.net_investment_gain.value==30
+    assert full.modified_dietz.value==D('0.05')
+    assert ref._full_portfolio(p,rows[:-1],raw) is None
+    raw.events=(a,)
+    assert ref._full_portfolio(p,rows,raw) is None
+    raw.events=(a,b)
+    sources[0].accounts[0].principal_coverage='PARTIAL'
+    assert ref._full_portfolio(p,rows,raw) is None
+
+
+def test_approved_window_preferred_to_later_reference_and_partial_sum_is_not_whole():
+    p = Period(start=date(2026,12,1),end=date(2026,12,13))
+    w=N(period=p,opening=D(100),closing=D(130),flows=[N(day=p.start,amount=D(20))],opening_date=p.start,closing_date=date(2026,12,12),evidence=('hash',))
+    rows=ref._reviewed_rows(p,{'IBKR':('native',N(reviewed=[w]))},[Row('IBKR',D(100),D(140),(), 'proxy')])
+    assert rows[0].closing==130 and rows[0].flows==((p.start,D(20)),)
+    perf=ref.returns(rows,p).model_dump(mode='json')
+    accounts=[{'source':'IBKR','conditional_estimate':{'source_coverage':'BOUND_ACCOUNT','performance':perf}},
+              {'source':'CMB_CHAOCHAOBAO','bank_approximation':{'native_investment_gain':'0'}},
+              {'source':'HSBC_ONE','bank_approximation':{'native_investment_gain':'0'}}]
+    result=ref._portfolio_reference(accounts,p,rows,N(sources=[],events=[]))
+    assert result['covered_gain_subtotal']['value']=='10'
+    assert [c['source'] for c in result['covered_gain_subtotal']['included']]==['IBKR','CMB_CHAOCHAOBAO']
+    assert result['full_six_source_net_gain']['value'] is None
+    assert result['covered_gain_subtotal']['modified_dietz']['value'] is None
+
+
+def test_bank_approximation_alone_does_not_create_zero_portfolio_subtotal():
+    p=Period(start=date(2026,12,20),end=date(2026,12,21))
+    out=ref._portfolio_reference([{'source':'CMB_CHAOCHAOBAO','bank_approximation':{'native_investment_gain':'0'}}],p,[],N(sources=[],events=[]))
+    assert out['covered_gain_subtotal']['value'] is None
+    assert out['covered_gain_subtotal']['included'][0]['value']=='0'
+
+
+def test_same_manual_anchor_and_new_market_observation_qualifies_only_conditional_guojin():
+    before=AssetMark(D(100),'manual',{},True,('Run 1',),manual_anchor='a'*64,valuation_day=date(2026,12,18))
+    after=AssetMark(D(110),'manual',{},True,('Run 2',),manual_anchor='a'*64,valuation_day=date(2026,12,21))
+    row=ref._manual_guojin_row(N(account_ref='g'),before,after,N(events=[]))
+    assert row.opening==100 and row.closing==110 and row.flows==()
+    assert 'ASSUMES_NO_UNRECORDED_MANUAL_ACCOUNT_ACTIVITY' in row.assumptions
+    result=ref.returns([row],Period(start=date(2026,12,21),end=date(2026,12,22)))
+    assert result.net_external_flow.status=='ESTIMATED'
+    assert ref._manual_guojin_row(N(account_ref='g'),before,after,N(events=[N(account_ref='g')])) is None
+    assert ref._manual_guojin_row(N(account_ref='g'),before,before,N(events=[])) is None
+
+
+def test_bound_spot_failure_cannot_reenter_generic_mark_estimate(monkeypatch):
+    start, end = date(2026, 12, 13), date(2026, 12, 20)
+    period = Period(start=start, end=end)
+    book = N(account_ref="d", reviewed=())
+    raw = inputs({"d": [cash(100)]}, {"d": [cash(110)]}, start=start, end=end)
+    monkeypatch.setattr(ref, "read_period_inputs", lambda *_: raw)
+    monkeypatch.setattr(ref, "bound_books", lambda *_: {"BINANCE_SPOT": ("native", book)})
+    monkeypatch.setattr(ref, "marks", lambda *args: {"BINANCE_SPOT": AssetMark(D(100), "reference", {})})
+    monkeypatch.setattr(ref, "account_rows", lambda *args, **kwargs: ([], {"BINANCE_SPOT": "wallet conflict"}))
+    monkeypatch.setattr(ref, "priced_sources", lambda *args: ([], [], []))
+
+    def fallback(source, *args):
+        assert source != "BINANCE_SPOT", "bound wallet rejection must not fall back"
+        return None
+
+    monkeypatch.setattr(ref, "_qualified_mark_row", fallback)
+    out = ref.project(None, 1, None, N(effective_period=period, evidence_digest="formal"))
+    spot = next(x for x in out["accounts"] if x["source"] == "BINANCE_SPOT")
+    assert spot["conditional_estimate"] is None and spot["reason"] == "wallet conflict"

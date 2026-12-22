@@ -3,6 +3,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
+from hashlib import sha256
 import json
 
 from app.models import WealthItem, WealthItemSnapshot
@@ -20,6 +21,8 @@ class AssetMark:
     evidence_refs: tuple[str, ...] = ()
     native_balances: dict[str, Decimal] | None = None
     fx_rates: dict[str, Decimal] | None = None
+    manual_anchor: str | None = None
+    valuation_day: date | None = None
 
 
 def _number(value):
@@ -192,9 +195,18 @@ def _manual_guojin_mark(session, run, receipt, native, day):
     if market_days:
         detail += f"；行情日 {min(market_days)}–{max(market_days)}"
     valuation_day = max(market_days) if market_days else _market_day(cash_at)
-    return valuation_day, AssetMark(sum(categories.values()), detail, dict(categories),
-                                                  bool(cash_known and not missing and receipt.get("complete") is True
-                                                       and len(receipt.get("manual_inventory", ())) == count), (f"Run {run.id}",))
+    complete = bool(cash_known and not missing and receipt.get("complete") is True
+                    and len(receipt.get("manual_inventory", ())) == count)
+    anchor = None
+    if (complete and receipt.get("ownership_mode") == "USER_CONFIRMED" and type(receipt.get("version")) is int
+            and _before(receipt.get("position_confirmed_at"), cutoff)):
+        facts = {key: receipt.get(key) for key in ("version", "position_confirmed_at", "positions_as_of",
+                 "cash_as_of", "cash_balance_cny")}
+        facts["inventory"] = sorted((row["symbol"], str(row["quantity"]), str(row.get("available_quantity")))
+                                    for row in receipt["manual_inventory"])
+        anchor = sha256(json.dumps(facts, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+    return valuation_day, AssetMark(sum(categories.values()), detail, dict(categories), complete,
+                                    (f"Run {run.id}",), manual_anchor=anchor, valuation_day=valuation_day)
 
 
 def guojin_mark(session, pid, owner, day):
