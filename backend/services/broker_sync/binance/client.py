@@ -70,6 +70,29 @@ HISTORY_PARAMS = {
     "/sapi/v1/capital/withdraw/history": {"startTime", "endTime", "offset", "limit"},
     "/sapi/v1/asset/transfer": {"type", "startTime", "endTime", "current", "size"},
 }
+EARN_PREFIX = "/sapi/v1/simple-earn/flexible/"
+EARN_PARAMS = {
+    EARN_PREFIX + "list": {"asset", "current", "size"},
+    EARN_PREFIX + "position": {"asset", "current", "size"},
+    EARN_PREFIX + "history/rewardsRecord": {"asset", "type", "startTime", "endTime", "current", "size"},
+    EARN_PREFIX + "history/subscriptionRecord": {"asset", "startTime", "endTime", "current", "size"},
+    EARN_PREFIX + "history/redemptionRecord": {"asset", "startTime", "endTime", "current", "size"},
+}
+
+
+def _valid_earn_parameters(path, params):
+    if set(params) != EARN_PARAMS[path] or params["asset"] != "USDT":
+        return False
+    if any(type(params[k]) is not int for k in ("current", "size")) or not 1 <= params["current"] <= 20 or not 1 <= params["size"] <= 100:
+        return False
+    if "type" in params and params["type"] not in {"ALL", "REALTIME", "BONUS", "REWARDS"}:
+        return False
+    if "startTime" not in params:
+        return True
+    return (type(params["startTime"]) is int and type(params["endTime"]) is int
+            and 0 < params["startTime"] <= params["endTime"] < params["startTime"] + 30 * 86400000)
+
+
 SPOT_TRANSFER_TYPES = frozenset({
     "MAIN_FUNDING", "FUNDING_MAIN", "MAIN_MARGIN", "MARGIN_MAIN",
     "MAIN_UMFUTURE", "UMFUTURE_MAIN", "MAIN_CMFUTURE", "CMFUTURE_MAIN",
@@ -98,7 +121,7 @@ def _valid_history_parameters(path, params):
 class BinanceReadonlyClient:
     HOST = "https://api.binance.com"
     PUBLIC = {"/api/v3/time", "/api/v3/ticker/price", "/api/v3/aggTrades", "/api/v3/ticker/24hr", "/api/v3/klines"}
-    SIGNED = {"/api/v3/account", "/api/v3/myTrades", "/api/v3/openOrders"} | HISTORY_PARAMS.keys()
+    SIGNED = {"/api/v3/account", "/api/v3/myTrades", "/api/v3/openOrders"} | HISTORY_PARAMS.keys() | EARN_PARAMS.keys()
 
     def __init__(self, config, *, transport=None, clock=time.time, sleep=time.sleep, timeout=6, attempts=2):
         self.config = config
@@ -173,8 +196,10 @@ class BinanceReadonlyClient:
             "/api/v3/ticker/24hr": {"symbol"},
             "/api/v3/klines": {"symbol", "interval", "limit", "startTime", "endTime"},
             **HISTORY_PARAMS,
+            **EARN_PARAMS,
         }[path]
-        if set(params) - allowed or (path in HISTORY_PARAMS and not _valid_history_parameters(path, params)):
+        if (set(params) - allowed or (path in HISTORY_PARAMS and not _valid_history_parameters(path, params))
+                or (path in EARN_PARAMS and not _valid_earn_parameters(path, params))):
             raise ValueError("BINANCE_PARAMETER_REJECTED")
         if path == "/api/v3/openOrders" and params.get("symbol") != "BTCUSDT":
             raise ValueError("BINANCE_SYMBOL_UNSUPPORTED")
