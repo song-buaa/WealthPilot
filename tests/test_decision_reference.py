@@ -124,3 +124,19 @@ def test_bound_spot_failure_cannot_reenter_generic_mark_estimate(monkeypatch):
     out = ref.project(None, 1, None, N(effective_period=period, evidence_digest="formal"))
     spot = next(x for x in out["accounts"] if x["source"] == "BINANCE_SPOT")
     assert spot["conditional_estimate"] is None and spot["reason"] == "wallet conflict"
+
+
+def test_bank_observed_deposit_cannot_be_overridden_by_generic_zero_principal():
+    p = Period(start=date(2026,12,21), end=date(2026,12,22))
+    source="CMB_CHAOCHAOBAO"
+    before=AssetMark(D(100),"opening",{},False)
+    after=AssetMark(D(200),"closing",{},False)
+    generic=Row(source,D(100),D(200),(),"generic")
+    facts={"reconciled_observed_flow":D(100), "evidence_refs":["proof"], "assumptions":[],
+           "observed_flows":[dict(event_ref="notice",business_date=p.start.isoformat(),currency="CNY",
+                                  cny_amount=D(100),native_amount=D(100))]}
+    result=ref._bank_row_with_observations(source,before,after,facts,generic,[])
+    assert ref.returns([result],p).net_investment_gain.value==0
+    assert not result.principal_reconciled
+    facts["reconciled_observed_flow"]=None
+    assert ref._bank_row_with_observations(source,before,after,facts,generic,[]) is None

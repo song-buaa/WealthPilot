@@ -78,6 +78,33 @@ def _bank_observed_row(source, before, after, facts):
                ("OBSERVED_BANK_FLOWS_RECONCILED_NOT_FULL_COVERAGE",))
 
 
+def _bank_row_with_observations(source, before, after, facts, generic, events):
+    observed = _bank_observed_row(source, before, after, facts)
+    if not facts["observed_flows"]:
+        return generic
+    # The same raw event identity is required to corroborate a formal principal
+    # projection. A similar amount/date from an independent bank notice cannot
+    # implicitly certify the generic row or portfolio scope.
+    by_ref = {event.event_ref: event for event in events}
+    verified = True
+    for flow in facts["observed_flows"]:
+        event = by_ref.get(flow["event_ref"])
+        if (event is None or event.quality == "UNKNOWN" or event.currency != flow["currency"]
+                or event.native_amount != flow["native_amount"]
+                or event.business_date is None or event.business_date.isoformat() != flow["business_date"]):
+            verified = False
+            break
+    if generic is not None and verified and observed is not None:
+        def daily(flows):
+            result = defaultdict(Decimal)
+            for day, amount in flows:
+                result[day] += amount
+            return dict(result)
+        if daily(generic.flows) == daily(observed.flows):
+            return generic
+    return observed
+
+
 def _reviewed_rows(period, owners, rows):
     """Prefer an exact previously accepted CNY window to a later proxy calculation."""
     selected = {row.source: row for row in rows}
@@ -286,10 +313,15 @@ def project(session, pid, folder, result):
                 facts = bank_decision_facts(session, pid, source, period, owners=owners,
                                             period_events=raw.events, opening=before, closing=after)
                 bank_facts[source] = to_jsonable_python(facts)
-                if not any(row.source == source for row in rows):
-                    candidate = _bank_observed_row(source, before, after, facts)
-                    if candidate is not None:
-                        rows.append(candidate)
+                generic = next((row for row in rows if row.source == source), None)
+                candidate = _bank_row_with_observations(
+                    source, before, after, facts, generic,
+                    [event for event in raw.events if event.account_ref in source_accounts[source]])
+                rows = [row for row in rows if row.source != source]
+                if candidate is not None:
+                    rows.append(candidate)
+                elif generic is not None:
+                    notes[source] = "独立银行通知与通用本金资格未充分一致，暂不计算账户收益"
             except INVALID:
                 bank_facts[source] = {"qualification": "REFERENCE_PARTIAL",
                                       "reasons": ["BANK_OBSERVATIONS_UNAVAILABLE"]}
