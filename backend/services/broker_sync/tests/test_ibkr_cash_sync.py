@@ -75,3 +75,13 @@ def test_missing_cash_cannot_turn_holdings_refresh_into_cash_deletion(monkeypatc
     c.get_positions.return_value=[{'synthetic':'not converted'}]
     with pytest.raises(ValueError,match='INCOMPLETE_SOURCE'):
         SnowballSyncService(c).fetch_positions()
+
+
+def test_native_net_liquidation_is_forwarded_without_another_request(monkeypatch):
+    configure(monkeypatch); c=client()
+    nav=dict(amount='150.0',currency='USD',scope='ACCOUNT',source='IBKR_ACCOUNT_DOWNLOAD_NET_LIQUIDATION',
+             account_bound=True,observed_at='2026-12-01T12:00:00+00:00',effective_at=None)
+    c.get_account_info.return_value['native_net_liquidation']=nav
+    service=SnowballSyncService(c); service.fetch_positions()
+    assert service._source_metadata['native_net_liquidation']==nav
+    c.get_account_info.assert_called_once()

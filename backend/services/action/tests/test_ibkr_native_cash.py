@@ -76,3 +76,22 @@ def test_concurrent_account_downloads_are_serialized():
     async def run():
         return await asyncio.gather(a._fresh_account_values(),a._fresh_account_values())
     assert len(asyncio.run(run()))==2
+
+
+@pytest.mark.parametrize('navs,expected', [
+    ([row('NetLiquidation', 150, 'USD')], True),
+    ([row('NetLiquidation', 150, 'USD'), row('NetLiquidation', 150, 'BASE')], True),
+    ([row('NetLiquidation', 150, 'BASE')], False),
+    ([row('NetLiquidation', 150, 'USD'), row('NetLiquidation', 1000, 'HKD')], False),
+    ([row('NetLiquidation', 150, 'USD'), row('NetLiquidation', 151, 'USD')], False),
+    ([row('NetLiquidation', 'NaN', 'USD')], False),
+])
+def test_native_net_liquidation_keeps_only_unambiguous_currency(navs, expected):
+    a=adapter([row('CashBalance', 120), *navs])
+    result=a.get_account_info()
+    assert ('native_net_liquidation' in result) is expected
+    if expected:
+        assert result['native_net_liquidation']==dict(amount='150.0', currency='USD', scope='ACCOUNT',
+            source='IBKR_ACCOUNT_DOWNLOAD_NET_LIQUIDATION', account_bound=True,
+            observed_at=result['account_queried_at'], effective_at=None)
+    a._ib.reqAccountUpdatesAsync.assert_awaited_once()

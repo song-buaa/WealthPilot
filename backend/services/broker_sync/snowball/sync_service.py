@@ -100,6 +100,8 @@ class SnowballSyncService:
                     "price_as_of":"IBKR_PORTFOLIO_PRICE_TIME_UNSUPPORTED",
                     "cash_as_of":"IBKR_ACCOUNT_VALUE_TIME_UNSUPPORTED"},
                 "price_as_of":None, "issues":["BROKER_VALUATION_TIME_UNKNOWN"] if raw_positions else []}
+            if account_info.get("native_net_liquidation"):
+                self._source_metadata["native_net_liquidation"] = account_info["native_net_liquidation"]
             return self.adapter.to_positions(
                 raw_positions,
                 account_info.get("cash_balances", []),
