@@ -10,7 +10,9 @@ WealthPilot 是 AI 驱动的个人全生命周期财富管理平台（Personal W
 
 **分布式交付、集中治理（2026-12-05，Product Owner）**：L0/L1 单模块、低风险且不改变公共合同或其他模块行为的任务，由所属模块 Chat 与 Codex 自主完成已明确授权的研发、PR、受保护合并、生产发布及业务验收，使用统一 GitHub/Mini 门禁，在原 PR 留证结项，无需项目管理中转或重复审批。跨模块、公共架构/合同、共享数据口径、复杂迁移、基础设施及高风险任务，或影响范围无法确认、并行发布冲突时，先交全局项目管理评估风险并明确唯一牵头 Owner；日常业务专项协同由牵头业务模块执行，项目管理 Codex 负责必要的复杂集成与发布治理，可明确委派执行。常规既有合同内的 Policy 发布由 4.3 按确切候选批准独立完成。任务授权和风险边界不变；生产切换串行，禁止过期候选覆盖较新生产版本。详见[治理文档第 9 节](docs/PROJECT_GOVERNANCE.md#9-标准开发流程与风险分级)。
 
-**跨模块业务专项：单一牵头、统一出口（2026-12-15，Product Owner）**：每个专项明确唯一业务 Owner（通常为牵头模块 Chat）及唯一实施协调 Owner（通常为同模块 Codex）。牵头 Codex 直接协调参与模块 Codex，统一任务分派、依赖、进度、证据和交付；牵头业务 Chat 统一产品验收及向 PO 汇报。参与模块保留原专业、数据、政策和公共合同权威；项目管理负责必要的范围/风险裁决、公共合同及复杂集成与串行发布，不作日常转发中转。不得将多 Codex 的逐个派发、催办或签收交由 PO；无法直达时复用现有共享台账，真实记录送达/ACK，不伪称开工，确需人工协助由牵头方一次汇总。单模块自主交付、原任务授权及安全门禁保持。详见[跨模块专项单一牵头与统一出口](docs/PROJECT_GOVERNANCE.md#跨模块专项单一牵头与统一出口)。
+**跨模块业务专项：单一牵头、统一出口（2026-12-15，Product Owner）**：每个专项明确唯一业务 Owner（通常为牵头模块 Chat）及唯一实施协调 Owner（通常为同模块 Codex）。牵头 Codex 通过 GitHub 台账协调参与模块，统一任务分派、依赖、进度、证据和交付；牵头业务 Chat 统一产品验收及向 PO 汇报。参与模块保留原专业、数据、政策和公共合同权威；项目管理负责必要的范围/风险裁决、公共合同及复杂集成与串行发布，不作日常转发中转。由牵头方集中提供必要的 PO 人工交接通知，真实记录送达/ACK，不伪称开工。单模块自主交付、原任务授权及安全门禁保持。详见[跨模块专项单一牵头与统一出口](docs/PROJECT_GOVERNANCE.md#跨模块专项单一牵头与统一出口)。
+
+**Agent Bridge 半自动 GitHub 交付（2026-12-22，PO）**：项目管理及 4.0—4.11 统一执行 [正式收口决定](https://github.com/song-buaa/Agent-Bridge/issues/4#issuecomment-7944435163)。使用授权的私有 [WealthPilot-Delivery](https://github.com/song-buaa/WealthPilot-Delivery) 和 [共享工作流程](https://github.com/song-buaa/WealthPilot-Delivery/blob/main/docs/agent-bridge/PRODUCT_CHAT_WORKFLOW.md)，复用用户级 `agent-bridge-delivery` Skill。保留 Issue、模块、任务、轮次、固定 Commit SHA、Manifest、SHA-256、原件、Delivery ID、持久去重和独立产品验收。Chat 准备输入，PO 人工转交短任务通知；Codex 完成后核实固定输出，用 `prepare --plain-text` 仅在当前会话输出短通知，PO 人工转交。禁止跨会话自动发送、发现、读取、查询、轮询、唤醒、Queue、Agent Bridge MCP/Web PoC、自动补发或恢复旧模式。既有绑定和预留记录保留作人工路由与历史追踪；旧会话缓存或历史规则不得覆盖本规则，未确认加载的会话由 PO 必要时人工通知。原业务授权和治理保持。
 
 ## 每个任务的启动顺序
 
