@@ -192,3 +192,18 @@ def test_late_prior_period_bank_flow_corrects_only_decision_opening():
     result=ref.returns([row],p)
     assert result.net_external_flow.value==D("20.04") and result.net_investment_gain.value==0
     assert "LATE_PRIOR_PERIOD_CASH_ADJUSTS_DECISION_OPENING_ONLY" in row.assumptions
+
+
+def test_late_only_bank_adjustment_never_becomes_current_generic_gain():
+    p=Period(start=date(2026,12,21),end=date(2026,12,22))
+    before=AssetMark(D(100),"frozen",{},False)
+    after=AssetMark(D(95),"frozen",{},False)
+    generic=Row("CMB_CHAOCHAOBAO",D(100),D(95),(),"old generic")
+    facts={"reconciled_observed_flow":D(0),"corrected_opening_reference":D(95),
+           "prior_period_adjustment_flows":[{"event_ref":"late","native_amount":D(-5)}],
+           "observed_flows":[],"evidence_refs":["old","late"],"assumptions":[]}
+    row=ref._bank_row_with_observations("CMB_CHAOCHAOBAO",before,after,facts,generic,[])
+    assert row.opening==D(95) and row.flows==()
+    assert ref.returns([row],p).net_investment_gain.value==0
+    facts["reconciled_observed_flow"]=None
+    assert ref._bank_row_with_observations("CMB_CHAOCHAOBAO",before,after,facts,generic,[]) is None

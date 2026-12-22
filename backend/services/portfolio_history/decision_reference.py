@@ -59,7 +59,8 @@ def _bank_observed_row(source, before, after, facts):
     if before is None or after is None or facts["reconciled_observed_flow"] is None:
         return None
     transfers = facts["observed_flows"]
-    if not transfers or any(t["cny_amount"] is None for t in transfers):
+    if ((not transfers and not facts.get("prior_period_adjustment_flows"))
+            or any(t["cny_amount"] is None for t in transfers)):
         return None
     flows = tuple((date.fromisoformat(t["business_date"]), t["cny_amount"]) for t in transfers)
     if sum((amount for _, amount in flows), Decimal(0)) != facts["reconciled_observed_flow"]:
@@ -85,6 +86,10 @@ def _bank_observed_row(source, before, after, facts):
 
 def _bank_row_with_observations(source, before, after, facts, generic, events):
     observed = _bank_observed_row(source, before, after, facts)
+    if facts.get("prior_period_adjustment_flows"):
+        # The independently observed late evidence may change the reference
+        # opening even when current-period activity is empty.
+        return observed
     if not facts["observed_flows"]:
         return generic
     # The same raw event identity is required to corroborate a formal principal
