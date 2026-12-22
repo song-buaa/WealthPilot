@@ -256,3 +256,22 @@ def test_daily_stale_ibkr_mark_is_not_a_second_net_asset(monkeypatch):
     assert account['opening']['value']=='105' and account['closing']['value'] is None
     assert account['older_broker_reference']['closing']['value']=='100'
     assert account['conditional_estimate'] is None
+
+
+def test_hsbc_replay_conflict_blocks_even_generic_formal_candidate(monkeypatch):
+    from backend.services.portfolio_history.bank_decision_facts import _result
+    start,end=date(2026,12,21),date(2026,12,22)
+    period=Period(start=start,end=end)
+    raw=inputs({'bank2':[cash(100)]},{'bank2':[cash(100)]},start=start,end=end)
+    fixed=AssetMark(D(100),'mark',{},False,('evidence',),{'HKD':D(125)},{'HKD':D('.8')})
+    monkeypatch.setattr(ref,'read_period_inputs',lambda *_:raw)
+    monkeypatch.setattr(ref,'bound_books',lambda *_:{})
+    monkeypatch.setattr(ref,'account_rows',lambda *_,**kw:([],{}))
+    monkeypatch.setattr(ref,'marks',lambda *a:{'HSBC_ONE':fixed})
+    monkeypatch.setattr(ref,'bank_decision_facts',lambda *a,**kw:_result('HSBC_ONE'))
+    monkeypatch.setattr(ref,'hsbc_notice_replay',lambda *a,**kw:(None,(),('HSBC_NOTICE_IDENTITY_CONFLICT',)))
+    monkeypatch.setattr(ref,'fx',lambda *a,**kw:(start,None,D(1)))
+    out=ref.project(None,1,None,N(effective_period=period,evidence_digest='formal'))
+    bank=next(a for a in out['accounts'] if a['source']=='HSBC_ONE')
+    assert bank['conditional_estimate'] is None
+    assert 'HSBC_NOTICE_IDENTITY_CONFLICT' in bank['bank_funding_reference']['reasons']

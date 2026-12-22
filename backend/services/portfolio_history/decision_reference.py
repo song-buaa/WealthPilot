@@ -17,7 +17,7 @@ from .weekly_assets import marks
 from .decision_snapshot import broker_observation, unchanged_ibkr_row, tiger_cash_row
 from .tiger_cash_bridge import read_tiger_cash_bridge
 from .bank_decision_facts import bank_decision_facts
-from .bank_balance_estimate import bank_balance_estimate, hsbc_notice_replay
+from .bank_balance_estimate import BANK_CONFLICTS, bank_balance_estimate, hsbc_notice_replay
 from .weekly_returns import DAY, INVALID, Row, account_rows, bound_books, fx, returns
 from .weekly_report import priced_sources
 from backend.services.weekly_investment.report_workflow import canonical
@@ -373,7 +373,8 @@ def project(session, pid, folder, result):
             before, after = opening.get(source), closing.get(source)
             try:
                 facts = bank_decision_facts(session, pid, source, period, owners=owners,
-                                            period_events=raw.events, opening=before, closing=after)
+                                            period_events=raw.events, opening=before, closing=after, include_late_observed=True)
+                replay_verified = source != "HSBC_ONE"
                 if source == "HSBC_ONE":
                     read_at = datetime.now(timezone.utc)
                     revised_before, prior_notices, initial_reasons = hsbc_notice_replay(
@@ -381,6 +382,7 @@ def project(session, pid, folder, result):
                     revised_after, final_notices, final_reasons = hsbc_notice_replay(
                         session, pid, period.end, after, read_at=read_at)
                     if revised_before is not None and revised_after is not None:
+                        replay_verified = True
                         before, after = revised_before, revised_after
                         opening[source], closing[source] = before, after
                         by_ref = {e['event_ref']: e for e in facts['observed_flows']}
@@ -396,6 +398,9 @@ def project(session, pid, folder, result):
                     [event for event in raw.events if event.account_ref in source_accounts[source]])
                 # The PO-approved residual is an account decision approximation,
                 # never a substitute for proof of the portfolio external flow.
+                conflict = bool(BANK_CONFLICTS.intersection(facts['reasons'])) or not replay_verified
+                if conflict:
+                    candidate = None
                 if candidate is None or candidate is not generic:
                     owned = [e for e in raw.events if e.account_ref in source_accounts[source]]
                     # A known principal leg remains a dated fact even if overall
@@ -416,7 +421,9 @@ def project(session, pid, folder, result):
                             else:
                                 conflicting_sources = True
                     # Non-routine bank income or fees need their own consistent treatment.
-                    qualified = (not conflicting_sources and before is not None and after is not None
+                    qualified = (not conflict and not conflicting_sources and before is not None and after is not None
+                                 and not (source == 'CMB_CHAOCHAOBAO' and
+                                          'CMB_SAME_ANCHOR_UNAVAILABLE' in facts['reasons'])
                                  and before.native_balances is not None and after.native_balances is not None
                                  and not any(e.kind in ('FEE', 'DIVIDEND', 'INTEREST', 'FINANCING_INTEREST', 'TAX', 'FX_CONVERSION') for e in owned))
                     estimated, detail = bank_balance_estimate(source, period, before, after, facts,

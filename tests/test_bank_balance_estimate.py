@@ -85,3 +85,24 @@ def test_hsbc_late_import_original_notice_updates_reference_only(monkeypatch):
         assert not reasons and len(flows)==2
         assert revised.native_balances['HKD']==D('99.98') and before.native_balances['HKD']==100
         assert revised.amount==D('79.984')
+
+
+def test_single_day_implied_principal_has_half_weight_and_no_claimed_date():
+    period = Period(start=date(2026,12,21),end=date(2026,12,22))
+    before=mark({'HKD':'100'},{'HKD':'.8'})
+    after=mark({'HKD':'200'},{'HKD':'.9'})
+    row, detail=bank_balance_estimate('HSBC_ONE',period,before,after,{},endpoints_qualified=True)
+    assert detail['implied_flows'][0]['weight_date'] is None
+    assert detail['implied_flows'][0]['dietz_weight']==D('.5')
+    performance=returns([row],period)
+    assert performance.net_investment_gain.value==15
+    assert performance.modified_dietz.value==D(15)/D('122.5')
+
+
+def test_bank_identity_or_baseline_conflict_disallows_residual_inference():
+    before=mark({'HKD':'100'},{'HKD':'.8'})
+    after=mark({'HKD':'200'},{'HKD':'.9'})
+    for reason in ('HSBC_NOTICE_IDENTITY_CONFLICT','HSBC_NOTICE_BASELINE_OVERLAP_UNVERIFIED',
+                   'HSBC_HISTORICAL_COMPONENTS_UNQUALIFIED'):
+        row, detail=bank_balance_estimate('HSBC_ONE',P,before,after,{'reasons':[reason]},endpoints_qualified=True)
+        assert row is None and 'BANK_FACT_CONFLICT_UNRESOLVED' in detail['reasons']

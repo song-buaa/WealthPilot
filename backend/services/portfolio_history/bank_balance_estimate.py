@@ -10,6 +10,14 @@ from decimal import Decimal
 from .weekly_returns import Row
 
 ZERO = Decimal(0)
+BANK_CONFLICTS = frozenset({
+    'BANK_OWNER_UNVERIFIED', 'CMB_PENDING_OR_WITHHELD_NOTICES', 'CMB_SOURCE_IDENTITY_CONFLICT',
+    'HSBC_PERIOD_EVENT_CONFLICT', 'HSBC_DUPLICATE_NOTICE_IDENTITY', 'HSBC_NOTICE_DIRECTION_UNVERIFIED',
+    'HSBC_NOTICE_IDENTITY_CONFLICT', 'HSBC_NOTICE_BASELINE_OVERLAP_UNVERIFIED',
+    'HSBC_HISTORICAL_COMPONENTS_UNQUALIFIED', 'HSBC_HISTORICAL_COMPONENTS_UNAVAILABLE',
+    'HSBC_HKD_SAVINGS_SCOPE_UNVERIFIED', 'HSBC_MARK_COMPONENT_MISMATCH',
+    'HSBC_NOTICE_SCAN_LIMIT', 'HSBC_NOTICE_NEGATIVE_SAVINGS_UNVERIFIED',
+})
 
 
 def _valid_mark(mark):
@@ -43,10 +51,7 @@ def bank_balance_estimate(source, period, opening, closing, facts, *,
     if not endpoints_qualified or not _valid_mark(opening) or not _valid_mark(closing):
         detail['reasons'].append('BANK_ENDPOINT_BALANCES_UNQUALIFIED')
         return None, detail
-    if any(reason in facts.get('reasons', ()) for reason in (
-            'CMB_PENDING_OR_WITHHELD_NOTICES', 'CMB_SOURCE_IDENTITY_CONFLICT',
-            'HSBC_PERIOD_EVENT_CONFLICT', 'HSBC_DUPLICATE_NOTICE_IDENTITY',
-            'HSBC_NOTICE_DIRECTION_UNVERIFIED')):
+    if BANK_CONFLICTS.intersection(facts.get('reasons', ())):
         detail['reasons'].append('BANK_FACT_CONFLICT_UNRESOLVED')
         return None, detail
     if period.start >= period.end:
@@ -124,15 +129,17 @@ def bank_balance_estimate(source, period, opening, closing, facts, *,
         detail['internal_fx'].append(exchange)
         evidence.update(exchange['evidence_refs'])
     midpoint = period.start + timedelta(days=(period.end-period.start).days//2)
+    midpoint_indices = []
     for currency in sorted(currencies):
         residual = final[currency] - initial[currency] - observed[currency] - converted[currency]
         if not residual:
             continue
         rate = (opening.fx_rates[currency] + closing.fx_rates[currency])/2
         cny = residual * rate
+        midpoint_indices.append(len(flows))
         flows.append((midpoint, cny))
         detail['implied_flows'].append(dict(currency=currency, native_amount=residual, cny_amount=cny,
-            weight_date=midpoint.isoformat(), fx_rate=rate, date_precision='ESTIMATED_MIDPOINT',
+            weight_date=None, dietz_weight=Decimal('0.5'), fx_rate=rate, date_precision='ESTIMATED_MIDPOINT',
             qualification='BALANCE_IMPLIED_FLOW', transfer_scope='UNKNOWN'))
     detail['native_gain'] = {currency: ZERO for currency in currencies}
     detail['observed_flow_cny'] = sum((f['cny_amount'] for f in detail['observed_flows']), ZERO)
@@ -149,7 +156,8 @@ def bank_balance_estimate(source, period, opening, closing, facts, *,
     return Row(source, initial_value, closing.amount, tuple(flows),
                '银行两端参考余额与已知资金事实，原币利息零近似；未证差额仅作估算',
                tuple(sorted(evidence)), tuple(detail['assumptions']) +
-               ('OBSERVED_BANK_FLOWS_RECONCILED_NOT_FULL_COVERAGE',)), detail
+               ('OBSERVED_BANK_FLOWS_RECONCILED_NOT_FULL_COVERAGE',),
+               midpoint_flow_indices=tuple(midpoint_indices)), detail
 
 
 def hsbc_notice_replay(session, pid, day, mark, *, read_at):

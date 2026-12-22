@@ -51,10 +51,11 @@ class Row:
     evidence_refs: tuple[str, ...] = ()
     assumptions: tuple[str, ...] = ()
     principal_reconciled: bool = False
+    midpoint_flow_indices: tuple[int, ...] = ()
 
 
 def returns(rows, period):
-    events = [PeriodEvent(event_ref=str(i), account_ref=r.source, kind="EXTERNAL_CASH",
+    events = [PeriodEvent(event_ref=f"{r.source}:{i}", account_ref=r.source, kind="EXTERNAL_CASH",
                           business_date=day, cny_amount=value, quality="ESTIMATE")
               for r in rows for i, (day, value) in enumerate(r.flows)]
     if not rows or any(not period.start <= e.business_date < period.end for e in events):
@@ -62,7 +63,8 @@ def returns(rows, period):
     if len({r.source for r in rows}) != len(rows):
         raise ValueError("DUPLICATE_SOURCE")
     result = _returns(_metric(sum(r.opening for r in rows), "ESTIMATED"),
-                      _metric(sum(r.closing for r in rows), "ESTIMATED"), events, period, ())
+                      _metric(sum(r.closing for r in rows), "ESTIMATED"), events, period, (),
+                      midpoint_event_refs=frozenset(f"{r.source}:{i}" for r in rows for i in r.midpoint_flow_indices))
     if not events:
         # An empty conditional flow list is a scoped assumption, not a formal
         # proof that the account had no unrecorded principal movement.
