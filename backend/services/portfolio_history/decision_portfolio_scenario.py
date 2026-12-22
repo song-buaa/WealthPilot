@@ -127,10 +127,8 @@ def external_flow_scenario(period, rows, raw, rates, *, assumed_transfer=None):
     for row in rows:
         for i, flow in enumerate(row.flows):
             key=(row.source,i)
-            if event.event_ref in matched_event_refs:
-                continue
             if key in removed:
-                return None
+                continue
             if i in row.midpoint_flow_indices:
                 midpoint.append(len(external))
             if key not in verified_external:
