@@ -140,3 +140,24 @@ def test_bank_observed_deposit_cannot_be_overridden_by_generic_zero_principal():
     assert not result.principal_reconciled
     facts["reconciled_observed_flow"]=None
     assert ref._bank_row_with_observations(source,before,after,facts,generic,[]) is None
+
+
+def test_fresh_paired_snapshot_references_replace_flat_stale_nav_without_awarding_gain(monkeypatch):
+    from backend.services.portfolio_history.decision_snapshot import BrokerObservation
+    start,end=date(2026,12,21),date(2026,12,22)
+    period=Period(start=start,end=end)
+    raw=inputs({"b":[cash(100)]},{"b":[cash(100)]},start=start,end=end)
+    monkeypatch.setattr(ref,"read_period_inputs",lambda *_:raw)
+    book=N(account_ref="b",reviewed=())
+    monkeypatch.setattr(ref,"bound_books",lambda *_:{"TIGER":("native",book)})
+    monkeypatch.setattr(ref,"marks",lambda *_:{"TIGER":AssetMark(D(100),"old NAV",{})})
+    def observation(session,pid,source,owner,record,day):
+        return BrokerObservation(AssetMark(D(110 if day==start else 120),"snapshot",{},False),
+                                 1 if day==start else 2,{},{},"2026-12-20T14:00:00",False)
+    monkeypatch.setattr(ref,"broker_observation",observation)
+    monkeypatch.setattr(ref,"account_rows",lambda *_,**kw:([],{}))
+    monkeypatch.setattr(ref,"priced_sources",lambda *_:([],[],[]))
+    out=ref.project(None,1,None,N(effective_period=period,evidence_digest="formal"))
+    account=next(a for a in out["accounts"] if a["source"]=="TIGER")
+    assert account["opening"]["value"]=="110" and account["closing"]["value"]=="120"
+    assert account["opening"]["status"]=="PARTIAL" and account["conditional_estimate"] is None
