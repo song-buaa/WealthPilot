@@ -1,0 +1,203 @@
+"""Trade evidence for the V2 report, independent of period return eligibility."""
+from datetime import datetime, timezone
+from decimal import Decimal
+
+from .daily_state import BJT
+from .period_inputs import _opaque
+from .query import history_account_ref, query
+from .sources import MAX_EVENTS, number
+from .weekly_returns import boundary
+
+BROKERS = {'IBKR': 'ibkr', 'TIGER': 'tiger', 'GUOJIN': 'guojin', 'BINANCE_SPOT': 'binance'}
+
+
+def _instant(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+        return stamp.astimezone(timezone.utc) if stamp.utcoffset() is not None else None
+    except ValueError:
+        return None
+
+
+def _covers(intervals, start, end):
+    cursor = start
+    for left, right in sorted(intervals):
+        if left <= cursor < right:
+            cursor = right
+    return cursor >= end
+
+
+def _realized(item, moving_pnl):
+    if item['side'] != 'SELL':
+        return None
+    if (item.get('broker_realized_pnl') is not None and item.get('broker') == 'ibkr'
+            and any(proof['source'] == 'ibkr_flex' for proof in item.get('evidence_sources', []))
+            and (item.get('source') == 'ibkr_flex' or item.get('field_evidence', {}).get('broker_realized_pnl'))):
+        return {'amount': item['broker_realized_pnl'], 'currency': item['currency'],
+                'status': 'FACT', 'basis': 'BROKER_REPORTED_REALIZED_PNL', 'fee_treatment': 'AS_REPORTED'}
+    if moving_pnl is not None:
+        return {'amount': moving_pnl, 'currency': item['currency'], 'status': 'ESTIMATED',
+                'basis': 'SYSTEM_MOVING_WEIGHTED_AVERAGE', 'fee_treatment': 'KNOWN_TRADE_FEES_INCLUDED'}
+    return {'amount': None, 'currency': item['currency'], 'status': 'UNKNOWN', 'basis': 'COST_OR_COVERAGE_UNPROVEN'}
+
+
+def _trade(event, item, pnl):
+    when = _instant(event.get('event_at'))
+    currency = event.get('currency')
+    quantity, price = event.get('quantity'), event.get('price')
+    multiplier = event.get('multiplier')
+    if quantity is not None and price is not None and multiplier is not None:
+        gross = number(abs(Decimal(str(quantity)) * Decimal(str(price)) * Decimal(str(multiplier))))
+    else:
+        gross = None
+    actual_quote = item.get('quote_quantity') if item.get('source_channel') == 'binance_spot' else None
+    return {'event_ref': event['event_ref'], 'source_event_id': event.get('source_event_id'),
+            'source': event['source_type'], 'account_ref': event['account_ref'],
+            'instrument_ref': event.get('instrument_ref'), 'symbol': event.get('symbol') or item.get('symbol'),
+            'direction': event.get('direction'), 'quantity': quantity, 'price': price, 'multiplier': multiplier,
+            'currency': currency, 'gross_calculated_amount': gross,
+            'source_reported_quote_amount': actual_quote, 'quote_currency': item.get('quote_asset') if actual_quote is not None else None,
+            'amount_basis': 'BROKER_REPORTED_QUOTE' if actual_quote is not None else 'CALCULATED_GROSS_NOT_SETTLEMENT' if gross is not None else 'UNKNOWN',
+            'broker_execution_id': item.get('source_trade_id') or item.get('external_id'),
+            'source_amount_currency': currency, 'cost_basis_broker_reported': item.get('broker_cost_basis'),
+            'fx_reference': item.get('fx') if item.get('fx') and item['fx'].get('rate_date') == item.get('fx_date') else None,
+            'source_time_raw': item.get('source_time_raw') or event.get('source_time_raw'),
+            'source_timezone': item.get('source_timezone') or event.get('source_timezone'),
+            'source_local_date': item.get('source_local_date'), 'time_precision': event.get('date_precision'),
+            'executed_at_utc': when.isoformat() if when else None,
+            'executed_at_bjt': when.astimezone(BJT).isoformat() if when else None,
+            'business_date': event.get('business_date'), 'commission': event.get('commission'),
+            'commission_currency': event.get('commission_currency'), 'taxes': event.get('taxes'),
+            'fees_status': 'KNOWN' if event.get('commission') is not None and event.get('commission_currency') and event.get('taxes') is not None else 'PARTIAL',
+            'source_ref': event.get('source_ref'), 'evidence_refs': event.get('evidence_refs') or [event.get('evidence_ref')],
+            'source_sha256': sorted({proof['source_sha256'] for proof in item.get('evidence_sources', [])}),
+            'realized_pnl': _realized({**item, 'side': event.get('direction'), 'currency': currency}, pnl),
+            'buy_since_fill_pnl': {'status': 'UNKNOWN', 'amount': None, 'reason': 'HISTORICAL_RETENTION_OR_PRICE_UNPROVEN'} if event.get('direction') == 'BUY' else None}
+
+
+def _buy_marks(trades, raw, complete_accounts, cutoff):
+    if raw.closing_boundary is None:
+        return
+    for group in raw.closing_boundary.payload.sources:
+        for account in group.accounts:
+            if account.account_ref not in complete_accounts or account.coverage != 'COMPLETE':
+                continue
+            rows = [r for r in trades if r['account_ref'] == account.account_ref]
+            for row in rows:
+                if row['direction'] != 'BUY' or not row['instrument_ref'] or not row['executed_at_utc']:
+                    continue
+                instrument = row['instrument_ref']
+                same = [r for r in rows if r['instrument_ref'] == instrument]
+                if any(r['direction'] != 'BUY' or not r['executed_at_utc'] or r['quantity'] is None or str(r['multiplier']) != '1' for r in same):
+                    continue
+                if any(e.account_ref == account.account_ref and e.kind in {'SECURITY_TRANSFER', 'CORPORATE_ACTION', 'SCOPE_CHANGE', 'RECLASSIFICATION'} for e in raw.events):
+                    continue
+                matches = [c for c in account.components if c.kind == 'SECURITY' and c.instrument_ref == instrument]
+                if len(matches) != 1:
+                    continue
+                mark = matches[0]
+                price_at, quantity_at = _instant(mark.price_at), _instant(mark.effective_at)
+                if (mark.quality != 'FACT' or mark.currency != row['currency'] or mark.quantity is None
+                        or mark.native_market_value is None or mark.quantity <= 0 or not price_at or not quantity_at
+                        or not max(_instant(r['executed_at_utc']) for r in same) <= min(price_at, quantity_at)
+                        or max(price_at, quantity_at) >= cutoff or not mark.source_ref or row['price'] is None
+                        or sum(Decimal(str(r['quantity'])) for r in same) > mark.quantity
+                        or any(r['commission_currency'] not in {None, r['currency']} for r in same)):
+                    continue
+                gain = (mark.native_market_value / mark.quantity - Decimal(str(row['price']))) * Decimal(str(row['quantity']))
+                row['buy_since_fill_pnl'] = {'status': 'ESTIMATED', 'amount': number(gain), 'currency': row['currency'],
+                    'basis': 'RETAINED_QUANTITY_GROSS_PRICE_CHANGE_EXCLUDING_FEES', 'price_at': mark.price_at,
+                    'source_ref': mark.source_ref, 'component_ref': mark.component_ref}
+
+
+def project(session, pid, raw, document, start, end, aliases):
+    left, right = boundary(start), boundary(end)
+    try:
+        history = query(session, pid, start=left.isoformat(), end=right.isoformat(), limit=MAX_EVENTS,
+                        at=right, include_execution_pnl=True)
+    except ValueError as exc:
+        if str(exc) != 'HISTORY_QUERY_LIMIT':
+            raise
+        history = dict(items=[], coverage=[], attribution=[], uncertain_events=[], issues=['HISTORY_QUERY_LIMIT'])
+    mapping = {history_account_ref(pid, BROKERS[source], native): (source, next(iter(refs)))
+               for (source, native), refs in aliases.items() if source in BROKERS and len(refs) == 1}
+    items = {}
+    for item in history['items']:
+        owner = mapping.get(item['account_ref'])
+        if owner and item['kind'] == 'EXECUTION':
+            items[_opaque(*owner, item['external_id'])] = item
+    pnl = {(group['account_ref'], key): value for group in history['attribution']
+           for key, value in group.get('execution_pnl', {}).items()}
+    trades, uncertain = [], []
+    seen = set()
+    for event in document.get('events', []):
+        if event['kind'] != 'EXECUTION' or event.get('source_type') not in BROKERS:
+            continue
+        if event['quality'] != 'FACT' or event.get('direction') not in {'BUY', 'SELL'}:
+            uncertain.append({'source': event['source_type'], 'event_ref': event['event_ref'], 'reason': 'EXECUTION_TIME_OR_FACT_UNPROVEN'})
+            continue
+        identity = (event['source_type'], event['account_ref'], event.get('source_event_id') or event['event_ref'])
+        if identity in seen:
+            uncertain.append({'source': event['source_type'], 'event_ref': event['event_ref'], 'reason': 'EXECUTION_DUPLICATE_ID_REQUIRES_REVIEW'})
+            continue
+        seen.add(identity)
+        item = items.pop(event.get('source_event_id'), {})
+        trades.append(_trade(event, item, pnl.get((item.get('account_ref'), item.get('external_id')))))
+    # Legacy facts excluded by period identity/clock rules are not silently treated as no trades.
+    for item in items.values():
+        uncertain.append({'source': mapping[item['account_ref']][0], 'reason': 'PERIOD_EXECUTION_IDENTITY_UNPROVEN'})
+    for row in history['uncertain_events']:
+        if row['kind'] == 'EXECUTION' and row['account_ref'] in mapping:
+            uncertain.append({'source': mapping[row['account_ref']][0], 'reason': row['reason_code']})
+    coverage, complete_accounts = [], set()
+    for source in raw.sources:
+        name = source.source
+        if name not in BROKERS:
+            coverage.append({'source': name, 'status': 'NOT_APPLICABLE', 'known_execution_count': 0, 'no_execution_confirmed': None})
+            continue
+        refs = {a.account_ref for a in source.accounts}
+        proofs = []
+        intervals = {ref: [] for ref in refs}
+        for row in history['coverage']:
+            owner = mapping.get(row['account_ref'])
+            if not owner or owner[0] != name or owner[1] not in refs:
+                continue
+            a, b = _instant(row['coverage_start']), _instant(row['coverage_end'])
+            complete = bool(row['complete_executions'] and row['scope'] == 'account')
+            proofs.append({'account_ref': owner[1], 'source': row['source'], 'source_sha256': row['source_sha256'],
+                           'start': row['coverage_start'], 'end': row['coverage_end'], 'complete_executions': complete,
+                           'source_ref': row.get('import_id'), 'imported_at': row.get('imported_at'), 'issues': row.get('issues', [])})
+            if complete and a and b:
+                intervals[owner[1]].append((a, b))
+        for interval in source.intervals:
+            complete = interval.coverage == 'COMPLETE' and 'EXECUTION' in interval.complete_kinds and interval.instrument_ref is None
+            proofs.append({'account_ref': interval.account_ref, 'source': interval.source_channel,
+                           'source_ref': interval.source_ref, 'source_sha256': interval.source_sha256,
+                           'start': interval.start_at.isoformat(), 'end': interval.end_at.isoformat(), 'complete_executions': complete})
+            if complete and interval.account_ref in intervals:
+                intervals[interval.account_ref].append((interval.start_at, interval.end_at))
+        count = sum(r['source'] == name for r in trades)
+        complete = (bool(refs) and source.identity_coverage == 'COMPLETE' and not history.get('next_offset')
+                    and not any(r['source'] == name for r in uncertain)
+                    and not {'HISTORY_OWNER_UNPROVEN', 'HISTORY_QUERY_LIMIT', 'HISTORY_SCHEMA_NOT_AVAILABLE'} & set(history['issues'])
+                    and all(_covers(intervals[ref], left, right) for ref in refs))
+        if complete:
+            complete_accounts.update(refs)
+        status = 'COMPLETE' if complete else 'PARTIAL' if proofs or count else 'UNKNOWN'
+        coverage.append({'source': name, 'status': status, 'known_execution_count': count,
+                         'actual_execution_count': count if complete else None,
+                         'no_execution_confirmed': (count == 0) if complete else None,
+                         'accounts': [{'account_ref': ref, 'known_execution_count': sum(r['account_ref'] == ref for r in trades),
+                                       'status': 'COMPLETE' if complete else 'PARTIAL' if any(p['account_ref'] == ref for p in proofs) or any(r['account_ref'] == ref for r in trades) else 'UNKNOWN'} for ref in sorted(refs)],
+                         'reason': None if complete else 'FULL_PERIOD_EXECUTION_COVERAGE_UNPROVEN',
+                         'evidence': sorted(proofs, key=lambda p: (p['account_ref'], p['start'], p['end'], str(p.get('source_ref') or p.get('source_sha256'))))})
+    _buy_marks(trades, raw, complete_accounts, right)
+    return {'period': {'start': start.isoformat(), 'end_exclusive': end.isoformat(), 'timezone': 'Asia/Shanghai'},
+            'coverage': coverage, 'status': ('COMPLETE' if all(r['status'] in {'COMPLETE', 'NOT_APPLICABLE'} for r in coverage)
+                else 'PARTIAL' if any(r['status'] in {'COMPLETE', 'PARTIAL'} for r in coverage) else 'UNKNOWN'),
+            'known_execution_count': len(trades),
+            'executions': sorted(trades, key=lambda r: (str(r['business_date']), str(r['executed_at_utc']), r['event_ref'])),
+            'uncertain_executions': uncertain, 'issues': history['issues'],
+            'semantics': 'Observed executions only; FX, funding, orders and cash ledger sale credits are not fills. Per-fill P&L is not period investment gain.'}

@@ -69,7 +69,7 @@ def valuation(db, portfolio_id, broker, account, key, *, at):
 
 
 def query(db, portfolio_id, *, account_ref=None, symbol=None, start=None, end=None, limit=50, offset=0,
-          synthetic=False, at=None):
+          synthetic=False, at=None, include_execution_pnl=False):
     if start:start=timestamp(start)
     if end:end=timestamp(end)
     if symbol:
@@ -180,7 +180,8 @@ def query(db, portfolio_id, *, account_ref=None, symbol=None, start=None, end=No
         current=valuation(db,portfolio_id,broker,account,key,at=at or datetime.now(timezone.utc))
         if end and current and (not current['positions_as_of'] or
                 datetime.fromisoformat(timestamp(current['positions_as_of']))>=datetime.fromisoformat(end)):current=None
-        calculated=attribution(facts,evidence,current,boundary_uncertain=(broker,account,key) in uncertain_groups)
+        calculated=attribution(facts,evidence,current,boundary_uncertain=(broker,account,key) in uncertain_groups,
+            include_execution_pnl=include_execution_pnl)
         calculated.update(account_ref=history_account_ref(portfolio_id,broker,account),broker=broker,
             instrument_key=key,symbol=facts[0]['symbol'])
         result['attribution'].append(calculated)

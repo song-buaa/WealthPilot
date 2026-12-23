@@ -100,8 +100,11 @@ def read_inputs(session, pid, folder, cutoff, *, at=None):
     valuation_observations = []
     if primary["effective_period"]:
         actual = primary["effective_period"]
-        raw = PeriodInputsV1.model_validate(read_period_inputs(
-            session, pid, date.fromisoformat(actual["start"]), date.fromisoformat(actual["end"])))
+        raw_document = read_period_inputs(session, pid, date.fromisoformat(actual["start"]), date.fromisoformat(actual["end"]))
+        raw = PeriodInputsV1.model_validate(raw_document)
+        from .report_trades import project
+        primary["trade_activity"] = project(session, pid, raw, raw_document,
+            date.fromisoformat(actual["start"]), date.fromisoformat(actual["end"]), _account_aliases(session, pid))
         if raw.portfolio_id != pid:
             raise ValueError("PORTFOLIO_MISMATCH")
         events = [event.model_dump(mode="json") for event in raw.events]
@@ -126,6 +129,9 @@ def read_inputs(session, pid, folder, cutoff, *, at=None):
                  "broker_evidence": [row["source_sha256"] for row in result["broker_reference"]],
                  "decision_reference_digest": (result.get("decision_reference") or {}).get("evidence_digest")}
                 for label, result in results.items()]
+    if "trade_activity" in primary:
+        evidence.append({"kind": "investment_trade_activity", "period": primary["effective_period"],
+                         "digest": digest(primary["trade_activity"])})
     if candidate and candidate["status"] == "CANDIDATE_ONLY":
         metadata = candidate["metadata"]
         evidence.append({"kind": "legacy_automated_weekly_candidate", "record_id": metadata["record_id"],
