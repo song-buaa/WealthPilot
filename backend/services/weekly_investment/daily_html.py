@@ -416,14 +416,29 @@ def _wealth(document):
             groups[3].append(f'<figure><figcaption>{e(title)}</figcaption>' + _trend(points, minor=unit == "CNY_MINOR") + "</figure>")
         else:
             index = 2 if "养老" in title else 1 if "负债" in title else 0
-            groups[index].append(f'<figure><figcaption>{e(title)}</figcaption>' + _donut(points, minor=unit == "CNY_MINOR") + "</figure>")
+            diagram = (_bars([(p.get("label"), p.get("value")) for p in points], minor=unit == "CNY_MINOR")
+                       if "持仓" in title else _donut(points, minor=unit == "CNY_MINOR"))
+            groups[index].append(f'<figure><figcaption>{e(title)}</figcaption>' + diagram + "</figure>")
     def source_section(index):
         return sections[index] if index < len(sections) else '<p class="unknown">暂无已冻结明细</p>'
+    pension = presentation.get("pension") or []
+    hierarchy = ""
+    if pension:
+        rows = []
+        for idx, pillar in enumerate(pension):
+            rows.append(f'<tr class="pillar p{idx+1}"><td>{e(pillar.get("label"))}</td><td>{e(money(pillar.get("value"), minor=True))}</td></tr>')
+            for item in pillar.get("items", []):
+                rows.append(f'<tr class="child"><td>{e(item.get("label"))}<br><small>{e(item.get("semantics"))}</small></td>'
+                            f'<td>{e(money(item.get("value"), minor=True))}</td></tr>')
+        rows.append(f'<tr class="total"><td>养老登记合计</td><td>{e(money(presentation.get("pension_registered"), minor=True))}</td></tr>')
+        hierarchy = '<div class="tablewrap"><table class="pension-table"><thead><tr><th>支柱及项目</th><th>登记金额</th></tr></thead><tbody>' + "".join(rows) + "</tbody></table></div>"
+    manual_assets = presentation.get("manual_assets") or []
+    bank_table = '<h3>银行及住房明细</h3>' + table(("账户","金额"), [(row.get("label"), money(row.get("value"), minor=True)) for row in manual_assets]) if manual_assets else ""
     return [
         overview,
-        "".join(groups[0]) + source_section(1),
+        "".join(groups[0]) + bank_table + source_section(1),
         hero("总负债", amount(closing.get("liabilities_cny_minor"), minor=True)) + "".join(groups[1]) + source_section(2),
-        "".join(groups[2]) + source_section(3),
+        "".join(groups[2]) + hierarchy + source_section(3),
         "".join(groups[3]) + source_section(5),
         source_section(6),
         source_section(4),

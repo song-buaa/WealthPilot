@@ -51,12 +51,35 @@ def _observe(archive, day, *, html=False):
         views = view.get("views", {})
         manual = views.get("get_manual_wealth_items", {}).get("items", [])
         retirement = views.get("get_retirement_overview", {})
+        investment = views.get("get_investment_details", {})
+        pension = [{"label": f"第{pillar.get('pillar')}支柱", "value": pillar.get("registered_amount_cny_minor"),
+                    "items": [{"label": item.get("name"), "value": item.get("registered_amount_cny_minor"),
+                               "semantics": item.get("amount_semantics")} for item in pillar.get("items", [])]}
+                   for pillar in retirement.get("pillars", [])]
+        history = render._history(capture["history"])
+        trend = []
+        for offset in range(30, -1, -1):
+            past = day - timedelta(days=offset)
+            record = summary if past == day else history.get(past.isoformat())
+            if record is None and past < day and not any(key <= past.isoformat() for key in history):
+                continue
+            trend.append(dict(date=past.isoformat(), value=(record.get("core_net_worth_cny_minor")
+                             if _comparable(record, summary) else None)))
         observation["html_presentation"] = {
+            "pension": pension,
+            "pension_registered": retirement.get("registered_amount_cny_minor"),
+            "manual_assets": [{"label": row.get("name"), "value": render.minor(row.get("current_value"))}
+                              for row in manual if row.get("kind", "").lower() == "asset"
+                              and row.get("item_type") in ("bank_cash", "time_deposit", "housing_fund")],
             "markdown": result["markdown"],
             "charts": [
                 dict(kind="bar", title="核心资产结构", unit="CNY_MINOR", points=[
                     dict(label=row.get("label") or row.get("category"), value=render.minor(row.get("value")))
                     for row in categories]),
+                dict(kind="bar", title="主要投资持仓参考", unit="CNY_MINOR", points=[
+                    dict(label=row.get("name"), value=render.minor(row.get("market_value_cny")))
+                    for row in investment.get("items", [])]),
+                dict(kind="line", title="核心净资产观察趋势", unit="CNY_MINOR", points=trend),
                 dict(kind="bar", title="负债结构", unit="CNY_MINOR", points=[
                     dict(label=row.get("name"), value=render.minor(row.get("current_value")))
                     for row in manual if row.get("kind", "").lower() == "liability"]),
@@ -120,7 +143,7 @@ def read_report_input(folder, portfolio_id, cutoff: date, *, html=False):
                    points=points)]
     if html:
         presentation = closing_observation["html_presentation"]
-        metrics["html_presentation"] = {**presentation, "charts": [*presentation["charts"], *charts]}
+        metrics["html_presentation"] = presentation
     weekly = selected["frequency"] == "weekly"
     title = "财富周报" if weekly else "财富日报"
     lines = [f"# {title} V2.0", "", f"统计周期（北京时间）：{selected['start']} 00:00 至 {selected['end_exclusive']} 00:00（末端不含）",
