@@ -1,0 +1,202 @@
+"""Narrow candidate transport for M6 BTCUSDT. No registered runtime entry."""
+from dataclasses import dataclass
+from decimal import Decimal
+from hashlib import sha256
+import hmac
+import json
+import re
+import time
+from urllib.parse import urlencode
+from backend.services.broker_sync.binance.client import (
+    Configuration, connect_port, connect_spot_transport, verify_spot_identity,
+)
+from backend.core.env import normalized_optional_env
+from .base import BrokerAdapter
+
+
+@dataclass(frozen=True)
+class SpotClaim:
+    account: str
+    client_id: str
+    side: str
+    quantity: str
+    price: str
+    deadline_ms: int
+    policy_ref: str
+    approval_digest: str
+    reserve_usdt: str = "0"
+    fee_rate: str = "0"
+
+
+class BinanceSpotExecution(BrokerAdapter):
+    """A transport capability with an explicit, durable claim validator.
+
+    The private runtime factory requires separate enablement. No retries of
+    writes, generic write routes, or fallback credentials.
+    """
+    broker_name = "binance"
+
+    def __init__(self, config: Configuration, *, transport, validate_claim, clock=time.time):
+        self._account_id = config.account_id
+        self._config = config
+        self._transport = transport
+        self._validate_claim = validate_claim
+        self._clock = clock
+
+    @classmethod
+    def from_runtime(cls, *, validate_claim, runtime_authorized=False):
+        if runtime_authorized is not True or normalized_optional_env("ENABLE_BINANCE_QUANT_SPOT_TRADING") != "true":
+            raise ValueError("BINANCE_SPOT_DISABLED")
+        # Account owner is independently bound by the existing readonly contract.
+        uid = normalized_optional_env("BINANCE_UID")
+        key = normalized_optional_env("BINANCE_QUANT_API_KEY")
+        secret = normalized_optional_env("BINANCE_QUANT_API_SECRET")
+        port = connect_port()
+        if not uid or not key or not secret or port is None:
+            raise ValueError("BINANCE_QUANT_CONFIG_REQUIRED")
+        config = Configuration(uid, key, secret, port)
+        return cls(config, transport=lambda method, path, query, headers:
+                   connect_spot_transport(config, method, path, query, headers),
+                   validate_claim=validate_claim)
+
+    def _send(self, method, path, params, signed=True, deadline_ms=None):
+        allowed = {("GET", "/api/v3/time"), ("GET", "/api/v3/exchangeInfo"),
+                   ("GET", "/api/v3/account"), ("GET", "/sapi/v1/account/apiRestrictions"),
+                   ("GET", "/api/v3/order"), ("GET", "/api/v3/myTrades"),
+                   ("POST", "/api/v3/order"), ("DELETE", "/api/v3/order")}
+        if (method, path) not in allowed or signed is not (path not in {"/api/v3/time", "/api/v3/exchangeInfo"}):
+            raise ValueError("SPOT_ROUTE_UNQUALIFIED")
+        headers = {"Accept": "application/json"}
+        params = dict(params)
+        if signed:
+            server = self._send("GET", "/api/v3/time", {}, signed=False)
+            stamp = server.get("serverTime")
+            if type(stamp) is not int or abs(stamp - int(self._clock()*1000)) > 5000:
+                raise ValueError("BINANCE_CLOCK_UNQUALIFIED")
+            params.update(timestamp=stamp, recvWindow=5000)
+            headers["X-MBX-APIKEY"] = self._config.api_key
+        query = urlencode(sorted(params.items()))
+        if signed:
+            query += "&signature=" + hmac.new(self._config.api_secret.encode(), query.encode(), sha256).hexdigest()
+        if deadline_ms is not None and int(self._clock()*1000) >= deadline_ms:
+            raise ValueError("SPOT_WINDOW_EXPIRED")
+        try:
+            status, _, raw = self._transport(method, path, query, headers)
+            if status != 200:
+                raise ConnectionError("BINANCE_RESULT_UNKNOWN")
+            return json.loads(raw)
+        except (OSError, ValueError, TypeError):
+            raise ConnectionError("BINANCE_RESULT_UNKNOWN") from None
+
+    def _identity(self):
+        account = self._send("GET", "/api/v3/account", {})
+        verify_spot_identity(account, self._account_id)
+        restrictions = self._send("GET", "/sapi/v1/account/apiRestrictions", {})
+        if account.get("canTrade") is not True or restrictions.get("enableSpotAndMarginTrading") is not True:
+            raise ValueError("BINANCE_SPOT_PERMISSION_UNKNOWN")
+        return account
+
+    def _check(self, claim, action):
+        if (claim.account != self._account_id or not re.fullmatch(r"s8-[0-9a-f]{28}", claim.client_id)
+                or claim.side not in {"BUY", "SELL"}
+                or not self._validate_claim(claim, action)):
+            raise ValueError("SPOT_CLAIM_UNQUALIFIED")
+        if action == "submit" and int(self._clock()*1000) >= claim.deadline_ms:
+            raise ValueError("SPOT_WINDOW_EXPIRED")
+
+    def authenticate(self, credentials):
+        if credentials:
+            raise ValueError("USE_APPROVED_QUANT_CONFIGURATION")
+        self._identity()
+        return True
+
+    def place_order(self, request):
+        if not isinstance(request, SpotClaim):
+            raise ValueError("EXACT_SPOT_CLAIM_REQUIRED")
+        return self.place(request)
+
+    def cancel_order(self, broker_order_id):
+        if not isinstance(broker_order_id, SpotClaim):
+            raise ValueError("EXACT_SPOT_CLAIM_REQUIRED")
+        return self.cancel(broker_order_id)
+
+    def get_order_status(self, broker_order_id):
+        if not isinstance(broker_order_id, SpotClaim):
+            raise ValueError("EXACT_SPOT_CLAIM_REQUIRED")
+        return self.query(broker_order_id)
+
+    def get_account_info(self):
+        return self._identity()
+
+    def list_open_orders(self):
+        raise ValueError("USE_EXISTING_ACCOUNT_READER")
+
+    def get_positions(self):
+        raise ValueError("USE_EXISTING_ACCOUNT_READER")
+
+    def _qualification(self, claim, account):
+        from ..spot_sizing import number
+        quantity = number(claim.quantity, positive=True)
+        price = number(claim.price, positive=True)
+        fee = number(claim.fee_rate)
+        if fee >= 1:
+            raise ValueError("SPOT_FEE_BOUND_INVALID")
+        info = self._send("GET", "/api/v3/exchangeInfo", {"symbol": "BTCUSDT"}, signed=False)
+        symbols = info.get("symbols", [])
+        if (len(symbols) != 1 or symbols[0].get("symbol") != "BTCUSDT"
+                or symbols[0].get("status") != "TRADING" or symbols[0].get("isSpotTradingAllowed") is not True
+                or "LIMIT" not in symbols[0].get("orderTypes", [])):
+            raise ValueError("SPOT_PRODUCT_UNQUALIFIED")
+        filters = {row["filterType"]: row for row in symbols[0]["filters"]}
+        for value, kind, low, high, increment in (
+            (quantity, "LOT_SIZE", "minQty", "maxQty", "stepSize"),
+            (price, "PRICE_FILTER", "minPrice", "maxPrice", "tickSize"),
+        ):
+            rule = filters[kind]
+            lower, upper, step = (number(rule[key]) for key in (low, high, increment))
+            if (lower and value < lower) or (upper and value > upper) or (step and value % step):
+                raise ValueError("SPOT_EXCHANGE_FILTER_REJECTED")
+        notional = quantity * price
+        if not any(name in filters for name in ("NOTIONAL", "MIN_NOTIONAL")):
+            raise ValueError("SPOT_NOTIONAL_UNKNOWN")
+        for name in ("NOTIONAL", "MIN_NOTIONAL"):
+            if name in filters:
+                rule = filters[name]
+                if notional < number(rule["minNotional"]) or (
+                    "maxNotional" in rule and notional > number(rule["maxNotional"])
+                ):
+                    raise ValueError("SPOT_NOTIONAL_REJECTED")
+        balances = {row["asset"]: number(row["free"]) for row in account.get("balances", [])}
+        if claim.side == "BUY":
+            required = notional * (1 + fee)
+            if required > number(claim.reserve_usdt) or required > balances.get("USDT", Decimal(0)):
+                raise ValueError("SPOT_FREE_CASH_INSUFFICIENT")
+        elif quantity * (1 + fee) > balances.get("BTC", Decimal(0)):
+            raise ValueError("SPOT_FREE_BTC_INSUFFICIENT")
+
+    def place(self, claim):
+        self._check(claim, "submit")
+        account = self._identity()
+        self._qualification(claim, account)
+        self._check(claim, "submit")
+        return self._send("POST", "/api/v3/order", {
+            "symbol": "BTCUSDT", "side": claim.side, "type": "LIMIT", "timeInForce": "GTC",
+            "quantity": claim.quantity, "price": claim.price, "newClientOrderId": claim.client_id,
+            "newOrderRespType": "RESULT",
+        }, deadline_ms=claim.deadline_ms)
+
+    def query(self, claim):
+        self._check(claim, "query")
+        self._identity()
+        return self._send("GET", "/api/v3/order", {"symbol": "BTCUSDT", "origClientOrderId": claim.client_id})
+
+    def trades(self, claim, order_id):
+        self._check(claim, "query")
+        self._identity()
+        return self._send("GET", "/api/v3/myTrades", {"symbol": "BTCUSDT", "orderId": order_id, "limit": 1000})
+
+    def cancel(self, claim):
+        self._check(claim, "cancel")
+        self._identity()
+        self._check(claim, "cancel")
+        return self._send("DELETE", "/api/v3/order", {"symbol": "BTCUSDT", "origClientOrderId": claim.client_id})

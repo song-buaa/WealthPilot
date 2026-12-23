@@ -62,6 +62,26 @@ class OrderManager:
         self.session = session
         self.broker_adapter = broker_adapter
 
+    def review_spot_order(self, strategy_id, intent, risk_result, now):
+        from .spot_order_execution import review_order
+        return review_order(self, strategy_id, intent, risk_result, now)
+
+    def claim_spot_order(self, strategy_id, intent, approval, now):
+        from .spot_order_execution import claim_order
+        return claim_order(self, strategy_id, intent, approval, now)
+
+    def reconcile_spot_order(self, order_id, claim, observed, trades):
+        from .spot_order_execution import reconcile
+        return reconcile(self, order_id, claim, observed, trades)
+
+    def dispatch_spot_order(self, strategy_id, intent, approval, now):
+        from .spot_order_execution import dispatch_order
+        return dispatch_order(self, strategy_id, intent, approval, now)
+
+    def recover_spot_order(self, order_id, *, cancel=False):
+        from .spot_order_execution import recover_order
+        return recover_order(self, order_id, cancel=cancel)
+
     # ─── AuditLog 辅助 ────────────────────────────────────────────
 
     def _audit(
@@ -420,6 +440,8 @@ class OrderManager:
           c) 网络异常 → 置 UNKNOWN，交 poller 后续收敛
         """
         order = self.get_order(order_id)
+        if order is not None and order.spot_quantity is not None:
+            raise ValueError("EXACT_SPOT_RECONCILIATION_REQUIRED")
         if order is None:
             raise ValueError(f"订单不存在: {order_id}")
 
@@ -540,6 +562,8 @@ class OrderManager:
             if not excluding_batch or o.batch_id != excluding_batch)).encode()).hexdigest()
 
     def _parameters(self, strategy, params):
+        if strategy.symbol == "BTCUSDT":
+            raise ValueError("EXACT_SPOT_CLAIM_REQUIRED")
         if strategy.symbol and "\u4e00" <= strategy.symbol[0] <= "\u9fff":
             raise InvalidSymbolError("symbol 包含中文")
         quantity = Decimal(str(params.get("quantity", strategy.target_quantity or 0)))
@@ -794,6 +818,8 @@ class OrderManager:
         5. 如果 cumulative >= target → strategy.status = completed
         """
         order = self.get_order(order_id)
+        if order is not None and order.spot_quantity is not None:
+            raise ValueError("EXACT_SPOT_RECONCILIATION_REQUIRED")
         if order is None:
             raise ValueError(f"订单不存在: {order_id}")
 
@@ -855,6 +881,8 @@ class OrderManager:
             self.session.execute(text("UPDATE order_records SET id=id WHERE 0"))
         self.session.expire_all()
         order = self.get_order(order_id)
+        if order is not None and order.spot_quantity is not None:
+            raise ValueError("EXACT_SPOT_RECONCILIATION_REQUIRED")
         if order is None:
             raise ValueError("订单不存在")
         if update.local_order_id and update.local_order_id != order.id:
