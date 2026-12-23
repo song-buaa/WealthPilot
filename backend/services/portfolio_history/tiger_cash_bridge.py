@@ -37,7 +37,9 @@ def _validate_page(rows, start, end):
 
 
 def _stable(row):
-    return {k: row.get(k) for k in ('id', 'seg_type', 'business_date', 'timestamp', 'type',
+    # SEC timestamp changes when the same booking is retrieved again; updated_at
+    # is the booking clock and must still agree across complete pages.
+    return {k: row.get(k) for k in ('id', 'seg_type', 'business_date', 'type',
                                     'currency', 'amount', 'updated_at', 'desc', 'contract_name', 'account', 'account_id')}
 
 
