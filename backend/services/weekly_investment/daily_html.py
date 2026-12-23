@@ -239,6 +239,21 @@ def amount(value, *, minor=False, rate=False):
     return f"{n:,.2f}"
 
 
+def money(value, *, minor=False, signed=False):
+    n = number(value)
+    if n is None:
+        return "—"
+    if minor:
+        n /= 100
+    prefix = "−" if n < 0 else "+" if signed and n > 0 else ""
+    return f"{prefix}¥{abs(n):,.2f}"
+
+
+def tone(value):
+    n = number(value)
+    return "down" if n is not None and n < 0 else "up" if n is not None and n > 0 else "neutral"
+
+
 def native_number(value):
     n = number(value)
     return format(n, "f") if n is not None else "—"
@@ -252,7 +267,7 @@ def table(headers, rows, *, cls=""):
     if not rows:
         return '<p class="unknown">暂无合格明细</p>'
     return (f'<div class="tablewrap"><table class="{cls}"><thead><tr>' + ''.join(f'<th>{e(h)}</th>' for h in headers)
-            + '</tr></thead><tbody>' + ''.join('<tr>' + ''.join(f'<td>{e(v)}</td>' for v in row)
+            + '</tr></thead><tbody>' + ''.join('<tr>' + ''.join(f'<td>{e(v)}</td>' if cls != "account-table" or col == 0 else f'<td class="{tone(str(v).replace("¥", "").replace("−", "-").replace(",", "").rstrip("%"))}">{e(v)}</td>' for col, v in enumerate(row))
                 + '</tr>' for row in rows) + '</tbody></table></div>')
 
 
@@ -262,10 +277,10 @@ def cards(rows):
         for label, value in rows) + '</div>'
 
 
-def hero(label, value, detail=None, *, secondary=False):
+def hero(label, value, detail=None, *, secondary=False, value_class="", detail_class=""):
     cls = "hero secondary" if secondary else "hero"
-    return (f'<div class="{cls}"><small>{e(label)}</small><strong>{e(value)}</strong>'
-            + (f'<span>{e(detail)}</span>' if detail else "") + "</div>")
+    return (f'<div class="{cls}"><small>{e(label)}</small><strong class="{value_class}">{e(value)}</strong>'
+            + (f'<span class="{detail_class}">{e(detail)}</span>' if detail else "") + "</div>")
 
 
 def _markdown_blocks(text):
@@ -360,14 +375,32 @@ def _wealth(document):
     presentation = metrics.get("html_presentation") or {}
     sections = _sections(presentation.get("markdown", ""))
     charts = presentation.get("charts", [])
-    overview = hero("核心净资产", amount(closing.get("core_net_worth_cny_minor"), minor=True),
-                    "较上一业务日 " + amount(changes.get("core_net_worth_cny_minor"), minor=True))
-    overview += cards([(label, amount(closing.get(key), minor=True)) for key, label in (
-        ("core_assets_cny_minor", "核心资产"),
-        ("liabilities_cny_minor", "总负债"), ("investment_assets_cny_minor", "投资资产"),
-        ("cash_deposits_cny_minor", "现金及存款"))])
-    overview += table(("指标", "期间观察变化"), [("核心净资产", amount(changes.get("core_net_worth_cny_minor"), minor=True)),
-        ("负债", amount(changes.get("liabilities_cny_minor"), minor=True))])
+    fields = (("core_assets_cny_minor", "核心总资产"), ("liabilities_cny_minor", "已登记总负债"),
+              ("pension_benefit_cny_minor", "独立养老权益"), ("extended_net_worth_cny_minor", "扩展净资产参考"))
+    delta = changes.get("core_net_worth_cny_minor")
+    overview = hero("核心净资产", money(closing.get("core_net_worth_cny_minor"), minor=True),
+                    money(delta, minor=True, signed=True) + " 较上一业务日", detail_class=tone(delta))
+    overview += '<div class="grid">'
+    for key, label in fields:
+        change = changes.get(key)
+        overview += (f'<div class="kpi"><span>{label}</span><strong>{e(money(closing.get(key), minor=True))}</strong>'
+                     f'<small class="{tone(change)}">{e("与昨日持平" if number(change) == 0 else money(change, minor=True, signed=True))}</small></div>')
+    overview += "</div>"
+    assets, debt = number(closing.get("core_assets_cny_minor")), number(closing.get("liabilities_cny_minor"))
+    if assets is not None and assets > 0 and debt is not None:
+        ratio = debt / assets * 100
+        width = min(Decimal(100), max(Decimal(0), ratio))
+        overview += (f'<div class="ratio"><b>核心资产负债率</b><b>{ratio:.2f}%</b></div>'
+                     f'<div class="ratio-track"><i style="width:{width:.4f}%"></i></div>'
+                     f'<div class="ratio muted"><span>负债 {ratio:.2f}%</span><span>净资产 {100-ratio:.2f}%</span></div>')
+    rows = []
+    for key, label in (*fields[:2], ("core_net_worth_cny_minor", "核心净资产"), *fields[2:]):
+        end = number(closing.get(key))
+        change = number(changes.get(key))
+        before = end-change if end is not None and change is not None else None
+        rows.append((label, amount(before, minor=True), amount(end, minor=True), amount(change, minor=True)))
+    overview += '<h3>每日财富变化</h3>' + table(("指标", "上一业务日", "当日", "变化"), rows)
+    overview += '<p>两端同口径可比时，观察差仍不等同投资收益或资金流；不可比的变化保持未知。</p>'
     groups = [[], [], [], []]
     for chart in charts:
         if not isinstance(chart, dict):
@@ -387,14 +420,14 @@ def _wealth(document):
     def source_section(index):
         return sections[index] if index < len(sections) else '<p class="unknown">暂无已冻结明细</p>'
     return [
-        overview + source_section(0),
+        overview,
         "".join(groups[0]) + source_section(1),
         hero("总负债", amount(closing.get("liabilities_cny_minor"), minor=True)) + "".join(groups[1]) + source_section(2),
         "".join(groups[2]) + source_section(3),
         "".join(groups[3]) + source_section(5),
         source_section(6),
         source_section(4),
-        '<p>数据资格：' + e(metrics.get("source_quality")) + '</p>' + source_section(7),
+        '<p>数据资格：' + e(metrics.get("source_quality")) + '</p>' + source_section(7) + source_section(0),
     ]
 
 
@@ -451,17 +484,16 @@ def _investment(document):
     if gain is None:
         gain = number(conditional.get("net_investment_gain"))
     label = "正式收益" if number(portfolio.get("net_investment_gain")) is not None else "条件估算"
-    overview = '<div class="return-hero">' + hero(label + "（元）", amount(gain)) + hero(
+    overview = '<div class="return-hero">' + hero("组合净收益（" + label + "）", money(gain, signed=True), value_class=tone(gain)) + hero(
         "Modified Dietz 收益率", amount((portfolio if label == "正式收益" else conditional).get("modified_dietz"), rate=True),
-        secondary=True) + "</div>"
+        secondary=True, value_class=tone((portfolio if label == "正式收益" else conditional).get("modified_dietz"))) + "</div>"
     refs = decision.get("reference_asset_totals") or {}
-    overview += cards([("期初参考资产（元，非正式净值）", amount(refs.get("opening"))),
-                       ("期末参考资产（元，非正式净值）", amount(refs.get("closing")))])
-    overview += cards([("净入金（" + label + "）", amount((portfolio if label == "正式收益" else conditional).get("net_external_flow")))])
+    overview += '<div class="summary-grid">' + "".join(
+        f'<div class="kpi"><span>{e(name)}</span><strong>{e(value)}</strong></div>' for name, value in (
+        ("期初组合估值", money(refs.get("opening"))), ("期末组合估值", money(refs.get("closing"))),
+        ("净入金（" + label + "）", money((portfolio if label == "正式收益" else conditional).get("net_external_flow"), signed=True)))) + "</div>"
     assumptions = estimate.get("assumptions") or []
-    if assumptions:
-        overview += "<p>条件估算依据：" + e("；".join(map(str, assumptions))) + "</p>"
-    overview += '<p class="note">净收益＝期末净值－期初净值－净入金。<br>收益率＝Modified Dietz（原后端结果）。</p>'
+    overview += '<p class="note">净收益＝期末净值－期初净值－净入金。<br>Modified Dietz 收益率＝组合净收益 ÷（期初组合估值＋按时间加权的净入金）。</p>'
     source_rows = {r["source"]: r for r in report.get("sources", [])}
     references = {r["source"]: r for r in decision.get("accounts", [])}
     accounts = []
@@ -472,9 +504,10 @@ def _investment(document):
         estimated = (ref.get("conditional_estimate") or {}).get("performance") or {}
         qualified = formal if number(formal.get("net_investment_gain")) is not None else estimated
         basis = "正式" if qualified is formal else "条件估算" if qualified else "缺证"
-        accounts.append((name, amount(qualified.get("net_investment_gain")) + "（" + basis + "）",
+        accounts.append((name, money(qualified.get("net_investment_gain"), signed=True),
                          amount(qualified.get("modified_dietz"), rate=True)))
     account_table = table(("账户", "净收益", "Modified Dietz 收益率"), accounts, cls="account-table")
+    account_table += '<p class="note">有合格正式结果时使用正式值，其余采用有据条件估算；缺证为未知。</p>'
     trade = report.get("trade_activity") or {}
     fills = []
     for item in trade.get("executions", []):
@@ -525,6 +558,8 @@ def _investment(document):
     quality += table(("账户", "覆盖"), [(name, source_rows.get(k, {}).get("coverage", "UNKNOWN")) for k, name in ACCOUNTS.items()])
     # Candidate narrative remains escaped and is not parsed as authoritative numbers.
     issues = report.get("issues") or []
+    if assumptions:
+        quality += "<p>条件估算依据：" + e("；".join(map(str, assumptions))) + "</p>"
     if issues:
         quality += "<p>来源限制：" + e("；".join(map(str, issues))) + "</p>"
     narrative = _sections(document["markdown"])
@@ -546,7 +581,7 @@ def render(kind, cutoff, document):
     return (f'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" '
             f'content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" '
             f'content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:"><title>{title}</title>'
-            f'<style>{style}</style></head><body><main><header><h1>{title}</h1><div class="muted">{cutoff.isoformat()} · 星期{weekday}</div></header>'
+            f'<style>{style}</style></head><body><main><header><h1>{title}</h1><div class="muted">{cutoff.year}年{cutoff.month}月{cutoff.day}日 星期{weekday}</div></header>'
             f'{content}</main></body></html>').encode("utf-8")
 
 
