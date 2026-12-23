@@ -10,6 +10,7 @@ from pydantic import Field, field_serializer, field_validator, model_serializer,
 from backend.services.instruments.issuers import IDENTITIES, policy_target_identity
 
 from .btc_governance import BtcGovernance, SECTIONS, verify_btc_scope
+from .short_direction import NOTICE, ShortDirection
 from backend.services.instruments.etf_listings import ETFListing, owner_etf_listings, qualify_etf_targets
 
 from .contracts import Allocation, Contract, Rule, SnapshotV2, StrategicReviewScope, digest
@@ -138,12 +139,23 @@ class ConfiguredSnapshot(SnapshotV2):
     target_issuers: dict[str, str]
     target_symbols: dict[str, str]
     etf_listings: dict[str, ETFListing] = Field(default_factory=dict)
+    short_direction: ShortDirection | None = None
+
+    @model_validator(mode="after")
+    def short_direction_binding(self):
+        clause = self.contextual_clauses.get("5.3")
+        present = clause is not None and NOTICE in clause.text
+        if present != (self.short_direction is not None):
+            raise ValueError("SHORT_DIRECTION_SOURCE_MISMATCH")
+        return self
 
     @model_serializer(mode="wrap")
     def legacy_empty_etf_shape(self, serialize):
         payload = serialize(self)
         if not self.etf_listings:
             payload.pop("etf_listings", None)
+        if self.short_direction is None:
+            payload.pop("short_direction", None)
         return payload
 
     @property
@@ -323,6 +335,8 @@ def inherited_policy(base):
     governance = getattr(base, "btc_governance", None)
     if governance is not None:
         inputs["btc_governance"] = governance.model_dump(mode="json")
+    if getattr(base, "short_direction", None) is not None:
+        inputs["short_direction"] = base.short_direction.model_dump(mode="json")
     return inputs
 
 
@@ -377,6 +391,8 @@ def compile_config(base, philosophy, template, config, listing_values, *, versio
         content_approved_on=base.content_approved_on or base.inherited_content_approval_date,
         source_hashes={"policy":source_hash, "philosophy":hashlib.sha256(philosophy).hexdigest()},
         contextual_clauses=refs, strategic_review_scope=scope, listings=admitted, target_issuers=labels, target_symbols=symbols, etf_listings=etf_listings)
+    if getattr(base, "short_direction", None) is not None:
+        fields["short_direction"] = base.short_direction
     if hasattr(base, "btc_governance"):
         governance = base.btc_governance.model_dump() | {"source_clauses":{key:refs[key] for key in SECTIONS}}
         if any(refs[key].text != base.contextual_clauses[key].text for key in SECTIONS):
