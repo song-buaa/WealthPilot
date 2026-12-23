@@ -54,6 +54,10 @@ def test_projection_is_read_only_and_preserves_qualification(tmp_path, monkeypat
         assert primary['portfolio']['modified_dietz']['value'] is None
         assert primary['conditional_estimates'] == []
         assert out['evidence'][0]['digest'] == primary['evidence_digest']
+        assert primary['trade_activity']['known_execution_count'] == 0
+        assert primary['trade_activity']['status'] == 'UNKNOWN'
+        assert out['evidence'][-1]['digest'] == report.digest(primary['trade_activity'])
+        assert report.read_inputs(session, 1, tmp_path, cutoff, at=observed)['input_digest'] == out['input_digest']
         assert out['period']['end_exclusive'] == cutoff.isoformat()
         assert out['weekly_candidate'] == ({'status': 'UNAVAILABLE'} if cutoff.weekday() == 6 else None)
         assert {end for _, end in seen} == {cutoff}

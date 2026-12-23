@@ -35,7 +35,7 @@ def covering(events, imports, key):
         cashflows_complete=bool(complete and cash_end and cash_end>=end))
 
 
-def attribution(events, imports, valuation=None, *, boundary_uncertain=False):
+def attribution(events, imports, valuation=None, *, boundary_uncertain=False, include_execution_pnl=False):
     """Amounts are decimal strings; null means uncomputable, never zero by default."""
     events=sorted(events,key=lambda e:(e['executed_at'],e['external_id']))
     key=events[0]['instrument_key'];currency=next((e['currency'] for e in events if e['kind']=='EXECUTION'),events[0]['currency'])
@@ -62,7 +62,7 @@ def attribution(events, imports, valuation=None, *, boundary_uncertain=False):
     qty=principal=fee_basis=gross_realized=net_realized=D(0)
     buy_qty=sell_qty=buy_outlay=sell_proceeds=total_fees=D(0)
     costs_known=True
-    dates=[]
+    dates=[];execution_pnl={}
     for e in executions:
         amount=D(e['quantity'])*D(e['price'])
         fee=None
@@ -90,7 +90,10 @@ def attribution(events, imports, valuation=None, *, boundary_uncertain=False):
             fraction=q/qty
             allocated=principal*fraction;allocated_fee=fee_basis*fraction
             gross_realized+=amount-allocated
-            net_realized+=amount-allocated-allocated_fee-(fee or 0)
+            sale_net=amount-allocated-allocated_fee-(fee or 0)
+            net_realized+=sale_net
+            if include_execution_pnl:
+                execution_pnl[e["external_id"]]=number(sale_net)
             principal-=allocated;fee_basis-=allocated_fee;qty-=q
             sell_qty+=q;sell_proceeds+=amount-(fee or 0)
     eligible=coverage['complete'] and not unsupported and not mixed and not any(i in issues for i in
@@ -198,7 +201,8 @@ def attribution(events, imports, valuation=None, *, boundary_uncertain=False):
             actual_trade_fees=-total_fees)
         components={k:val(v) for k,v in parts.items()}
         components['unexplained_residual']=val(total-sum(parts.values(),D(0)))
-    return dict(method='MOVING_WEIGHTED_AVERAGE_LONG_ONLY',currency=currency,
+    return dict(**({'execution_pnl': execution_pnl if net_eligible and not boundary_uncertain and all(e.get('time_precision')=='instant' for e in executions) else {}} if include_execution_pnl else {}),
+        method='MOVING_WEIGHTED_AVERAGE_LONG_ONLY',currency=currency,
         coverage=coverage,quality='partial' if issues else 'complete',issues=sorted(set(issues)),
         first_observed_buy=dates[0] if dates else None,buy_dates=sorted(set(dates)),
         cumulative_bought=val(buy_qty),cumulative_sold=val(sell_qty),computed_quantity=val(qty),
