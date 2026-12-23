@@ -45,6 +45,11 @@ def test_complete_coverage_is_contiguous_and_no_activity_is_not_inferred(monkeyp
     monkeypatch.setattr(trades, 'query', lambda *args, **kwargs: history)
     result = trades.project(None, 1, raw, {'events': []}, start, end, {('IBKR', 'native'): {'a'}})
     assert result['coverage'][0]['no_execution_confirmed'] is None
+    raw = raw.model_copy(update={'sources': tuple(s.model_copy(update={'identity_coverage': 'COMPLETE'}) if s.source == 'IBKR' else s for s in raw.sources)})
+    history['coverage'][1]['coverage_start'] = '2026-12-18T08:00:00+00:00'
+    complete = trades.project(None, 1, raw, {'events': []}, start, end, {('IBKR', 'native'): {'a'}})
+    assert complete['coverage'][0]['status'] == 'COMPLETE'
+    assert complete['coverage'][0]['no_execution_confirmed'] is True
     assert trades._covers([(datetime.fromisoformat('2026-12-17T16:00:00+00:00'), datetime.fromisoformat('2026-12-18T16:00:00+00:00'))],
                          trades.boundary(start), trades.boundary(end))
 
