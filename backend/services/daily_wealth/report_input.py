@@ -20,7 +20,7 @@ AMOUNTS = {
 }
 
 
-def _observe(archive, day):
+def _observe(archive, day, *, html=False):
     key = day.isoformat()
     record = archive.read_record(key)
     if record is None:
@@ -46,7 +46,26 @@ def _observe(archive, day):
                      source_status=record["status"], quality=result["quality"])
     if record["status"] == "ARCHIVED":
         reference.update(record_id=record["record_id"], report_sha256=record["report_sha256"])
-    return dict(summary=summary, reference=reference, markdown=result["markdown"], issues=result["issues"])
+    observation = dict(summary=summary, reference=reference, markdown=result["markdown"], issues=result["issues"])
+    if html:
+        views = view.get("views", {})
+        manual = views.get("get_manual_wealth_items", {}).get("items", [])
+        retirement = views.get("get_retirement_overview", {})
+        observation["html_presentation"] = {
+            "markdown": result["markdown"],
+            "charts": [
+                dict(kind="bar", title="核心资产结构", unit="CNY_MINOR", points=[
+                    dict(label=row.get("label") or row.get("category"), value=render.minor(row.get("value")))
+                    for row in categories]),
+                dict(kind="bar", title="负债结构", unit="CNY_MINOR", points=[
+                    dict(label=row.get("name"), value=render.minor(row.get("current_value")))
+                    for row in manual if row.get("kind", "").lower() == "liability"]),
+                dict(kind="bar", title="养老三支柱登记", unit="CNY_MINOR", points=[
+                    dict(label=f"第{row.get('pillar')}支柱", value=row.get("registered_amount_cny_minor"))
+                    for row in retirement.get("pillars", [])]),
+            ],
+        }
+    return observation
 
 
 def _comparable(left, right):
@@ -55,17 +74,19 @@ def _comparable(left, right):
                 and left["scope_signature"] == right.get("scope_signature"))
 
 
-def read_report_input(folder, portfolio_id, cutoff: date):
+def read_report_input(folder, portfolio_id, cutoff: date, *, html=False):
     """Return a deterministic candidate document; Sunday replaces the daily report.
 
     A weekly period has seven closing observations and a distinct opening
     boundary. Missing observations are explicit nulls; no current-state fallback.
     """
     selected = period("wealth", cutoff)
+    if html and selected["frequency"] != "daily":
+        raise ValueError("REPORT_HTML_TEMPLATE_INVALID")
     start = date.fromisoformat(selected["start"])
     days = [start + timedelta(days=i) for i in range((cutoff - start).days + 1)]
     with closing(service.open_archive(folder, portfolio_id)) as archive:
-        observations = {day: _observe(archive, day) for day in days}
+        observations = {day: (_observe(archive, day, html=True) if html else _observe(archive, day)) for day in days}
     closing_observation = observations[cutoff]
     missing = [day.isoformat() for day in days if observations[day] is None]
     evidence = [observations[day]["reference"] for day in days if observations[day] is not None]
@@ -97,6 +118,9 @@ def read_report_input(folder, portfolio_id, cutoff: date):
                    investment_return_cny_minor=None)
     charts = [dict(kind="line", title="核心净资产观察趋势", unit="CNY_MINOR", connect_gaps=False,
                    points=points)]
+    if html:
+        presentation = closing_observation["html_presentation"]
+        metrics["html_presentation"] = {**presentation, "charts": [*presentation["charts"], *charts]}
     weekly = selected["frequency"] == "weekly"
     title = "财富周报" if weekly else "财富日报"
     lines = [f"# {title} V2.0", "", f"统计周期（北京时间）：{selected['start']} 00:00 至 {selected['end_exclusive']} 00:00（末端不含）",

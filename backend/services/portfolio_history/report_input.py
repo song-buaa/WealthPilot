@@ -4,11 +4,11 @@ The caller owns draft confirmation and persistence. A legacy automatic report is
 only candidate evidence; it is never a confirmed V2 document.
 """
 from contextlib import closing
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
 
 from backend.services.weekly_investment.report_workflow import digest, period
-from .daily_state import BJT
+from .daily_state import BJT, BROKERS
 from .period_performance import query_performance
 from .period_performance_contracts import PerformanceRequest, PeriodInputsV1
 from .period_inputs import _account_aliases, read_period_inputs
@@ -72,10 +72,47 @@ def _weekly_candidate(folder, pid, start):
     return {"status": "CANDIDATE_ONLY", "metadata": row["metadata"], "markdown": row["markdown"]}
 
 
-def read_inputs(session, pid, folder, cutoff, *, at=None):
+def _display_names(session, pid, cutoff, primary):
+    """Names only from a prior owner-scoped snapshot with exact canonical listing."""
+    from services.broker_sync.models import PositionSnapshot as Holding, PositionSnapshotRun as Run
+    from .period_inputs import _canonical_symbol
+
+    pairs = {(row.get("source"), row.get("instrument_ref"))
+             for row in [*((primary.get("decision_reference") or {}).get("gross_price_contributions") or []),
+                         *((primary.get("trade_activity") or {}).get("executions") or [])]
+             if row.get("source") in BROKERS.values() and _canonical_symbol(row.get("instrument_ref"))}
+    if not pairs:
+        return {}
+    stop = boundary(cutoff).astimezone(timezone.utc).replace(tzinfo=None)
+    records = (session.query(Holding.symbol, Holding.name, Holding.broker, Run.finished_at, Run.id)
+               .join(Run, Holding.run_id == Run.id)
+               .filter(Run.portfolio_id == pid, Run.status == "success",
+                       Run.finished_at < stop, Run.finished_at >= stop - timedelta(days=45),
+                       Holding.symbol.in_({symbol for _, symbol in pairs}),
+                       Holding.account_id == Run.account_id, Holding.broker == Run.broker)
+               .order_by(Run.finished_at.desc(), Run.id.desc()))
+    latest = {}
+    for symbol, name, broker, stamp, run_id in records:
+        key = (BROKERS.get(broker), symbol)
+        if key not in pairs or not name or name.strip() in {symbol, symbol.split(":")[0]}:
+            continue
+        candidate = latest.setdefault(key, (stamp, set(), set()))
+        if stamp == candidate[0]:
+            candidate[1].add(name.strip())
+            candidate[2].add(run_id)
+    result = {}
+    for (source, symbol), (_, names, runs) in sorted(latest.items()):
+        if len(names) == 1:
+            result.setdefault(source, {})[symbol] = {"name": next(iter(names)), "runs": sorted(runs)}
+    return result
+
+
+def read_inputs(session, pid, folder, cutoff, *, at=None, html=False):
     """One caller-bound read transaction; no sync, rendering or archive mutation."""
     at = at or datetime.now(timezone.utc)
     target, starts = windows(cutoff)
+    if html and target["frequency"] != "daily":
+        raise ValueError("REPORT_HTML_TEMPLATE_INVALID")
     if at.utcoffset() is None or at < boundary(cutoff):
         raise ValueError("INVESTMENT_REPORT_CUTOFF_NOT_CLOSED")
     connection = session.connection()
@@ -132,6 +169,9 @@ def read_inputs(session, pid, folder, cutoff, *, at=None):
     if "trade_activity" in primary:
         evidence.append({"kind": "investment_trade_activity", "period": primary["effective_period"],
                          "digest": digest(primary["trade_activity"])})
+    if html:
+        primary["html_names"] = _display_names(session, pid, cutoff, primary)
+        evidence.append({"kind": "investment_html_display_names", "digest": digest(primary["html_names"])})
     if candidate and candidate["status"] == "CANDIDATE_ONLY":
         metadata = candidate["metadata"]
         evidence.append({"kind": "legacy_automated_weekly_candidate", "record_id": metadata["record_id"],
@@ -142,7 +182,7 @@ def read_inputs(session, pid, folder, cutoff, *, at=None):
     return {**document, "input_digest": digest(document), "observed_at": at.isoformat()}
 
 
-def read_report_inputs(database, portfolio_id, cutoff, *, database_contract, at=None):
+def read_report_inputs(database, portfolio_id, cutoff, *, database_contract, at=None, html=False):
     """Adapter for the existing authenticated Reader; the caller supplies the binding."""
     from app.models import Portfolio
     from app.shared_sqlite import load_contract
@@ -155,4 +195,4 @@ def read_report_inputs(database, portfolio_id, cutoff, *, database_contract, at=
         with Session(bind=connection, autoflush=False, join_transaction_mode="rollback_only") as session:
             if session.get(Portfolio, portfolio_id) is None:
                 raise ReadError("PORTFOLIO_NOT_FOUND")
-            return read_inputs(session, portfolio_id, Path(database_contract).parent, cutoff, at=at)
+            return read_inputs(session, portfolio_id, Path(database_contract).parent, cutoff, at=at, html=html)

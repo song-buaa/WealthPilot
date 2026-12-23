@@ -25,7 +25,7 @@ def test_report_workflow_protocol(tmp_path, monkeypatch):
     document = dict(markdown="Synthetic report", metrics={"total": "12.34"}, charts=[],
                     evidence=[], template_version="2")
     location = dict(kind="wealth", cutoff="2026-12-20")
-    names = {"get_report_workflow", "preview_report_workflow", "commit_report_workflow"}
+    names = {"get_report_workflow", "get_report_workflow_html", "preview_report_workflow", "commit_report_workflow"}
 
     def configure(writes, **overrides):
         payload = dict(root=str(root), portfolio_id=7, enable_writes=writes)
@@ -52,7 +52,7 @@ def test_report_workflow_protocol(tmp_path, monkeypatch):
         assert report_workflow.read_config(folder, 7)["activation_cutoff"] == "2027-01-03"
         async with Client(create_server(settings), mode="legacy") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
-            assert set(tools) == set(baseline) | {"get_report_workflow"}
+            assert set(tools) == set(baseline) | {"get_report_workflow", "get_report_workflow_html"}
             assert {key: tools[key] for key in baseline} == baseline
         configure(True)
         async with Client(create_server(settings), mode="legacy") as client:
@@ -156,6 +156,11 @@ seed_period_contract(Path(sys.argv[1]), qualified_account=True)
             assert data["source_qualification"]["status"] == "QUALIFIED"
             assert (await client.call_tool("get_report_workflow", dict(arguments, portfolio_id=8))).is_error
             assert (await client.call_tool("get_report_workflow", dict(arguments, view="formal"))).is_error is False
+            html_source = await client.call_tool("get_report_workflow", dict(arguments, cutoff="2026-01-12", view="html_input"))
+            assert not html_source.is_error, html_source.content
+            html_data = html_source.structured_content or json.loads(html_source.content[0].text)
+            assert "html_names" in html_data["metrics"]["report"]
+            assert "html_names" not in data["metrics"]["report"]
             qualification = data["source_qualification"]
             repeat = await client.call_tool("get_report_workflow", arguments)
             second = repeat.structured_content or json.loads(repeat.content[0].text)
@@ -244,3 +249,57 @@ def test_unconfigured_legacy_settings_without_portfolio_id(tmp_path):
     settings = SimpleNamespace(real_config=str(tmp_path.resolve() / "wealth.json"),
                                mock_database=None)
     assert report_workflow.configured(settings) == (None, False)
+
+
+def test_daily_html_attachment_exact(tmp_path, monkeypatch):
+    from base64 import b64decode
+    from hashlib import sha256
+    from mcp.types import EmbeddedResource
+    from backend.services.weekly_investment.daily_html import TEMPLATES
+    from tests.test_daily_report_html import _source
+
+    folder = tmp_path.resolve() / "config"
+    folder.mkdir(mode=0o700)
+    root = folder.parent / "data/report-workflow"
+    root.mkdir(parents=True, mode=0o700)
+    config = folder / "report-workflow.json"
+    config.write_text(json.dumps(dict(root=str(root), portfolio_id=7, enable_writes=True)))
+    config.chmod(0o600)
+    settings = SimpleNamespace(real_config=str(folder / "wealth.json"), mock_database=None,
+                               portfolio_id=7, web_base_url="")
+    monkeypatch.setattr(report_workflow, "report_input", lambda folder, service, kind, cutoff, client, **kwargs: _source(kind, cutoff))
+
+    async def run():
+        async with Client(create_server(settings), mode="legacy") as client:
+            location = dict(kind="investment", cutoff="2026-12-21")
+            response = await client.call_tool("get_report_workflow", dict(location, view="html_input"))
+            assert not response.is_error
+            qualified = (response.structured_content or json.loads(response.content[0].text))["source_qualification"]
+            doc = dict(markdown="## 准备\n待确认", metrics=qualified["required_metrics"],
+                       evidence=qualified["required_evidence"], charts=[], template_version=TEMPLATES["investment"])
+            response = await client.call_tool("preview_report_workflow", dict(location, document=doc))
+            assert not response.is_error, response.content
+            draft = response.structured_content or json.loads(response.content[0].text)
+            assert "base64" not in draft["document"]["html_artifact"]
+            args = dict(location, revision=draft["revision"])
+            missing = await client.call_tool("get_report_workflow_html", args)
+            assert (missing.structured_content or json.loads(missing.content[0].text))["status"] == "MISSING"
+            response = await client.call_tool("get_report_workflow_html", dict(args, view="draft"))
+            assert not response.is_error, response.content
+            resource = next(c for c in response.content if isinstance(c, EmbeddedResource))
+            raw = b64decode(resource.resource.blob)
+            meta = response.structured_content or json.loads(response.content[0].text)
+            assert sha256(raw).hexdigest() == meta["sha256"] == draft["document"]["html_artifact"]["sha256"]
+            assert meta["fingerprint"] == draft["fingerprint"]
+            assert resource.resource.mime_type == "text/html"
+            assert meta["filename"] == "Return_Daily_2026-12-21.html"
+            denied = await client.call_tool("get_report_workflow_html", dict(args, portfolio_id=8))
+            assert denied.is_error
+            committed = await client.call_tool("commit_report_workflow", dict(args,
+                fingerprint=draft["fingerprint"], confirmed=True, confirmation="Exact synthetic report"))
+            assert not committed.is_error, committed.content
+            formal = await client.call_tool("get_report_workflow_html", args)
+            assert not formal.is_error
+            formal_bytes = next(c for c in formal.content if isinstance(c, EmbeddedResource)).resource.blob
+            assert b64decode(formal_bytes) == raw
+    asyncio.run(run())
