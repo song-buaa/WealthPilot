@@ -95,3 +95,73 @@ def test_native_net_liquidation_keeps_only_unambiguous_currency(navs, expected):
             source='IBKR_ACCOUNT_DOWNLOAD_NET_LIQUIDATION', account_bound=True,
             observed_at=result['account_queried_at'], effective_at=None)
     a._ib.reqAccountUpdatesAsync.assert_awaited_once()
+
+
+@pytest.mark.parametrize("values,stage", [
+    ([row("CashBalance", 100), row("accountReady", "false")], "ACCOUNT_NOT_READY"),
+    ([row("TotalCashValue", 100)], "NATIVE_CASH_MISSING"),
+    ([row("CashBalance", 100), row("$LEDGER-CashBalance", 101)], "NATIVE_CASH_CONFLICT"),
+])
+def test_account_diagnostic_records_only_fixed_facts(values, stage):
+    from backend.services.action.brokers import ibkr_diagnostics as diagnostic
+    a = adapter(values)
+    attempt = diagnostic.Attempt(1)
+    token = diagnostic.active.set(attempt)
+    try:
+        with pytest.raises(ConnectionError):
+            a.get_account_info()
+    finally:
+        diagnostic.active.reset(token)
+    result = attempt.snapshot("failed")
+    assert result["stage"] == stage
+    assert result["download_complete"] is True
+    assert result["download_rows"] == len(values)
+    assert "DU1234567" not in str(result)
+
+
+def test_download_timeout_diagnostic_disconnects_and_leaves_no_completed_callback():
+    from backend.services.action.brokers import ibkr_diagnostics as diagnostic
+    a = adapter([row("CashBalance", 100)])
+    a._ib.reqAccountUpdatesAsync = AsyncMock(side_effect=TimeoutError("PRIVATE"))
+    attempt = diagnostic.Attempt(1)
+    token = diagnostic.active.set(attempt)
+    try:
+        with pytest.raises(TimeoutError):
+            a.get_account_info()
+    finally:
+        diagnostic.active.reset(token)
+    result = attempt.snapshot("failed")
+    assert result["stage"] == "ACCOUNT_DOWNLOAD_TIMEOUT"
+    assert result["connected"] is False
+    assert result["download_complete"] is False
+    assert result["download_rows"] is None
+    assert "PRIVATE" not in str(result)
+    a._ib.disconnect.assert_called_once()
+
+
+def test_sdk_codes_are_fixed_and_late_events_do_not_change_next_attempt():
+    from backend.services.action.brokers import ibkr_diagnostics as diagnostic
+    class Event:
+        def __init__(self):
+            self.handlers = []
+        def __iadd__(self, handler):
+            self.handlers.append(handler)
+            return self
+        def __isub__(self, handler):
+            self.handlers.remove(handler)
+            return self
+        def emit(self, code):
+            for handler in self.handlers:
+                handler(42, code, "PRIVATE", None)
+    ib = SimpleNamespace(errorEvent=Event())
+    attempt = diagnostic.Attempt(1)
+    token = diagnostic.active.set(attempt)
+    try:
+        with diagnostic.observe_events(ib):
+            ib.errorEvent.emit(326)
+            ib.errorEvent.emit(99999)
+        ib.errorEvent.emit(1100)
+    finally:
+        diagnostic.active.reset(token)
+    assert attempt.snapshot("failed")["event_codes"] == [326]
+    assert not ib.errorEvent.handlers

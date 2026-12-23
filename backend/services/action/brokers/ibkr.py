@@ -36,6 +36,8 @@ from backend.services.action.brokers.base import (
     IBKR_TRADABILITY_QUERY_SECONDS,
 )
 
+from backend.services.action.brokers import ibkr_diagnostics as diagnostic
+
 logger = logging.getLogger(__name__)
 
 # ── 安全配置 ─────────────────────────────────────────────────
@@ -259,6 +261,7 @@ class IBKRBrokerAdapter(BrokerAdapter):
                 raise ConnectionError("IBKR_ADAPTER_SHUTDOWN")
             if (self._connected and self._account_verified and self._ib
                     and self._ib.isConnected()):
+                diagnostic.mark("API_READY", connected=True, api_ready=True, account_bound=True)
                 return
             if deadline is not None and deadline <= time.monotonic():
                 raise TimeoutError("IBKR tradability deadline expired")
@@ -276,9 +279,16 @@ class IBKRBrokerAdapter(BrokerAdapter):
             budget = min(budget, max(0, deadline - time.monotonic()))
         if budget <= 0:
             raise TimeoutError("IBKR tradability deadline expired")
+        diagnostic.mark("CONNECT_BEGIN", connected=False, account_bound=False)
         try:
             self._run_on_loop(self._connect_single_flight, timeout=budget)
+            diagnostic.mark("API_READY", connected=True, api_ready=True, account_bound=True)
         except Exception as e:
+            if isinstance(e, ConnectionRefusedError):
+                diagnostic.mark("CONNECT_REFUSED")
+            elif isinstance(e, TimeoutError):
+                observation = diagnostic.active.get()
+                diagnostic.mark("SDK_STARTUP_TIMEOUT" if observation and observation.api_ready else "CONNECT_TIMEOUT")
             raise ConnectionError(
                 f"IB Gateway 连接失败 ({self._host}:{self._port}): {e}"
             ) from e
@@ -307,9 +317,11 @@ class IBKRBrokerAdapter(BrokerAdapter):
             self._ib.disconnect()  # retire only the disconnected previous socket
         candidate = IB()
         try:
-            await asyncio.wait_for(candidate.connectAsync(host=self._host,
-                port=self._port, clientId=self._client_id, timeout=self._timeout,
-                readonly=IBKR_READ_ONLY_MODE), timeout=self._timeout + 5)
+            with diagnostic.observe_events(candidate, handshake=True):
+                await asyncio.wait_for(candidate.connectAsync(host=self._host,
+                    port=self._port, clientId=self._client_id, timeout=self._timeout,
+                    readonly=IBKR_READ_ONLY_MODE), timeout=self._timeout + 5)
+            diagnostic.mark("MANAGED_ACCOUNT_UNVERIFIED", connected=bool(candidate.isConnected()), api_ready=True, account_bound=False)
             self._resolve_and_verify_account(list(candidate.managedAccounts()),
                                              _disconnect_on_failure=False)
             if not candidate.isConnected():
@@ -324,11 +336,13 @@ class IBKRBrokerAdapter(BrokerAdapter):
                     self._connected = self._account_verified = False
             candidate.disconnectedEvent += disconnected
             self._connected = True
+            diagnostic.mark("API_READY", connected=True, api_ready=True, account_bound=True)
         except BaseException:
             candidate.disconnect()  # SDK cleanup, including cancellation/timeout
             if self._ib is candidate:
                 self._ib = None
             self._connected = self._account_verified = False
+            diagnostic.mark(connected=False, account_bound=False)
             raise
 
         logger.info(
@@ -1003,6 +1017,7 @@ class IBKRBrokerAdapter(BrokerAdapter):
         if self._cash_snapshot_lock is None:
             self._cash_snapshot_lock = asyncio.Lock()
         async with self._cash_snapshot_lock:
+            diagnostic.mark("ACCOUNT_SUBSCRIBE", download_complete=False)
             try:
                 # Re-subscribing an active legacy account stream does not emit
                 # a new accountDownloadEnd on Gateway. Restart only this client
@@ -1011,14 +1026,19 @@ class IBKRBrokerAdapter(BrokerAdapter):
                 for key in list(self._ib.wrapper.accountValues):
                     if key[0] == self._account_id:
                         del self._ib.wrapper.accountValues[key]
-                await asyncio.wait_for(
-                    self._ib.reqAccountUpdatesAsync(self._account_id), self._timeout)
-                return [item for item in self._ib.accountValues(account=self._account_id)
-                        if item.account == self._account_id
-                        and not getattr(item, "modelCode", "")]
-            except BaseException:
+                with diagnostic.observe_events(self._ib):
+                    await asyncio.wait_for(
+                        self._ib.reqAccountUpdatesAsync(self._account_id), self._timeout)
+                values = [item for item in self._ib.accountValues(account=self._account_id)
+                          if item.account == self._account_id and not getattr(item, "modelCode", "")]
+                diagnostic.mark(download_complete=True, download_rows=len(values))
+                return values
+            except BaseException as exc:
+                if isinstance(exc, TimeoutError):
+                    diagnostic.mark("ACCOUNT_DOWNLOAD_TIMEOUT")
                 self._connected = False
                 self._ib.disconnect()  # Isolate incomplete/late account callbacks.
+                diagnostic.mark(connected=False)
                 raise
 
     def _native_cash_balances(self, values):
@@ -1031,11 +1051,14 @@ class IBKRBrokerAdapter(BrokerAdapter):
                 continue
             value = self._finite_number(item.value)
             if value is None:
+                diagnostic.mark("NATIVE_CASH_INVALID")
                 raise ConnectionError("IBKR_NATIVE_CASH_INVALID:" + currency)
             if currency in balances and balances[currency] != value:
+                diagnostic.mark("NATIVE_CASH_CONFLICT")
                 raise ConnectionError("IBKR_NATIVE_CASH_CONFLICT:" + currency)
             balances[currency] = value
         if not balances:
+            diagnostic.mark("NATIVE_CASH_MISSING")
             raise ConnectionError("IBKR_NATIVE_CASH_UNAVAILABLE")
         return [{"currency": key, "amount": value} for key, value in sorted(balances.items())]
 
@@ -1425,6 +1448,7 @@ class IBKRBrokerAdapter(BrokerAdapter):
 
     def get_positions(self) -> list[dict]:
         self._ensure_connected()
+        diagnostic.mark("POSITION_READ")
         try:
             async def fetch_position_snapshots():
                 snapshots = []
@@ -1460,7 +1484,11 @@ class IBKRBrokerAdapter(BrokerAdapter):
                     })
                 return snapshots
 
-            return self._run_on_loop(fetch_position_snapshots)
+            async def observed_positions():
+                with diagnostic.observe_events(self._ib):
+                    return await fetch_position_snapshots()
+
+            return self._run_on_loop(observed_positions)
         except (ConnectionError, TimeoutError):
             raise
         except Exception as exc:
@@ -1471,6 +1499,10 @@ class IBKRBrokerAdapter(BrokerAdapter):
         try:
             async def fetch_account_info():
                 values = await self._fresh_account_values()
+                if any(item.tag == "accountReady" and str(item.value).lower() == "false"
+                       for item in values):
+                    diagnostic.mark("ACCOUNT_NOT_READY")
+                    raise ConnectionError("IBKR_ACCOUNT_NOT_READY")
                 info = {"broker": "ibkr", "account_id": self._account_id}
                 for item in values:
                     if item.tag in ("TotalCashValue", "NetLiquidation", "BuyingPower"):

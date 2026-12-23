@@ -83,13 +83,18 @@ class SnowballSyncService:
         """拉取持仓 → 转换为统一 Position 列表。"""
         snapshot_time = datetime.now(timezone.utc)
         if self._source_channel == "ibkr":
+            from backend.services.action.brokers import ibkr_diagnostics as diagnostic
+            diagnostic.mark("ACCOUNT_SUBSCRIBE")
             self._source_metadata = {"ibkr_fetch_stage": "account_download"}
             account_info = self._client.get_account_info()
             self._source_metadata["ibkr_fetch_stage"] = "validation"
             if account_info.get("account_id") != self.account_id:
+                diagnostic.mark("MANAGED_ACCOUNT_UNVERIFIED", account_bound=False)
                 raise RuntimeError("IBKR_SYNC_ACCOUNT_MISMATCH")
+            diagnostic.mark("POSITION_READ", account_bound=True)
             self._source_metadata["ibkr_fetch_stage"] = "position_read"
             raw_positions = self._client.get_positions()
+            diagnostic.mark("VALIDATION")
             self._source_metadata["ibkr_fetch_stage"] = "validation"
             if raw_positions is None:
                 raise ValueError("INCOMPLETE_SOURCE")
@@ -253,7 +258,7 @@ class SnowballSyncService:
             run_id = repo.synchronize(
                 "snowball", self.account_id, fetch, triggered_by=triggered_by,
                 metadata=lambda:self._source_metadata, after_upsert=publish,
-                retries=self.MAX_RETRIES, retry_delay=self.RETRY_DELAY_SECONDS)
+                retries=self.MAX_RETRIES, retry_delay=self.RETRY_DELAY_SECONDS, ibkr_diagnostics=True)
         except ValueError as exc:
             if (triggered_by == "cron" and str(exc) == "SYNC_SOURCE_FAILED"
                     and self._source_metadata.get("ibkr_fetch_stage") == "account_download"

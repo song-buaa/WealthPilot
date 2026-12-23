@@ -108,3 +108,49 @@ def test_failed_ibkr_run_retains_only_fixed_fetch_stage(db_session, monkeypatch,
     c.get_account_info.return_value['account_id']='U1234567'
     service.fetch_positions()
     assert 'ibkr_fetch_stage' not in service._source_metadata
+
+
+def test_retry_diagnostic_retains_each_attempt_and_original_last_good(db_session, monkeypatch):
+    import json
+    from services.broker_sync.models import PositionSnapshotRun
+    from backend.services.action.brokers import ibkr_diagnostics as diagnostic
+    configure(monkeypatch)
+    c = client()
+    service = SnowballSyncService(c)
+    service.RETRY_DELAY_SECONDS = 0
+    with patch('app.fx_service.fx_service.get_quote',
+               side_effect=lambda *args: __import__('app.fx_service', fromlist=['FXQuote']).FXQuote(
+                   7, '2026-10-16', 'fixture', 'fixture', 'current')):
+        first = service.sync_and_persist(db_session)
+    original = sorted(float(r.original_value) for r in db_session.query(Position).filter_by(broker='snowball').all())
+    def fail():
+        diagnostic.mark("ACCOUNT_DOWNLOAD_TIMEOUT", connected=False, download_complete=False)
+        raise TimeoutError("PRIVATE")
+    c.get_account_info.side_effect = fail
+    with pytest.raises(ValueError, match="SYNC_SOURCE_FAILED"):
+        service.sync_and_persist(db_session)
+    failed = db_session.query(PositionSnapshotRun).order_by(PositionSnapshotRun.id.desc()).first()
+    attempts = json.loads(failed.context_json)["ibkr_attempts"]
+    assert [r["attempt"] for r in attempts] == [1, 2, 3]
+    assert all(r["stage"] == "ACCOUNT_DOWNLOAD_TIMEOUT" and r["status"] == "failed" for r in attempts)
+    assert all(r["elapsed_ms"] >= 0 and r["started_at"].endswith("+00:00") for r in attempts)
+    assert "PRIVATE" not in str(attempts)
+    assert db_session.get(PositionSnapshotRun, first).status == "success"
+    assert sorted(float(r.original_value) for r in db_session.query(Position).filter_by(broker='snowball').all()) == original
+    assert diagnostic.active.get() is None
+
+
+def test_fx_failure_has_own_diagnostic_and_does_not_publish(db_session, monkeypatch):
+    import json
+    from services.broker_sync.models import PositionSnapshotRun
+    from app.fx_service import FXRateUnavailable
+    configure(monkeypatch)
+    service = SnowballSyncService(client())
+    service.MAX_RETRIES = 0
+    with patch("app.fx_service.fx_service.get_quote", side_effect=FXRateUnavailable("FX_RATE_UNAVAILABLE")):
+        with pytest.raises(ValueError, match="FX_RATE_UNAVAILABLE"):
+            service.sync_and_persist(db_session)
+    failed = db_session.query(PositionSnapshotRun).one()
+    assert failed.status == "failed"
+    assert json.loads(failed.context_json)["ibkr_attempts"][0]["stage"] == "FX"
+    assert db_session.query(Position).filter_by(broker="snowball").count() == 0

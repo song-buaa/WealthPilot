@@ -242,7 +242,7 @@ class PositionSnapshotRepository:
         self.session.commit()
         self.session.info.pop("sync_publish_run_id", None)
 
-    def mark_run_failed(self, run_id, error_message, retry_count=0, source_metadata=None):
+    def mark_run_failed(self, run_id, error_message, retry_count=0, source_metadata=None, *, ibkr_attempts=None):
         self.session.rollback()
         self._begin()
         run = self.session.get(PositionSnapshotRun, run_id)
@@ -262,6 +262,8 @@ class PositionSnapshotRepository:
             stage = source_metadata.get("ibkr_fetch_stage")
             if run.broker == "snowball" and stage in ("account_download", "position_read", "validation"):
                 meta["ibkr_fetch_stage"] = stage
+        if run.broker == "snowball" and ibkr_attempts is not None:
+            meta["ibkr_attempts"] = ibkr_attempts
         for key in ("history_query", "flex_history_query", "trade_confirmation_query"):
             if isinstance(meta.get(key), dict) and "committed" in meta[key]:
                 meta[key] = {**meta[key], "committed": False,
@@ -273,13 +275,18 @@ class PositionSnapshotRepository:
         self.session.commit()
 
     def synchronize(self, broker, account_id, fetch, *, triggered_by="manual", metadata=None,
-                    reconcile=None, after_upsert=None, retries=2, retry_delay=5, observed_rows_only=False):
+                    reconcile=None, after_upsert=None, retries=2, retry_delay=5, observed_rows_only=False,
+                    ibkr_diagnostics=False):
         """Reuse original Snapshot+Upsert commit for every sync entrypoint."""
         from app.fx_service import fx_service, FXRateUnavailable, use_daily_valuation
         from services.broker_sync.position_upsert_service import PositionUpsertService
+        from backend.services.action.brokers import ibkr_diagnostics as diagnostic
+        attempts = []
         run_id = self.create_run(broker, account_id, triggered_by=triggered_by).id
         for attempt in range(retries+1):
             self.session.rollback()  # release reservation/read transaction before ALL external I/O
+            observation = diagnostic.Attempt(attempt + 1) if ibkr_diagnostics else None
+            token = diagnostic.active.set(observation)
             try:
                 result = fetch()
                 positions = result[0] if isinstance(result, tuple) else result
@@ -294,6 +301,7 @@ class PositionSnapshotRepository:
                            and info.get("publication_mode") == "observed_rows" and info.get("complete") is False)
                 if info.get("complete") is False and not partial:
                     raise ValueError("INCOMPLETE_SOURCE")
+                diagnostic.mark("FX")
                 with use_daily_valuation():
                     quotes = {ccy:fx_service.get_quote("USD" if broker == "binance" and ccy == "USDT" else ccy,
                         "CNY").to_dict() for ccy in {p.currency for p in positions}}
@@ -302,6 +310,7 @@ class PositionSnapshotRepository:
                 if any(quotes[p.currency]["rate"] is None and
                        (p.market_value != 0 or p.unrealized_pnl not in (None, 0)) for p in positions):
                     raise FXRateUnavailable("FX_RATE_UNAVAILABLE")
+                diagnostic.mark("PUBLICATION")
                 issues = set(info.get("issues", []))
                 if not info.get("source"):
                     issues.add("SOURCE_EVIDENCE_UNKNOWN")
@@ -330,6 +339,8 @@ class PositionSnapshotRepository:
                 run = self.session.get(PositionSnapshotRun, run_id)
                 meta = context(run)
                 meta["published_positions"] = published_positions(self.session, run)
+                if observation is not None:
+                    meta["ibkr_attempts"] = [*attempts, observation.snapshot("success")]
                 run.context_json = json.dumps(meta)
                 if meta.get("fill_targets"):
                     from app.fill_sync import coverage, _snapshots
@@ -337,6 +348,8 @@ class PositionSnapshotRepository:
                 self.mark_run_succeeded(run_id, len(positions))
                 return run_id
             except Exception as exc:
+                if observation is not None:
+                    attempts.append(observation.snapshot("failed"))
                 self.session.rollback()
                 transient = isinstance(exc, (ConnectionError, TimeoutError, OSError)) or type(exc).__name__ == "ApiException"
                 if transient and attempt < retries:
@@ -351,8 +364,12 @@ class PositionSnapshotRepository:
                     "BINANCE_UID_MISMATCH", "BINANCE_ACCOUNT_TYPE_NOT_SPOT", "CASH_IDENTITY_COLLISION_REQUIRES_REVIEW",
                     "NATIVE_BATCH_INCOMPLETE", "NATIVE_BATCH_INVALID", "NATIVE_ACCOUNT_UNPROVEN",
                     "NATIVE_RECONCILIATION_FAILED", "NATIVE_BATCH_STALE", "NATIVE_LEGACY_REVIEW_REQUIRED", 'BINANCE_UNSUPPORTED_ASSETS', 'BINANCE_PRICE_UNAVAILABLE', 'BINANCE_CONNECTION_UNAVAILABLE', 'BINANCE_PERMISSION_DENIED', 'BINANCE_SIGNATURE_INVALID', 'BINANCE_CLOCK_SKEW', 'BINANCE_RATE_LIMITED', 'BINANCE_SOURCE_UNAVAILABLE', 'BINANCE_RESPONSE_INVALID', 'BINANCE_PRECISION_UNSUPPORTED', 'BINANCE_HISTORY_LIMIT', 'BINANCE_TRADE_VALUE_CONFLICT', 'BINANCE_HISTORY_PAGE_INVALID', 'BINANCE_SCHEMA_REQUIRED'} else "SYNC_SOURCE_FAILED"
-                self.mark_run_failed(run_id, code, attempt, metadata() if metadata and (broker == "binance" or after_upsert is not None) else None)
+                failure_metadata = dict(metadata() or {}) if metadata and (broker == "binance" or after_upsert is not None) else {}
+                self.mark_run_failed(run_id, code, attempt, failure_metadata,
+                                     ibkr_attempts=attempts if observation is not None else None)
                 raise ValueError(code) from None
+            finally:
+                diagnostic.active.reset(token)
 
     def get_latest_successful_run(self, broker, account_id):
         return (self.session.query(PositionSnapshotRun).filter_by(portfolio_id=self._portfolio_id(),
