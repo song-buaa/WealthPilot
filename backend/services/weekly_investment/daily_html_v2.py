@@ -1,6 +1,6 @@
 """Approved daily report presentation. Only structured, source-bound fields are consumed."""
 from datetime import date, timedelta
-from decimal import Decimal, ROUND_CEILING
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
 from .daily_html import (ACCOUNTS, CSS, INVESTMENT_SECTIONS, WEALTH_SECTIONS,
                          amount, e, hero, money, native_number, number, table, tone)
@@ -98,7 +98,7 @@ def trend(points):
         return '<p>历史净资产待核。</p>'
     # Axis is anchored to whole ten-thousand CNY ticks; gaps break lines.
     step=Decimal(1000000)
-    lo=min(Decimal(0),(min(known)//step)*step)
+    lo=min(Decimal(0),(min(known)/step).to_integral_value(rounding=ROUND_FLOOR)*step)
     hi=max(step,(max(known)/step).to_integral_value(rounding=ROUND_CEILING)*step)
     while (hi-lo)/step>6:step*=2
     x=lambda k: 52+276*k/max(1,len(points)-1)
@@ -171,18 +171,21 @@ def wealth(document, cutoff):
     if not any("信用卡" in label for label,_ in loans):liability+='<aside>普通信用卡欠款尚未登记，不能视为零。</aside>'
     liability+='<p>实际利率、利息成本及期间实付偿债金额需以有证记录为准；负债余额不变不代表没有还款。</p>'
     pension=p.get("pension",[]); pension_total=p.get("pension_registered")
+    def pillar_label(row):
+        label=str(row.get("label") or "")
+        return next((name for i,name in enumerate(PILLARS,1) if str(i) in label or name.split("：")[0] in label), label or "支柱待核")
     pension_html=hero("独立养老登记权益",money(pension_total,minor=True),"较上期不变" if number(delta.get(fields[2][0]))==0 else money(delta.get(fields[2][0]),minor=True,signed=True)).replace('class="hero"','class="hero compact"')
-    pension_html+=fig("养老三支柱结构",donut([(PILLARS[i].split("：")[0] if i<3 else row.get("label"),row.get("value")) for i,row in enumerate(pension)],pension_total,pension=True))
+    pension_html+=fig("养老三支柱结构",donut([(pillar_label(row).split("：")[0],row.get("value")) for i,row in enumerate(pension)],pension_total,pension=True))
     pr=[]
     for i,pillar in enumerate(pension):
-        label=PILLARS[i] if i<3 else pillar.get("label")
+        label=pillar_label(pillar)
         pr.append(f'<tr class="pillar p{i+1}"><td>{e(label)}</td><td>{e(money(pillar.get("value"),minor=True))}</td></tr>')
         items=[]
         for r in pillar.get("items",[]):
             name=short(r.get("label"))
             if r.get("semantics")=="cumulative_paid_premium":name+="累计实缴保费"
             items.append((name,r.get("value")))
-        if i==2:items.sort(key=lambda x:PENSION_ORDER.index(x[0]) if x[0] in PENSION_ORDER else len(PENSION_ORDER))
+        if label==PILLARS[2]:items.sort(key=lambda x:PENSION_ORDER.index(x[0]) if x[0] in PENSION_ORDER else len(PENSION_ORDER))
         pr.extend(f'<tr class="child"><td>{e(label)}</td><td>{e(money(value,minor=True))}</td></tr>' for label,value in items)
     pr.append(f'<tr class="total"><td>三支柱合计</td><td>{e(money(pension_total,minor=True))}</td></tr>')
     pension_html+='<div class="tablewrap"><table class="pension-table"><thead><tr><th>支柱及项目</th><th>登记金额</th></tr></thead><tbody>'+''.join(pr)+'</tbody></table></div><p>养老登记权益独立列示，不计入核心净资产或普通可投资资产；累计保费不等于保单现金价值。</p>'
@@ -236,13 +239,13 @@ def investment(document, cutoff):
     a=d.get("aligned_attribution") or {}
     account=table(("账户","净收益","Modified Dietz 收益率"),rows,cls="account-table")
     if account.startswith('<div class="tablewrap">'):account=account[len('<div class="tablewrap">'):-len("</div>")]
-    account+='<p class="note">账户净收益与 Modified Dietz 收益率'+("均为 ESTIMATED。" if all((ac.get(k,{}).get("conditional_estimate") or {}).get("performance",{}).get("net_investment_gain",{}).get("status")=="ESTIMATED" for k in ACCOUNTS) else "按各账户已核资格展示。")+'六账户净收益合计 '+e(money(a.get("account_gain_sum"),signed=True))+'，组合层折算口径差为 '+e(money(a.get("account_to_portfolio_translation_difference"),signed=True))+'。</p>'
+    account+='<p class="note">账户净收益与 Modified Dietz 收益率'+("均为 ESTIMATED。" if all((ac.get(k,{}).get("conditional_estimate") or {}).get("performance",{}).get("net_investment_gain",{}).get("status")=="ESTIMATED" for k in ACCOUNTS) else "按各账户已核资格展示。")+'六账户净收益合计 '+e(money(a.get("account_gain_sum"),signed=True))+'，组合层配对内部调拨后的人民币折算口径差为 '+e(money(a.get("account_to_portfolio_translation_difference"),signed=True))+'。</p>'
     if not a:
         attribution='<p class="note">缺少对齐端点归因证据，暂不能展示贡献及对账，不使用其他归因口径替代。</p>'
     else:
         pairs=(("已覆盖归因",a.get("covered_contribution")),("账户至组合折算差",a.get("account_to_portfolio_translation_difference")),("折算差单列后仍未归因",a.get("portfolio_unallocated_after_translation")),("组合净收益（"+basis+"）",gain))
-        attribution='<div class="reconcile">'+''.join(f'<span class="{("total" if i==3 else "")}">{e(label)}</span><b class="{tone(value)} {("total" if i==3 else "")}">{e(money(value,signed=True))}</b>' for i,(label,value) in enumerate(pairs))+'</div>'
-        attribution+='<p class="note">归因质量 '+e(a.get("quality"))+'。组合净收益相对已覆盖归因的差额为 '+e(money(a.get("portfolio_unexplained_difference"),signed=True))+'。标的为后端对齐端点的已覆盖贡献，资产类别另含现金等分量。</p>'
+        attribution='<div class="reconcile">'+''.join(f'<span class="{("total" if i==3 else "")}">{e(label)}</span><b style="text-align:right" class="{tone(value)} {("total" if i==3 else "")}">{e(money(value,signed=True))}</b>' for i,(label,value) in enumerate(pairs))+'</div>'
+        attribution+='<p class="note">归因质量 '+e(a.get("quality"))+'。组合净收益相对已覆盖归因的差额为 '+e(money(a.get("portfolio_unexplained_difference"),signed=True))+'。上表单列已知折算差，保留其余未归因金额。标的项按账户列示后端对齐端点的已覆盖贡献，资产类别另含现金等分量。</p>'
         cats=sorted([(CATEGORY.get(k,"其他资产"),v) for k,v in a.get("categories",{}).items() if number(v) is not None],key=lambda x:-abs(number(x[1])))
         maxcat=max((abs(number(v)) for _,v in cats),default=Decimal(0));attribution+=fig("资产类别贡献",bars(cats,signed=True,maximum=maxcat)+axis(maxcat))
         instruments=[]
@@ -282,8 +285,8 @@ def investment(document, cutoff):
     else:executed='<div class="trade-empty"><strong>'+("已确认当日无成交" if trade.get("status")=="COMPLETE" else "尚未查到已确认成交")+'</strong><p>'+("成交覆盖完整。" if trade.get("status")=="COMPLETE" else "成交覆盖不完整，暂不能确认当日无交易。")+'</p></div>'
     labels={"COMPLETE":"完整","PARTIAL":"部分覆盖","UNKNOWN":"待核实","NOT_APPLICABLE":"不适用"}
     executed+=table(("账户","已确认成交","数据覆盖"),[(ACCOUNTS.get(x.get("source"),"待核"),str(x.get("known_execution_count"))+" 笔" if x.get("known_execution_count") is not None else "待核",labels.get(x.get("status"),"待核")) for x in trade.get("coverage",[]) if x.get("source") in tuple(ACCOUNTS)[:4]],cls="trade-coverage")
-    executed+='<p class="note">招商银行、汇丰银行不适用证券及现货成交统计。</p><p class="note">卖出列已实现损益，买入列成交后至截止的未实现损益（有据时）；逐笔损益不重复计入组合收益。</p>'
-    funding='<div class="flow-kpi"><span>组合净入金（'+("正式" if use_formal else "估算")+'）</span><strong>'+e(money(p.get("net_external_flow"),signed=True))+'</strong></div><ul class="events">'
+    executed+='<p class="note">招商银行、汇丰银行不适用证券及现货成交统计。</p><p class="note">有成交时逐笔展示账户、买卖方向、标的、数量、成交价、成交金额及损益。卖出列已实现损益，买入列成交后至截止的未实现损益（有据时）；逐笔损益不重复计入组合收益。</p>'
+    funding='<div class="flow-kpi"><span>组合净入金（'+("正式" if use_formal else "估算")+'）</span><strong class="'+tone(p.get("net_external_flow"))+'">'+e(money(p.get("net_external_flow"),signed=True))+'</strong></div><ul class="events">'
     for x in est.get("matched_internal_transfers",[]):
         names=x.get("sources",[]); vals=x.get("native_amounts",[])
         if len(names)!=2 or not vals or number(vals[0]) is None:continue
@@ -310,7 +313,11 @@ def investment(document, cutoff):
         if eligible:
             k,v=max(eligible,key=lambda x:abs(x[1]));findings.append(f"{CATEGORY.get(k,'其他资产')}贡献 {money(v,signed=True)}，是已覆盖归因的主要{'拖累' if v<0 else '贡献'}。")
     if week and number(week.get("net_investment_gain")) is not None:findings.append(f"本周净收益 {money(week.get('net_investment_gain'),signed=True)}，Modified Dietz 收益率 {pct(week.get('modified_dietz'))}。")
-    quality='<ul class="findings">'+''.join(f'<li>{e(x)}</li>' for x in findings)+'</ul><div class="quality"><b>数据质量 · '+e(data.get("source_quality","待核"))+'</b><br>估值时点、银行本金覆盖及跨账户匹配按各来源资格保留；缺证的正式收益及收益率不推断。</div>'
+    ibkr_alignment=(ac.get("IBKR",{}).get("aligned_attribution") or {})
+    quality_note=("盈透以纽约日结作为估值参考，" if "纽约日结" in str(ibkr_alignment.get("closing_basis","")) else "")
+    quality_note+="银行本金覆盖及跨账户匹配保留各来源条件资格。历史北京时间日界和完整本金范围仍需依证核实。"
+    if not use_formal:quality_note+="正式组合收益与收益率为 UNKNOWN。"
+    quality='<ul class="findings">'+''.join(f'<li>{e(x)}</li>' for x in findings)+'</ul><div class="quality"><b>数据质量 · '+e(data.get("source_quality","待核"))+'</b><br>'+e(quality_note)+'</div>'
     return [overview,account,attribution,executed,funding,other,quality]
 
 
