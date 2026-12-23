@@ -251,11 +251,13 @@ def test_unconfigured_legacy_settings_without_portfolio_id(tmp_path):
     assert report_workflow.configured(settings) == (None, False)
 
 
-def test_daily_html_attachment_exact(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kind", ["wealth", "investment"])
+@pytest.mark.parametrize("version", [1, 2])
+def test_daily_html_attachment_exact(tmp_path, monkeypatch, kind, version):
     from base64 import b64decode
     from hashlib import sha256
     from mcp.types import EmbeddedResource
-    from backend.services.weekly_investment.daily_html import TEMPLATES
+    from backend.services.weekly_investment.daily_html import TEMPLATES, CURRENT_TEMPLATES
     from tests.test_daily_report_html import _source
 
     folder = tmp_path.resolve() / "config"
@@ -271,12 +273,12 @@ def test_daily_html_attachment_exact(tmp_path, monkeypatch):
 
     async def run():
         async with Client(create_server(settings), mode="legacy") as client:
-            location = dict(kind="investment", cutoff="2026-12-21")
+            location = dict(kind=kind, cutoff="2026-12-21")
             response = await client.call_tool("get_report_workflow", dict(location, view="html_input"))
             assert not response.is_error
             qualified = (response.structured_content or json.loads(response.content[0].text))["source_qualification"]
             doc = dict(markdown="## 准备\n待确认", metrics=qualified["required_metrics"],
-                       evidence=qualified["required_evidence"], charts=[], template_version=TEMPLATES["investment"])
+                       evidence=qualified["required_evidence"], charts=[], template_version=(TEMPLATES if version == 1 else CURRENT_TEMPLATES)[kind])
             response = await client.call_tool("preview_report_workflow", dict(location, document=doc))
             assert not response.is_error, response.content
             draft = response.structured_content or json.loads(response.content[0].text)
@@ -292,7 +294,7 @@ def test_daily_html_attachment_exact(tmp_path, monkeypatch):
             assert sha256(raw).hexdigest() == meta["sha256"] == draft["document"]["html_artifact"]["sha256"]
             assert meta["fingerprint"] == draft["fingerprint"]
             assert resource.resource.mime_type == "text/html"
-            assert meta["filename"] == "Return_Daily_2026-12-21.html"
+            assert meta["filename"] == ("Return" if kind == "investment" else "Wealth") + "_Daily_2026-12-21.html"
             denied = await client.call_tool("get_report_workflow_html", dict(args, portfolio_id=8))
             assert denied.is_error
             committed = await client.call_tool("commit_report_workflow", dict(args,

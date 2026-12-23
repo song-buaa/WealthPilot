@@ -253,7 +253,7 @@ def register(server, service, metadata, *, write_enabled, folder, client):
                     "metrics, chart values, evidence and template version that the user will see. For revisions, "
                     "read the current draft and supply its exact expected_parent fingerprint. Show the full "
                     "business content and fingerprint; do not automatically confirm a draft or treat it as formal. "
-                    "For investment and wealth, read view=input first; for daily HTML use view=html_input and the exact daily template wealth-daily-html.v1 or investment-daily-html.v1. Only source_qualification.status=QUALIFIED "
+                    "For investment and wealth, read view=input first; for daily HTML use view=html_input and the exact daily template wealth-daily-html.v2 or investment-daily-html.v2. Only source_qualification.status=QUALIFIED "
                     "permits preview; copy required_evidence and required_metrics exactly to document.evidence and "
                     "document.metrics, preserving authoritative values, UNKNOWN and source coverage. "
                     "A scheduled task may prepare a draft only. No sync, research, policy change or trading.")

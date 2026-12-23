@@ -7,6 +7,8 @@ from html import escape
 import re
 
 TEMPLATES = {"wealth": "wealth-daily-html.v1", "investment": "investment-daily-html.v1"}
+CURRENT_TEMPLATES = {kind: name.replace(".v1", ".v2") for kind, name in TEMPLATES.items()}
+HTML_TEMPLATES = {*TEMPLATES.values(), *CURRENT_TEMPLATES.values()}
 MAX_HTML = 384 * 1024
 ACCOUNTS = {
     "IBKR": "IBKR", "TIGER": "老虎证券", "GUOJIN": "国金证券",
@@ -585,9 +587,12 @@ def _investment(document):
 
 
 def render(kind, cutoff, document):
-    template = TEMPLATES.get(kind)
-    if template is None or document["template_version"] != template or cutoff.weekday() == 6:
+    template = document.get("template_version")
+    if kind not in TEMPLATES or template not in (TEMPLATES[kind], CURRENT_TEMPLATES[kind]) or cutoff.weekday() == 6:
         raise ValueError("REPORT_HTML_TEMPLATE_INVALID")
+    if template == CURRENT_TEMPLATES[kind]:
+        from .daily_html_v2 import render_v2
+        return render_v2(kind, cutoff, document)
     names, bodies = (WEALTH_SECTIONS, _wealth(document)) if kind == "wealth" else (INVESTMENT_SECTIONS, _investment(document))
     title = "财富总览日报" if kind == "wealth" else "投资收益日报"
     weekday = "一二三四五六日"[cutoff.weekday()]
@@ -613,13 +618,13 @@ def make_artifact(kind, cutoff, document):
 def verify_artifact(kind, cutoff, document):
     artifact = document.get("html_artifact")
     if artifact is None:
-        if document.get("template_version") in TEMPLATES.values():
+        if document.get("template_version") in HTML_TEMPLATES:
             raise ValueError("CORRUPT_REPORT_HTML")
         return None
     prefix = "Wealth" if kind == "wealth" else "Return"
     try:
         raw = base64.b64decode(artifact["base64"], validate=True)
-        if (kind not in TEMPLATES or document.get("template_version") != TEMPLATES[kind]
+        if (kind not in TEMPLATES or document.get("template_version") not in (TEMPLATES[kind], CURRENT_TEMPLATES[kind])
                 or cutoff.weekday() == 6 or artifact["template_version"] != document["template_version"]
                 or artifact["filename"] != f"{prefix}_Daily_{cutoff.isoformat()}.html"
                 or artifact["mime_type"] != "text/html"
