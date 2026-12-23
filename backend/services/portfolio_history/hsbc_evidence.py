@@ -87,7 +87,7 @@ def parse_notice(raw, message_id, internal_ms, *, account_mask, recipient):
     subject = " ".join(str(message["Subject"]).split())
     incoming = subject.startswith(CREDIT)
     title = CREDIT if incoming else DEBIT
-    match = re.fullmatch(re.escape(title) + r" Ref: *\[(DC[GL][0-9]{8})\]", subject)
+    match = re.fullmatch(re.escape(title) + r" Ref: *\[(DC[A-Z][0-9]{8})\]", subject)
     _require(match)
     body = _body(message)
     if incoming:

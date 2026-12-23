@@ -98,7 +98,7 @@ def test_approved_only_and_archive_tamper(database, tmp_path):
             conn.execute("DELETE FROM portfolio_history_events")
 
 
-@pytest.mark.parametrize('index,separator,reference', [(0, ' ', 'DCL00000000'), (1, '', 'DCL00000001')])
+@pytest.mark.parametrize('index,separator,reference', [(0, ' ', 'DCL00000000'), (1, '', 'DCL00000001'), (0, ' ', 'DCM00000002'), (1, '', 'DCN00000003')])
 def test_actual_dcl_notice_subject_variants_preserve_identity(index, separator, reference):
     original=sample(index)
     raw=original.replace(f'Ref: [DCG0000000{index}]'.encode(),f'Ref:{separator}[{reference}]'.encode())
@@ -112,7 +112,7 @@ def test_actual_dcl_notice_subject_variants_preserve_identity(index, separator, 
     else:
         # Credit identity still uses the authoritative body FPS reference.
         assert parsed['event']['transfer_ref'] == old['event']['transfer_ref']
-    for invalid in ('DCA00000001','DCL0000001','DCL000000001','dcl00000001'):
+    for invalid in ('DXA00000001','DCL0000001','DCL000000001','dcl00000001'):
         with pytest.raises(ValueError):
             hs.parse_notice(raw.replace(reference.encode(),invalid.encode()),IDS[index],1797500000000,**BINDING)
     with pytest.raises(ValueError):

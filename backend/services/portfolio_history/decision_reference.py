@@ -298,6 +298,7 @@ def project(session, pid, folder, result):
         opening = marks(session, pid, folder, owners, period.start, rates)
         closing = marks(session, pid, folder, owners, period.end, rates)
         snapshots = {}
+        observed_activity = {}
         for source in ("IBKR", "TIGER"):
             if source in owners:
                 first = broker_observation(session, pid, source, owners[source],
@@ -337,6 +338,14 @@ def project(session, pid, folder, result):
                     last_at = datetime.fromisoformat(last.observed_at).replace(tzinfo=timezone.utc)
                     evidence = read_tiger_cash_bridge(folder, pid, book.account_ref,
                                                       _account_aliases(session, pid), first_at, last_at)
+                    if evidence is not None:
+                        observed_activity['TIGER'] = dict(
+                            qualification='BOOKING_CLOCK_OBSERVATIONS_NOT_EXECUTION_TIMES',
+                            entries=[{k: item.get(k) for k in ('kind','symbol','currency','amount','booked_at',
+                                'source_business_date','event_ref','source_sha256','time_precision','fx_pair_ref')}
+                                for item in evidence['entries']],
+                            principal=evidence['principal'], unresolved=evidence['unresolved'],
+                            evidence_refs=evidence['evidence_sha256'])
                     observed = tiger_cash_row(period, first, last, evidence,
                                              lambda day, currency: fx(session, pid, owners, day, currency=currency),
                                              [event for event in raw.events if event.account_ref == book.account_ref])
@@ -508,6 +517,9 @@ def project(session, pid, folder, result):
                 owned = [e for e in raw.events if e.account_ref in source_accounts[source]]
                 account["bank_approximation"] = _bank_approximation(source, before, after, owned)
                 account["bank_funding_reference"] = bank_facts.get(source)
+                if bank_facts.get(source, {}).get("observed_flows"):
+                    observed_activity[source] = {"qualification": "BANK_FLOW_OBSERVATIONS_NOT_FULL_COVERAGE",
+                                                 "entries": bank_facts[source]["observed_flows"]}
             if source in partial_rows and conditional is None:
                 effective, partial = partial_rows[source]
                 account["partial_period_estimate"] = {"qualification": "CONDITIONAL_ESTIMATE_PARTIAL_PERIOD",
@@ -581,7 +593,7 @@ def project(session, pid, folder, result):
             portfolio['decision_scenarios']=alternatives
     payload = {"period": period.model_dump(mode="json"), "currency": "CNY", "accounts": accounts,
                "coverage": coverage, "reference_asset_totals": reference_totals,
-               "decision_portfolio": portfolio, "gross_price_contributions": prices,
+               "decision_portfolio": portfolio, "observed_activity": to_jsonable_python(observed_activity), "gross_price_contributions": prices,
                "gross_category_contributions": {k: {"value": str(v), "quality": "PARTIAL",
                                                         "qualification": "COVERED_GROSS_PRICE_ONLY"}
                                                 for k, v in sorted(categories.items())},
