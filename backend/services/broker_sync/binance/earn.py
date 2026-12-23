@@ -579,8 +579,13 @@ def period_scope_issue(session, portfolio_id, owner, opening, closing, start, en
     for endpoint in ('history/subscriptionRecord', 'history/redemptionRecord', 'history/rewardsRecord'):
         page = obs.get('endpoints', {}).get(endpoint, {})
         rows = page.get('rows')
-        if page.get('status') not in {'OBSERVED', 'OBSERVED_EMPTY'} or not isinstance(rows, list) or any(
-                type(row.get('time')) is not int or start_ms <= row['time'] <= end_ms for row in rows):
+        try:
+            observed = datetime.fromisoformat(page['observed_at'])
+            clock_covers_window = observed.tzinfo is not None and int(observed.timestamp()*1000) >= end_ms
+        except (ValueError, TypeError, KeyError):
+            clock_covers_window = False
+        if not clock_covers_window or page.get('status') not in {'OBSERVED', 'OBSERVED_EMPTY'} or not isinstance(rows, list) or any(
+                not isinstance(row, dict) or type(row.get('time')) is not int or start_ms <= row['time'] <= end_ms for row in rows):
             return 'BINANCE_EARN_PERIOD_ACTIVITY_UNVERIFIED'
     return None
 

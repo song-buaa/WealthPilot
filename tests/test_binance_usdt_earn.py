@@ -188,7 +188,7 @@ def test_zero_endpoint_activity_cannot_qualify_spot_period():
     end = datetime(2026,12,22,tzinfo=timezone.utc)
     observation = {'spot_observation': {'free':'100','locked':'0'},
         'history_window_ms': {'startTime': int(start.timestamp()*1000), 'endTime': int(end.timestamp()*1000)},
-        'endpoints': {key: {'status':'OBSERVED_EMPTY','rows':[]} for key in ('history/subscriptionRecord','history/redemptionRecord','history/rewardsRecord')}}
+        'endpoints': {key: {'status':'OBSERVED_EMPTY','rows':[], 'observed_at':end.isoformat()} for key in ('history/subscriptionRecord','history/redemptionRecord','history/rewardsRecord')}}
     def doc(run):
         return {'payload':{'sources':[{'source':'BINANCE_SPOT','accounts':[{'account_ref':'opaque','source_ref':f'position-sync-run:{run}'}]}]}}
     with engine.begin() as conn:
