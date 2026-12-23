@@ -22,6 +22,8 @@ class ComponentMark:
     fx_rate: Decimal
     category: str
     identity: str
+    price_basis: str = "UNKNOWN"
+    fx_basis: str = "UNKNOWN"
 
 
 @dataclass(frozen=True)
@@ -192,6 +194,7 @@ def _manual_guojin_mark(session, run, receipt, native, day):
             missing += 1
             continue
         rate = Decimal(1)
+        fx_basis = "CNY_IDENTITY"
         if holding.currency != "CNY":
             quote = receipt.get("fx", {}).get(holding.currency, {})
             observed = _instant(quote.get("fetched_at"))
@@ -201,6 +204,7 @@ def _manual_guojin_mark(session, run, receipt, native, day):
                 missing += 1
                 continue
             rate = _number(quote["rate"])
+            fx_basis = f"{quote['rate_date']} / {quote['fetched_at']}"
             if rate <= 0:
                 missing += 1
                 continue
@@ -214,7 +218,8 @@ def _manual_guojin_mark(session, run, receipt, native, day):
         if not symbol or symbol in instruments:
             return None
         instruments[symbol] = ComponentMark(holding.currency, holding.quantity, holding.current_price,
-                                            value, rate, category, symbol)
+                                            value, rate, category, symbol,
+                                            f"MANUAL_QUOTE:{price_at}",fx_basis)
     cash_at = receipt.get("cash_as_of")
     cash = receipt.get("cash_balance_cny")
     cash_known = _before(cash_at, cutoff) and cash is not None
@@ -297,14 +302,16 @@ def guojin_mark(session, pid, owner, day):
 
 def broker_mark(session, pid, folder, source, owner, day, rates):
     native, book = owner
-    rate = rates(day-DAY)[2]
+    rate_day,rate_at,rate = rates(day-DAY)
+    fx_basis=f"USD:CNY:{rate_day}/{rate_at}"
     if source == "BINANCE_SPOT":
         run = runs(session, pid, source, native, day-DAY, day).first()
         values = spot_value(session, run)
         categories = defaultdict(Decimal)
         for key, (quantity, price) in values.items():
             categories["BTC" if key == "BTC:CRYPTO" else "CASH"] += quantity * price * rate
-        instruments = {key: ComponentMark("USDT", quantity, price, quantity*price, rate, "BTC", key)
+        instruments = {key: ComponentMark("USDT", quantity, price, quantity*price, rate, "BTC", key,
+                                         f"SPOT_INVENTORY:{run.finished_at.isoformat()} UTC",fx_basis)
                        for key, (quantity, price) in values.items() if key == "BTC:CRYPTO"}
         return AssetMark(sum(categories.values()), f"现货库存 {run.finished_at:%Y-%m-%d %H:%M} UTC，USDT 按美元平价",
                          dict(categories), evidence_refs=(f"Run {run.id}",),
@@ -325,7 +332,8 @@ def broker_mark(session, pid, folder, source, owner, day, rates):
         # Tiger's old close-price view is deliberately not an attribution input.
         if source == "IBKR" and lot_ref == daily.sha:
             instruments = {key: ComponentMark("USD", lot.quantity, lot.price, lot.value, rate,
-                           lot.category or "UNCLASSIFIED", str(lot.identity)) for key, lot in lots.items()}
+                           lot.category or "UNCLASSIFIED", str(lot.identity),
+                           f"FLEX_MARK_PRICE_NY_DATE:{daily.day}",fx_basis) for key, lot in lots.items()}
     except INVALID:
         pass  # A qualified NAV remains useful without a usable category split.
     return AssetMark(daily.nav * rate, f"券商纽约日结 {daily.day}，按边界参考汇率折算", dict(categories), evidence_refs=(daily.sha,), instruments=instruments)

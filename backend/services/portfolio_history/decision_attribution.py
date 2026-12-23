@@ -58,6 +58,8 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
                         opening_quantity=str(a.quantity), closing_quantity=str(b.quantity),
                         opening_price=str(a.price), closing_price=str(b.price),
                         opening_fx=str(a.fx_rate), closing_fx=str(b.fx_rate),
+                        opening_price_basis=a.price_basis, closing_price_basis=b.price_basis,
+                        opening_fx_basis=a.fx_basis, closing_fx_basis=b.fx_basis,
                         opening_value=str(a.native_value*a.fx_rate), closing_value=str(b.native_value*b.fx_rate),
                         gross_price_contribution=str(gross), fx_contribution=str(fx),
                         opening_quantity_price_effect=str(opening_price_effect),

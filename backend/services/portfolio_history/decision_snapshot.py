@@ -87,7 +87,9 @@ def broker_observation(session, pid, source, owner, record, day):
                 category = item.economic_asset_class or "UNCLASSIFIED"
                 info = json.loads(getattr(item, "raw_data_json", None) or "{}")
                 identity = str(info.get("con_id") or item.symbol)
-                instruments[item.symbol] = ComponentMark(ccy, quantity, price, value, rate, category, identity)
+                instruments[item.symbol] = ComponentMark(ccy, quantity, price, value, rate, category, identity,
+                    f"RUN_CURRENT_PRICE_AND_MARKET_VALUE:{run.finished_at.isoformat()} UTC; MARKET_CLOCK_UNVERIFIED",
+                    f"{ccy}:CNY:{quotes[ccy]['rate_date']}/{quotes[ccy]['fetched_at']}")
             categories[category] += value*rate
         if not cash:
             return None
