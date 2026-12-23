@@ -113,6 +113,11 @@ def read_inputs(session, pid, folder, cutoff, *, at=None, html=False):
     target, starts = windows(cutoff)
     if html and target["frequency"] != "daily":
         raise ValueError("REPORT_HTML_TEMPLATE_INVALID")
+    if html:
+        last = cutoff - DAY
+        starts.update(week_to_date=last - timedelta(days=last.weekday()),
+                      quarter_to_date=last.replace(month=1 + 3 * ((last.month - 1) // 3), day=1),
+                      half_year_to_date=last.replace(month=1 if last.month <= 6 else 7, day=1))
     if at.utcoffset() is None or at < boundary(cutoff):
         raise ValueError("INVESTMENT_REPORT_CUTOFF_NOT_CLOSED")
     connection = session.connection()
