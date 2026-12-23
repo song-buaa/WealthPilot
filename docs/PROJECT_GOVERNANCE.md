@@ -142,7 +142,7 @@ PO 确认 4.4 从集中建设 AI 辅助主动投资能力，转向以投资价�
 
 ### 4.4 量化研究规范与 S8 聚焦（2026-12-18，Product Owner）
 
-- 4.4 采用两份已获 PO 批准的共同研究规范：[Binance 加密货币策略统一研究及回测标准 V1.0](v4.4/BINANCE_QUANT_RESEARCH_STANDARD_V1.0.md) 与 [量化策略研发目标与实盘准入标准 V1.0](v4.4/QUANT_STRATEGY_GOALS_AND_LIVE_ADMISSION_V1.0.md)。公开仓仅保存方法，私域保留联合评审原件和证据。规范不改变 ACTIVE Policy 或生产/交易权限。
+- 4.4 采用两份已获 PO 批准的共同研究规范：[Binance 加密货币策略统一研究及回测标准 V1.0](v4.4/BINANCE_QUANT_RESEARCH_STANDARD_V1.0.md) 与 [个人量化策略研发目标与实盘准入标准 V1.1](v4.4/QUANT_STRATEGY_GOALS_AND_LIVE_ADMISSION_V1.1.md)（2026-12-23 PO 取消个人模拟盘时长门槛；原共同标准 [V1.0](v4.4/QUANT_STRATEGY_GOALS_AND_LIVE_ADMISSION_V1.0.md) 保留追溯，实际交易及商业授权不变）。公开仓仅保存方法，私域保留联合评审原件和证据。规范不改变 ACTIVE Policy 或生产/交易权限。
 - S8 后续主动研究聚焦 MA10 低频趋势策略及有限、预登记的机制变体；保留原 MA10、Hold、普通定投、Fixed 为对照，其他主动候选停止扩展研究，已运行影子盘及历史结果保持原状。新研究同时评价独立策略风险收益及实际战略 BTC 预算内的完整组合边际价值，不能将子账收益直接外推至组合。原共同五年研究及准入判据不追溯修改；变体另立假设、版本、试验记录及独立证据。任何实盘、政策变更或现役模拟规则修改仍须独立授权。
 
 ### 分布式交付与集中治理
