@@ -16,7 +16,7 @@ WEALTH_SECTIONS = ("资产负债总览", "资产明细", "负债情况", "养老
                    "降杠杆及财富里程碑", "综合财务评估", "数据覆盖与限制")
 INVESTMENT_SECTIONS = ("投资绩效总览", "账户收益分析", "资产类别及标的贡献",
                       "当日成交与损益", "资金调拨与净入金", "其他周期收益", "关键绩效发现及数据质量")
-CSS = """
+CSS = r"""
 *{box-sizing:border-box}
 body{margin:0;background:#f1f5f9;color:#17243a;font:15px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
 main{max-width:760px;margin:0 auto;padding:0 12px 4px}
@@ -299,11 +299,36 @@ def _bars(rows, *, minor=False, signed=False):
     for label, value in rows:
         width = (abs(value) * 100 / maximum) if value is not None and maximum else 0
         cls = ("positive" if value > 0 else "negative" if value < 0 else "") if signed and value is not None else ""
-        fill = f'<i class="{cls}" style="width:{width:.4f}%"></i>' if value is not None else ""
+        if signed and value is not None:
+            width /= 2
+            left = Decimal(50) - width if value < 0 else Decimal(50)
+            fill = f'<i class="{"neg" if value < 0 else "pos"}" style="left:{left:.4f}%;width:{width:.4f}%"></i>'
+        else:
+            fill = f'<i class="{cls}" style="width:{width:.4f}%"></i>' if value is not None else ""
         parts.append(f'<div class="barrow"><div><span class="instrument-name" title="{e(label)}">{e(label)}</span>'
                      f'<b class="{cls}">{e(amount(value, minor=minor))}</b></div>'
-                     f'<div class="track">{fill}</div></div>')
+                     f'<div class="{"diverge" if signed else "track"}">{fill}</div></div>')
     return "".join(parts) or '<p class="unknown">暂无合格图表数据</p>'
+
+
+def _donut(points, *, minor=False):
+    known = [(str(p.get("label")), number(p.get("value"))) for p in points]
+    total = sum((value for _, value in known if value is not None and value > 0), Decimal(0))
+    if not total or any(value is None or value < 0 for _, value in known):
+        return _bars(known, minor=minor)
+    colors = ("#2563eb", "#0d9488", "#d97706", "#64748b", "#8b5cf6", "#16a34a")
+    offset = Decimal(0)
+    arcs, legends = [], []
+    for index, (label, value) in enumerate(known):
+        share = value * 100 / total
+        color = colors[index % len(colors)]
+        arcs.append(f'<circle cx="50" cy="50" r="36" fill="none" stroke="{color}" stroke-width="20" '
+                    f'pathLength="100" stroke-dasharray="{share:.6f} {100-share:.6f}" stroke-dashoffset="{-offset:.6f}" '
+                    'transform="rotate(-90 50 50)"/>')
+        legends.append(f'<div class="legend"><i style="background:{color}"></i><span>{e(label)}'
+                       f'<small>{share:.1f}%</small></span><b>{e(amount(value, minor=minor))}</b></div>')
+        offset += share
+    return '<div class="donut"><svg viewBox="0 0 100 100" role="img" aria-label="结构占比">' + "".join(arcs) + '</svg><div>' + "".join(legends) + '</div></div>'
 
 
 def _trend(points, *, minor=False):
@@ -324,7 +349,7 @@ def _trend(points, *, minor=False):
             marks.append(f'<line x1="{prev[0]:.2f}" y1="{prev[1]:.2f}" x2="{x:.2f}" y2="{y:.2f}" stroke="#6389b4" stroke-width="2"/>')
         marks.append(f'<circle cx="{x:.2f}" cy="{y:.2f}" r="3" fill="#6389b4"/>')
         prev = point
-    return '<svg viewBox="0 0 300 106" role="img" aria-label="净资产趋势">' + "".join(marks) + '</svg>' + table(("日期", "净资产"), [(k, amount(v, minor=minor)) for k, v in rows])
+    return '<svg class="trend" viewBox="0 0 300 106" role="img" aria-label="净资产趋势">' + "".join(marks) + '</svg>' + table(("日期", "净资产"), [(k, amount(v, minor=minor)) for k, v in rows])
 
 
 def _wealth(document):
@@ -354,10 +379,10 @@ def _wealth(document):
         if unit not in ("CNY", "CNY_MINOR"):
             continue
         if "趋势" in title and chart.get("kind") == "line":
-            groups[3].append(f'<h3>{e(title)}</h3>' + _trend(points, minor=unit == "CNY_MINOR"))
+            groups[3].append(f'<figure><figcaption>{e(title)}</figcaption>' + _trend(points, minor=unit == "CNY_MINOR") + "</figure>")
         else:
             index = 2 if "养老" in title else 1 if "负债" in title else 0
-            groups[index].append(f'<h3>{e(title)}</h3>' + _bars([(p.get("label"), p.get("value")) for p in points], minor=unit == "CNY_MINOR"))
+            groups[index].append(f'<figure><figcaption>{e(title)}</figcaption>' + _donut(points, minor=unit == "CNY_MINOR") + "</figure>")
     def source_section(index):
         return sections[index] if index < len(sections) else '<p class="unknown">暂无已冻结明细</p>'
     return [
