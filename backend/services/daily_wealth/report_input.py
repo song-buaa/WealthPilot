@@ -68,10 +68,13 @@ def _observe(archive, day, *, html=False):
         observation["html_presentation"] = {
             "pension": pension,
             "pension_registered": retirement.get("registered_amount_cny_minor"),
-            "manual_assets": [{"label": row.get("name"), "value": render.minor(row.get("current_value"))}
+            "manual_assets": [{"label": row.get("name"), "value": render.minor(row.get("current_value")),
+                               "bank_components": [{key: component.get(key) for key in ("kind", "currency", "amount", "cny_amount")}
+                                   for component in (row.get("bank_balance") or {}).get("components", [])]}
                               for row in manual if row.get("kind", "").lower() == "asset"
                               and row.get("item_type") in ("bank_cash", "time_deposit", "housing_fund")],
             "markdown": result["markdown"],
+            "issues": result["issues"],
             "charts": [
                 dict(kind="bar", title="核心资产结构", unit="CNY_MINOR", points=[
                     dict(label=row.get("label") or row.get("category"), value=render.minor(row.get("value")))

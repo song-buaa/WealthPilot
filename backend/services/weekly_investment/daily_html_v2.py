@@ -1,0 +1,321 @@
+"""Approved daily report presentation. Only structured, source-bound fields are consumed."""
+from datetime import date, timedelta
+from decimal import Decimal, ROUND_CEILING
+
+from .daily_html import (ACCOUNTS, CSS, INVESTMENT_SECTIONS, WEALTH_SECTIONS,
+                         amount, e, hero, money, native_number, number, table, tone)
+
+CATEGORY = {"EQUITY": "权益资产", "CASH": "现金", "FIXED_INCOME": "固定收益", "BTC": "比特币"}
+NAME_ALIASES = {
+    "ANTHROPIC PBC-CL A": "Anthropic", "ISHARES TRSY 1-3YR USD ACC B": "1–3年美债ETF",
+    "ALPHABET INC-CL C": "谷歌", "ISHARES US TREAS 0-1YR USD A": "0–1年美债ETF",
+    "LI AUTO INC - ADR": "理想汽车（美股）", "NVIDIA CORP": "英伟达",
+    "INVESCO QQQ TRUST SERIES 1": "纳指100ETF", "INVESCO S&P 500 MOMENTUM ETF": "标普500动量ETF",
+    "VANGUARD S&P 500 ETF": "标普500ETF", "伯克希尔B": "伯克希尔B股",
+    "Meta Platforms": "Meta", "Meta Platforms, Inc.": "Meta", "BTC 现货": "比特币",
+    "朝朝宝": "招商银行朝朝宝", "农行-网捷贷": "农业银行网捷贷", "北京银行-京e贷": "北京银行京e贷",
+    "南京银行-信易贷": "南京银行信易贷", "建行-快贷": "建设银行快贷",
+    "招行-e招贷": "招商银行e招贷（参考）", "支付宝-借呗": "支付宝借呗", "萧山农商-浙里贷": "萧山农商浙里贷",
+    "北京基本养老保险个人账户": "北京个人账户", "杭州基本养老保险个人账户": "杭州个人账户",
+    "建设银行企业年金": "建行企业年金",
+    "建信普泽养老目标日期2050五年持有期混合型发起式基金中基金（FOF）": "建信普泽养老2050 FOF",
+    "华夏养老目标日期2050五年持有期混合型发起式基金中基金（FOF）Y类": "华夏养老2050 FOF Y",
+    "易方达养老目标日期2055五年持有期混合型基金中基金（FOF）": "易方达养老2055 FOF",
+}
+PILLARS = ("第一支柱：基本养老保险", "第二支柱：企业年金", "第三支柱：个人养老金及商业养老险")
+PENSION_ORDER = ("易方达养老2055 FOF", "建信普泽养老2050 FOF", "华夏养老2050 FOF Y", "自由人生养老险累计实缴保费")
+
+
+def short(name):
+    return NAME_ALIASES.get(name, name or "名称待确认")
+
+
+def pct(value):
+    n = number(value)
+    if n is None:
+        return "待核"
+    return ("−" if n < 0 else "+" if n > 0 else "") + f"{abs(n)*100:.2f}%"
+
+
+def md(value):
+    try:
+        d = date.fromisoformat(value)
+        return f"{d.month}月{d.day}日"
+    except (ValueError, TypeError):
+        return "日期待核"
+
+
+def chart_rows(presentation, title):
+    return next((c["points"] for c in presentation.get("charts", []) if c.get("title") == title), [])
+
+
+def fig(title, body):
+    return f"<figure><figcaption>{e(title)}</figcaption>{body}</figure>"
+
+
+def donut(rows, total, *, pension=False):
+    vals = [(label, number(value)) for label, value in rows]
+    total = number(total)
+    colors = ("#2563eb", "#0d9488", "#d97706") if pension else ("#2563eb", "#d97706", "#0d9488", "#64748b", "#7c3aed", "#0891b2", "#be185d")
+    if total is None or total <= 0 or any(v is None or v < 0 for _, v in vals) or sum(v for _, v in vals) != total:
+        return '<p class="muted">结构合计或分量待核。</p>'
+    arcs, legends = [], []
+    offset = Decimal(0)
+    for i, (label, value) in enumerate(vals):
+        share = value * 100 / total
+        color = colors[i % len(colors)]
+        arcs.append(f'<circle cx="80" cy="80" r="60" fill="none" stroke="{color}" stroke-width="23" pathLength="100" stroke-dasharray="{share:.6f} {100-share:.6f}" stroke-dashoffset="{-offset:.6f}" transform="rotate(-90 80 80)"/>')
+        legends.append(f'<div class="legend"><i style="background:{color}"></i><span>{e(label)}<small>{share:.2f}%</small></span><b>{e(money(value,minor=True))}</b></div>')
+        offset += share
+    center = f'<text x="80" y="76" text-anchor="middle" class="svgmuted" font-size="11">合计</text><text x="80" y="94" text-anchor="middle" class="svgtext" font-size="15" font-weight="700">{total/1000000:.2f}万</text>'
+    return '<div class="donut"><svg viewBox="0 0 160 160" role="img" aria-label="结构占比">'+''.join(arcs)+center+'</svg><div>'+''.join(legends)+'</div></div>'
+
+
+def bars(rows, *, signed=False, maximum=None):
+    maximum = maximum or max((abs(number(v)) for _,v in rows if number(v) is not None), default=Decimal(0))
+    out = []
+    for label, value in rows:
+        n = number(value)
+        width = abs(n)*100/maximum if n is not None and maximum else 0
+        if signed:
+            width /= 2
+            left = 50-width if n is not None and n < 0 else 50
+            fill = f'<i class="{"neg" if n < 0 else "pos"}" style="left:{left:.6f}%;width:{width:.6f}%"></i>' if n is not None else ""
+        else:
+            fill = f'<i style="width:{width:.6f}%"></i>' if n is not None else ""
+        out.append(f'<div class="barrow"><div><span class="instrument-name" title="{e(label)}">{e(label)}</span><b class="{tone(n) if signed else ""}">{e(money(n, signed=signed, minor=not signed))}</b></div><div class="{"diverge" if signed else "track"}">{fill}</div></div>')
+    return "".join(out)
+
+
+def axis(maximum):
+    return '<div class="axis"><span>负贡献</span><span>0</span><span>正贡献</span></div>'
+
+
+def trend(points):
+    values=[number(p.get("value")) for p in points]
+    known=[v for v in values if v is not None]
+    if not known:
+        return '<p>历史净资产待核。</p>'
+    # Axis is anchored to whole ten-thousand CNY ticks; gaps break lines.
+    step=Decimal(1000000)
+    lo=min(Decimal(0),(min(known)//step)*step)
+    hi=max(step,(max(known)/step).to_integral_value(rounding=ROUND_CEILING)*step)
+    while (hi-lo)/step>6:step*=2
+    x=lambda k: 52+276*k/max(1,len(points)-1)
+    y=lambda n: 175-140*float((n-lo)/(hi-lo))
+    parts=[]
+    tick=lo
+    while tick<=hi:
+        yy=y(tick)
+        parts.append(f'<line x1="40" y1="{yy:.1f}" x2="348" y2="{yy:.1f}" stroke="#e2e8f0"/><text x="35" y="{yy+3:.1f}" text-anchor="end" font-size="10" class="svgmuted">{tick/1000000:g}万</text>')
+        tick+=step
+    prev=None
+    for i,(p,v) in enumerate(zip(points,values)):
+        a=x(i)
+        if v is None:
+            prev=None
+            parts.append(f'<text x="{a:.1f}" y="100" text-anchor="middle" font-size="11" class="svgmuted">缺失</text>')
+        else:
+            b=y(v)
+            if prev:parts.append(f'<line x1="{prev[0]:.1f}" y1="{prev[1]:.1f}" x2="{a:.1f}" y2="{b:.1f}" stroke="#2563eb" stroke-width="2"/>')
+            parts.append(f'<circle cx="{a:.1f}" cy="{b:.1f}" r="3" fill="#2563eb"/><text x="{a:.1f}" y="{b-11:.1f}" text-anchor="middle" font-size="10" class="svgtext">{e(amount(v,minor=True))}</text>')
+            prev=(a,b)
+        if len(points)<=7 or i in (0,len(points)-1):
+            try: dt=date.fromisoformat(p.get("date"));label=f"{dt.month}/{dt.day}"
+            except (ValueError,TypeError):label="待核"
+            parts.append(f'<text x="{a:.1f}" y="195" text-anchor="middle" font-size="11" class="svgmuted">{e(label)}</text>')
+    return '<svg class="trend" viewBox="0 0 370 210" aria-label="核心净资产观察趋势">'+''.join(parts)+'</svg>'
+
+
+def wealth(document, cutoff):
+    m=document["metrics"]; c=m.get("closing",{}); delta=m.get("changes",{}); p=m.get("html_presentation",{})
+    fields=(("core_assets_cny_minor","核心总资产"),("liabilities_cny_minor","已登记总负债"),
+            ("pension_benefit_cny_minor","独立养老权益"),("extended_net_worth_cny_minor","扩展净资产参考"))
+    net=c.get("core_net_worth_cny_minor"); change=delta.get("core_net_worth_cny_minor")
+    change_text=("↓ " if number(change) is not None and number(change)<0 else "↑ " if number(change) is not None and number(change)>0 else "")+money(abs(number(change)) if number(change) is not None else None,minor=True)+" 较上一业务日"
+    overview=hero("核心净资产",money(net,minor=True),change_text,detail_class=tone(change))
+    overview+='<div class="grid">'+''.join(f'<div class="kpi"><span>{label}</span><strong>{e(money(c.get(key),minor=True))}</strong><small class="{tone(delta.get(key))}">{e("与昨日持平" if number(delta.get(key))==0 else money(delta.get(key),minor=True,signed=True))}</small></div>' for key,label in fields)+'</div>'
+    assets,debt=number(c.get(fields[0][0])),number(c.get(fields[1][0]))
+    ratio=debt/assets*100 if debt is not None and assets is not None and assets>0 else None
+    if ratio is not None:
+        overview+=f'<div class="ratio"><b>核心资产负债率</b><b>{ratio:.2f}%</b></div><div class="ratio-track"><i style="width:{max(0,min(100,ratio)):.4f}%"></i></div><div class="ratio muted"><span>负债 {ratio:.2f}%</span><span>净资产 {100-ratio:.2f}%</span></div>'
+    rows=[]
+    for key,label in (*fields[:2],("core_net_worth_cny_minor","核心净资产"),*fields[2:]):
+        end,change=number(c.get(key)),number(delta.get(key))
+        rows.append((label,amount(end-change if end is not None and change is not None else None,minor=True),amount(end,minor=True),amount(change,minor=True)))
+    overview+='<h3>每日财富变化</h3>'+table(("指标",md((cutoff-timedelta(days=1)).isoformat()),md(cutoff.isoformat()),"变化"),rows)
+    overview+='<p>'+("两端同口径可比，但观察差不是投资收益或资金流。" if m.get("endpoint_comparable") else "两端口径或数据尚待核实。")+'</p>'
+    cats=(("investment_assets_cny_minor","投资资产"),("cash_deposits_cny_minor","银行现金及存款"),("housing_assets_cny_minor","住房公积金"))
+    arows=[(label,c.get(key)) for key,label in cats]
+    asset=fig("核心资产结构",donut(arows,c.get(fields[0][0])))
+    asset+=table(("资产类别","期末金额","期间变化"),[(label,money(c.get(key),minor=True),money(delta.get(key),minor=True,signed=True)) for key,label in (*cats,fields[0])])
+    manual=p.get("manual_assets",[])
+    asset+='<h3>银行及住房明细</h3>'+table(("账户","金额"),[(short(r.get("label")),money(r.get("value"),minor=True)) for r in manual])
+    components=[]
+    for row in manual:
+        for component in row.get("bank_components",[]):
+            if number(component.get("amount")) == 0:
+                continue
+            native=component.get("currency")
+            label={"HKD":"港币","CNY":"人民币","USD":"美元"}.get(native,native or "原币")
+            label+={"SAVINGS":"活期","TIME_DEPOSIT":"定期","demand":"活期","time_deposit":"定期","cash":"活期","deposit":"定期","current":"活期","time":"定期","demand_deposit":"活期"}.get(component.get("kind"),"分量")
+            components.append(f"{label}{amount(component.get('amount')).removesuffix('.00')}（折合{amount(component.get('cny_amount'))}元）")
+    asset+='<p>'+e("汇丰余额为参考值，其中"+"，".join(components)+"。" if components else "银行余额可能含参考值及定期存款。")+'住房公积金已计入核心资产，不属于普通可投资资产。</p>' 
+    holdings=sorted((r for r in chart_rows(p,"主要投资持仓参考") if number(r.get("value")) is not None),key=lambda r:-number(r["value"]))[:10]
+    aliases={"理想汽车":"理想汽车（美元持仓）","理想汽车－Ｗ":"理想汽车（港币持仓）","美团－Ｗ":"美团（港币持仓）","ISHARES TRSY 1-3YR USD ACC B":"美国1–3年期国债ETF","纳指100ETF":"纳指100ETF（原记录）","伯克希尔B":"伯克希尔B"}
+    asset+=fig("主要投资持仓参考",bars([(aliases.get(r["label"],short(r["label"])),r["value"]) for r in holdings]))
+    asset+='<p>以上为原始证券估值，非账户净值；不可用此表汇总核心投资资产。逐账户财富净值及正式普通可投资资产分母仍以权威数据为准。</p>'
+    loans=sorted([(short(r.get("label")),r.get("value")) for r in chart_rows(p,"负债结构")],key=lambda r:(number(r[1]) is None,-(number(r[1]) or 0)))
+    liability=hero("已登记负债",money(debt,minor=True),"较上期不变" if number(delta.get(fields[1][0]))==0 else money(delta.get(fields[1][0]),minor=True,signed=True)).replace('class="hero"','class="hero compact"')
+    liability+=fig("已登记负债结构",donut(loans,debt))+table(("贷款","本金或参考余额"),[(k,money(v,minor=True)) for k,v in [*loans,("合计",debt)]])
+    if not any("信用卡" in label for label,_ in loans):liability+='<aside>普通信用卡欠款尚未登记，不能视为零。</aside>'
+    liability+='<p>实际利率、利息成本及期间实付偿债金额需以有证记录为准；负债余额不变不代表没有还款。</p>'
+    pension=p.get("pension",[]); pension_total=p.get("pension_registered")
+    pension_html=hero("独立养老登记权益",money(pension_total,minor=True),"较上期不变" if number(delta.get(fields[2][0]))==0 else money(delta.get(fields[2][0]),minor=True,signed=True)).replace('class="hero"','class="hero compact"')
+    pension_html+=fig("养老三支柱结构",donut([(PILLARS[i].split("：")[0] if i<3 else row.get("label"),row.get("value")) for i,row in enumerate(pension)],pension_total,pension=True))
+    pr=[]
+    for i,pillar in enumerate(pension):
+        label=PILLARS[i] if i<3 else pillar.get("label")
+        pr.append(f'<tr class="pillar p{i+1}"><td>{e(label)}</td><td>{e(money(pillar.get("value"),minor=True))}</td></tr>')
+        items=[]
+        for r in pillar.get("items",[]):
+            name=short(r.get("label"))
+            if r.get("semantics")=="cumulative_paid_premium":name+="累计实缴保费"
+            items.append((name,r.get("value")))
+        if i==2:items.sort(key=lambda x:PENSION_ORDER.index(x[0]) if x[0] in PENSION_ORDER else len(PENSION_ORDER))
+        pr.extend(f'<tr class="child"><td>{e(label)}</td><td>{e(money(value,minor=True))}</td></tr>' for label,value in items)
+    pr.append(f'<tr class="total"><td>三支柱合计</td><td>{e(money(pension_total,minor=True))}</td></tr>')
+    pension_html+='<div class="tablewrap"><table class="pension-table"><thead><tr><th>支柱及项目</th><th>登记金额</th></tr></thead><tbody>'+''.join(pr)+'</tbody></table></div><p>养老登记权益独立列示，不计入核心净资产或普通可投资资产；累计保费不等于保单现金价值。</p>'
+    points=chart_rows(p,"核心净资产观察趋势") or chart_rows(p,"净资产趋势")
+    history=fig("核心净资产观察趋势",trend(points))+table(("业务日","核心净资产"),[(md(r.get("date")),("归档缺失" if r.get("value") is None else money(r.get("value"),minor=True))) for r in points])
+    history+='<p>历史点来自已核验冻结或归档；历史缺口不连线。7日、30日变化无核验结果时不估算。</p>'
+    extended=c.get(fields[3][0]); threshold=40000000
+    def milestone(value,condition,label):
+        val=number(value);state="✓ " if val is not None and condition(val) else "待核：" if val is None else "当前状态："
+        return f'<div class="milestone"><b>{e(state+label)}</b><span>{e(money(value,minor=True))}</span></div>'
+    milestones=milestone(net,lambda n:n>0,"核心净资产为正" if number(net) is not None and number(net)>0 else "核心净资产")
+    milestones+=milestone(extended,lambda n:n>threshold,"扩展净资产参考高于40万元" if number(extended) is not None and number(extended)>threshold else "扩展净资产参考")
+    milestones+='<p>这是当前状态观察，不代表正式目标达成。正式目标金额、期限及基准未核实，不计算目标进度、缺口或预计完成时间。</p>'
+    evaluation=table(("每日财富变化构成","金额"),[(label,money(delta.get(key),minor=True,signed=True)) for key,label in (("investment_assets_cny_minor","投资资产观察值"),("cash_deposits_cny_minor","银行现金及存款"),("liabilities_cny_minor","已登记负债"),("core_net_worth_cny_minor","核心净资产变化"))])
+    evaluation+='<p>上述是余额变化的构成，不能据此确认投资亏损、实际收入或消费。</p>'
+    evaluation+=f'<p>核心净资产{("为正" if number(net)>0 else "非正") if number(net) is not None else "待核"}，负债率{f"{ratio:.2f}%" if ratio is not None else "待核"}。银行存款与用途受限住房资产应分别观察。</p>'
+    coverage='<p>'+("本期两个冻结边界均存在，范围可比。" if m.get("endpoint_comparable") else "本期部分冻结边界缺失或范围不可比。")+("仍有数据质量限制。" if m.get("quality")!="COMPLETE" else "已核数据覆盖完整。")+'</p>'
+    issues=set(p.get("issues",[]))
+    descriptions=[]
+    for codes, label in (
+        ({"LATEST_POSITION_SYNC_FAILED","STALE_ACCOUNT_SYNC"},"部分券商持仓同步失败或过期"),
+        ({"PRICE_TIME_UNKNOWN","CASH_TIME_UNKNOWN","PRICE_STALE","CASH_TIME_STALE"},"价格和现金有效时间不明确"),
+        ({"GUOJIN_USER_CONFIRMED_MARKET_VALUATION"},"国金为人工确认参考估值"),
+        ({"BINANCE_NON_SPOT_WALLETS_NOT_COVERED"},"币安仅覆盖现货"),
+        ({"USDT_USD_VALUATION_CONVENTION"},"USDT按美元等值口径"),
+        ({"HSBC_NOTICE_POLL_UNVERIFIED"},"汇丰通知轮询未核验"),
+        ({"HSBC_REFERENCE_BALANCE","NATIVE_BANK_REFERENCE_PARTIAL"},"银行余额为参考"),
+        ({"BALANCE_LONG_UNUPDATED","MIXED_BALANCE_DATES"},"部分登记资产日期较早"),
+    ):
+        if codes & issues:descriptions.append(label)
+    if descriptions:coverage=coverage[:-4]+"；".join(descriptions)+"。</p>"
+    coverage+='<p>养老账户覆盖、企业年金归属和保险现金价值按来源资格保留。普通信用卡欠款与完整负债须核实；期间收入、支出、偿债额与投资收益在缺证时保留未知。正式普通可投资资产分母及目标进度须有独立证据。</p><p>冻结时间不等于所有数据的实际有效时点。权威结构化指标与原始证据按来源原样保留。</p>' 
+    return [overview,asset,liability,pension_html,history,milestones,evaluation,coverage]
+
+
+def investment(document, cutoff):
+    data=document["metrics"];r=data.get("report",{});d=r.get("decision_reference",{});dp=d.get("decision_portfolio",{})
+    est=dp.get("conditional_six_source") or {}; formal=r.get("portfolio") or {}; use_formal=number(formal.get("net_investment_gain")) is not None
+    p=formal if use_formal else est.get("performance",{});gain=number(p.get("net_investment_gain"))
+    basis="正式" if use_formal else "条件估算" if gain is not None else "待核"
+    overview='<div class="return-hero">'+hero("组合净收益（"+basis+"）",money(gain,signed=True),value_class=tone(gain))+hero("Modified Dietz 收益率",pct(p.get("modified_dietz")),secondary=True,value_class=tone(p.get("modified_dietz")))+'</div>'
+    refs=d.get("reference_asset_totals",{})
+    overview+='<div class="summary-grid">'+''.join(f'<div class="kpi"><span>{name}</span><strong>{e(money(value,signed=sign))}</strong></div>' for name,value,sign in (("期初组合估值",refs.get("opening") if not use_formal else p.get("opening_value"),False),("期末组合估值",refs.get("closing") if not use_formal else p.get("closing_value"),False),("净入金（估算）" if not use_formal else "净入金",p.get("net_external_flow"),True)))+'</div>'
+    overview+='<p class="note">组合净收益 = 期末组合估值 − 期初组合估值 − 净入金。<br>Modified Dietz 收益率 = 组合净收益 ÷（期初组合估值 + 按时间加权的净入金）。</p>'
+    ac={x["source"]:x for x in d.get("accounts",[])}; src={x["source"]:x for x in r.get("sources",[])}
+    rows=[]
+    for key,name in ACCOUNTS.items():
+        f=src.get(key,{}).get("performance") or {}
+        selected=f if number(f.get("net_investment_gain")) is not None else (ac.get(key,{}).get("conditional_estimate") or {}).get("performance",{})
+        rows.append((name,money(selected.get("net_investment_gain"),signed=True),pct(selected.get("modified_dietz"))))
+    a=d.get("aligned_attribution") or {}
+    account=table(("账户","净收益","Modified Dietz 收益率"),rows,cls="account-table")
+    if account.startswith('<div class="tablewrap">'):account=account[len('<div class="tablewrap">'):-len("</div>")]
+    account+='<p class="note">账户净收益与 Modified Dietz 收益率'+("均为 ESTIMATED。" if all((ac.get(k,{}).get("conditional_estimate") or {}).get("performance",{}).get("net_investment_gain",{}).get("status")=="ESTIMATED" for k in ACCOUNTS) else "按各账户已核资格展示。")+'六账户净收益合计 '+e(money(a.get("account_gain_sum"),signed=True))+'，组合层折算口径差为 '+e(money(a.get("account_to_portfolio_translation_difference"),signed=True))+'。</p>'
+    if not a:
+        attribution='<p class="note">缺少对齐端点归因证据，暂不能展示贡献及对账，不使用其他归因口径替代。</p>'
+    else:
+        pairs=(("已覆盖归因",a.get("covered_contribution")),("账户至组合折算差",a.get("account_to_portfolio_translation_difference")),("折算差单列后仍未归因",a.get("portfolio_unallocated_after_translation")),("组合净收益（"+basis+"）",gain))
+        attribution='<div class="reconcile">'+''.join(f'<span class="{("total" if i==3 else "")}">{e(label)}</span><b class="{tone(value)} {("total" if i==3 else "")}">{e(money(value,signed=True))}</b>' for i,(label,value) in enumerate(pairs))+'</div>'
+        attribution+='<p class="note">归因质量 '+e(a.get("quality"))+'。组合净收益相对已覆盖归因的差额为 '+e(money(a.get("portfolio_unexplained_difference"),signed=True))+'。标的为后端对齐端点的已覆盖贡献，资产类别另含现金等分量。</p>'
+        cats=sorted([(CATEGORY.get(k,"其他资产"),v) for k,v in a.get("categories",{}).items() if number(v) is not None],key=lambda x:-abs(number(x[1])))
+        maxcat=max((abs(number(v)) for _,v in cats),default=Decimal(0));attribution+=fig("资产类别贡献",bars(cats,signed=True,maximum=maxcat)+axis(maxcat))
+        instruments=[]
+        for key,row in ac.items():
+            for item in (row.get("aligned_attribution") or {}).get("instruments",[]):
+                value=number(item.get("covered_contribution"))
+                if value is None:continue
+                ref=item.get("instrument_ref");name=(r.get("html_names",{}).get(key,{ }).get(ref,{}) or {}).get("name") or item.get("instrument_name")
+                name=short(name)
+                if name=="理想汽车":name+="（港股）" if str(ref).endswith(":HK") else "（美股）" if str(ref).endswith(":US") else ""
+                instruments.append((name+" · "+ACCOUNTS.get(key,"账户待核"),value))
+        pos=sorted([i for i in instruments if i[1]>0],key=lambda i:(-i[1],i[0]));neg=sorted([i for i in instruments if i[1]<0],key=lambda i:(i[1],i[0]))
+        groups=(neg,pos) if gain is not None and gain<0 else (pos,neg)
+        top=[i for g in groups for i in g[:3]]; full=[i for g in groups for i in g]+[i for i in instruments if i[1]==0]
+        maximum=max((abs(v) for _,v in full),default=Decimal(0))
+        plot=bars(top,signed=True,maximum=maximum)
+        if len(full)>len(top):
+            plot='<input type="checkbox" class="instrument-toggle" id="instrument-toggle" aria-label="展开或收起标的贡献"><div class="instrument-initial">'+plot+'</div><div class="instrument-extra">'+bars(full,signed=True,maximum=maximum)+'</div>'+axis(maximum)+'<label class="instrument-arrow" for="instrument-toggle"><span></span></label>'
+        else:plot+=axis(maximum)
+        attribution+=fig("标的贡献",plot)
+        residual=[ACCOUNTS.get(k,"账户待核")+" "+money(v,signed=True) for k,v in a.get("account_unallocated",{}).items() if number(v) is not None and abs(number(v))>=Decimal("0.005")]
+        attribution+='<p class="note">账户未归因余额 '+e("，".join(residual) if residual else "无已核非零残差")+'。</p>'
+    trade=r.get("trade_activity",{}); fills=trade.get("executions",[])
+    if fills:
+        rows=[]
+        for x in fills:
+            reported=x.get("source_reported_quote_amount");value=reported if reported is not None else x.get("gross_calculated_amount")
+            pnl=(x.get("realized_pnl") if x.get("direction")=="SELL" else x.get("buy_since_fill_pnl")) or {}
+            nm=(r.get("html_names",{}).get(x.get("source"),{}).get(x.get("instrument_ref"),{}) or {}).get("name") or x.get("instrument_name")
+            pnl_status = pnl.get("status")
+            pnl_text = "损益待核"
+            if number(pnl.get("amount")) is not None and pnl_status in {"FACT", "KNOWN", "ESTIMATED"}:
+                pnl_text = amount(pnl.get("amount")) + " " + str(pnl.get("currency") or "币种待核")
+                pnl_text += "（估算）" if pnl_status == "ESTIMATED" else "（已核）"
+            rows.append((ACCOUNTS.get(x.get("source"),"待核"),"卖出" if x.get("direction")=="SELL" else "买入",short(nm),native_number(x.get("quantity")),native_number(x.get("price"))+" "+str(x.get("currency") or ""),amount(value)+" "+str((x.get("quote_currency") if reported is not None else x.get("currency")) or "币种待核"),pnl_text))
+        executed=table(("账户","方向","标的","数量","成交价","成交金额","损益"),rows,cls="execution-table")
+    else:executed='<div class="trade-empty"><strong>'+("已确认当日无成交" if trade.get("status")=="COMPLETE" else "尚未查到已确认成交")+'</strong><p>'+("成交覆盖完整。" if trade.get("status")=="COMPLETE" else "成交覆盖不完整，暂不能确认当日无交易。")+'</p></div>'
+    labels={"COMPLETE":"完整","PARTIAL":"部分覆盖","UNKNOWN":"待核实","NOT_APPLICABLE":"不适用"}
+    executed+=table(("账户","已确认成交","数据覆盖"),[(ACCOUNTS.get(x.get("source"),"待核"),str(x.get("known_execution_count"))+" 笔" if x.get("known_execution_count") is not None else "待核",labels.get(x.get("status"),"待核")) for x in trade.get("coverage",[]) if x.get("source") in tuple(ACCOUNTS)[:4]],cls="trade-coverage")
+    executed+='<p class="note">招商银行、汇丰银行不适用证券及现货成交统计。</p><p class="note">卖出列已实现损益，买入列成交后至截止的未实现损益（有据时）；逐笔损益不重复计入组合收益。</p>'
+    funding='<div class="flow-kpi"><span>组合净入金（'+("正式" if use_formal else "估算")+'）</span><strong>'+e(money(p.get("net_external_flow"),signed=True))+'</strong></div><ul class="events">'
+    for x in est.get("matched_internal_transfers",[]):
+        names=x.get("sources",[]); vals=x.get("native_amounts",[])
+        if len(names)!=2 or not vals or number(vals[0]) is None:continue
+        currency=x.get("currency") or "原币"
+        funding+=f'<li><b>{e(ACCOUNTS.get(names[0],"待核"))} → {e(ACCOUNTS.get(names[1],"待核"))}</b><small>{e(("HK$ " if currency=="HKD" else currency+" ")+amount(abs(number(vals[0]))))} · 条件匹配内部调拨</small></li>'
+    external={(x.get("source"),x.get("event_ref")) for x in est.get("external_flow_evidence",[])}
+    for source,activity in d.get("observed_activity",{}).items():
+        for x in activity.get("entries",[]):
+            if (source,x.get("event_ref")) in external:
+                funding+=f'<li><b>{e("招商银行（朝朝宝）" if source=="CMB_CHAOCHAOBAO" else ACCOUNTS.get(source,"待核"))}动账</b><small>{e(money(x.get("cny_amount"),signed=True))} · 条件估算视作外部入金</small></li>'
+    funding+='</ul><p class="note">匹配内部调拨排除于组合本金流；外部入金按后端资格及时间权重计算。</p>'
+    other='<div class="periods">'; week=None
+    for key,name in (("week_to_date","本周"),("month_to_date","本月"),("quarter_to_date","本季度"),("half_year_to_date","下半年" if cutoff.month>=7 else "上半年"),("year_to_date","本年")):
+        window=data.get(key) or {}; f=window.get("portfolio") or {}; ref=(((window.get("decision_reference") or {}).get("decision_portfolio") or {}).get("conditional_six_source") or {}).get("performance") or {}; selected=f if number(f.get("net_investment_gain")) is not None else ref
+        period=window.get("requested_period") or {}; start=period.get("start")
+        try: sd=date.fromisoformat(start); end=cutoff-timedelta(days=1); label=f"{sd.month}/{sd.day}–{end.month}/{end.day}"
+        except (ValueError,TypeError):label="日期待核"
+        if key=="week_to_date":week=selected
+        other+=f'<div class="kpi"><span>{name} {e(label)}</span><strong class="{tone(selected.get("net_investment_gain"))}">{e(money(selected.get("net_investment_gain"),signed=True) if number(selected.get("net_investment_gain")) is not None else "待核")}</strong><span class="sub">Modified Dietz {e(pct(selected.get("modified_dietz")))}</span></div>'
+    other+='</div><p class="note">周期数值依后端资格展示；无合格组合结果时保留待核。</p>'
+    findings=[f"当日组合净收益 {money(gain,signed=True)}，Modified Dietz 收益率 {pct(p.get('modified_dietz'))}，{basis}。"]
+    if a.get("categories"):
+        eligible=[(k,number(v)) for k,v in a["categories"].items() if number(v) is not None]
+        if eligible:
+            k,v=max(eligible,key=lambda x:abs(x[1]));findings.append(f"{CATEGORY.get(k,'其他资产')}贡献 {money(v,signed=True)}，是已覆盖归因的主要{'拖累' if v<0 else '贡献'}。")
+    if week and number(week.get("net_investment_gain")) is not None:findings.append(f"本周净收益 {money(week.get('net_investment_gain'),signed=True)}，Modified Dietz 收益率 {pct(week.get('modified_dietz'))}。")
+    quality='<ul class="findings">'+''.join(f'<li>{e(x)}</li>' for x in findings)+'</ul><div class="quality"><b>数据质量 · '+e(data.get("source_quality","待核"))+'</b><br>估值时点、银行本金覆盖及跨账户匹配按各来源资格保留；缺证的正式收益及收益率不推断。</div>'
+    return [overview,account,attribution,executed,funding,other,quality]
+
+
+def render_v2(kind, cutoff, document):
+    names,bodies=(WEALTH_SECTIONS,wealth(document,cutoff)) if kind=="wealth" else (INVESTMENT_SECTIONS,investment(document,cutoff))
+    title="财富总览日报" if kind=="wealth" else "投资收益日报"
+    sections="".join(f'<section><h2><span>{i+1:02}</span>{name}</h2>{body}</section>' for i,(name,body) in enumerate(zip(names,bodies)))
+    return (f'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:"><title>{title}</title><style>{CSS}</style></head><body><main><header><h1>{title}</h1><div class="muted">{cutoff.year}年{cutoff.month}月{cutoff.day}日 星期{"一二三四五六日"[cutoff.weekday()]}</div></header>{sections}</main></body></html>').encode()

@@ -12,7 +12,7 @@ import re
 from zoneinfo import ZoneInfo
 
 from .archive import Archive, ReportFiles
-from .daily_html import TEMPLATES, make_artifact, verify_artifact
+from .daily_html import HTML_TEMPLATES, make_artifact, verify_artifact
 
 BJT = ZoneInfo("Asia/Shanghai")
 SCHEMA = "wealthpilot.report-workflow.v2"
@@ -149,7 +149,7 @@ class ReportWorkflow(Archive):
     def _validate_source(self, kind, cutoff, document):
         if kind not in SOURCE_KINDS:
             return None
-        qualified = self.qualify_source(kind, cutoff, html=document.get("template_version") in TEMPLATES.values())
+        qualified = self.qualify_source(kind, cutoff, html=document.get("template_version") in HTML_TEMPLATES)
         if digest(document["evidence"]) != digest(qualified["required_evidence"]):
             raise ReportWorkflowError("REPORT_SOURCE_BINDING_MISMATCH")
         if digest(document["metrics"]) != digest(qualified["required_metrics"]):
@@ -243,7 +243,7 @@ class ReportWorkflow(Archive):
                 or not isinstance(document["charts"], list)
                 or not isinstance(document["evidence"], list)):
             raise ReportWorkflowError("INVALID_DOCUMENT")
-        if document["template_version"] in TEMPLATES.values():
+        if document["template_version"] in HTML_TEMPLATES:
             try:
                 document = {**document, "html_artifact": make_artifact(kind, cutoff, document)}
             except ValueError as exc:
