@@ -238,7 +238,7 @@ def _investment(document):
     assumptions = estimate.get("assumptions") or []
     if assumptions:
         overview += "<p>条件估算依据：" + e("；".join(map(str, assumptions))) + "</p>"
-    overview += '<p>净收益＝期末净值－期初净值－净入金。</p><p>收益率＝Modified Dietz（原后端结果）。</p>' 
+    overview += '<p>净收益＝期末净值－期初净值－净入金。</p><p>收益率＝Modified Dietz（原后端结果）。</p>'
     source_rows = {r["source"]: r for r in report.get("sources", [])}
     references = {r["source"]: r for r in decision.get("accounts", [])}
     accounts = []
