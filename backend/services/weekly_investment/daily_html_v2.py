@@ -160,7 +160,7 @@ def wealth(document, cutoff):
             label={"HKD":"港币","CNY":"人民币","USD":"美元"}.get(native,native or "原币")
             label+={"SAVINGS":"活期","TIME_DEPOSIT":"定期","demand":"活期","time_deposit":"定期","cash":"活期","deposit":"定期","current":"活期","time":"定期","demand_deposit":"活期"}.get(component.get("kind"),"分量")
             components.append(f"{label}{amount(component.get('amount')).removesuffix('.00')}（折合{amount(component.get('cny_amount'))}元）")
-    asset+='<p>'+e("汇丰余额为参考值，其中"+"，".join(components)+"。" if components else "银行余额可能含参考值及定期存款。")+'住房公积金已计入核心资产，不属于普通可投资资产。</p>' 
+    asset+='<p>'+e("汇丰余额为参考值，其中"+"，".join(components)+"。" if components else "银行余额可能含参考值及定期存款。")+'住房公积金已计入核心资产，不属于普通可投资资产。</p>'
     holdings=sorted((r for r in chart_rows(p,"主要投资持仓参考") if number(r.get("value")) is not None),key=lambda r:-number(r["value"]))[:10]
     aliases={"理想汽车":"理想汽车（美元持仓）","理想汽车－Ｗ":"理想汽车（港币持仓）","美团－Ｗ":"美团（港币持仓）","ISHARES TRSY 1-3YR USD ACC B":"美国1–3年期国债ETF","纳指100ETF":"纳指100ETF（原记录）","伯克希尔B":"伯克希尔B"}
     asset+=fig("主要投资持仓参考",bars([(aliases.get(r["label"],short(r["label"])),r["value"]) for r in holdings]))
@@ -214,7 +214,7 @@ def wealth(document, cutoff):
     ):
         if codes & issues:descriptions.append(label)
     if descriptions:coverage=coverage[:-4]+"；".join(descriptions)+"。</p>"
-    coverage+='<p>养老账户覆盖、企业年金归属和保险现金价值按来源资格保留。普通信用卡欠款与完整负债须核实；期间收入、支出、偿债额与投资收益在缺证时保留未知。正式普通可投资资产分母及目标进度须有独立证据。</p><p>冻结时间不等于所有数据的实际有效时点。权威结构化指标与原始证据按来源原样保留。</p>' 
+    coverage+='<p>养老账户覆盖、企业年金归属和保险现金价值按来源资格保留。普通信用卡欠款与完整负债须核实；期间收入、支出、偿债额与投资收益在缺证时保留未知。正式普通可投资资产分母及目标进度须有独立证据。</p><p>冻结时间不等于所有数据的实际有效时点。权威结构化指标与原始证据按来源原样保留。</p>'
     return [overview,asset,liability,pension_html,history,milestones,evaluation,coverage]
 
 
