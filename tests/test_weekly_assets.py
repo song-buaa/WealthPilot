@@ -55,7 +55,7 @@ def test_manual_guojin_partial_mark_does_not_claim_six_account_total(monkeypatch
     receipt = dict(source="guojin_manual_market", positions_as_of="2026-12-18", price_as_of=stamp,
                    cash_as_of=None, cash_balance_cny=None, complete=False,
                    fx={"HKD": dict(rate="0.85", rate_date="2026-12-18", fetched_at=stamp, quality="current")})
-    holding = SimpleNamespace(vehicle_type="STOCK", quantity=Decimal(10), current_price=Decimal(20),
+    holding = SimpleNamespace(symbol="0700:HK", vehicle_type="STOCK", quantity=Decimal(10), current_price=Decimal(20),
                               currency="HKD", economic_asset_class="EQUITY", raw_data_json=json.dumps({"quote": {"quote_time": stamp, "trading_date": "2026-12-18"}}))
     run = SimpleNamespace(id=1, broker="guojin", context_json=json.dumps(receipt))
     session = SimpleNamespace(query=lambda _: SimpleNamespace(filter_by=lambda **kw: [holding]))
@@ -63,6 +63,7 @@ def test_manual_guojin_partial_mark_does_not_claim_six_account_total(monkeypatch
     owner = "native", SimpleNamespace(reviewed=[])
     mark = assets.guojin_mark(session, 1, owner, date(2026, 12, 19))
     assert mark.amount == 170 and not mark.complete
+    assert mark.instruments is None  # incomplete holdings may not become attribution evidence
     assert mark.categories == {"EQUITY": Decimal(170)}
     assert "现金未知" in mark.detail
     all_marks = {name: assets.AssetMark(Decimal(1), "", {}) for name in assets.SOURCES}
@@ -72,3 +73,5 @@ def test_manual_guojin_partial_mark_does_not_claim_six_account_total(monkeypatch
     receipt["positions_as_of"] = "2026-12-01"
     run.context_json = json.dumps(receipt)
     assert assets.guojin_mark(session, 1, owner, date(2026, 12, 19)).amount == 170
+    holding.symbol = ""
+    assert assets.guojin_mark(session, 1, owner, date(2026, 12, 19)) is None
