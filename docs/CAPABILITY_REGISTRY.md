@@ -474,3 +474,5 @@ Mini 部署与共享库迁移的技术 Owner 为项目管理与共享库 Owner�
 商业养老险明确归属缴费使用同一 [原生审计回执](../backend/services/portfolio_history/native_bank_binding.py) 的 PENSION_PREMIUM 确认锚点；现金须已有唯一合格原事实并有明确归属确认，退款绑定原缴费及剩余金额，原GUID幂等。现有资产明细与养老概览共享累计实缴保费参考，不新增MCP，现金价值/正式估值仍UNKNOWN；通用保险商户无保单身份时不自动归属。
 
 复用现有短信采集主体和五分钟调度。候选只读导出经私有配置限定的银行短信，后端按账户绑定将确认基准及事实留存在现有财富审计回执中。合计资金及本金参考值由事件重放得出；总扣款、提醒、内部转入及旧事实不能误作本金变动。恒生既有维护逻辑负责跨邮件和短信的业务去重。普通信用卡仅保留待对账观察。候选默认禁用，尚待正式采集主体权限、生产绑定、消费投影及业务验收。
+
+- S8 USDT Flexible policy compatibility (repository candidate): `investment_policy/strategy_earn.py` defines the bounded Binance Simple Earn USDT Flexible scope for independently approved idle strategy budgets; original generic stablecoin yield remains denied. External content uses the exact standalone L3 transition; historical serialization and original L1 inheritance are retained. No subscription, redemption, transfer or execution authorization is granted; current production release is independently verified.
