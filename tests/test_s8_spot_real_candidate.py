@@ -139,7 +139,7 @@ def test_durable_claim_partial_replay_and_fee(tmp_path):
         manager=OrderManager(session,adapter(ex))
         observed={"symbol":"BTCUSDT","clientOrderId":claim.client_id,"side":"BUY","orderId":9,
                   "executedQty":"0.003","cummulativeQuoteQty":"150","status":"PARTIALLY_FILLED"}
-        fills=[{"id":j,"orderId":9,"symbol":"BTCUSDT","isBuyer":True,"qty":".001","quoteQty":"50",
+        fills=[{"id":j,"orderId":9,"symbol":"BTCUSDT","isBuyer":True,"qty":".001","quoteQty":"50","price":"50000",
                 "commission":fee,"commissionAsset":asset}
                for j,(asset,fee) in enumerate([("BTC",".000001"),("USDT",".05"),("BNB",".0002")])]
         row=manager.reconcile_spot_order(oid,claim,observed,fills)
@@ -218,3 +218,49 @@ def test_concurrent_claim_once(tmp_path):
         rows=list(pool.map(run,range(4)))
     assert len({row[0] for row in rows})==1
     assert sum(row[1] is not None for row in rows)==1
+
+
+def test_dispatch_query_cancel_late_fill(tmp_path):
+    engine=create_engine("sqlite:///"+str(tmp_path/"fullflow.sqlite"))
+    Base.metadata.create_all(engine)
+    factory=sessionmaker(engine)
+    with factory.begin() as session:
+        session.add(Portfolio(id=2,name="fixture"))
+        session.add(SymbolStrategy(id="strategy",symbol="BTCUSDT",side="BUY",status="active"))
+    s,b,q,l=candidate()
+    intent=prepare(s,b,q,l,NOW,allocation_proof=proof(b),risk_result=RiskCheckResult(),policy_ref="v10")["intent"]
+    class FillingExchange(Exchange):
+        cancelled=False
+        late=False
+        def __call__(self,method,path,query,headers):
+            response=super().__call__(method,path,query,headers)
+            if path=="/api/v3/order":
+                if method=="DELETE":
+                    self.cancelled=True
+                value={"symbol":"BTCUSDT","clientOrderId":intent["client_id"],"side":"BUY","orderId":9,
+                       "executedQty":".002" if self.late else ".001",
+                       "cummulativeQuoteQty":"100" if self.late else "50",
+                       "status":"CANCELED" if self.cancelled else "PARTIALLY_FILLED"}
+                return 200,{},json.dumps(value).encode()
+            if path=="/api/v3/myTrades":
+                trades=[{"id":j,"orderId":9,"symbol":"BTCUSDT","isBuyer":True,
+                         "qty":".001","quoteQty":"50","price":"50000","commission":".05","commissionAsset":"USDT"}
+                        for j in range(2 if self.late else 1)]
+                return 200,{},json.dumps(trades).encode()
+            return response
+    ex=FillingExchange()
+    with factory() as session:
+        session.info["portfolio_id"]=2
+        manager=OrderManager(session,adapter(ex))
+        review=manager.review_spot_order("strategy",intent,RiskCheckResult(),NOW)
+        session.commit()
+        oid=manager.dispatch_spot_order("strategy",intent,{"review_id":review,"confirmed":True},NOW)
+        assert session.get(OrderRecord,oid).status=="partially_filled"
+        session.rollback()
+        assert manager.recover_spot_order(oid,cancel=True).status=="cancelled"
+        ex.late=True
+        final=manager.recover_spot_order(oid)
+        assert final.status=="cancelled" and final.spot_filled_quantity=="0.002"
+        assert json.loads(final.fill_sync_json)["asset_deltas"]=={"BNB":"0","BTC":"0.002","USDT":"-100.10"}
+        assert ex.calls.count(("POST","/api/v3/order"))==1
+        assert ex.calls.count(("DELETE","/api/v3/order"))==1

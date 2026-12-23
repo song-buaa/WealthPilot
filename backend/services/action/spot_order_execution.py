@@ -168,7 +168,11 @@ def reconcile(manager, order_id, claim, observed, trades):
                     or trade.get("isBuyer") is not (claim.side == "BUY")):
                 raise ValueError("SPOT_TRADE_IDENTITY")
             tid = str(trade["id"])
-            value = {k: trade[k] for k in ("qty", "quoteQty", "commission", "commissionAsset")}
+            value = {k: trade[k] for k in ("qty", "quoteQty", "price", "commission", "commissionAsset")}
+            execution_price = number(value["price"], positive=True)
+            limit = number(claim.price, positive=True)
+            if (claim.side == "BUY" and execution_price > limit) or (claim.side == "SELL" and execution_price < limit):
+                raise ValueError("SPOT_EXECUTION_PRICE_CONFLICT")
             if tid in receipts and receipts[tid] != value:
                 raise ValueError("SPOT_TRADE_CONFLICT")
             receipts[tid] = value
