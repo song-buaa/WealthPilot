@@ -19,3 +19,11 @@ Docker运行只使用原锁定ARM64镜像和本机Unix socket、禁网、只读�
 `--strict-settlement`必须在Docker前拒绝；不得catch拒绝后自动改默认模式重试。默认模式仍有原生分红舍入/除息日提前入现，不是严格现金可用模型。report须有锁定引擎完成记录、输入/观察hash和两个独立run_id才能给研究设施PASS；严格结算始终PARTIAL。复制一次运行或指向同目录不能算重跑。
 
 数据采集Owner继续归WP原AV服务；本模块通过不可变文件交接，未来采集扩展沿原Owner，不另建客户端。既有个人冻结数据可直接导入并离线复现，代码不依赖公司GitLab在线或任何公司运行产物。
+
+## S8 BTCUSDT 隔离执行验证候选（2026-12-23）
+
+`spot_execution.py` 是非生产研究夹具，复用原限价和整 lot 算法及 OrderStatus 回报投影。输入须为已经冻结的策略目标、合格的模拟账户分配/余额/挂单、最小单位、报价、风险预算与模拟授权。仅接受 `SIM:` 账户及模块内具体内存 Mock，试验 journal 只使用临时 SQLite；无真实凭据、交易接口、生产状态、MCP、调度或策略选型。原股票整数订单和 Binance GET-only 客户端不变。真实执行需由相应 Owner 评审小数数量公共模型、独立已授权适配、费用币种、账户归属及真实风险审核/恢复后另行批准。
+
+```sh
+PYTHON_DOTENV_DISABLED=1 BROKER_MODE=mock python -m pytest tests/test_s8_spot_execution.py
+```
