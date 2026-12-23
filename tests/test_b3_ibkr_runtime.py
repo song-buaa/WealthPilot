@@ -16,8 +16,11 @@ class Event:
     def __iadd__(self, callback):
         self.listeners.append(callback)
         return self
-    def emit(self):
-        for callback in self.listeners: callback()
+    def __isub__(self, callback):
+        self.listeners.remove(callback)
+        return self
+    def emit(self, *args):
+        for callback in self.listeners: callback(*args)
 
 
 @pytest.fixture
@@ -380,3 +383,67 @@ def test_disconnected_http_waiter_leaves_only_bounded_backend_work(runtime,holdi
             assert len(sdk.instances)==1
         finally:
             server.shutdown();server.server_close();thread.join(timeout=2)
+
+
+@pytest.mark.parametrize("fault,expected", [
+    ("timeout", "CONNECT_TIMEOUT"),
+    ("refused", "CONNECT_REFUSED"),
+    ("mismatch", "MANAGED_ACCOUNT_UNVERIFIED"),
+    ("client_collision", "CONNECT_BEGIN"),
+])
+def test_sync_handshake_diagnostics_preserve_candidate_cleanup(runtime, monkeypatch, fault, expected):
+    from backend.services.action.brokers import ibkr_diagnostics as diagnostic
+    adapter, sdk = runtime
+    original = sdk.connectAsync
+    async def connect(instance, **kwargs):
+        if fault == "timeout":
+            raise TimeoutError("PRIVATE SDK")
+        if fault == "refused":
+            raise ConnectionRefusedError("PRIVATE SDK")
+        if fault == "client_collision":
+            instance.errorEvent.emit(0, 326, "PRIVATE SDK", None)
+            raise ConnectionError("PRIVATE SDK")
+        await original(instance, **kwargs)
+    monkeypatch.setattr(sdk, "connectAsync", connect)
+    if fault == "mismatch":
+        monkeypatch.setattr(sdk, "managedAccounts", lambda _: ["DU_OTHER"])
+    attempt = diagnostic.Attempt(1)
+    token = diagnostic.active.set(attempt)
+    try:
+        with pytest.raises(ConnectionError):
+            adapter._ensure_connected()
+    finally:
+        diagnostic.active.reset(token)
+    result = attempt.snapshot("failed")
+    assert result["stage"] == expected
+    assert result["connected"] is False and result["account_bound"] is False
+    assert result["event_codes"] == ([326] if fault == "client_collision" else [])
+    assert "PRIVATE" not in str(result) and "DU_OTHER" not in str(result)
+    assert adapter._ib is None and sdk.instances[0].disconnections == 1
+    assert not sdk.instances[0].errorEvent.listeners
+
+
+def test_protocol_ready_then_sdk_startup_timeout_is_distinct(runtime, monkeypatch):
+    from backend.services.action.brokers import ibkr_diagnostics as diagnostic
+    adapter, sdk = runtime
+    original = sdk.__init__
+    def init(instance):
+        original(instance)
+        instance.client = SimpleNamespace(apiStart=Event())
+    async def connect(instance, **kwargs):
+        instance.client.apiStart.emit()
+        raise TimeoutError("PRIVATE startup initialization")
+    monkeypatch.setattr(sdk, "__init__", init)
+    monkeypatch.setattr(sdk, "connectAsync", connect)
+    attempt = diagnostic.Attempt(1)
+    token = diagnostic.active.set(attempt)
+    try:
+        with pytest.raises(ConnectionError):
+            adapter._ensure_connected()
+    finally:
+        diagnostic.active.reset(token)
+    result = attempt.snapshot("failed")
+    assert result["api_ready"] is True
+    assert result["stage"] == "SDK_STARTUP_TIMEOUT"
+    assert result["connected"] is False
+    assert not sdk.instances[0].client.apiStart.listeners
