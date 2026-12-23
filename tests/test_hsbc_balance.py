@@ -140,6 +140,8 @@ def test_confirmed_baseline_guards_and_replay(tmp_path, monkeypatch):
     with db() as s:
         mark = bank_mark(s, 2, "HSBC_ONE", today + timedelta(days=1), {})
         assert "GAP_OR_STALE" in mark.detail and "汇丰结单" in mark.detail
+        assert mark.amount == Decimal("2171")
+        assert mark.native_balances is None and mark.fx_rates is None
     assert json.loads(json.dumps(w.get_item(2, 7)))["current_value"] == 2171
     assert w.get_item(2, 7)["original_value"] is None
     with pytest.raises(ValueError, match="HSBC_STATEMENT_MANAGED"):
