@@ -57,6 +57,20 @@ def verified_route_pairs(session, folder, owners, period, raw, activity):
     return [(a,b,refs) for a,b,refs in proposals if counts[a]==counts[b]==1], registered_routes
 
 
+def _authoritative_pair(a,b):
+    if _same_currency_transfer_pair([a,b]):
+        return True
+    # Different native currencies require actual reciprocal association and
+    # explicit, equal-and-opposite CNY economic value with FX provenance.
+    return (a.currency is not None and b.currency is not None and a.currency!=b.currency
+            and a.kind==b.kind and a.account_ref!=b.account_ref
+            and a.matched_transfer_leg_ref==b.event_ref and b.matched_transfer_leg_ref==a.event_ref
+            and a.quality==b.quality=="FACT" and a.native_amount is not None and b.native_amount is not None
+            and a.native_amount*b.native_amount<0 and a.cny_amount is not None and b.cny_amount is not None
+            and a.cny_amount*b.cny_amount<0 and a.cny_amount+b.cny_amount==0
+            and (a.currency=="CNY" or a.fx_ref is not None) and (b.currency=="CNY" or b.fx_ref is not None))
+
+
 def conditional_portfolio(period, rows, raw, rate, activity, bank_facts, route_pairs=(), *, registered_routes=(), diagnostics=None):
     """One evidence-bound six-account estimate, with explicit residual-flow assumptions.
 
@@ -163,7 +177,7 @@ def conditional_portfolio(period, rows, raw, rate, activity, bank_facts, route_p
     for ref,e in originals.items():
         if e.transfer_scope=="INTERNAL":
             other=originals.get(e.matched_transfer_leg_ref)
-            if not other or not e.transfer_ref or e.transfer_ref!=other.transfer_ref or not _same_currency_transfer_pair([e,other]):
+            if not other or not e.transfer_ref or e.transfer_ref!=other.transfer_ref or not _authoritative_pair(e,other):
                 return reject("MISSING_INTERNAL_COUNTERLEG_OR_TRANSIT")
             if ref<other.event_ref:
                 pairs.append((ref,other.event_ref,(),"AUTHORITATIVE_INTERNAL_PAIR"))
@@ -173,12 +187,16 @@ def conditional_portfolio(period, rows, raw, rate, activity, bank_facts, route_p
         if a not in legs or b not in legs or a in used_refs or b in used_refs:
             return reject("INTERNAL_PAIR_DUPLICATE_OR_UNBOUND")
         x,y=legs[a],legs[b]
-        if (x["source"]==y["source"] or x["currency"]!=y["currency"] or x["native"]+y["native"]!=0
+        same_native=x["currency"]==y["currency"] and x["native"]+y["native"]==0
+        cross_currency_proven=(kind=="AUTHORITATIVE_INTERNAL_PAIR" and x["currency"]!=y["currency"]
+                               and a in originals and b in originals and _authoritative_pair(originals[a],originals[b]))
+        if (x["source"]==y["source"] or not (same_native or cross_currency_proven)
                 or (kind!="AUTHORITATIVE_INTERNAL_PAIR" and (x["day"]!=y["day"] or not all(refs)))):
             return reject("INTERNAL_NATIVE_PAIR_CONFLICT")
         keys=(allocations[a],allocations[b]);removed.update(keys);used_refs.update((a,b))
         row_translation=sum((by_source[src].flows[i][1] for src,i in keys),ZERO)
-        matches.append(dict(legs=[a,b],sources=[x["source"],y["source"]],currency=x["currency"],
+        matches.append(dict(legs=[a,b],sources=[x["source"],y["source"]],
+                            currency=x["currency"] if same_native else None,currencies=[x["currency"],y["currency"]],
                             dates=[x["day"].isoformat(),y["day"].isoformat()],
                             native_amounts=[str(x["native"]),str(y["native"])],qualification=kind,
                             evidence_refs=list(refs),account_cny_translation_difference=str(row_translation)))

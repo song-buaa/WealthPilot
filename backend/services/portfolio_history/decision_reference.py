@@ -616,6 +616,24 @@ def project(session, pid, folder, result):
         except INVALID:
             conditional=None
             diagnostics.append("CONDITIONAL_EVIDENCE_UNAVAILABLE_OR_CONFLICT")
+        # Prefer the existing stronger complete-principal gate whenever it
+        # qualifies. The conditional route plan is the fallback, not a competing
+        # estimate for a window with independently certified external flow.
+        existing=portfolio.get("full_six_source_performance")
+        if existing is not None:
+            refs={a.account_ref for source in raw.sources for a in source.accounts}
+            external,issues=_principal_flows(raw.events,refs,refs,set(),False)
+            if not issues:
+                strict_row=Row("PORTFOLIO",sum(r.opening for r in rows),sum(r.closing for r in rows),
+                    tuple((e.business_date,e.cny_amount) for e in external),"reconciled external principal")
+                account_sum=sum((returns([r],period).net_investment_gain.value for r in rows),Decimal(0))
+                conditional=dict(qualification="RECONCILED_SAME_PERIOD_EXTERNAL_PRINCIPAL",
+                    performance=existing,dietz=dietz_details([strict_row],period),
+                    account_gain_sum=str(account_sum),
+                    difference_vs_account_gain_sum=str(Decimal(existing["net_investment_gain"]["value"])-account_sum),
+                    external_flow_evidence=[dict(event_ref=e.event_ref,source=e.account_ref,qualification="AUTHORITATIVE_EXTERNAL") for e in external],
+                    account_inputs=[dict(source=r.source,opening_cny=str(r.opening),closing_cny=str(r.closing),
+                        basis=r.observed,assumptions=list(r.assumptions),evidence_refs=list(r.evidence_refs)) for r in rows])
         if conditional is not None:
             portfolio["conditional_six_source"] = conditional
             portfolio["conditional_six_source_net_gain"] = conditional["performance"]["net_investment_gain"]

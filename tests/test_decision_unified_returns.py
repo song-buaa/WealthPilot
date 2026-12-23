@@ -81,3 +81,23 @@ def test_execution_bridge_is_not_stock_profit_when_quantity_unexplained():
     d=aligned_attribution(row,a,b,[trade])
     assert D(d["instruments"][0]["covered_contribution"])==43
     assert d["instruments"][0]["quantity_change"]=="1"
+
+
+def test_authoritative_cross_currency_requires_explicit_fx_and_reciprocal_identity():
+    p=Period(start=date(2026,1,1),end=date(2026,1,5))
+    sources=[N(source=s,accounts=[N(account_ref=s)]) for s in SOURCES]
+    state=N(payload=N(sources=sources,transit=()))
+    a=PeriodEvent(event_ref="a",account_ref="IBKR",source_type="IBKR",kind="CASH_TRANSFER",
+        business_date=p.start,currency="USD",native_amount=D(-10),cny_amount=D(-70),
+        fx_ref="quote-usd",quality="FACT",transfer_scope="INTERNAL",transfer_ref="pair",matched_transfer_leg_ref="b")
+    b=PeriodEvent(event_ref="b",account_ref="GUOJIN",source_type="GUOJIN",kind="CASH_TRANSFER",
+        business_date=date(2026,1,2),currency="CNY",native_amount=D(70),cny_amount=D(70),
+        quality="FACT",transfer_scope="INTERNAL",transfer_ref="pair",matched_transfer_leg_ref="a")
+    raw=N(sources=sources,opening_boundary=state,closing_boundary=state,events=(a,b))
+    flows={"IBKR":((p.start,D(-70)),),"GUOJIN":((b.business_date,D(70)),)}
+    rows=[Row(s,D(100),D(101)+sum(v for _,v in flows.get(s,())),flows.get(s,()),"bound",("proof",)) for s in SOURCES]
+    result=conditional_portfolio(p,rows,raw,lambda *_:D(1),{}, {})
+    assert result["matched_internal_transfers"][0]["currencies"]==["USD","CNY"]
+    assert D(result["performance"]["net_external_flow"]["value"])==0
+    raw.events=(a.model_copy(update={"fx_ref":None}),b)
+    assert conditional_portfolio(p,rows,raw,lambda *_:D(1),{}, {}) is None
