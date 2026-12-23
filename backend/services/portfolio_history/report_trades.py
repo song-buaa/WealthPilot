@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 from .daily_state import BJT
-from .period_inputs import _opaque
+from .period_inputs import _canonical_symbol, _opaque
 from .query import history_account_ref, query
 from .sources import MAX_EVENTS, number
 from .weekly_returns import boundary
@@ -136,6 +136,7 @@ def project(session, pid, raw, document, start, end, aliases):
         if event['kind'] != 'EXECUTION' or event.get('source_type') not in BROKERS:
             continue
         if event['quality'] != 'FACT' or event.get('direction') not in {'BUY', 'SELL'}:
+            items.pop(event.get('source_event_id'), None)
             uncertain.append({'source': event['source_type'], 'event_ref': event['event_ref'], 'reason': 'EXECUTION_TIME_OR_FACT_UNPROVEN'})
             continue
         identity = (event['source_type'], event['account_ref'], event.get('source_event_id') or event['event_ref'])
@@ -145,9 +146,22 @@ def project(session, pid, raw, document, start, end, aliases):
         seen.add(identity)
         item = items.pop(event.get('source_event_id'), {})
         trades.append(_trade(event, item, pnl.get((item.get('account_ref'), item.get('external_id')))))
-    # Legacy facts excluded by period identity/clock rules are not silently treated as no trades.
-    for item in items.values():
-        uncertain.append({'source': mapping[item['account_ref']][0], 'reason': 'PERIOD_EXECUTION_IDENTITY_UNPROVEN'})
+    # A confirmed historical fill can exist before the first common daily boundary.
+    # The original history reader already verified its broker account and window.
+    # Retain that fact separately when the period calculation has no eligible roster.
+    for key, item in items.items():
+        source, account = mapping[item['account_ref']]
+        when = _instant(item.get('executed_at')) if item.get('time_precision') == 'instant' else None
+        if not when or not left <= when < right or item.get('side') not in {'BUY', 'SELL'}:
+            uncertain.append({'source': source, 'reason': 'PERIOD_EXECUTION_IDENTITY_OR_TIME_UNPROVEN'})
+            continue
+        event = {**item, 'source_type': source, 'account_ref': account, 'event_ref': _opaque(source, account, 'EXECUTION', item['external_id']),
+                 'source_event_id': key, 'direction': item['side'], 'instrument_ref': _canonical_symbol(item.get('symbol')),
+                 'business_date': when.astimezone(BJT).date().isoformat(), 'event_at': when.isoformat(), 'date_precision': 'INSTANT',
+                 'evidence_refs': [proof['import_id'] for proof in item['evidence_sources']], 'source_ref': item['evidence_sources'][0]['import_id'] if item['evidence_sources'] else None}
+        trade = _trade(event, item, pnl.get((item['account_ref'], item['external_id'])))
+        trade['basis'] = 'BOUND_HISTORY_FACT_INDEPENDENT_OF_PERIOD_ROSTER'
+        trades.append(trade)
     for row in history['uncertain_events']:
         if row['kind'] == 'EXECUTION' and row['account_ref'] in mapping:
             uncertain.append({'source': mapping[row['account_ref']][0], 'reason': row['reason_code']})
@@ -158,18 +172,20 @@ def project(session, pid, raw, document, start, end, aliases):
             coverage.append({'source': name, 'status': 'NOT_APPLICABLE', 'known_execution_count': 0, 'no_execution_confirmed': None})
             continue
         refs = {a.account_ref for a in source.accounts}
+        observed_refs = refs | {r['account_ref'] for r in trades if r['source'] == name}
         proofs = []
         intervals = {ref: [] for ref in refs}
+        retention_intervals = {ref: [] for ref in refs}
         for row in history['coverage']:
             owner = mapping.get(row['account_ref'])
-            if not owner or owner[0] != name or owner[1] not in refs:
+            if not owner or owner[0] != name or owner[1] not in observed_refs:
                 continue
             a, b = _instant(row['coverage_start']), _instant(row['coverage_end'])
             complete = bool(row['complete_executions'] and row['scope'] == 'account')
             proofs.append({'account_ref': owner[1], 'source': row['source'], 'source_sha256': row['source_sha256'],
                            'start': row['coverage_start'], 'end': row['coverage_end'], 'complete_executions': complete,
                            'source_ref': row.get('import_id'), 'imported_at': row.get('imported_at'), 'issues': row.get('issues', [])})
-            if complete and a and b:
+            if complete and a and b and owner[1] in intervals:
                 intervals[owner[1]].append((a, b))
         for interval in source.intervals:
             complete = interval.coverage == 'COMPLETE' and 'EXECUTION' in interval.complete_kinds and interval.instrument_ref is None
@@ -178,19 +194,21 @@ def project(session, pid, raw, document, start, end, aliases):
                            'start': interval.start_at.isoformat(), 'end': interval.end_at.isoformat(), 'complete_executions': complete})
             if complete and interval.account_ref in intervals:
                 intervals[interval.account_ref].append((interval.start_at, interval.end_at))
+                if {'SECURITY_TRANSFER', 'CORPORATE_ACTION', 'SCOPE_CHANGE'} <= set(interval.complete_kinds):
+                    retention_intervals[interval.account_ref].append((interval.start_at, interval.end_at))
         count = sum(r['source'] == name for r in trades)
         complete = (bool(refs) and source.identity_coverage == 'COMPLETE' and not history.get('next_offset')
                     and not any(r['source'] == name for r in uncertain)
                     and not {'HISTORY_OWNER_UNPROVEN', 'HISTORY_QUERY_LIMIT', 'HISTORY_SCHEMA_NOT_AVAILABLE'} & set(history['issues'])
-                    and all(_covers(intervals[ref], left, right) for ref in refs))
+                    and observed_refs == refs and all(_covers(intervals[ref], left, right) for ref in refs))
         if complete:
-            complete_accounts.update(refs)
+            complete_accounts.update(ref for ref in refs if _covers(retention_intervals[ref], left, right))
         status = 'COMPLETE' if complete else 'PARTIAL' if proofs or count else 'UNKNOWN'
         coverage.append({'source': name, 'status': status, 'known_execution_count': count,
                          'actual_execution_count': count if complete else None,
                          'no_execution_confirmed': (count == 0) if complete else None,
                          'accounts': [{'account_ref': ref, 'known_execution_count': sum(r['account_ref'] == ref for r in trades),
-                                       'status': 'COMPLETE' if complete else 'PARTIAL' if any(p['account_ref'] == ref for p in proofs) or any(r['account_ref'] == ref for r in trades) else 'UNKNOWN'} for ref in sorted(refs)],
+                                       'status': 'COMPLETE' if complete else 'PARTIAL' if any(p['account_ref'] == ref for p in proofs) or any(r['account_ref'] == ref for r in trades) else 'UNKNOWN'} for ref in sorted(observed_refs)],
                          'reason': None if complete else 'FULL_PERIOD_EXECUTION_COVERAGE_UNPROVEN',
                          'evidence': sorted(proofs, key=lambda p: (p['account_ref'], p['start'], p['end'], str(p.get('source_ref') or p.get('source_sha256'))))})
     _buy_marks(trades, raw, complete_accounts, right)

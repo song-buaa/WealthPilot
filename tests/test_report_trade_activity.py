@@ -47,3 +47,40 @@ def test_complete_coverage_is_contiguous_and_no_activity_is_not_inferred(monkeyp
     assert result['coverage'][0]['no_execution_confirmed'] is None
     assert trades._covers([(datetime.fromisoformat('2026-12-17T16:00:00+00:00'), datetime.fromisoformat('2026-12-18T16:00:00+00:00'))],
                          trades.boundary(start), trades.boundary(end))
+
+
+def test_bound_execution_does_not_require_common_asset_boundary(monkeypatch):
+    start, end = date(2026, 12, 3), date(2026, 12, 4)
+    owner = history_account_ref(1, 'binance', 'native')
+    raw = PeriodInputsV1.model_validate(inputs({}, {}, start=start, end=end))
+    proof = dict(import_id='receipt', source='binance_spot', source_sha256='a'*64)
+    item = dict(kind='EXECUTION', external_id='fill', account_ref=owner, broker='binance', source='binance_spot',
+                source_channel='binance_spot', symbol='BTC:CRYPTO', side='BUY', quantity='0.01', price='100', multiplier='1',
+                currency='USD', quote_quantity='1', quote_asset='USDT', time_precision='instant',
+                executed_at='2026-12-02T16:00:00+00:00', evidence_sources=[proof])
+    history = dict(items=[item, {**item, 'external_id': 'next', 'executed_at': '2026-12-03T16:00:00+00:00'}],
+                   attribution=[], coverage=[], uncertain_events=[], issues=[])
+    monkeypatch.setattr(trades, 'query', lambda *args, **kwargs: history)
+    result = trades.project(None, 1, raw, {'events': []}, start, end, {('BINANCE_SPOT', 'native'): {'d'}})
+    assert result['known_execution_count'] == 1
+    assert result['executions'][0]['source_reported_quote_amount'] == '1'
+    assert result['executions'][0]['buy_since_fill_pnl']['status'] == 'UNKNOWN'
+    assert result['coverage'][3]['status'] == 'PARTIAL'
+
+
+def test_buy_mark_only_retained_quantity_and_qualified_price():
+    from decimal import Decimal
+    from tests.test_period_performance import stock
+    start, end = date(2026, 12, 18), date(2026, 12, 19)
+    mark = stock(120, 10, currency='USD', native_market_value='120', source_ref='close',
+                 price_at='2026-12-18T15:00:00+00:00', effective_at='2026-12-18T15:00:00+00:00')
+    raw = PeriodInputsV1.model_validate(inputs({'a': []}, {'a': [mark]}, start=start, end=end))
+    row = dict(account_ref='a', direction='BUY', instrument_ref='ABC:US', currency='USD', quantity='2', multiplier='1',
+               price='10', commission_currency='USD', executed_at_utc='2026-12-18T10:00:00+00:00', buy_since_fill_pnl={'status':'UNKNOWN'})
+    trades._buy_marks([row], raw, set(), trades.boundary(end))
+    assert row['buy_since_fill_pnl']['status'] == 'UNKNOWN'
+    trades._buy_marks([row], raw, {'a'}, trades.boundary(end))
+    assert Decimal(row['buy_since_fill_pnl']['amount']) == 4
+    row['buy_since_fill_pnl']={'status':'UNKNOWN'}
+    trades._buy_marks([row, {**row,'direction':'SELL'}], raw, {'a'}, trades.boundary(end))
+    assert row['buy_since_fill_pnl']['status'] == 'UNKNOWN'
