@@ -14,6 +14,17 @@ from .weekly_returns import DAY, INVALID, boundary, endpoint, fx, runs, spot_val
 
 
 @dataclass(frozen=True)
+class ComponentMark:
+    currency: str
+    quantity: Decimal
+    price: Decimal
+    native_value: Decimal
+    fx_rate: Decimal
+    category: str
+    identity: str
+
+
+@dataclass(frozen=True)
 class AssetMark:
     amount: Decimal
     detail: str
@@ -25,6 +36,7 @@ class AssetMark:
     manual_anchor: str | None = None
     valuation_day: date | None = None
     latest_manual_prices: bool = False
+    instruments: dict[str, ComponentMark] | None = None
 
 
 def _number(value):
@@ -166,6 +178,7 @@ def _manual_guojin_mark(session, run, receipt, native, day):
     holdings = session.query(PositionSnapshot).filter_by(run_id=run.id, broker=run.broker, account_id=native)
     missing, count = 0, 0
     market_days = []
+    instruments = {}
     latest = True
     for holding in holdings:
         if holding.vehicle_type == "CASH" or holding.quantity == 0:
@@ -194,7 +207,14 @@ def _manual_guojin_mark(session, run, receipt, native, day):
         price_day = _market_day(price_at)
         market_days.append(price_day)
         latest = latest and price_day == _latest_manual_session((getattr(holding, "symbol", "") or "").rpartition(":")[2], day)
-        categories[holding.economic_asset_class or "OTHER"] += holding.quantity * holding.current_price * rate
+        category = holding.economic_asset_class or "OTHER"
+        value = holding.quantity * holding.current_price
+        categories[category] += value * rate
+        symbol = holding.symbol
+        if not symbol or symbol in instruments:
+            return None
+        instruments[symbol] = ComponentMark(holding.currency, holding.quantity, holding.current_price,
+                                            value, rate, category, symbol)
     cash_at = receipt.get("cash_as_of")
     cash = receipt.get("cash_balance_cny")
     cash_known = _before(cash_at, cutoff) and cash is not None
@@ -224,7 +244,7 @@ def _manual_guojin_mark(session, run, receipt, native, day):
         anchor = sha256(json.dumps(facts, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
     return valuation_day, AssetMark(sum(categories.values()), detail, dict(categories), complete,
                                     (f"Run {run.id}",), manual_anchor=anchor, valuation_day=valuation_day,
-                                    latest_manual_prices=bool(complete and latest))
+                                    latest_manual_prices=bool(complete and latest), instruments=instruments if complete else None)
 
 
 def guojin_mark(session, pid, owner, day):
@@ -284,20 +304,31 @@ def broker_mark(session, pid, folder, source, owner, day, rates):
         categories = defaultdict(Decimal)
         for key, (quantity, price) in values.items():
             categories["BTC" if key == "BTC:CRYPTO" else "CASH"] += quantity * price * rate
-        return AssetMark(sum(categories.values()), f"现货库存 {run.finished_at:%Y-%m-%d %H:%M} UTC，USDT 按美元平价", dict(categories), evidence_refs=(f"Run {run.id}",))
+        instruments = {key: ComponentMark("USDT", quantity, price, quantity*price, rate, "BTC", key)
+                       for key, (quantity, price) in values.items() if key == "BTC:CRYPTO"}
+        return AssetMark(sum(categories.values()), f"现货库存 {run.finished_at:%Y-%m-%d %H:%M} UTC，USDT 按美元平价",
+                         dict(categories), evidence_refs=(f"Run {run.id}",),
+                         native_balances={"USDT": sum(q*p for key, (q,p) in values.items() if key != "BTC:CRYPTO")},
+                         fx_rates={"USDT": rate}, instruments=instruments)
 
     daily = max((d for d in book.daily if day-5*DAY <= d.day < day), key=lambda d: d.day, default=None)
     if daily is None:
         return None
     categories = defaultdict(Decimal)
+    instruments = None
     try:
-        lots, _ = endpoint(session, pid, folder, source, owner, day)
+        lots, lot_ref = endpoint(session, pid, folder, source, owner, day)
         for key, lot in lots.items():
             if lot.quantity > 0 and lot.price > 0 and lot.value.is_finite():
                 categories["BTC" if key == "BTC:CRYPTO" else lot.category or "OTHER"] += lot.value * rate
+        # Flex lots and daily NAV must come from the same immutable report.
+        # Tiger's old close-price view is deliberately not an attribution input.
+        if source == "IBKR" and lot_ref == daily.sha:
+            instruments = {key: ComponentMark("USD", lot.quantity, lot.price, lot.value, rate,
+                           lot.category or "UNCLASSIFIED", str(lot.identity)) for key, lot in lots.items()}
     except INVALID:
         pass  # A qualified NAV remains useful without a usable category split.
-    return AssetMark(daily.nav * rate, f"券商纽约日结 {daily.day}，按边界参考汇率折算", dict(categories), evidence_refs=(daily.sha,))
+    return AssetMark(daily.nav * rate, f"券商纽约日结 {daily.day}，按边界参考汇率折算", dict(categories), evidence_refs=(daily.sha,), instruments=instruments)
 
 
 def marks(session, pid, folder, owners, day, rates):

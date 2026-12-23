@@ -1,0 +1,141 @@
+"""Decision attribution bound to exactly the marks used by the account return.
+
+Unbridged instruments, cash and net asset differences remain explicitly
+unallocated. No inferred fee, execution, or balancing instrument is created.
+"""
+from collections import defaultdict
+from decimal import Decimal as D
+
+from .period_performance import _quantity_delta
+
+ZERO = D(0)
+ACTIVITY = {"EXECUTION", "SECURITY_TRANSFER", "SCOPE_CHANGE", "CORPORATE_ACTION", "RECLASSIFICATION"}
+INCOME = {"DIVIDEND", "INTEREST", "FINANCING_INTEREST", "FEE", "TAX", "INCOME_TAX"}
+
+
+def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash_activity=None):
+    if (opening is None or closing is None or not row.evidence_refs
+            or not set(opening.evidence_refs+closing.evidence_refs).issubset(row.evidence_refs)):
+        return {"quality": "UNKNOWN", "reason": "RETURN_ENDPOINT_EVIDENCE_NOT_BOUND"}
+    # A documented late bank correction may change only the reference opening.
+    corrected = (bank_detail or {}).get("corrected_opening_reference")
+    if row.opening != (opening.amount if corrected is None else D(corrected)) or row.closing != closing.amount:
+        return {"quality": "UNKNOWN", "reason": "RETURN_ENDPOINT_VALUES_DIFFER"}
+    gain = row.closing-row.opening-sum((amount for _, amount in row.flows),ZERO)
+    parts, gaps = [], []
+    start, end = opening.instruments, closing.instruments
+    if start is not None and end is not None:
+        activity = [e for e in events if e.kind in ACTIVITY and not e.included_in_event_ref]
+        for key in sorted(start.keys() | end.keys()):
+            a, b = start.get(key), end.get(key)
+            trades = [e for e in activity if e.instrument_ref == key]
+            # A missing side is never automatically a new purchase or full sale.
+            if (a is None or b is None or a.currency != b.currency or a.identity != b.identity
+                    or a.category != b.category or any(e.instrument_ref is None for e in activity)):
+                gaps.append(key)
+                continue
+            proceeds, proceeds_cny, delta, buys = ZERO, ZERO, ZERO, ZERO
+            for trade in trades:
+                units = _quantity_delta(trade)
+                if (trade.kind != "EXECUTION" or trade.quality != "FACT" or units is None
+                        or trade.currency != a.currency or trade.native_amount is None
+                        or trade.cny_amount is None or trade.native_amount*units >= ZERO):
+                    break
+                delta += units
+                proceeds += trade.native_amount
+                proceeds_cny += trade.cny_amount
+                if units > 0:
+                    buys += units*b.price + trade.native_amount
+            else:
+                if a.quantity+delta == b.quantity:
+                    gross = (b.native_value-a.native_value+proceeds)*b.fx_rate
+                    fx = a.native_value*(b.fx_rate-a.fx_rate)+proceeds_cny-proceeds*b.fx_rate
+                    opening_price_effect=a.quantity*(b.price-a.price)*b.fx_rate
+                    execution_quantity_effect=(delta*b.price+proceeds)*b.fx_rate
+                    value_rounding=(b.native_value-b.quantity*b.price-a.native_value+a.quantity*a.price)*b.fx_rate
+                    category=b.category if b.category not in ("UNKNOWN",None,"") else "UNCLASSIFIED"
+                    parts.append(dict(instrument_ref=key, category=category, currency=b.currency,
+                        opening_quantity=str(a.quantity), closing_quantity=str(b.quantity),
+                        opening_price=str(a.price), closing_price=str(b.price),
+                        opening_fx=str(a.fx_rate), closing_fx=str(b.fx_rate),
+                        opening_value=str(a.native_value*a.fx_rate), closing_value=str(b.native_value*b.fx_rate),
+                        gross_price_contribution=str(gross), fx_contribution=str(fx),
+                        opening_quantity_price_effect=str(opening_price_effect),
+                        execution_quantity_effect=str(execution_quantity_effect),
+                        market_value_rounding_effect=str(value_rounding), new_buy_price_effect=str(buys*b.fx_rate),
+                        quantity_change=str(delta), signed_execution_proceeds_native=str(proceeds),
+                        covered_contribution=str(gross+fx),
+                        proof="EXECUTION_QUANTITY_BRIDGE" if trades else "UNCHANGED_INVENTORY",
+                        event_refs=[e.event_ref for e in trades], qualification="CONDITIONAL_PRICE_AND_FX_ONLY"))
+                    continue
+            gaps.append(key)
+    elif opening.instruments is not None or closing.instruments is not None:
+        gaps.append("INCOMPLETE_INSTRUMENT_ENDPOINT")
+    cash_fx, booked_income, conversion_effect = None, [], None
+    if bank_detail and bank_detail.get("fx_gain_cny") is not None:
+        # Bank model derives FX from signed native balances and actual/explicitly
+        # assumed flows, with PO-approved ordinary native interest approximation.
+        cash_fx = D(bank_detail["fx_gain_cny"])
+    elif (opening.native_balances is not None and closing.native_balances is not None
+          and opening.fx_rates is not None and closing.fx_rates is not None):
+        currencies = opening.native_balances.keys() | closing.native_balances.keys()
+        if currencies <= opening.fx_rates.keys() and currencies <= closing.fx_rates.keys():
+            # For unchanged native cash, no-flow cash FX is directly observable.
+            if not row.flows and opening.native_balances == closing.native_balances:
+                cash_fx = sum((opening.native_balances[c]*(closing.fx_rates[c]-opening.fx_rates[c])
+                               for c in currencies),ZERO)
+            elif cash_activity is not None and not cash_activity["unresolved"]:
+                legs = cash_activity["principal"]
+                entries = cash_activity["entries"]
+                if (len(legs) == len(row.flows) and all(e["currency"] in currencies for e in entries)
+                        and all(closing.native_balances.get(c,ZERO)-opening.native_balances.get(c,ZERO)
+                                == sum((D(e["amount"]) for e in entries if e["currency"]==c),ZERO)
+                                for c in currencies)):
+                    # All known non-principal bookings are valued at closing FX
+                    # consistently with the security mark convention. The
+                    # principal translation uses the actual account-return inputs.
+                    cash_fx = (sum((opening.native_balances.get(c,ZERO)*(closing.fx_rates[c]-opening.fx_rates[c])
+                                    for c in currencies),ZERO)
+                               +sum((D(e["amount"])*closing.fx_rates[e["currency"]] for e in legs),ZERO)
+                               -sum((amount for _,amount in row.flows),ZERO))
+                    booked_income = [dict(event_ref=e["event_ref"],kind=e["kind"],currency=e["currency"],
+                        native_amount=str(e["amount"]),cny_amount=str(D(e["amount"])*closing.fx_rates[e["currency"]]),
+                        qualification="BOOKED_COMPONENT_AT_CLOSING_REFERENCE_FX")
+                        for e in entries if e["kind"] in INCOME]
+                    exchanges=[e for e in entries if e["kind"]=="FX_LEG"]
+                    if exchanges and all(e.get("fx_pair_ref") for e in exchanges):
+                        conversion_effect=sum((D(e["amount"])*closing.fx_rates[e["currency"]]
+                                               for e in exchanges),ZERO)
+    categories = defaultdict(lambda: ZERO)
+    for item in parts:
+        categories[item["category"]] += D(item["covered_contribution"])
+    if cash_fx is not None:
+        categories["CASH"] += cash_fx
+    if booked_income:
+        categories["CASH"] += sum((D(e["cny_amount"]) for e in booked_income),ZERO)
+    if conversion_effect is not None:
+        categories["CASH"] += conversion_effect
+    # Only expose separately proven income/charges, never infer their economic
+    # attribution from the residual. Formal event data can be viewed independently.
+    observed_income = [{"event_ref":e.event_ref, "kind":e.kind, "instrument_ref":e.instrument_ref,
+                        "native_amount":str(e.native_amount) if e.native_amount is not None else None,
+                        "currency":e.currency, "cny_amount":str(e.cny_amount) if e.cny_amount is not None else None,
+                        "qualification":"OBSERVED_ACTIVITY_NOT_ADDED_TO_RETURN_BRIDGE"}
+                       for e in events if e.kind in INCOME and not e.included_in_event_ref and e.quality=="FACT"]
+    if cash_activity:
+        booked_refs={e["event_ref"] for e in booked_income}
+        observed_income.extend(dict(e,qualification="BOOKING_OBSERVATION_NOT_ADDED_TO_RETURN_BRIDGE")
+                               for e in cash_activity["entries"] if e["kind"] in INCOME and e["event_ref"] not in booked_refs)
+    explained = sum(categories.values(),ZERO)
+    return {"qualification":"SAME_RETURN_ENDPOINT_CONDITIONAL_COMPONENT_BRIDGE", "quality":"PARTIAL",
+            "opening_basis":opening.detail,"closing_basis":closing.detail,
+            "evidence_refs":list(row.evidence_refs),"opening_value":str(row.opening),"closing_value":str(row.closing),
+            "net_investment_gain":str(gain), "instruments":parts,
+            "categories":{k:str(v) for k,v in sorted(categories.items())},
+            "cash_fx_contribution":str(cash_fx) if cash_fx is not None else None,
+            "booked_income_and_charges":booked_income,
+            "internal_currency_conversion_contribution":str(conversion_effect) if conversion_effect is not None else None,
+            "observed_income_and_charges":observed_income, "uncovered_instruments":gaps,
+            "covered_contribution":str(explained),"unexplained_difference":str(gain-explained),
+            "residual_qualification":"UNALLOCATED_NOT_AN_ECONOMIC_CAUSE",
+            "fx_convention":"OPENING_NATIVE_EXPOSURE_AT_RATE_CHANGE; PRICE_RATE_INTERACTION_AT_CLOSING_FX"}
