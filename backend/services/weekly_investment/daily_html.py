@@ -212,6 +212,7 @@ summary{cursor:pointer;color:#2563eb;font-weight:600;font-size:13px;list-style-p
 .track .negative{background:#dc2626}
 
 .kpi strong,.hero strong{white-space:normal;overflow-wrap:anywhere}
+p,aside,small,.quality{overflow-wrap:anywhere}
 """
 
 
