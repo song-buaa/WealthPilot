@@ -37,7 +37,7 @@ def test_cash_bridge_uses_observation_clocks_and_funding_corroboration(tmp_path)
     assert result['principal'][0]['transfer_scope']=='UNKNOWN'
     assert result['unresolved']==[] and result['quality']=='REFERENCE_PARTIAL'
     # A later wider page repeats identical business rows with different page counts.
-    wider=[dict(r,item_count=5) for r in [earlier,*rows]]
+    wider=[dict(r,item_count=5,timestamp=stamp(15)) for r in [earlier,*rows]]
     write(f'tiger-sec-{owner}-2026-12-21.json',dict(owner=owner,end='2026-12-21',fetched_at='2026-12-22T14:00:00+00:00',rows=wider))
     assert read_tiger_cash_bridge(tmp_path,1,'account',alias,start,end)['cash_changes']==result['cash_changes']
     (tmp_path/f'tiger-sec-{owner}-2026-12-21.json').unlink()
