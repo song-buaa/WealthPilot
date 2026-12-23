@@ -224,5 +224,3 @@ def calculate_intent(signal: FrozenSignal, snapshot: Snapshot, quote: Quote, lim
                   not_before=now, expires_at=min(signal.valid_until, quote.observed_at + limits.max_age_ms,
                                  snapshot.observed_at + limits.max_age_ms))
     return {"reason": "INTENT_ONLY", "intent": intent, **facts}
-
-
