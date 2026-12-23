@@ -315,7 +315,13 @@ def test_dispatch_query_cancel_late_fill(tmp_path, lose_receipt, lose_query, cra
             assert ex.calls.count(("DELETE","/api/v3/order"))==1
             assert json.loads(session.get(OrderRecord,oid).fill_sync_json)["reconciliation_pending"] is True
             return
-        assert recover_due(manager,NOW+60000)==[{"order_id":oid,"status":"cancelled"}]
+        from backend.services.action.order_poller import OrderPoller
+        def recover():
+            return recover_due(manager,NOW+60000)
+        poller=OrderPoller(factory,lambda:pytest.fail("spot must not enter stock polling"),
+                           recover_spot=recover)
+        assert poller._poll_once()==1
+        assert session.get(OrderRecord,oid).status=="cancelled"
         assert session.get(OrderRecord,oid).broker_order_id=="9"
         assert json.loads(session.get(OrderRecord,oid).fill_sync_json)["cancel_client_id"]==ex.cancel_id
         session.rollback()
@@ -530,3 +536,115 @@ def test_cancel_reservation_has_one_concurrent_send_authority(tmp_path):
         manager=OrderManager(db,adapter(ex,validator))
         assert _reserve_cancel(manager,oid,claim) is None
         assert json.loads(db.get(OrderRecord,oid).fill_sync_json)["cancel_attempted"] is True
+
+
+def test_current_policy_consumes_owner_budget_and_exact_allocation(active, monkeypatch, tmp_path):
+    from contextlib import contextmanager
+    from backend.services.action.spot_order_execution import prepare_from_current_policy
+    from backend.services.investment_policy.btc_governance import (
+        ExposureEvidence, Funding, Position as BtcPosition, StrategyBudgetEvidence)
+    from backend.services.investment_policy import runtime
+
+    stamp = datetime.fromtimestamp((NOW-1000)/1000, timezone.utc)
+    monkeypatch.setattr(runtime, "utc_now", lambda: datetime.fromtimestamp(NOW/1000, timezone.utc).isoformat())
+    policy = policy_fixture()
+    policy.assets = policy.assets.model_copy(update={"as_of": stamp.isoformat(), "btc_weight": None,
+                                                     "bucket_weights": {}})
+    policy.allocation_hierarchy = {"secondary": {
+        "btc": {"current_ratio": "0.004", "amount_cny": "400"},
+        "cash": {"current_ratio": "0.007", "amount_cny": "700"},
+    }}
+    @contextmanager
+    def assemble(portfolio_id, *, strategic):
+        assert portfolio_id == 7 and strategic is False
+        yield policy
+    monkeypatch.setattr("backend.services.allocation_service._assembled_policy_assets", assemble)
+    s,b,q,l = candidate()
+    s = replace(s,target_weight="1")
+    b = replace(b,allocated_btc=".001",cash_total="50",account_free_usdt="50")
+    l = replace(l,policy_ref=policy.context["policy_reference"]["bundle_sha256"])
+    account_receipt={"account":b.account,"observed_at":b.observed_at,"orders_observed_at":NOW-500,"balance_inventory":[
+        {"asset":"BTC","free":b.account_free_btc,"quantity":b.total_account_btc},
+        {"asset":"USDT","free":b.account_free_usdt,"quantity":"50"}],"orders":[]}
+    allocation_proof=replace(proof(b), receipt_sha256=fingerprint(account_receipt))
+    budget = StrategyBudgetEvidence(as_of=stamp,authorization_ref="approved-fixture",
+        ownership_ref=allocation_proof.receipt_sha256,authorized_cny=Decimal("1000"),
+        occupied_principal_cny=Decimal("350"),remaining_deployable_cny=Decimal("350"),
+        position_ids={"strategy-btc","strategy-usdt"},funding_balances_cny={"cash-slice":Decimal("350")})
+    exposure = ExposureEvidence(as_of=stamp,denominator_cny=Decimal("100000"),
+        denominator_qualified=True,positions_complete=True,funding_complete=True,orders_complete=True,
+        positions=(BtcPosition(identity="strategy-btc",asset="BTC",sleeve="STRATEGY",capital_id="btc-slice",
+                              qualified=True,value_cny=Decimal("350")),
+                   BtcPosition(identity="strategy-usdt",asset="USDT",sleeve="STRATEGY",capital_id="cash-slice",
+                              qualified=True,value_cny=Decimal("350")),
+                   BtcPosition(identity="long-term",asset="BTC",sleeve="LONG_TERM",capital_id="lt-slice",
+                              qualified=True,value_cny=Decimal("50"))),
+        uninvested_funding=(Funding(identity="cash",capital_id="cash-slice",sleeve="STRATEGY",
+                                   qualified=True,value_cny=Decimal("350")),),
+        strategy_budget_cny=Decimal("1000"),strategy_budget_evidence=budget)
+    def run(e=exposure, receipt=account_receipt):
+        return prepare_from_current_policy(7,s,b,q,l,NOW,allocation_proof=allocation_proof,
+                                           account_receipt=receipt,exposure=e,fx_usdt_cny="7")
+    out = run()
+    assert out["intent"]["side"] == "BUY"
+    assert out["intent"]["strategy_authorization_ref"] == "approved-fixture"
+    assert out["intent"]["strategy_budget_digest"]
+
+    # Exact private prepare -> human-confirmation record -> durable one-shot
+    # claim. The transport is the same intercepted, no-network exchange.
+    from backend.services.action.spot_order_execution import durable_claim_validator
+    engine=create_engine("sqlite:///"+str(tmp_path/"authority.sqlite"))
+    Base.metadata.create_all(engine)
+    factory=sessionmaker(engine)
+    with factory.begin() as db:
+        db.add(Portfolio(id=7,name="fixture"))
+        db.add(SymbolStrategy(id="strategy",symbol="BTCUSDT",side="BUY",status="active"))
+    ex=Exchange()
+    strict=durable_claim_validator(factory,7,policy_reader=lambda _:l.policy_ref,clock=lambda:NOW)
+    tr=adapter(ex,strict)
+    with factory() as db:
+        db.info["portfolio_id"]=7
+        manager=OrderManager(db,tr)
+        intent=out["intent"]
+        review=manager.review_spot_order("strategy",intent,RiskCheckResult(),NOW)
+        db.commit()
+        with pytest.raises(ValueError,match="SPOT_DURABLE_CONFIRMATION_REQUIRED"):
+            manager.claim_spot_order("strategy",intent,{"review_id":review,"confirmed":True},NOW)
+        approval=manager.confirm_spot_review(review,intent,NOW,confirmed=True)
+        db.commit()
+        oid,claim=manager.claim_spot_order("strategy",intent,approval,NOW)
+        assert strict(claim,"submit")
+        with factory.begin() as changed:
+            changed.get(SymbolStrategy,"strategy").status="paused"
+        assert not strict(claim,"submit")
+        with factory.begin() as changed:
+            changed.get(SymbolStrategy,"strategy").status="active"
+        tr.place(claim)
+        assert not strict(claim,"submit")
+        assert ex.calls.count(("POST","/api/v3/order")) == 1
+
+    assert run(exposure.model_copy(update={"strategy_budget_evidence":None}))["intent"] is None
+    assert run(exposure.model_copy(update={"orders_complete":False}))["intent"] is None
+    assert run(receipt={**account_receipt,"account":"other"})["intent"] is None
+    assert run(exposure.model_copy(update={"denominator_cny":Decimal("101000")}))["intent"] is None
+    policy.allocation_hierarchy["secondary"]["cash"]["current_ratio"] = None
+    assert run()["reason"] == "POLICY_RISK_UNQUALIFIED"
+
+
+def test_capture_spot_account_reuses_readonly_balance_and_order_source():
+    from backend.services.action.spot_order_execution import capture_spot_account
+    from backend.services.broker_sync.binance.sync_service import BinanceSyncService
+    from tests.test_binance_spot import Source
+    class ReadonlySource(Source):
+        def transport(self,path,query,headers):
+            if path == "/api/v3/openOrders":
+                self.calls.append((path,parse_qs(query)))
+                return 200,{},b"[]"
+            return super().transport(path,query,headers)
+    source=ReadonlySource()
+    service=BinanceSyncService(source.config,client=source.client())
+    receipt=capture_spot_account(service)
+    assert receipt["account"] == source.config.account_id
+    assert receipt["balance_inventory"][0]["asset"] == "BTC"
+    assert receipt["orders"] == []
+    assert set(path for path,_ in source.calls) == {"/api/v3/time","/api/v3/account","/api/v3/openOrders"}

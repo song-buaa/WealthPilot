@@ -189,12 +189,11 @@ class BinanceSpotExecution(BrokerAdapter):
         account = self._identity()
         self._qualification(claim, account)
         self._check(claim, "submit")
-        self._check(claim, "send")
         return self._send("POST", "/api/v3/order", {
             "symbol": "BTCUSDT", "side": claim.side, "type": "LIMIT", "timeInForce": "GTC",
             "quantity": claim.quantity, "price": claim.price, "newClientOrderId": claim.client_id,
             "newOrderRespType": "RESULT",
-        }, deadline_ms=claim.deadline_ms)
+        }, deadline_ms=claim.deadline_ms, before_transport=lambda: self._check(claim, "send"))
 
     @staticmethod
     def _order_parameters(claim, order_id):

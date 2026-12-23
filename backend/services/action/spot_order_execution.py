@@ -13,7 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import sessionmaker
 
 from .models import AuditLog, OrderRecord, SymbolStrategy
-from .ownership import execution_owner
+from .ownership import ExecutionOwner, execution_owner
 from .state_machine import OrderStatus, project_broker_status
 from .spot_sizing import calculate_intent, number, fingerprint, canonical
 from .brokers.binance_spot_execution import SpotClaim
@@ -81,6 +81,44 @@ def review_order(manager, strategy_id, intent, risk_result, now):
     return review.id
 
 
+def confirm_review(manager, review_id, intent, now, *, confirmed):
+    """Persist an explicit single-order confirmation in the original AuditLog.
+
+    Only the existing human confirmation boundary may call this private entry.
+    A research result or review alone never supplies confirmation.
+    """
+    owner = execution_owner(manager.session, manager.broker_adapter)
+    review = manager.session.get(AuditLog, review_id)
+    if confirmed is not True or review is None or review.event_type != "spot_order_reviewed":
+        raise ValueError("SPOT_APPROVAL_UNQUALIFIED")
+    facts = json.loads(review.payload)
+    if (facts["portfolio_id"] != owner.portfolio_id or facts["account"] != owner.account_id
+            or facts["intent_digest"] != fingerprint(intent)
+            or not intent["not_before"] <= now < facts["expires_at"]
+            or facts["portfolio_epoch"] != manager._portfolio_epoch(owner.portfolio_id)
+            or facts["epoch"] != manager._order_epoch(owner)):
+        raise ValueError("SPOT_REVIEW_CHANGED")
+    confirmation = AuditLog(event_type="spot_order_confirmed", payload=canonical({
+        "review_id": review_id, "intent_digest": facts["intent_digest"],
+        "portfolio_id": owner.portfolio_id, "account": owner.account_id,
+        "confirmed_at": now, "expires_at": facts["expires_at"],
+    }))
+    manager.session.add(confirmation)
+    manager.session.flush()
+    return {"review_id": review_id, "confirmation_id": confirmation.id, "confirmed": True}
+
+
+def _confirmation_valid(tx, approval, reviewed, intent, *, now):
+    confirmation = tx.get(AuditLog, approval.get("confirmation_id")) if approval.get("confirmation_id") else None
+    if confirmation is None or confirmation.event_type != "spot_order_confirmed":
+        return False
+    facts = json.loads(confirmation.payload)
+    return (facts["review_id"] == approval["review_id"] and facts["intent_digest"] == fingerprint(intent)
+            and facts["portfolio_id"] == reviewed["portfolio_id"] and facts["account"] == reviewed["account"]
+            and facts["expires_at"] == reviewed["expires_at"]
+            and intent["not_before"] <= facts["confirmed_at"] <= now < facts["expires_at"])
+
+
 def claim_order(manager, strategy_id, intent, approval, now):
     """Commit original OrderRecord UNKNOWN before returning one scoped claim."""
     owner = execution_owner(manager.session, manager.broker_adapter)
@@ -120,6 +158,8 @@ def claim_order(manager, strategy_id, intent, approval, now):
             "expires_at": intent["expires_at"],
         }:
             raise ValueError("SPOT_REVIEW_CHANGED")
+        if intent.get("strategy_budget_digest") and not _confirmation_valid(tx, approval, reviewed, intent, now=now):
+            raise ValueError("SPOT_DURABLE_CONFIRMATION_REQUIRED")
         strategy = tx.get(SymbolStrategy, strategy_id)
         if strategy is None or strategy.symbol != "BTCUSDT" or strategy.status != "active" or strategy.side != intent["side"]:
             raise ValueError("SPOT_STRATEGY_UNQUALIFIED")
@@ -389,8 +429,21 @@ def durable_claim_validator(factory, portfolio_id, *, policy_reader, clock, requ
             state = json.loads(row.fill_sync_json or "{}")
             if action in {"submit", "send"}:
                 if (require_authority and (not payload["intent"].get("policy_asset_snapshot_id")
-                                              or not payload["intent"].get("policy_evidence_digest"))):
+                                              or not payload["intent"].get("policy_evidence_digest")
+                                              or not payload["intent"].get("strategy_budget_digest")
+                                              or not payload["intent"].get("strategy_authorization_ref"))):
                     return False
+                if require_authority:
+                    if not _confirmation_valid(tx, approval, reviewed, payload["intent"], now=clock()):
+                        return False
+                    from .order_manager import OrderManager
+                    manager = OrderManager(tx)
+                    owner = ExecutionOwner(portfolio_id, "binance", claim.account)
+                    strategy = tx.get(SymbolStrategy, row.strategy_id)
+                    if (strategy is None or strategy.status != "active" or strategy.side != claim.side
+                            or reviewed["portfolio_epoch"] != manager._portfolio_epoch(portfolio_id)
+                            or reviewed["epoch"] != manager._order_epoch(owner, excluding_order=row.id)):
+                        return False
                 if (clock() >= claim.deadline_ms or reviewed["expires_at"] != claim.deadline_ms
                         or policy_reader(portfolio_id) != claim.policy_ref
                         or row.status != OrderStatus.UNKNOWN or row.broker_order_id
@@ -467,6 +520,126 @@ def prepare_from_policy(signal, snapshot, quote, limits, now, *, allocation_proo
         intent["sell_price_ceiling"] = str(ceiling)
         intent["unsettled_credit_cny"] = str(number(unsettled_credit_cny))
     return result
+
+
+def capture_spot_account(service):
+    """Reuse the existing 4.1 balance validator and open-orders reader.
+
+    The caller supplies the authorized readonly BinanceSyncService. No sync,
+    persistence or trading-key access. An ownership decision is still separate.
+    """
+    from .open_orders import _binance_rows
+    _, observed_at = service._balances()
+    orders, truncated = _binance_rows(service.client, service.account_id)
+    if truncated:
+        raise ValueError("SPOT_OPEN_ORDER_COVERAGE_UNKNOWN")
+    return {"account": service.account_id, "observed_at": int(observed_at.timestamp()*1000),
+            "orders_observed_at": int(datetime.now(timezone.utc).timestamp()*1000),
+            "balance_inventory": service.metadata["balance_inventory"], "orders": orders}
+
+
+def account_snapshot_matches(snapshot, allocation_proof, account_receipt, *, now, max_age_ms):
+    """Bind the strategy projection to the same exact balance/open-order receipt."""
+    if (not isinstance(account_receipt, dict) or fingerprint(account_receipt) != allocation_proof.receipt_sha256
+            or account_receipt["account"] != snapshot.account
+            or account_receipt["observed_at"] != snapshot.observed_at
+            or not snapshot.observed_at <= account_receipt["orders_observed_at"] <= now
+            or not 0 <= now-snapshot.observed_at <= max_age_ms):
+        return False
+    balances = {row["asset"]: row for row in account_receipt["balance_inventory"]}
+    btc, cash = balances.get("BTC"), balances.get("USDT")
+    if btc is None or cash is None:
+        return False
+    if (number(btc["free"]) != number(snapshot.account_free_btc)
+            or number(btc["quantity"]) != number(snapshot.total_account_btc)
+            or number(cash["free"]) != number(snapshot.account_free_usdt)
+            or number(snapshot.cash_total) > number(cash["quantity"])):
+        return False
+    from .open_orders import ACTIVE
+    expected = {}
+    for row in account_receipt["orders"]:
+        ref = str(row["native_id"])
+        if (row["status"] not in ACTIVE["binance"] or row["side"] not in {"BUY", "SELL"}
+                or row["symbol"] != "BTCUSDT:SPOT" or row["order_type"] != "LIMIT"
+                or not re.fullmatch(r"[1-9][0-9]*", ref) or ref in expected):
+            return False
+        expected[ref] = (row["side"], number(row["remaining_quantity"], positive=True), number(row["limit_price"], positive=True))
+    actual = {row.ref: (row.side, number(row.remaining), number(row.limit)) for row in snapshot.pending}
+    return len(actual) == len(snapshot.pending) and actual == expected
+
+
+def prepare_from_current_policy(portfolio_id, signal, snapshot, quote, limits, now, *,
+                                allocation_proof, account_receipt, exposure, fx_usdt_cny,
+                                sell_price_ceiling=None, unsettled_credit_cny=None):
+    """Consume the original Allocation assembly and BTC budget Owner receipt.
+
+    Private entry: inputs are trusted internal Owner evidence, never MCP/body
+    arguments. Missing strategy allocation or cash classification remains a
+    refusal. No account refresh, approval, order, or funding operation.
+    """
+    from backend.services.allocation_service import _assembled_policy_assets
+    from backend.services.investment_policy.btc_governance import ExposureEvidence, exposure_diagnostic
+    from backend.services.investment_policy.contracts import MetricEvidence
+    from backend.services.investment_policy.parser import PolicyError
+
+    denied = {"reason": "OWNER_ALLOCATION_UNQUALIFIED", "intent": None}
+    if not isinstance(exposure, ExposureEvidence) or not isinstance(allocation_proof, AllocationEvidence):
+        return denied
+    try:
+        if not account_snapshot_matches(snapshot, allocation_proof, account_receipt, now=now, max_age_ms=limits.max_age_ms):
+            return denied
+    except (KeyError, TypeError, ValueError):
+        return denied
+    budget = exposure.strategy_budget_evidence
+    if budget is None or budget.ownership_ref != allocation_proof.receipt_sha256:
+        return denied
+    if int(exposure.as_of.timestamp()*1000) != snapshot.observed_at:
+        return denied
+    values = exposure_diagnostic(exposure)
+    rate = number(fx_usdt_cny, positive=True)
+    if (values["actual_status"] != "KNOWN" or values["potential_status"] != "KNOWN"
+            or values["strategy_btc_known_cny"] != number(snapshot.allocated_btc)*number(snapshot.mark)*rate
+            or budget.remaining_deployable_cny != number(snapshot.cash_total)*rate
+            or not exposure.denominator_qualified):
+        return denied
+    # Cross-check the same BTCUSDT open-order inventory. No incomplete or
+    # unowned reservation is silently treated as zero.
+    pending = {row.ref: (row.side, number(row.remaining)*number(row.limit)*rate)
+               for row in snapshot.pending}
+    exposure_orders = {row.identity: (row.side, row.value_cny) for row in exposure.open_orders}
+    if len(exposure_orders) != len(exposure.open_orders) or exposure_orders != pending:
+        return denied
+    other_pending = sum((number(order.remaining)*number(order.limit)*rate
+                         for order in snapshot.pending
+                         if order.side == "BUY" and order.strategy != snapshot.strategy), Decimal(0))
+    try:
+        with _assembled_policy_assets(portfolio_id, strategic=False) as policy:
+            assets = policy.assets
+            rows = policy.allocation_hierarchy["secondary"]
+            if (assets.denominator_cny != exposure.denominator_cny
+                    or any(rows.get(key, {}).get("current_ratio") is None for key in ("btc", "cash"))):
+                return {"reason": "POLICY_RISK_UNQUALIFIED", "intent": None}
+            btc, cash = (number(rows[key]["current_ratio"]) for key in ("btc", "cash"))
+            if btc*assets.denominator_cny != values["actual_cny"]:
+                # The allocation ratio is a Decimal quotient; compare the
+                # underlying CNY amount, avoiding division rounding.
+                if number(rows["btc"]["amount_cny"]) != values["actual_cny"]:
+                    return {"reason": "POLICY_RISK_UNQUALIFIED", "intent": None}
+            metrics = {key: MetricEvidence(value=value, fresh=True, complete=True,
+                        identity_verified=True, denominator_qualified=True, as_of=assets.as_of)
+                       for key, value in (("btc", btc), ("cash", cash))}
+            policy.assets = assets.model_copy(update={"btc_weight": metrics["btc"],
+                                                       "bucket_weights": {**assets.bucket_weights, **metrics}})
+            result = prepare_from_policy(signal, snapshot, quote, limits, now,
+                allocation_proof=allocation_proof, policy_session=policy, fx_usdt_cny=rate,
+                other_pending_buy_cny=other_pending, allocated_budget_cny=budget.authorized_cny,
+                sell_price_ceiling=sell_price_ceiling, unsettled_credit_cny=unsettled_credit_cny)
+            if result["intent"] is not None:
+                result["intent"]["strategy_budget_digest"] = fingerprint(budget.model_dump(mode="json"))
+                result["intent"]["strategy_authorization_ref"] = budget.authorization_ref
+            return result
+    except PolicyError as exc:
+        return {"reason": "POLICY_RISK_UNQUALIFIED", "detail": str(exc), "intent": None}
 
 
 def create_runtime_adapter(factory, portfolio_id, *, runtime_authorized=False):

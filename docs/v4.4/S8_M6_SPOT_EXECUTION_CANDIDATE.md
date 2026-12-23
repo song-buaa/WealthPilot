@@ -23,3 +23,14 @@
 新增 durable_claim_validator 将运行适配器绑定原账本及原审批摘要，send/cancel_send 原子消耗单次发送权，Policy版本变化、期限、资格缺失拒绝新增风险，查询原存量不依赖政策版本仍须账户绑定。create_runtime_adapter 默认闭合且只加载专用量化配置；假配置演练验证不可使用默认只读密钥。prepare_from_policy 复用现有 PolicySession/PolicyAssets 及 RiskEngine，新候选风险输入需完整、合格、同窗分母和BTC/现金敞口；在当前政策下无合格现金证明/超限拒绝。read_spot_order 私有精确回读避免旧整数投影。
 
 实际4.1分配、现货结算来源与#317、实际组合PolicyAssets现金投影、4.5审批客户端及现有定时任务消费仍待原Owner接线和核准。本候选适配不是生产注册，不启用运行时、迁移、实际申赎或真实交易。合成Policy和假交易所不能代替实际授权。
+
+## Round 02 最小执行接线
+
+- `capture_spot_account` 直接消费 4.1 原 `BinanceSyncService._balances` 和原 BTCUSDT open-orders 读取。账户、余额、挂单、两个观察时钟、精确数量以同一摘要绑定至 `AllocationEvidence`；调用仅为私有只读入口，无同步或持久写入。资金分配仍需 Owner 独立提供原 `ExposureEvidence/StrategyBudgetEvidence`，未验证的 USDT（含 Earn、在途或其他所有权）不进入预算。
+- `prepare_from_current_policy` 读取原 Allocation 权威快照（strategic=False），消费同一分母、`secondary.btc/cash` 精确资格和原 BTC funding diagnostic；再走原 RiskEngine、策略预览。无法分类的现金、缺少完整订单或策略预算、身份/金额/时钟不合格均拒绝，不修改原政策映射。普通现金上限及退出压力保持，Earn 独立。
+- 原 OrderManager/AuditLog 增加私有精确确认入口，生产资格必须包含绑定审核、原资金证明的策略授权引用和独立确认记录；原策略暂停/组合或订单 epoch 改变时拒绝新发送。发送权仅在签名预检之后消耗，已尝试的 UNKNOWN 不自动重发。
+- 原 OrderPoller 增加可选精确恢复回调；普通股票轮询跳过小数现货记录，隔离回调复用已有 recover_due，覆盖过窗撤单、迟到结算及重复恢复。当前启动和调度未注册回调，也未启用任何自动策略。现有公开股票订单协议及前端保持原合同；正式客户端接入需 4.0/4.5 核准。
+
+离线验收用原 4.1 客户端仿真、原 PolicySession 测试发布、权威 Allocation 输出形状及临时 SQLite，覆盖余额/挂单读取、策略预算正反例、精确确认、暂停拒绝、sole send、旧股票轮询和原撤单恢复。合成信号、审批和账户不能作为实盘准入。
+
+实际剩余：4.1/4.5 提供同一账户余额、挂单和策略资本归属/结算证明；4.3/4.5 核 ACTIVE v10 当前 BTC 中性预算和 1% 临时现金、极端退出是否能够承载实际资金计划；PO 单独批准明确策略预算、确认入口和真实执行范围。目前 `strategy_live_budget=NOT_AUTHORIZED`，无合格资金授权即保持拒绝。Earn 任何状态均不阻塞独立 Spot 研发。未来由 4.0 核精确小数读回与确认合同、PM 按正式版本实施受控部署和真实只读验收；本轮不接生产运行或触发真实/测试订单。

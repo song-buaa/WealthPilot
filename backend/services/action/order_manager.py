@@ -66,6 +66,10 @@ class OrderManager:
         from .spot_order_execution import review_order
         return review_order(self, strategy_id, intent, risk_result, now)
 
+    def confirm_spot_review(self, review_id, intent, now, *, confirmed):
+        from .spot_order_execution import confirm_review
+        return confirm_review(self, review_id, intent, now, confirmed=confirmed)
+
     def claim_spot_order(self, strategy_id, intent, approval, now):
         from .spot_order_execution import claim_order
         return claim_order(self, strategy_id, intent, approval, now)
@@ -554,12 +558,12 @@ class OrderManager:
         if self.session.connection().connection.driver_connection.in_transaction:
             raise ValueError("BROKER_IO_WITH_SQLITE_WRITE_TRANSACTION_FORBIDDEN")
 
-    def _order_epoch(self, owner, *, excluding_batch=None):
+    def _order_epoch(self, owner, *, excluding_batch=None, excluding_order=None):
         q = self.session.query(OrderRecord).filter_by(broker_name=owner.broker)
         records = q.filter((OrderRecord.broker_account_id == owner.account_id) |
                            OrderRecord.broker_account_id.is_(None)).all()
         return hashlib.sha256(self._canonical(sorted(o.id for o in records
-            if not excluding_batch or o.batch_id != excluding_batch)).encode()).hexdigest()
+            if o.id != excluding_order and (not excluding_batch or o.batch_id != excluding_batch))).encode()).hexdigest()
 
     def _parameters(self, strategy, params):
         if strategy.symbol == "BTCUSDT":
