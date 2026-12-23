@@ -153,7 +153,7 @@ def conditional_portfolio(period, rows, raw, rate, activity, bank_facts, route_p
             candidates=[i for i,(day,value) in enumerate(r.flows) if day==leg["day"] and value*leg["cny"]>0
                         and i not in r.midpoint_flow_indices and (r.source,i) not in used
                         and abs(value-leg["cny"])<=min(D(30),abs(leg["cny"])*D(".001")+D(".01"))]
-            if (len(candidates)!=1 or not r.observed.startswith("纽约 ")
+            if (len(candidates)!=1 or "NEW_YORK_DAILY_NAV_PROXY" not in r.assumptions
                     or sum(l["source"]==r.source and l["day"]==leg["day"] for l in legs.values())!=1
                     or sum(day==leg["day"] for day,_ in r.flows)!=1):
                 return reject("ACCOUNT_PRINCIPAL_AMOUNT_OR_DATE_UNRECONCILED")

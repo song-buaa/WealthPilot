@@ -26,7 +26,7 @@ def test_multi_day_native_pair_with_different_account_fx_and_weighted_external_f
     flows={"HSBC_ONE":((day,D(-85)),),"IBKR":((day,D("85.05")),),
            "GUOJIN":((date(2026,1,3),D(20)),)}
     rows=[Row(s,D(100),D(101)+sum(v for _,v in flows.get(s,())),flows.get(s,()),
-              "纽约 reference" if s=="IBKR" else "bound",("proof",)) for s in SOURCES]
+              "reference",("proof",),("NEW_YORK_DAILY_NAV_PROXY",) if s=="IBKR" else ()) for s in SOURCES]
     pairs=[("out","in",("mail","flex"))]
     result=conditional_portfolio(p,rows,raw,lambda *_:D(1),{}, {},pairs)
     assert D(result["performance"]["net_external_flow"]["value"])==20

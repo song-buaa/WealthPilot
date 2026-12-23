@@ -302,7 +302,8 @@ def account_rows(session, pid, period, owners, events, rates, *, partial_rows=No
                 continue
             flows = principal(book, period, w, rates, owned)
             rows.append(Row(src, w.opening*rates(period.start-DAY)[2], w.closing*rates(period.end-DAY)[2],
-                            flows, f"纽约 {w.opening_date}–{w.closing_date}，美元净值 {w.opening:,.2f} → {w.closing:,.2f}", w.evidence))
+                            flows, f"纽约 {w.opening_date}–{w.closing_date}，美元净值 {w.opening:,.2f} → {w.closing:,.2f}", w.evidence,
+                            ("NEW_YORK_DAILY_NAV_PROXY", "RECENT_REFERENCE_FX", "EXISTING_PRINCIPAL_RECONCILIATION")))
         except (StopIteration, *INVALID):
             notes[src] = "缺估值、汇率或本金无法核对"
     return rows, notes
