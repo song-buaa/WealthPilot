@@ -175,3 +175,65 @@ def test_invalid_collateral_does_not_hide_inventory(collateral):
     assert result["earn_collateral_total"] is None
     assert result["earn_trade_available"] is None
     assert result["endpoints"]["position"]["status"] == "PARTIAL"
+
+
+def test_zero_endpoint_activity_cannot_qualify_spot_period():
+    from datetime import datetime, timezone
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session
+    import json
+    from backend.services.broker_sync.binance.earn import period_scope_issue, reconcile_native
+    engine = create_engine('sqlite://')
+    start = datetime(2026,12,21,tzinfo=timezone.utc)
+    end = datetime(2026,12,22,tzinfo=timezone.utc)
+    observation = {'spot_observation': {'free':'100','locked':'0'},
+        'history_window_ms': {'startTime': int(start.timestamp()*1000), 'endTime': int(end.timestamp()*1000)},
+        'endpoints': {key: {'status':'OBSERVED_EMPTY','rows':[]} for key in ('history/subscriptionRecord','history/redemptionRecord','history/rewardsRecord')}}
+    def doc(run):
+        return {'payload':{'sources':[{'source':'BINANCE_SPOT','accounts':[{'account_ref':'opaque','source_ref':f'position-sync-run:{run}'}]}]}}
+    with engine.begin() as conn:
+        conn.execute(text('CREATE TABLE position_snapshot_runs (id INTEGER,portfolio_id INTEGER,broker TEXT,account_id TEXT,sync_source TEXT,status TEXT,context_json TEXT,finished_at TEXT)'))
+        for run, stamp in ((1,'2026-12-20T23:59:00+00:00'),(2,'2026-12-21T23:59:00+00:00')):
+            observation['endpoints']['position']={'status':'OBSERVED_EMPTY','rows':[],'observed_at':stamp}
+            conn.execute(text("INSERT INTO position_snapshot_runs VALUES(:run,1,'binance','a','api','success',:raw,:stamp)"),dict(run=run,raw=json.dumps({'usdt_flexible_observation':observation}),stamp=stamp))
+    owner=('a',SimpleNamespace(account_ref='opaque'))
+    with Session(engine) as session:
+        assert period_scope_issue(session,1,owner,doc(1),doc(2),start,end) is None
+        observation['endpoints']['history/subscriptionRecord']={'status':'OBSERVED','rows':[{'time':int(start.timestamp()*1000),'amount':'1'}]}
+        session.execute(text('UPDATE position_snapshot_runs SET context_json=:raw WHERE id=2'),dict(raw=json.dumps({'usdt_flexible_observation':observation})))
+        assert period_scope_issue(session,1,owner,doc(1),doc(2),start,end)=='BINANCE_EARN_PERIOD_ACTIVITY_UNVERIFIED'
+        assert period_scope_issue(session,1,owner,None,None,start,end)=='BINANCE_EARN_BOUNDARY_COVERAGE_UNVERIFIED'
+        assert period_scope_issue(session,1,('other',owner[1]),None,None,start,end) is None
+    reward=dict(asset='USDT',productId='p',rewardId=1,type='BONUS',rewards='1')
+    assert reconcile_native('100','0','102','0',subscriptions=[],redemptions=[],rewards=[reward,reward])['reason']=='REWARD_IDENTITY_CONFLICT'
+    anonymous={key:value for key,value in reward.items() if key!='rewardId'}
+    assert reconcile_native('100','0','102','0',subscriptions=[],redemptions=[],rewards=[anonymous,anonymous])['reward_identity_coverage']=='UNVERIFIED'
+
+
+def test_period_rewards_only_unique_native_credited_rows():
+    from datetime import datetime, timezone
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session
+    from backend.services.broker_sync.binance.earn import period_rewards
+    import json
+    engine = create_engine('sqlite://')
+    start = datetime(2026, 12, 21, tzinfo=timezone.utc)
+    end = datetime(2026, 12, 22, tzinfo=timezone.utc)
+    stamp = '2026-12-21T23:00:00+00:00'
+    row = dict(asset='USDT', productId='p', rewardId=7, type='REALTIME', rewards='0.1', time=int(start.timestamp()*1000))
+    page = dict(status='OBSERVED', rows=[row], observed_at=stamp, page_sha256=['a'*64])
+    meta = dict(usdt_flexible_observation=dict(endpoints={'position':dict(status='OBSERVED_EMPTY',rows=[],observed_at=stamp),'history/rewardsRecord':page}))
+    with engine.begin() as conn:
+        conn.execute(text('CREATE TABLE position_snapshot_runs (id INTEGER,portfolio_id INTEGER,broker TEXT,account_id TEXT,sync_source TEXT,status TEXT,context_json TEXT)'))
+        conn.execute(text("INSERT INTO position_snapshot_runs VALUES(2,1,'binance','a','api','success',:raw)"),dict(raw=json.dumps(meta)))
+    doc = {'payload':{'sources':[{'source':'BINANCE_SPOT','accounts':[{'account_ref':'opaque','source_ref':'position-sync-run:2'}]}]}}
+    owner = ('a',SimpleNamespace(account_ref='opaque'))
+    with Session(engine) as session:
+        result = period_rewards(session,1,owner,doc,start,end)
+        assert len(result)==1 and str(result[0][2])=='0.1'
+        page['rows']=[row,row]
+        session.execute(text('UPDATE position_snapshot_runs SET context_json=:raw'),dict(raw=json.dumps(meta)))
+        assert period_rewards(session,1,owner,doc,start,end)==()
+        page['rows']=[{k:v for k,v in row.items() if k!='rewardId'}]
+        session.execute(text('UPDATE position_snapshot_runs SET context_json=:raw'),dict(raw=json.dumps(meta)))
+        assert period_rewards(session,1,owner,doc,start,end)==()

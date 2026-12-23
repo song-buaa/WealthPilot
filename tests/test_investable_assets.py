@@ -390,7 +390,7 @@ def test_registered_scope_uses_frozen_reference_with_checked_fallback(view):
     assert "STORED_BROKER_VALUATION_FALLBACK" in fallback.policy_assets.issues
 
 
-@pytest.mark.parametrize("failure", ["duplicate", "publication", "fill", "fx", "identity", "pension"])
+@pytest.mark.parametrize("failure", ["duplicate", "publication", "fill", "fx", "identity", "pension", "earn"])
 def test_registered_scope_keeps_real_blockers(view, failure):
     from backend.services.investment_policy.contracts import REGISTERED_ASSETS
 
@@ -407,6 +407,8 @@ def test_registered_scope_keeps_real_blockers(view, failure):
         row.update(currency="HKD", fx_rate_to_cny=0.9, fx_rate_date="2027-01-01")
     elif failure == "identity":
         row.update(broker="tiger", symbol="SYN:AAA", vehicle_type="COMMON_STOCK")
+    elif failure == "earn":
+        q.setdefault("issues", []).append("BINANCE_EARN_VALUATION_RECONCILIATION_REQUIRED")
     else:
         view["views"]["get_manual_wealth_items"]["items"].append(dict(id=3, kind="asset",
            item_type="personal_pension", currency="CNY", current_value=500, already_investment_accounted=True))

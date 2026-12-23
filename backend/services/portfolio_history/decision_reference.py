@@ -468,7 +468,7 @@ def project(session, pid, folder, result):
                                       "reasons": ["BANK_OBSERVATIONS_UNAVAILABLE"]}
                 rows = [row for row in rows if row.source != source]
                 notes[source] = "银行独立通知证据读取不可用"
-        from backend.services.broker_sync.binance.earn import read_boundary_reference, reconcile_boundary_references
+        from backend.services.broker_sync.binance.earn import read_boundary_reference, reconcile_boundary_references, period_scope_issue
         from .weekly_returns import boundary
         earn_reference = {}
         if 'BINANCE_SPOT' in owners:
@@ -477,9 +477,9 @@ def project(session, pid, folder, result):
                     document.get(label + '_boundary'), boundary(day))
                 if value is not None:
                     earn_reference[label] = value
-        spot_scope_incomplete = bool(earn_reference) and (
-            len(earn_reference) != 2 or any(value.get('earn_native_total') is None or
-                Decimal(value['earn_native_total']) != 0 for value in earn_reference.values()))
+        spot_scope_incomplete = ('BINANCE_SPOT' in owners and period_scope_issue(
+            session, pid, owners['BINANCE_SPOT'], document.get('opening_boundary'),
+            document.get('closing_boundary'), boundary(period.start), boundary(period.end)) is not None)
         spot_only = next((row for row in rows if row.source == 'BINANCE_SPOT'), None) if spot_scope_incomplete else None
         if spot_scope_incomplete:
             rows = [row for row in rows if row.source != 'BINANCE_SPOT']

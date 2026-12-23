@@ -369,6 +369,11 @@ class BinanceSyncService:
                     self.metadata["usdt_flexible_observation"] = {
                         "qualification": "UNKNOWN", "reason": str(exc), "scope": "USDT_FLEXIBLE_ONLY",
                         "rate_limited": self.market_data_limited, "retry_after_seconds": self.client.retry_after}
+            if triggered_by == "cron" and "usdt_flexible_observation" not in self.metadata:
+                self.metadata["usdt_flexible_observation"] = {
+                    "qualification": "UNKNOWN", "reason": "BINANCE_EARN_SKIPPED_AFTER_RATE_LIMIT",
+                    "scope": "USDT_FLEXIBLE_ONLY", "rate_limited": True,
+                    "retry_after_seconds": self.client.retry_after}
             return positions
 
         def reconcile(session, upsert, snapshots):

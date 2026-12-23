@@ -437,7 +437,16 @@ def reconcile_native(opening_spot, opening_earn, closing_spot, closing_earn, *, 
                     return {"qualification": "UNKNOWN", "reason": "TRANSFER_TWO_WALLET_SCOPE_UNVERIFIED"}
                 spot_delta += amount
                 earn_delta -= amount
+    reward_identities = set()
+    reward_identity_unverified = False
     for row in rewards:
+        identity = _identity("history/rewardsRecord", row)
+        if identity is None:
+            reward_identity_unverified = True
+        elif identity in reward_identities:
+            return {"qualification": "UNKNOWN", "reason": "REWARD_IDENTITY_CONFLICT"}
+        else:
+            reward_identities.add(identity)
         if row.get("asset") != "USDT" or row.get("type") not in {"REALTIME", "BONUS"}:
             return {"qualification": "UNKNOWN", "reason": "REWARD_WALLET_UNVERIFIED"}
         amount = _decimal(row["rewards"])
@@ -450,7 +459,8 @@ def reconcile_native(opening_spot, opening_earn, closing_spot, closing_earn, *, 
         return {"qualification": "UNKNOWN", "reason": "WALLET_BALANCE_BRIDGE_UNRECONCILED"}
     return {"qualification": "CONDITIONAL_NATIVE_RECONCILIATION", "external_principal": "0",
             "native_reward": str(reward_total), "spot_delta": str(spot_delta), "earn_delta": str(earn_delta),
-            "combined_opening": str(before_spot + before_earn), "combined_closing": str(after_spot + after_earn)}
+            "combined_opening": str(before_spot + before_earn), "combined_closing": str(after_spot + after_earn),
+            "reward_identity_coverage": "UNVERIFIED" if reward_identity_unverified else "UNIQUE_OBSERVED"}
 
 
 def read_boundary_reference(session, portfolio_id, owner, document, cutoff):
@@ -531,3 +541,87 @@ def reconcile_boundary_references(session, portfolio_id, owner, references):
         return {'qualification': 'UNKNOWN', 'reason': 'EARN_HISTORY_FIELDS_UNVERIFIED'}
     return {**bridge, 'observation_window_ms': {'startTime': start, 'endTime': end},
             'formal_return_qualification': 'UNVERIFIED'}
+
+
+def period_scope_issue(session, portfolio_id, owner, opening, closing, start, end):
+    """Fail closed for a Spot-only period once Earn observations exist for this owner.
+
+    Preserve legacy periods ending before any Earn receipt. Even zero endpoints
+    require a terminal, empty history covering the whole BJT interval.
+    """
+    from sqlalchemy import text
+    if owner is None:
+        return None
+    native, _ = owner
+    activated = session.execute(text("SELECT 1 FROM position_snapshot_runs WHERE portfolio_id=:pid "
+        "AND broker='binance' AND account_id=:account AND status='success' AND sync_source='api' "
+        "AND datetime(finished_at)<datetime(:end) "
+        "AND json_type(context_json,'$.usdt_flexible_observation')='object' LIMIT 1"),
+        dict(pid=portfolio_id, account=native, end=end.isoformat())).scalar()
+    before = read_boundary_reference(session, portfolio_id, owner, opening, start)
+    after = read_boundary_reference(session, portfolio_id, owner, closing, end)
+    if not activated and before is None and after is None:
+        return None
+    if any(not value or value.get('status') not in {'OBSERVED', 'OBSERVED_EMPTY'} or
+           value.get('earn_native_total') is None or _decimal(value['earn_native_total']) != 0
+           for value in (before, after)):
+        return 'BINANCE_EARN_BOUNDARY_COVERAGE_UNVERIFIED'
+    if before['run_id'] == after['run_id']:
+        return 'BINANCE_EARN_BOUNDARY_COVERAGE_UNVERIFIED'
+    raw = session.execute(text("SELECT context_json FROM position_snapshot_runs WHERE id=:id AND portfolio_id=:pid "
+        "AND broker='binance' AND account_id=:account AND status='success' AND sync_source='api'"),
+        dict(id=after['run_id'], pid=portfolio_id, account=native)).scalar()
+    obs = json.loads(raw or '{}').get('usdt_flexible_observation', {})
+    window = obs.get('history_window_ms') or {}
+    start_ms, end_ms = int(start.timestamp()*1000), int(end.timestamp()*1000)-1
+    if not window or not window['startTime'] <= start_ms <= end_ms <= window['endTime']:
+        return 'BINANCE_EARN_PERIOD_ACTIVITY_UNVERIFIED'
+    for endpoint in ('history/subscriptionRecord', 'history/redemptionRecord', 'history/rewardsRecord'):
+        page = obs.get('endpoints', {}).get(endpoint, {})
+        rows = page.get('rows')
+        if page.get('status') not in {'OBSERVED', 'OBSERVED_EMPTY'} or not isinstance(rows, list) or any(
+                type(row.get('time')) is not int or start_ms <= row['time'] <= end_ms for row in rows):
+            return 'BINANCE_EARN_PERIOD_ACTIVITY_UNVERIFIED'
+    return None
+
+
+def period_rewards(session, portfolio_id, owner, closing, start, end):
+    """Read uniquely identified native rewards from the exact closing Run only.
+
+    The provider's reward ID and credited wallet type are required. No APR,
+    cumulative reward amount, inferred transaction, or anonymous row is posted.
+    """
+    from sqlalchemy import text
+    reference = read_boundary_reference(session, portfolio_id, owner, closing, end)
+    if reference is None or owner is None:
+        return ()
+    raw = session.execute(text("SELECT context_json FROM position_snapshot_runs WHERE id=:id AND portfolio_id=:pid "
+        "AND broker='binance' AND account_id=:account AND status='success' AND sync_source='api'"),
+        dict(id=reference['run_id'], pid=portfolio_id, account=owner[0])).scalar()
+    obs = json.loads(raw or '{}').get('usdt_flexible_observation', {})
+    page = obs.get('endpoints', {}).get('history/rewardsRecord', {})
+    rows = page.get('rows')
+    if page.get('status') != 'OBSERVED' or not isinstance(rows, list) or not page.get('page_sha256'):
+        return ()
+    try:
+        observed = datetime.fromisoformat(page['observed_at'])
+        if observed.tzinfo is None or observed >= end:
+            return ()
+        identities, results = set(), []
+        for row in rows:
+            identity = _identity('history/rewardsRecord', row)
+            if identity is None or identity in identities:
+                return ()
+            identities.add(identity)
+            if row.get('asset') != 'USDT' or row.get('type') not in {'REALTIME', 'BONUS'} or type(row.get('time')) is not int:
+                return ()
+            stamp = datetime.fromtimestamp(row['time']/1000, timezone.utc)
+            if stamp > observed:
+                return ()
+            amount = _decimal(row.get('rewards'))
+            if start <= stamp < end and amount > 0:
+                results.append((identity, stamp, amount, row['type']))
+    except (ValueError, TypeError, KeyError, OverflowError, OSError):
+        return ()
+    return tuple((identity, stamp, amount, wallet, reference['run_id'], tuple(page['page_sha256']))
+                 for identity, stamp, amount, wallet in results)

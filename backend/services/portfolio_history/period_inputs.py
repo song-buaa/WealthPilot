@@ -572,8 +572,26 @@ def read_period_inputs(session, portfolio_id, start, end, *, security_closes=())
     activity = {source: set() for source in daily.SOURCES}
     intervals = {source: [] for source in daily.SOURCES}
     reviewed = {}
+    earn_gaps = {}
+    earn_rewards = []
     if {"portfolio_history_events", "portfolio_history_imports", "positions"} <= tables:
         aliases = _account_aliases(session, portfolio_id, opening, closing)
+        from types import SimpleNamespace
+        from backend.services.broker_sync.binance.earn import period_scope_issue, period_rewards
+        for (source, native), refs in aliases.items():
+            if source != 'BINANCE_SPOT' or len(refs) != 1 or 'position_snapshot_runs' not in tables:
+                continue
+            ref, = refs
+            if ref not in scopes[source]:
+                continue
+            owner = (native, SimpleNamespace(account_ref=ref))
+            issue = period_scope_issue(session, portfolio_id, owner,
+                                       opening, closing, daily.boundary(start), daily.boundary(end))
+            if issue:
+                earn_gaps[ref] = issue
+                reasons[source].add(issue)
+            for reward in period_rewards(session, portfolio_id, owner, closing, daily.boundary(start), daily.boundary(end)):
+                earn_rewards.append((ref, reward))
         owners = {}
 
         def account_scope(broker, native):
@@ -718,6 +736,24 @@ def read_period_inputs(session, portfolio_id, start, end, *, security_closes=())
             if issue.startswith("EVENT_CANONICAL_INSTRUMENT_"):
                 reasons[event["source_type"]].add(issue)
         activity[event["source_type"]].add(event["account_ref"])
+    existing_interest = tuple(facts)
+    for ref, (identity, stamp, amount, wallet, run_id, hashes) in earn_rewards:
+        # No amount/time heuristic may deduplicate a distinct provider event.
+        # A competing existing interest row makes this source ambiguous.
+        if any(event['account_ref'] == ref and event['kind'] in {'INTEREST', 'DIVIDEND'}
+               and event.get('currency') in {'USDT', 'USD'} for event in existing_interest):
+            reasons['BINANCE_SPOT'].add('BINANCE_EARN_CROSS_CHANNEL_REWARD_UNVERIFIED')
+            continue
+        native_id = _opaque('BINANCE_EARN', ref, *identity)
+        source_ref = f'position-sync-run:{run_id}'
+        facts.append(dict(event_ref=_opaque('BINANCE_SPOT', ref, 'INTEREST', native_id),
+            source_type='BINANCE_SPOT', source_event_id=native_id, source_ref=source_ref,
+            evidence_ref=source_ref, evidence_refs=[source_ref, *hashes], revision=_opaque(native_id, stamp.isoformat(), str(amount), wallet),
+            account_ref=ref, kind='INTEREST', business_date=stamp.astimezone(daily.BJT).date().isoformat(),
+            event_at=stamp.isoformat(), date_precision='INSTANT', direction='IN', currency='USDT',
+            native_amount=number(amount), cny_amount=None, fx_ref=None, quality='FACT',
+            issues=['BINANCE_EARN_NATIVE_REWARD_FX_UNVERIFIED']))
+        activity['BINANCE_SPOT'].add(ref)
     sources = []
     identity_proofs = {}
     for source in daily.SOURCES:
@@ -727,6 +763,8 @@ def read_period_inputs(session, portfolio_id, start, end, *, security_closes=())
             receipts = [entry for entry in account_intervals if entry["account_ref"] == ref]
             status = _coverage(ref, receipts, facts, start_utc, end_utc)
             account_reasons = set(reasons[source])
+            if source == "BINANCE_SPOT" and ref in earn_gaps:
+                status = {key: "PARTIAL" if value == "COMPLETE" else value for key, value in status.items()}
             if all(value == "COMPLETE" for value in status.values()):
                 account_reasons.discard("FLOW_COVERAGE_UNPROVEN")
             accounts.append({"account_ref": ref, **status, "reasons": sorted(account_reasons)})
