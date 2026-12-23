@@ -84,3 +84,19 @@ def test_buy_mark_only_retained_quantity_and_qualified_price():
     row['buy_since_fill_pnl']={'status':'UNKNOWN'}
     trades._buy_marks([row, {**row,'direction':'SELL'}], raw, {'a'}, trades.boundary(end))
     assert row['buy_since_fill_pnl']['status'] == 'UNKNOWN'
+
+
+def test_flex_original_amount_requires_matching_private_bytes_and_execution(tmp_path):
+    from hashlib import sha256
+    root = tmp_path / 'data/ibkr-flex-private'
+    root.mkdir(parents=True)
+    data = b'<FlexQueryResponse><FlexStatement accountId="native"><Trades><Trade accountId="native" ibExecID="fill" levelOfDetail="EXECUTION" buySell="SELL" currency="USD" quantity="-4" tradePrice="150" multiplier="1" dateTime="20261218;052731" tradeMoney="600.01" /></Trades></FlexStatement></FlexQueryResponse>'
+    digest = sha256(data).hexdigest()
+    path = root / (digest + '.xml')
+    path.write_bytes(data);path.chmod(0o600)
+    item = dict(broker='ibkr', external_id='fill', side='SELL', currency='USD', quantity='4', price='150', multiplier='1',
+                executed_at='2026-12-18T10:27:31+00:00', evidence_sources=[dict(source='ibkr_flex',source_sha256=digest)])
+    assert trades._flex_quote(tmp_path / 'config', 'native', item, {}) == '600.01'
+    assert trades._flex_quote(tmp_path / 'config', 'other', item, {}) is None
+    path.write_bytes(data+b' ')
+    assert trades._flex_quote(tmp_path / 'config', 'native', item, {}) is None

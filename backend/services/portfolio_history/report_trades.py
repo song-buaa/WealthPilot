@@ -1,11 +1,15 @@
 """Trade evidence for the V2 report, independent of period return eligibility."""
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from hashlib import sha256
+from pathlib import Path
+import re
+import xml.etree.ElementTree as ET
 
 from .daily_state import BJT
 from .period_inputs import _canonical_symbol, _opaque
 from .query import history_account_ref, query
-from .sources import MAX_EVENTS, number
+from .sources import MAX_EVENTS, MAX_REPORT, number, timestamp
 from .weekly_returns import boundary
 
 BROKERS = {'IBKR': 'ibkr', 'TIGER': 'tiger', 'GUOJIN': 'guojin', 'BINANCE_SPOT': 'binance'}
@@ -43,7 +47,50 @@ def _realized(item, moving_pnl):
     return {'amount': None, 'currency': item['currency'], 'status': 'UNKNOWN', 'basis': 'COST_OR_COVERAGE_UNPROVEN'}
 
 
-def _trade(event, item, pnl):
+def _flex_quote(folder, native_account, item, cache):
+    """Use the exact already-archived Activity Flex receipt; never refresh or import."""
+    if folder is None or item.get('broker') != 'ibkr' or not native_account:
+        return None
+    from app.shared_sqlite import private_file
+    amounts = set()
+    for proof in item.get('evidence_sources', []):
+        digest = proof.get('source_sha256')
+        if proof.get('source') != 'ibkr_flex' or not re.fullmatch(r'[0-9a-f]{64}', digest or ''):
+            continue
+        if digest not in cache:
+            try:
+                path = private_file(Path(folder).parent / 'data/ibkr-flex-private' / (digest + '.xml'), mode=0o600)
+                if path.stat().st_size > MAX_REPORT:
+                    continue
+                data = path.read_bytes()
+                if sha256(data).hexdigest() != digest or b'<!DOCTYPE' in data.upper() or b'<!ENTITY' in data.upper():
+                    continue
+                cache[digest] = ET.fromstring(data)
+            except (OSError, ValueError, RuntimeError, ET.ParseError):
+                continue
+        for statement in cache[digest].iter('FlexStatement'):
+            if statement.get('accountId') != native_account:
+                continue
+            for row in statement.iter('Trade'):
+                if (row.get('ibExecID') != item.get('external_id') or row.get('accountId', native_account) != native_account
+                        or row.get('levelOfDetail', '').upper() != 'EXECUTION' or row.get('buySell') != item.get('side')
+                        or row.get('currency') != item.get('currency') or not row.get('tradeMoney')
+                        or any(row.get(k) not in (None, '', '0') for k in ('origTradeID', 'origOrderID'))
+                        or row.get('transactionType', 'ExchTrade') not in {'ExchTrade', 'Trade'}):
+                    continue
+                try:
+                    if (abs(Decimal(row.get('quantity'))) != Decimal(item['quantity'])
+                            or Decimal(row.get('tradePrice')) != Decimal(item['price'])
+                            or Decimal(row.get('multiplier') or '1') != Decimal(item['multiplier'])
+                            or timestamp(row.get('dateTime'), item.get('source_time_evidence', {}).get(proof.get('import_id'), {}).get('source_timezone') or 'America/New_York') != timestamp(item['executed_at'])):
+                        continue
+                    amounts.add(number(abs(Decimal(row.get('tradeMoney')))))
+                except (ValueError, TypeError, InvalidOperation):
+                    continue
+    return next(iter(amounts)) if len(amounts) == 1 else None
+
+
+def _trade(event, item, pnl, flex_quote=None):
     when = _instant(event.get('event_at'))
     currency = event.get('currency')
     quantity, price = event.get('quantity'), event.get('price')
@@ -52,13 +99,14 @@ def _trade(event, item, pnl):
         gross = number(abs(Decimal(str(quantity)) * Decimal(str(price)) * Decimal(str(multiplier))))
     else:
         gross = None
-    actual_quote = item.get('quote_quantity') if item.get('source_channel') == 'binance_spot' else None
+    actual_quote = item.get('quote_quantity') if item.get('source_channel') == 'binance_spot' else flex_quote
     return {'event_ref': event['event_ref'], 'source_event_id': event.get('source_event_id'),
             'source': event['source_type'], 'account_ref': event['account_ref'],
             'instrument_ref': event.get('instrument_ref'), 'symbol': event.get('symbol') or item.get('symbol'),
             'direction': event.get('direction'), 'quantity': quantity, 'price': price, 'multiplier': multiplier,
             'currency': currency, 'gross_calculated_amount': gross,
-            'source_reported_quote_amount': actual_quote, 'quote_currency': item.get('quote_asset') if actual_quote is not None else None,
+            'source_reported_quote_amount': actual_quote, 'quote_currency': (item.get('quote_asset') or currency) if actual_quote is not None else None,
+            'gross_vs_reported_difference': number(Decimal(gross) - Decimal(actual_quote)) if gross is not None and actual_quote is not None else None,
             'amount_basis': 'BROKER_REPORTED_QUOTE' if actual_quote is not None else 'CALCULATED_GROSS_NOT_SETTLEMENT' if gross is not None else 'UNKNOWN',
             'broker_execution_id': item.get('source_trade_id') or item.get('external_id'),
             'source_amount_currency': currency, 'cost_basis_broker_reported': item.get('broker_cost_basis'),
@@ -112,7 +160,7 @@ def _buy_marks(trades, raw, complete_accounts, cutoff):
                     'source_ref': mark.source_ref, 'component_ref': mark.component_ref}
 
 
-def project(session, pid, raw, document, start, end, aliases):
+def project(session, pid, raw, document, start, end, aliases, *, folder=None):
     left, right = boundary(start), boundary(end)
     try:
         history = query(session, pid, start=left.isoformat(), end=right.isoformat(), limit=MAX_EVENTS,
@@ -123,6 +171,8 @@ def project(session, pid, raw, document, start, end, aliases):
         history = dict(items=[], coverage=[], attribution=[], uncertain_events=[], issues=['HISTORY_QUERY_LIMIT'])
     mapping = {history_account_ref(pid, BROKERS[source], native): (source, next(iter(refs)))
                for (source, native), refs in aliases.items() if source in BROKERS and len(refs) == 1}
+    native_accounts = {history_account_ref(pid, BROKERS[source], native): native for (source, native), refs in aliases.items() if source in BROKERS and len(refs) == 1}
+    cache = {}
     items = {}
     for item in history['items']:
         owner = mapping.get(item['account_ref'])
@@ -145,7 +195,8 @@ def project(session, pid, raw, document, start, end, aliases):
             continue
         seen.add(identity)
         item = items.pop(event.get('source_event_id'), {})
-        trades.append(_trade(event, item, pnl.get((item.get('account_ref'), item.get('external_id')))))
+        trades.append(_trade(event, item, pnl.get((item.get('account_ref'), item.get('external_id'))),
+                             _flex_quote(folder, native_accounts.get(item.get('account_ref')), item, cache)))
     # A confirmed historical fill can exist before the first common daily boundary.
     # The original history reader already verified its broker account and window.
     # Retain that fact separately when the period calculation has no eligible roster.
@@ -159,7 +210,8 @@ def project(session, pid, raw, document, start, end, aliases):
                  'source_event_id': key, 'direction': item['side'], 'instrument_ref': _canonical_symbol(item.get('symbol')),
                  'business_date': when.astimezone(BJT).date().isoformat(), 'event_at': when.isoformat(), 'date_precision': 'INSTANT',
                  'evidence_refs': [proof['import_id'] for proof in item['evidence_sources']], 'source_ref': item['evidence_sources'][0]['import_id'] if item['evidence_sources'] else None}
-        trade = _trade(event, item, pnl.get((item['account_ref'], item['external_id'])))
+        trade = _trade(event, item, pnl.get((item['account_ref'], item['external_id'])),
+                       _flex_quote(folder, native_accounts.get(item['account_ref']), item, cache))
         trade['basis'] = 'BOUND_HISTORY_FACT_INDEPENDENT_OF_PERIOD_ROSTER'
         trades.append(trade)
     for row in history['uncertain_events']:

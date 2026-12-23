@@ -104,7 +104,7 @@ def read_inputs(session, pid, folder, cutoff, *, at=None):
         raw = PeriodInputsV1.model_validate(raw_document)
         from .report_trades import project
         primary["trade_activity"] = project(session, pid, raw, raw_document,
-            date.fromisoformat(actual["start"]), date.fromisoformat(actual["end"]), _account_aliases(session, pid))
+            date.fromisoformat(actual["start"]), date.fromisoformat(actual["end"]), _account_aliases(session, pid), folder=folder)
         if raw.portfolio_id != pid:
             raise ValueError("PORTFOLIO_MISMATCH")
         events = [event.model_dump(mode="json") for event in raw.events]
