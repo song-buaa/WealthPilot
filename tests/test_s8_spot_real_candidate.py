@@ -142,6 +142,8 @@ def test_durable_claim_partial_replay_and_fee(tmp_path):
         fills=[{"id":j,"orderId":9,"symbol":"BTCUSDT","isBuyer":True,"qty":".001","quoteQty":"50","price":"50000",
                 "commission":fee,"commissionAsset":asset}
                for j,(asset,fee) in enumerate([("BTC",".000001"),("USDT",".05"),("BNB",".0002")])]
+        with pytest.raises(ValueError,match="SPOT_FILL_COVERAGE_UNKNOWN"):
+            manager.reconcile_spot_order(oid,claim,observed,fills[:-1])
         row=manager.reconcile_spot_order(oid,claim,observed,fills)
         assert row.spot_filled_quantity=="0.003"
         assert json.loads(row.fill_sync_json)["fees"]=={"BTC":"0.000001","USDT":"0.05","BNB":"0.0002"}
@@ -220,8 +222,8 @@ def test_concurrent_claim_once(tmp_path):
     assert sum(row[1] is not None for row in rows)==1
 
 
-@pytest.mark.parametrize("lose_receipt,lose_query", [(False,False),(True,False),(False,True)])
-def test_dispatch_query_cancel_late_fill(tmp_path, lose_receipt, lose_query):
+@pytest.mark.parametrize("lose_receipt,lose_query,crash_reserved,timeout_still_active", [(False,False,False,False),(True,False,False,False),(False,True,False,False),(False,False,True,False),(False,False,False,True)])
+def test_dispatch_query_cancel_late_fill(tmp_path, lose_receipt, lose_query, crash_reserved, timeout_still_active):
     engine=create_engine("sqlite:///"+str(tmp_path/"fullflow.sqlite"))
     Base.metadata.create_all(engine)
     factory=sessionmaker(engine)
@@ -241,6 +243,8 @@ def test_dispatch_query_cancel_late_fill(tmp_path, lose_receipt, lose_query):
                 args=parse_qs(query)
                 if method=="DELETE":
                     assert args["orderId"] == ["9"]
+                    if timeout_still_active:
+                        raise TimeoutError()
                     self.cancelled=True
                     self.cancel_id=args["newClientOrderId"][0]
                     if lose_receipt:
@@ -265,25 +269,41 @@ def test_dispatch_query_cancel_late_fill(tmp_path, lose_receipt, lose_query):
                 return 200,{},json.dumps(trades).encode()
             return response
     ex=FillingExchange()
+    from backend.services.action.spot_order_execution import durable_claim_validator, _reserve_cancel
+    validator=durable_claim_validator(factory,2,policy_reader=lambda _: "v10",clock=lambda:NOW,require_authority=False)
     with factory() as session:
         session.info["portfolio_id"]=2
-        manager=OrderManager(session,adapter(ex))
+        manager=OrderManager(session,adapter(ex,validator))
         review=manager.review_spot_order("strategy",intent,RiskCheckResult(),NOW)
         session.commit()
         oid=manager.dispatch_spot_order("strategy",intent,{"review_id":review,"confirmed":True},NOW)
         assert session.get(OrderRecord,oid).status=="partially_filled"
         session.rollback()
-        if lose_receipt or lose_query:
+        if crash_reserved:
+            row=session.get(OrderRecord,oid)
+            claim=SpotClaim(**json.loads(row.submission_payload_json)["spot"])
+            reserved=_reserve_cancel(manager,oid,claim)
+            assert reserved and not ex.cancelled
+            session.rollback()
+            # Persisted reservation survived the crash, but no DELETE was sent.
+        if lose_receipt or lose_query or timeout_still_active:
             with pytest.raises(ConnectionError,match="UNKNOWN"):
                 manager.recover_spot_order(oid,cancel=True)
             session.rollback()
         from backend.services.action.spot_order_execution import recover_due
+        if timeout_still_active:
+            assert recover_due(manager,NOW+60000)==[{"order_id":oid,"status":"RECONCILIATION_REQUIRED"}]
+            assert recover_due(manager,NOW+61000)==[{"order_id":oid,"status":"RECONCILIATION_REQUIRED"}]
+            assert ex.calls.count(("DELETE","/api/v3/order"))==1
+            assert json.loads(session.get(OrderRecord,oid).fill_sync_json)["reconciliation_pending"] is True
+            return
         assert recover_due(manager,NOW+60000)==[{"order_id":oid,"status":"cancelled"}]
         assert session.get(OrderRecord,oid).broker_order_id=="9"
         assert json.loads(session.get(OrderRecord,oid).fill_sync_json)["cancel_client_id"]==ex.cancel_id
         session.rollback()
         ex.late=True
-        final=manager.recover_spot_order(oid)
+        assert recover_due(manager,NOW+61000)==[{"order_id":oid,"status":"cancelled"}]
+        final=session.get(OrderRecord,oid)
         assert final.status=="cancelled" and final.spot_filled_quantity=="0.002"
         assert json.loads(final.fill_sync_json)["asset_deltas"]=={"BNB":"0","BTC":"0.002","USDT":"-100.10"}
         from backend.services.action.spot_order_execution import read_spot_order
@@ -293,21 +313,22 @@ def test_dispatch_query_cancel_late_fill(tmp_path, lose_receipt, lose_query):
         assert ex.calls.count(("DELETE","/api/v3/order"))==1
 
 
-def test_trade_pagination_requires_strict_progress():
+@pytest.mark.parametrize("total", [999,1000,1002])
+def test_trade_pagination_requires_strict_progress(total):
     class Pages(Exchange):
         def __call__(self, method, path, query, headers):
             result = super().__call__(method, path, query, headers)
             if path == "/api/v3/myTrades":
                 args = parse_qs(query)
                 assert args["orderId"] == ["9"]
-                start = int(args.get("fromId", ["0"])[0])
-                page = [{"id": i} for i in range(start, min(start + 1000, 1002))]
+                start = int(args.get("fromId", [str(max(0, total-1000))])[0])
+                page = [{"id": i} for i in range(start, min(start + 1000, total))]
                 return 200, {}, json.dumps(page).encode()
             return result
     claim = SpotClaim("123", "s8-"+"a"*28, "BUY", ".01", "50000", NOW+1000, "v10", "approved")
     ex = Pages()
-    assert len(adapter(ex).trades(claim, "9")) == 1002
-    assert ex.calls.count(("GET", "/api/v3/myTrades")) == 2
+    assert [t["id"] for t in adapter(ex).trades(claim, "9")] == list(range(total))
+    assert ex.calls.count(("GET", "/api/v3/myTrades")) == (1 if total<1000 else 2)
 
 
 def test_cancel_requires_verified_order_id():
@@ -420,3 +441,74 @@ def test_runtime_quantity_key_mapping_without_real_secrets(monkeypatch):
     with pytest.raises(ValueError,match="CONFIG_REQUIRED"):
         BinanceSpotExecution.from_runtime(validate_claim=lambda *args:False,runtime_authorized=True)
     assert "BINANCE_API_KEY" not in requested and "BINANCE_API_SECRET" not in requested
+
+
+def test_trade_pagination_rejects_repeated_boundary():
+    class DuplicatePage(Exchange):
+        def __call__(self, method, path, query, headers):
+            result = super().__call__(method, path, query, headers)
+            if path == "/api/v3/myTrades":
+                start = int(parse_qs(query)["fromId"][0])
+                page = [{"id": i} for i in range(1000)] if start == 0 else [{"id": 999}]
+                return 200, {}, json.dumps(page).encode()
+            return result
+    claim = SpotClaim("123", "s8-"+"a"*28, "BUY", ".01", "50000", NOW+1000, "v10", "approved")
+    with pytest.raises(ValueError, match="SPOT_FILL_PAGE_INVALID"):
+        adapter(DuplicatePage()).trades(claim, "9")
+
+
+def test_sell_budget_requires_price_ceiling_and_unsettled_credit(active, monkeypatch):
+    from backend.services.action.spot_order_execution import prepare_from_policy
+    from backend.services.investment_policy import runtime
+    stamp=datetime.fromtimestamp((NOW-1000)/1000,timezone.utc).isoformat()
+    monkeypatch.setattr(runtime,"utc_now",lambda:datetime.fromtimestamp(NOW/1000,timezone.utc).isoformat())
+    policy=policy_fixture()
+    policy.assets=policy.assets.model_copy(update={"as_of":stamp,"btc_weight":metric("0.004"),
+        "bucket_weights":{"cash":metric("0.007")}})
+    digest=policy.context["policy_reference"]["bundle_sha256"]
+    s,b,q,l=candidate()
+    s=replace(s,target_weight="0")
+    b=replace(b,allocated_btc=".001",cash_total="50",account_free_usdt="50")
+    l=replace(l,policy_ref=digest)
+    def planned(**kwargs):
+        return prepare_from_policy(s,b,q,l,NOW,allocation_proof=proof(b),policy_session=policy,
+            fx_usdt_cny="7",other_pending_buy_cny="0",allocated_budget_cny="1000",**kwargs)
+    assert planned()["reason"]=="TEMPORARY_CASH_EXIT_REVIEW_REQUIRED"
+    assert planned(sell_price_ceiling="1000000",unsettled_credit_cny="0")["intent"] is None
+    assert planned(sell_price_ceiling="51000",unsettled_credit_cny="10000")["intent"] is None
+    out=planned(sell_price_ceiling="51000",unsettled_credit_cny="0")
+    assert out["intent"]["side"]=="SELL" and out["intent"]["sell_price_ceiling"]=="51000"
+
+
+def test_cancel_reservation_has_one_concurrent_send_authority(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from backend.services.action.spot_order_execution import durable_claim_validator, _save_observation, _reserve_cancel
+    engine=create_engine("sqlite:///"+str(tmp_path/"cancel-concurrent.sqlite"))
+    Base.metadata.create_all(engine)
+    factory=sessionmaker(engine)
+    with factory.begin() as db:
+        db.add(Portfolio(id=2,name="fixture"))
+        db.add(SymbolStrategy(id="strategy",symbol="BTCUSDT",side="BUY",status="active"))
+    s,b,q,l=candidate()
+    intent=prepare(s,b,q,l,NOW,allocation_proof=proof(b),risk_result=RiskCheckResult(),policy_ref="v10")["intent"]
+    validator=durable_claim_validator(factory,2,policy_reader=lambda _:"v10",clock=lambda:NOW,require_authority=False)
+    ex=Exchange()
+    with factory() as db:
+        db.info["portfolio_id"]=2
+        manager=OrderManager(db,adapter(ex,validator))
+        review=manager.review_spot_order("strategy",intent,RiskCheckResult(),NOW)
+        db.commit()
+        oid,claim=manager.claim_spot_order("strategy",intent,{"review_id":review,"confirmed":True},NOW)
+        _save_observation(manager,oid,claim,{"symbol":"BTCUSDT","clientOrderId":claim.client_id,
+            "side":claim.side,"orderId":9,"origQty":claim.quantity,"price":claim.price,
+            "executedQty":"0","cummulativeQuoteQty":"0","status":"NEW"})
+        reserved=_reserve_cancel(manager,oid,claim)
+        assert _reserve_cancel(manager,oid,claim)==reserved
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        outcomes=list(pool.map(lambda _:validator(claim,"cancel_send","9",reserved),range(4)))
+    assert outcomes.count(True)==1
+    with factory() as db:
+        db.info["portfolio_id"]=2
+        manager=OrderManager(db,adapter(ex,validator))
+        assert _reserve_cancel(manager,oid,claim) is None
+        assert json.loads(db.get(OrderRecord,oid).fill_sync_json)["cancel_attempted"] is True

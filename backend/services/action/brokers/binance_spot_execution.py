@@ -26,6 +26,7 @@ class SpotClaim:
     approval_digest: str
     reserve_usdt: str = "0"
     fee_rate: str = "0"
+    sell_price_ceiling: str | None = None
 
 
 class BinanceSpotExecution(BrokerAdapter):
@@ -171,8 +172,15 @@ class BinanceSpotExecution(BrokerAdapter):
             required = notional * (1 + fee)
             if required > number(claim.reserve_usdt) or required > balances.get("USDT", Decimal(0)):
                 raise ValueError("SPOT_FREE_CASH_INSUFFICIENT")
-        elif quantity * (1 + fee) > balances.get("BTC", Decimal(0)):
-            raise ValueError("SPOT_FREE_BTC_INSUFFICIENT")
+        else:
+            if claim.sell_price_ceiling is None:
+                raise ValueError("SPOT_SELL_CASH_CEILING_REQUIRED")
+            ceiling = number(claim.sell_price_ceiling, positive=True)
+            exchange_max = number(filters["PRICE_FILTER"]["maxPrice"])
+            if not exchange_max or exchange_max > ceiling:
+                raise ValueError("SPOT_SELL_CASH_CEILING_CHANGED")
+            if quantity * (1 + fee) > balances.get("BTC", Decimal(0)):
+                raise ValueError("SPOT_FREE_BTC_INSUFFICIENT")
 
     def place(self, claim):
         self._check(claim, "submit")
@@ -206,6 +214,8 @@ class BinanceSpotExecution(BrokerAdapter):
         if order_id is None:
             raise ValueError("SPOT_ORDER_ID_REQUIRED")
         rows = []
+        # Without fromId Binance returns the most recent page, not the first page.
+        params["fromId"] = 0
         # Binance supports orderId + fromId. Never treat a saturated page as complete.
         for _ in range(100):
             page = self._send("GET", "/api/v3/myTrades", dict(params, limit=1000))

@@ -129,7 +129,7 @@ def claim_order(manager, strategy_id, intent, approval, now):
             raise ValueError("ACCOUNT_RECONCILIATION_REQUIRED")
         claim = SpotClaim(owner.account_id, intent["client_id"], intent["side"], format(qty, "f"), format(price, "f"),
                           intent["expires_at"], intent["policy_ref"], fingerprint(approval),
-                          intent["reserve_usdt"], intent["max_fee_rate"])
+                          intent["reserve_usdt"], intent["max_fee_rate"], intent.get("sell_price_ceiling"))
         row = OrderRecord(strategy_id=strategy_id, broker_name="binance", portfolio_id=owner.portfolio_id,
                           broker_account_id=owner.account_id, submission_key=key,
                           submission_payload_json=canonical({"spot": asdict(claim), "intent": intent, "approval": approval}),
@@ -198,7 +198,18 @@ def reconcile(manager, order_id, claim, observed, trades):
         deltas = {"BTC": sign * filled, "USDT": -sign * quote_total, "BNB": Decimal(0)}
         for asset, fee in fees.items():
             deltas[asset] -= fee
-        row.fill_sync_json = canonical({**old, "reconciliation_pending": observed["status"] not in STATUSES, "trades": receipts, "filled": str(filled), "quote_total": str(quote_total),
+        # Recheck a new terminal observation (or newly arrived terminal fills)
+        # on the next recovery tick before releasing the account risk freeze.
+        terminal = status in OrderStatus.TERMINAL
+        broker_terminal = STATUSES.get(observed["status"]) in OrderStatus.TERMINAL
+        terminal_conflict = terminal and not broker_terminal
+        terminal_followup = terminal and broker_terminal and (old.get("terminal_checked_filled") != str(filled))
+        unresolved_cancel = bool(old.get("cancel_attempted") and not terminal)
+        row.fill_sync_json = canonical({**old,
+                                        "terminal_checked_filled": str(filled) if terminal else None,
+                                        "terminal_followup": terminal_followup,
+                                        "reconciliation_pending": observed["status"] not in STATUSES or terminal_followup or unresolved_cancel or terminal_conflict,
+                                        "trades": receipts, "filled": str(filled), "quote_total": str(quote_total),
                                         "fees": {asset: str(value) for asset, value in fees.items()},
                                         "asset_deltas": {asset: str(value) for asset, value in deltas.items()}})
         row.last_synced_at = datetime.now(timezone.utc)
@@ -265,8 +276,13 @@ def _reserve_cancel(manager, order_id, claim):
                 or not row.broker_order_id):
             raise ValueError("SPOT_CANCEL_IDENTITY_REQUIRED")
         state = json.loads(row.fill_sync_json)
-        if row.status in OrderStatus.TERMINAL or state.get("cancel_client_id"):
+        if row.status in OrderStatus.TERMINAL or state.get("cancel_attempted") or state.get("cancel_receipt"):
             return None
+        if state.get("cancel_client_id"):
+            # A reservation is not a send. The adapter atomically consumes
+            # cancel_send immediately before transport, so recovery can resume
+            # an unconsumed reservation after first querying the exchange.
+            return state["cancel_client_id"]
         cancel_id = "s8c-" + fingerprint([claim.account, claim.client_id, row.broker_order_id])[:28]
         state.update(cancel_client_id=cancel_id, reconciliation_pending=True)
         row.fill_sync_json = canonical(state)
@@ -329,7 +345,11 @@ def recover_due(manager, now_ms):
     for order_id, expired in pending:
         try:
             recovered = recover_order(manager, order_id, cancel=expired)
-            results.append({"order_id": order_id, "status": recovered.status})
+            state = json.loads(recovered.fill_sync_json or "{}")
+            if (expired and recovered.status not in OrderStatus.TERMINAL) or (state.get("reconciliation_pending") and not state.get("terminal_followup")):
+                results.append({"order_id": order_id, "status": "RECONCILIATION_REQUIRED"})
+            else:
+                results.append({"order_id": order_id, "status": recovered.status})
         except (ValueError, ConnectionError, KeyError, TypeError):
             manager.session.rollback()
             results.append({"order_id": order_id, "status": "RECONCILIATION_REQUIRED"})
@@ -396,7 +416,8 @@ def durable_claim_validator(factory, portfolio_id, *, policy_reader, clock, requ
 
 
 def prepare_from_policy(signal, snapshot, quote, limits, now, *, allocation_proof,
-                        policy_session, fx_usdt_cny, other_pending_buy_cny, allocated_budget_cny):
+                        policy_session, fx_usdt_cny, other_pending_buy_cny, allocated_budget_cny,
+                        sell_price_ceiling=None, unsettled_credit_cny=None):
     """Server-owned candidate boundary; missing approved facts fail closed.
 
     The caller must bind its allocation receipt and FX to the same qualified
@@ -428,10 +449,23 @@ def prepare_from_policy(signal, snapshot, quote, limits, now, *, allocation_proo
         from backend.services.investment_policy.contracts import parse_snapshot
         policy = parse_snapshot(policy_session.context["snapshot"])
         assets = policy_session.assets
-        # Do not assume an unapproved Earn subscription or an immediate transfer.
-        projected = assets.bucket_weights["cash"].value + (number(intent["quantity"])*number(intent["limit"])*rate/assets.denominator_cny)
+        # A SELL limit is a lower bound, never a proceeds cap. Require an
+        # owner-qualified conservative product price ceiling and the still
+        # unsettled potential cash credit (including redemption in transit).
+        if sell_price_ceiling is None or unsettled_credit_cny is None:
+            return {"reason": "TEMPORARY_CASH_EXIT_REVIEW_REQUIRED", "intent": None}
+        ceiling = number(sell_price_ceiling, positive=True)
+        if ceiling < max(number(intent["limit"]), number(snapshot.mark)):
+            return {"reason": "TEMPORARY_CASH_EXIT_REVIEW_REQUIRED", "intent": None}
+        projected = assets.bucket_weights["cash"].value + (
+            number(intent["quantity"])*ceiling*rate + number(unsettled_credit_cny)
+        )/assets.denominator_cny
         if projected > policy.allocation.temporary_cash_max:
-            return {"reason": "TEMPORARY_CASH_REVIEW_REQUIRED", "intent": None}
+            return {"reason": "TEMPORARY_CASH_EXIT_REVIEW_REQUIRED", "intent": None}
+        # Persist the bound in the approval digest; adapter compares it to
+        # current exchangeInfo before submit. Risk exit conflicts go to human review.
+        intent["sell_price_ceiling"] = str(ceiling)
+        intent["unsettled_credit_cny"] = str(number(unsettled_credit_cny))
     return result
 
 
