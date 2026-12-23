@@ -134,7 +134,9 @@ def read_tiger_cash_bridge(folder, portfolio_id, account_ref, aliases, opening_a
                     unknown.append(item['event_ref'])
                 else:
                     key, record, digest = matches[0]; used.add(key); evidence.add(digest)
-                    principal.append(dict(event_ref=sha256(dumps([owner,'funding',key]).encode()).hexdigest(),
+                    from .tiger_hsbc import _outgoing, _compatible
+                    route = "HSBC_ONE" if _outgoing(row) and _compatible(row,record) else None
+                    principal.append(dict(counterparty_route=route, event_ref=sha256(dumps([owner,'funding',key]).encode()).hexdigest(),
                                           business_date=stamp.astimezone(BJT).date().isoformat(),
                                           source_business_date=item['source_business_date'], currency=item['currency'],
                                           amount=item['amount'], observed_at=stamp.isoformat(), transfer_scope='UNKNOWN',

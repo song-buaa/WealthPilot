@@ -191,6 +191,8 @@ def _manual_ranges(raw, document, changed):
     result = {}
     for section in sorted(changed):
         label, left, right = MANUAL_GUIDANCE[section]
+        if section == "5.3" and "原BTC长期配置及现货策略禁止使用" in document.ref(section).text:
+            right = "\n\n原BTC长期配置及现货策略禁止使用"
         start, end = document.sections[section]
         text = "".join(lines[start:end])
         if text.count(left) != 1 or text.count(right) != 1:
@@ -256,8 +258,14 @@ def derive_revision(base, previous_philosophy, previous_policy, philosophy, poli
     changed = {section for section in old.sections.keys() - {"6.1", "11"}
                if old.ref(section).text.rstrip("\n") != new.ref(section).text.rstrip("\n")}
     denominator = base.allocation.denominator
+    from .short_direction import NOTICE, ShortDirection, revised_policy
+    short_change = False
     manual_guidance = {}
-    if denominator == REGISTERED_LIQUID_ASSETS and changed and changed <= MANUAL_GUIDANCE.keys():
+    if NOTICE.encode() in policy and getattr(base, "short_direction", None) is None:
+        if philosophy != previous_philosophy or policy != revised_policy(old_raw):
+            raise PolicyError("SHORT_SCOPE_MUST_BE_STANDALONE")
+        short_change = True
+    elif denominator == REGISTERED_LIQUID_ASSETS and changed and changed <= MANUAL_GUIDANCE.keys():
         if philosophy != previous_philosophy:
             raise PolicyError("MANUAL_GUIDANCE_MUST_BE_STANDALONE")
         manual_guidance = _manual_guidance(old_raw, policy, old, new, changed)
@@ -298,6 +306,11 @@ def derive_revision(base, previous_philosophy, previous_policy, philosophy, poli
             if isinstance(base, ExternalSnapshot) else base.content_approved_on),
         allocation=allocation, rules=rules,
         contextual_clauses=refs, strategic_review_scope=scope, etf_listings=getattr(base, "etf_listings", {}), **bindings)
+    short_scope = ShortDirection() if short_change else getattr(base, "short_direction", None)
+    if short_scope is not None:
+        if NOTICE.encode() not in policy:
+            raise PolicyError("SHORT_SCOPE_MISSING")
+        fields["short_direction"] = short_scope
     if hasattr(base, "btc_governance"):
         from .btc_governance import SECTIONS
         snapshot = ExternalBtcSnapshot(**fields, btc_governance=base.btc_governance.model_dump() | {
@@ -306,7 +319,9 @@ def derive_revision(base, previous_philosophy, previous_policy, philosophy, poli
         snapshot = ExternalSnapshot(**fields)
     changes = {"executable_thresholds":{key:{"before":pct(prior_rules[key].threshold), "after":pct(value)}
                for key,value in changed_rules.items()}, "descriptive_diff":{}}
-    if manual_guidance:
+    if short_change:
+        changes["short_direction"] = short_scope.model_dump(mode="json")
+    elif manual_guidance:
         changes["manual_guidance"] = manual_guidance
     elif changed:
         changes["registered_asset_scope"] = {"before":base.allocation.denominator, "after":denominator,

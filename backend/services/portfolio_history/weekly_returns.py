@@ -13,7 +13,7 @@ from .daily_state import BJT, BROKERS
 from .period_estimates import daily_window, load, owner_digest
 from .period_events import PRINCIPAL_KINDS
 from .period_inputs import _account_aliases, _opaque, read_period_inputs
-from .period_performance import _metric, _returns, _quantity_delta, calculate_period_performance
+from .period_performance import _metric, _returns, _dietz_capital, _quantity_delta, calculate_period_performance
 from .period_performance_contracts import Period, PeriodEvent, PeriodInputsV1, PerformanceRequest
 
 DAY = timedelta(days=1)
@@ -54,10 +54,25 @@ class Row:
     midpoint_flow_indices: tuple[int, ...] = ()
 
 
-def returns(rows, period):
-    events = [PeriodEvent(event_ref=f"{r.source}:{i}", account_ref=r.source, kind="EXTERNAL_CASH",
+def _return_events(rows):
+    return [PeriodEvent(event_ref=f"{r.source}:{i}", account_ref=r.source, kind="EXTERNAL_CASH",
                           business_date=day, cny_amount=value, quality="ESTIMATE")
               for r in rows for i, (day, value) in enumerate(r.flows)]
+
+
+def dietz_details(rows, period):
+    events = _return_events(rows)
+    midpoint = frozenset(f"{r.source}:{i}" for r in rows for i in r.midpoint_flow_indices)
+    days, weights, weighted, capital = _dietz_capital(sum(r.opening for r in rows), events, period, midpoint)
+    return {"method_version":"modified-dietz-bjt-day-open.v1", "period_days":str(days),
+            "weighted_flow_cny":str(weighted/days), "denominator_cny":str(capital/days),
+            "flows":[{"source":e.account_ref,"business_date":e.business_date.isoformat(),"amount_cny":str(e.cny_amount),
+                      "weight":str(w/days),"weight_basis":"MIDPOINT" if e.event_ref in midpoint else "BJT_DAY_OPEN"}
+                     for e,w in zip(events,weights)]}
+
+
+def returns(rows, period):
+    events = _return_events(rows)
     if not rows or any(not period.start <= e.business_date < period.end for e in events):
         raise ValueError("INVALID_SUBTOTAL")
     if len({r.source for r in rows}) != len(rows):
@@ -287,7 +302,8 @@ def account_rows(session, pid, period, owners, events, rates, *, partial_rows=No
                 continue
             flows = principal(book, period, w, rates, owned)
             rows.append(Row(src, w.opening*rates(period.start-DAY)[2], w.closing*rates(period.end-DAY)[2],
-                            flows, f"纽约 {w.opening_date}–{w.closing_date}，美元净值 {w.opening:,.2f} → {w.closing:,.2f}", w.evidence))
+                            flows, f"纽约 {w.opening_date}–{w.closing_date}，美元净值 {w.opening:,.2f} → {w.closing:,.2f}", w.evidence,
+                            ("NEW_YORK_DAILY_NAV_PROXY", "RECENT_REFERENCE_FX", "EXISTING_PRINCIPAL_RECONCILIATION")))
         except (StopIteration, *INVALID):
             notes[src] = "缺估值、汇率或本金无法核对"
     return rows, notes
