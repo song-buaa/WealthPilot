@@ -222,8 +222,8 @@ def test_concurrent_claim_once(tmp_path):
     assert sum(row[1] is not None for row in rows)==1
 
 
-@pytest.mark.parametrize("lose_receipt,lose_query,crash_reserved,timeout_still_active", [(False,False,False,False),(True,False,False,False),(False,True,False,False),(False,False,True,False),(False,False,False,True)])
-def test_dispatch_query_cancel_late_fill(tmp_path, lose_receipt, lose_query, crash_reserved, timeout_still_active):
+@pytest.mark.parametrize("lose_receipt,lose_query,crash_reserved,timeout_still_active,preflight_failure", [(False,False,False,False,False),(True,False,False,False,False),(False,True,False,False,False),(False,False,True,False,False),(False,False,False,True,False),(False,False,False,False,True)])
+def test_dispatch_query_cancel_late_fill(tmp_path, lose_receipt, lose_query, crash_reserved, timeout_still_active, preflight_failure):
     engine=create_engine("sqlite:///"+str(tmp_path/"fullflow.sqlite"))
     Base.metadata.create_all(engine)
     factory=sessionmaker(engine)
@@ -286,6 +286,24 @@ def test_dispatch_query_cancel_late_fill(tmp_path, lose_receipt, lose_query, cra
             assert reserved and not ex.cancelled
             session.rollback()
             # Persisted reservation survived the crash, but no DELETE was sent.
+        if preflight_failure:
+            row=session.get(OrderRecord,oid)
+            claim=SpotClaim(**json.loads(row.submission_payload_json)["spot"])
+            reserved=_reserve_cancel(manager,oid,claim)
+            session.rollback()
+            original_transport=manager.broker_adapter._transport
+            def fail_cancel_clock(method,path,query,headers):
+                if path=="/api/v3/time" and ex.calls[-1]==("GET","/sapi/v1/account/apiRestrictions"):
+                    raise TimeoutError()
+                return original_transport(method,path,query,headers)
+            manager.broker_adapter._transport=fail_cancel_clock
+            with pytest.raises(ConnectionError,match="UNKNOWN"):
+                manager.broker_adapter.cancel(claim,order_id="9",cancel_client_id=reserved)
+            manager.broker_adapter._transport=original_transport
+            session.rollback()
+            assert json.loads(session.get(OrderRecord,oid).fill_sync_json).get("cancel_attempted", False) is False
+            assert ex.calls.count(("DELETE","/api/v3/order"))==0
+            session.rollback()
         if lose_receipt or lose_query or timeout_still_active:
             with pytest.raises(ConnectionError,match="UNKNOWN"):
                 manager.recover_spot_order(oid,cancel=True)

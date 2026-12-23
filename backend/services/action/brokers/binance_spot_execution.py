@@ -60,7 +60,7 @@ class BinanceSpotExecution(BrokerAdapter):
                    connect_spot_transport(config, method, path, query, headers),
                    validate_claim=validate_claim)
 
-    def _send(self, method, path, params, signed=True, deadline_ms=None):
+    def _send(self, method, path, params, signed=True, deadline_ms=None, before_transport=None):
         allowed = {("GET", "/api/v3/time"), ("GET", "/api/v3/exchangeInfo"),
                    ("GET", "/api/v3/account"), ("GET", "/sapi/v1/account/apiRestrictions"),
                    ("GET", "/api/v3/order"), ("GET", "/api/v3/myTrades"),
@@ -81,6 +81,8 @@ class BinanceSpotExecution(BrokerAdapter):
             query += "&signature=" + hmac.new(self._config.api_secret.encode(), query.encode(), sha256).hexdigest()
         if deadline_ms is not None and int(self._clock()*1000) >= deadline_ms:
             raise ValueError("SPOT_WINDOW_EXPIRED")
+        if before_transport is not None:
+            before_transport()
         try:
             status, _, raw = self._transport(method, path, query, headers)
             if status != 200:
@@ -236,6 +238,6 @@ class BinanceSpotExecution(BrokerAdapter):
         self._check(claim, "cancel", order_id, cancel_client_id)
         if order_id is None or not re.fullmatch(r"s8c-[0-9a-f]{28}", cancel_client_id or ""):
             raise ValueError("SPOT_CANCEL_IDENTITY_REQUIRED")
-        self._check(claim, "cancel_send", order_id, cancel_client_id)
         return self._send("DELETE", "/api/v3/order", dict(
-            self._order_parameters(claim, order_id), newClientOrderId=cancel_client_id))
+            self._order_parameters(claim, order_id), newClientOrderId=cancel_client_id),
+            before_transport=lambda: self._check(claim, "cancel_send", order_id, cancel_client_id))
