@@ -11,6 +11,7 @@ from backend.services.instruments.issuers import IDENTITIES, policy_target_ident
 
 from .btc_governance import BtcGovernance, SECTIONS, verify_btc_scope
 from .short_direction import NOTICE, ShortDirection
+from .strategy_earn import NOTICE as EARN_NOTICE, StrategyEarn
 from backend.services.instruments.etf_listings import ETFListing, owner_etf_listings, qualify_etf_targets
 
 from .contracts import Allocation, Contract, Rule, SnapshotV2, StrategicReviewScope, digest
@@ -140,6 +141,7 @@ class ConfiguredSnapshot(SnapshotV2):
     target_symbols: dict[str, str]
     etf_listings: dict[str, ETFListing] = Field(default_factory=dict)
     short_direction: ShortDirection | None = None
+    strategy_earn: StrategyEarn | None = None
 
     @model_validator(mode="after")
     def short_direction_binding(self):
@@ -147,6 +149,9 @@ class ConfiguredSnapshot(SnapshotV2):
         present = clause is not None and NOTICE in clause.text
         if present != (self.short_direction is not None):
             raise ValueError("SHORT_DIRECTION_SOURCE_MISMATCH")
+        earn = self.contextual_clauses.get("5.1")
+        if (earn is not None and EARN_NOTICE in earn.text) != (self.strategy_earn is not None):
+            raise ValueError("STRATEGY_EARN_SOURCE_MISMATCH")
         return self
 
     @model_serializer(mode="wrap")
@@ -156,6 +161,8 @@ class ConfiguredSnapshot(SnapshotV2):
             payload.pop("etf_listings", None)
         if self.short_direction is None:
             payload.pop("short_direction", None)
+        if self.strategy_earn is None:
+            payload.pop("strategy_earn", None)
         return payload
 
     @property
@@ -337,6 +344,8 @@ def inherited_policy(base):
         inputs["btc_governance"] = governance.model_dump(mode="json")
     if getattr(base, "short_direction", None) is not None:
         inputs["short_direction"] = base.short_direction.model_dump(mode="json")
+    if getattr(base, "strategy_earn", None) is not None:
+        inputs["strategy_earn"] = base.strategy_earn.model_dump(mode="json")
     return inputs
 
 
@@ -393,6 +402,8 @@ def compile_config(base, philosophy, template, config, listing_values, *, versio
         contextual_clauses=refs, strategic_review_scope=scope, listings=admitted, target_issuers=labels, target_symbols=symbols, etf_listings=etf_listings)
     if getattr(base, "short_direction", None) is not None:
         fields["short_direction"] = base.short_direction
+    if getattr(base, "strategy_earn", None) is not None:
+        fields["strategy_earn"] = base.strategy_earn
     if hasattr(base, "btc_governance"):
         governance = base.btc_governance.model_dump() | {"source_clauses":{key:refs[key] for key in SECTIONS}}
         if any(refs[key].text != base.contextual_clauses[key].text for key in SECTIONS):
