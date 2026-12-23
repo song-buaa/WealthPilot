@@ -7,7 +7,7 @@ import json
 
 from services.broker_sync.models import PositionSnapshotRun
 from .daily_state import BROKERS, _instant
-from .weekly_assets import AssetMark, _number
+from .weekly_assets import AssetMark, ComponentMark, _number
 from .weekly_returns import DAY, INVALID, boundary, inventory, utc
 
 
@@ -64,10 +64,12 @@ def broker_observation(session, pid, source, owner, record, day):
         if len(rows) != run.position_count or not rows:
             return None
         cash, positions, categories = {}, {}, defaultdict(Decimal)
+        instruments, fx_rates = {}, {}
         quotes = data["fx"]
         for item in rows:
             ccy = item.currency
             rate = _reference_rate(quotes, ccy, cutoff, day)
+            fx_rates[ccy] = rate
             quantity, value = _number(item.quantity), _number(item.market_value)
             if item.broker_security_type == "CASH":
                 if ccy in cash or ccy == "BASE" or value != quantity:
@@ -83,6 +85,11 @@ def broker_observation(session, pid, source, owner, record, day):
                     return None
                 positions[item.symbol] = quantity
                 category = item.economic_asset_class or "UNCLASSIFIED"
+                info = json.loads(getattr(item, "raw_data_json", None) or "{}")
+                identity = str(info.get("con_id") or item.symbol)
+                instruments[item.symbol] = ComponentMark(ccy, quantity, price, value, rate, category, identity,
+                    f"RUN_CURRENT_PRICE_AND_MARKET_VALUE:{run.finished_at.isoformat()} UTC; MARKET_CLOCK_UNVERIFIED",
+                    f"{ccy}:CNY:{quotes[ccy]['rate_date']}/{quotes[ccy]['fetched_at']}")
             categories[category] += value*rate
         if not cash:
             return None
@@ -108,7 +115,8 @@ def broker_observation(session, pid, source, owner, record, day):
                   "证券市值加各币种有符号现金，融资/应计/结算未完全核验；参考估算"))
         return BrokerObservation(
             AssetMark(amount, msg, dict(categories), certified,
-                      (record["evidence_sha256"], f"Run {run.id}")),
+                      (record["evidence_sha256"], f"Run {run.id}"),
+                      native_balances=cash, fx_rates=fx_rates, instruments=instruments),
             run.id, cash, positions, run.finished_at.isoformat(), certified)
     except INVALID:
         return None

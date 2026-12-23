@@ -15,12 +15,14 @@ from datetime import date, datetime, timezone
 from pydantic_core import to_jsonable_python
 from .weekly_assets import marks
 from .decision_portfolio_scenario import external_flow_scenario
+from .decision_flow_plan import conditional_portfolio, verified_route_pairs
+from .decision_attribution import aligned_attribution
 from .ibkr_decision_scenario import read_scenarios
 from .decision_snapshot import broker_observation, unchanged_ibkr_row, ibkr_funded_cash_row, tiger_cash_row
 from .tiger_cash_bridge import read_tiger_cash_bridge
 from .bank_decision_facts import bank_decision_facts
 from .bank_balance_estimate import BANK_CONFLICTS, bank_balance_estimate, hsbc_notice_replay
-from .weekly_returns import DAY, INVALID, Row, account_rows, bound_books, fx, returns
+from .weekly_returns import DAY, INVALID, Row, account_rows, bound_books, fx, returns, dietz_details
 from .weekly_report import priced_sources
 from backend.services.weekly_investment.report_workflow import canonical
 
@@ -483,6 +485,7 @@ def project(session, pid, folder, result):
             if row is not None:
                 conditional = {"qualification": "CONDITIONAL_ESTIMATE", "currency": "CNY",
                                "performance": returns([row], period).model_dump(mode="json"),
+                               "dietz": dietz_details([row], period),
                                "account_ref": owners[source][1].account_ref if source in owners else source_accounts[source][0],
                                "source_coverage": "ACCOUNT_ONLY" if len(source_accounts[source]) != 1 else "BOUND_ACCOUNT",
                                "basis": row.observed, "evidence_refs": list(row.evidence_refs),
@@ -533,6 +536,18 @@ def project(session, pid, folder, result):
                         account[key]["status"] = "PARTIAL"
                 account["scope_limitation"] = "REFERENCE_DOES_NOT_CERTIFY_ALL_SOURCE_ACCOUNTS"
             accounts.append(account)
+        # The account row and each component bridge share actual endpoint evidence.
+        # Existing independent price views stay available as diagnostic observations.
+        aligned = {}
+        for source in SOURCES:
+            row = next((r for r in rows if r.source == source), None)
+            if row is None or len(source_accounts[source]) != 1:
+                aligned[source] = {"quality":"UNKNOWN","reason":"SAME_PERIOD_ACCOUNT_RETURN_UNAVAILABLE"}
+                continue
+            owned = [e for e in raw.events if e.account_ref == source_accounts[source][0]]
+            aligned[source] = aligned_attribution(row,opening.get(source),closing.get(source),owned,
+                bank_detail=bank_facts.get(source,{}).get("balance_implied_reference"),
+                cash_activity=observed_activity.get("TIGER") if source=="TIGER" else None)
         prices, missing = [], []
         try:
             r0, r1 = rates(period.start-DAY), rates(period.end-DAY)
@@ -550,6 +565,16 @@ def project(session, pid, folder, result):
                                    "quality": "ESTIMATED", "qualification": "GROSS_PRICE_ONLY",
                                    "basis": basis, "evidence_refs": sorted(set(refs)),
                                    "assumptions": ["GROSS_PRICE_EFFECT_EXCLUDES_FEES_AND_INCOME", "UNOBSERVED_INTRAPERIOD_ACTIVITY_NOT_CERTIFIED"]})
+        legacy_prices = prices
+        if any(a.get("instruments") is not None for a in aligned.values()):
+            prices = []
+            for source, a in aligned.items():
+                for item in a.get("instruments", ()):
+                    prices.append({"source":source, **item,
+                                   "quality":"ESTIMATED","qualification":"GROSS_PRICE_ONLY",
+                                   "basis":a["opening_basis"]+" / "+a["closing_basis"],
+                                   "evidence_refs":a["evidence_refs"],
+                                   "assumptions":["SAME_RETURN_ENDPOINT_PRICE_EFFECT_EXCLUDES_FX_AND_INCOME"]})
         categories, instruments = {}, {}
         for part in prices:
             category = part['category']
@@ -560,6 +585,7 @@ def project(session, pid, folder, result):
         for account in accounts:
             estimate = account['conditional_estimate']
             matches = [p for p in prices if p['source'] == account['source']]
+            account['aligned_attribution'] = aligned[account['source']]
             if estimate and matches:
                 gain = estimate['performance']['net_investment_gain']['value']
                 if gain is not None:
@@ -579,6 +605,64 @@ def project(session, pid, folder, result):
                                   "covered_sources": len(known)}
     portfolio = _portfolio_reference(accounts, period, rows, raw,
                    scenario_rates=lambda day,currency: fx(session,pid,owners,day,currency=currency)[2])
+    with localcontext() as ctx:
+        ctx.prec=60
+        diagnostics=[]
+        try:
+            pairs, registered=verified_route_pairs(session,folder,owners,period,raw,observed_activity) if len(rows)==len(SOURCES) else ([],set())
+            conditional=conditional_portfolio(period,rows,raw,
+                lambda day,currency: fx(session,pid,owners,day,currency=currency)[2] if currency!="CNY" else Decimal(1),
+                observed_activity,bank_facts,pairs,registered_routes=registered,diagnostics=diagnostics)
+        except INVALID:
+            conditional=None
+            diagnostics.append("CONDITIONAL_EVIDENCE_UNAVAILABLE_OR_CONFLICT")
+        # Prefer the existing stronger complete-principal gate whenever it
+        # qualifies. The conditional route plan is the fallback, not a competing
+        # estimate for a window with independently certified external flow.
+        existing=portfolio.get("full_six_source_performance")
+        if existing is not None:
+            refs={a.account_ref for source in raw.sources for a in source.accounts}
+            external,issues=_principal_flows(raw.events,refs,refs,set(),False)
+            if not issues:
+                strict_row=Row("PORTFOLIO",sum(r.opening for r in rows),sum(r.closing for r in rows),
+                    tuple((e.business_date,e.cny_amount) for e in external),"reconciled external principal")
+                account_sum=sum((returns([r],period).net_investment_gain.value for r in rows),Decimal(0))
+                conditional=dict(qualification="RECONCILED_SAME_PERIOD_EXTERNAL_PRINCIPAL",
+                    performance=existing,dietz=dietz_details([strict_row],period),
+                    account_gain_sum=str(account_sum),
+                    difference_vs_account_gain_sum=str(Decimal(existing["net_investment_gain"]["value"])-account_sum),
+                    external_flow_evidence=[dict(event_ref=e.event_ref,source=e.account_ref,qualification="AUTHORITATIVE_EXTERNAL") for e in external],
+                    account_inputs=[dict(source=r.source,opening_cny=str(r.opening),closing_cny=str(r.closing),
+                        basis=r.observed,assumptions=list(r.assumptions),evidence_refs=list(r.evidence_refs)) for r in rows])
+        if conditional is not None:
+            portfolio["conditional_six_source"] = conditional
+            portfolio["conditional_six_source_net_gain"] = conditional["performance"]["net_investment_gain"]
+            portfolio["conditional_six_source_modified_dietz"] = conditional["performance"]["modified_dietz"]
+        else:
+            portfolio["conditional_six_source_net_gain"] = {"status":"UNKNOWN","value":None}
+            portfolio["conditional_six_source_modified_dietz"] = {"status":"UNKNOWN","value":None}
+            portfolio["conditional_six_source_reasons"] = diagnostics
+        # Additive bridge across covered account components, not a fictitious
+        # complete net attribution. Portfolio translation difference is separate.
+        covered = defaultdict(Decimal)
+        unresolved = {}
+        for source,a in aligned.items():
+            for category,value in a.get("categories",{}).items():
+                covered[category] += Decimal(value)
+            if "unexplained_difference" in a:
+                unresolved[source]=a["unexplained_difference"]
+        component_total=sum(covered.values(),Decimal(0))
+        target = conditional["performance"]["net_investment_gain"]["value"] if conditional else None
+        account_total=portfolio["six_account_gain_sum"]["value"]
+        covered_gains=sum((Decimal(a["net_investment_gain"]) for a in aligned.values() if "net_investment_gain" in a),Decimal(0))
+        attribution_summary=dict(quality="PARTIAL",qualification="CONDITIONAL_ALIGNED_COMPONENTS_ONLY",
+            categories={k:str(v) for k,v in sorted(covered.items())},covered_contribution=str(component_total),
+            account_unallocated=unresolved,unallocated_account_sources=[s for s in SOURCES if "unexplained_difference" not in aligned[s]],
+            account_gain_sum=account_total,covered_account_gain_sum=str(covered_gains),
+            covered_account_unexplained_difference=str(covered_gains-component_total),
+            account_to_portfolio_translation_difference=conditional["difference_vs_account_gain_sum"] if conditional else None,
+            portfolio_unexplained_difference=str(Decimal(target)-component_total) if target is not None else None,
+            portfolio_unallocated_after_translation=str(Decimal(account_total)-component_total) if conditional else None)
     if ibkr_scenarios:
         alternatives = []
         for scenario_row, assumption in ibkr_scenarios:
@@ -593,7 +677,10 @@ def project(session, pid, folder, result):
             portfolio['decision_scenarios']=alternatives
     payload = {"period": period.model_dump(mode="json"), "currency": "CNY", "accounts": accounts,
                "coverage": coverage, "reference_asset_totals": reference_totals,
-               "decision_portfolio": portfolio, "observed_activity": to_jsonable_python(observed_activity), "gross_price_contributions": prices,
+               "decision_portfolio": portfolio, "aligned_attribution": attribution_summary,
+               "independent_price_observations": legacy_prices,
+               "gross_price_contributions_basis": "ALIGNED_RETURN_ENDPOINTS" if prices is not legacy_prices else "INDEPENDENT_DIAGNOSTIC_NOT_NET_ATTRIBUTION",
+               "observed_activity": to_jsonable_python(observed_activity), "gross_price_contributions": prices,
                "gross_category_contributions": {k: {"value": str(v), "quality": "PARTIAL",
                                                         "qualification": "COVERED_GROSS_PRICE_ONLY"}
                                                 for k, v in sorted(categories.items())},
