@@ -145,3 +145,33 @@ def test_frozen_earn_reference_keeps_exact_boundary_and_account():
         assert read_boundary_reference(s,1,owner,doc,datetime(2026,12,21,16,tzinfo=timezone.utc))['earn_native_total']=='2'
         assert read_boundary_reference(s,1,owner,doc,datetime(2026,12,21,8,tzinfo=timezone.utc))['earn_native_total'] is None
         assert read_boundary_reference(s,1,('b',owner[1]),doc,datetime(2026,12,21,16,tzinfo=timezone.utc)) is None
+
+
+@pytest.mark.parametrize("tiers", [None, {"invalid": "0.03"}, {"0-200USDT": "0.03", "100-300USDT": "0.02"}])
+def test_unqualified_tiers_preserve_base_without_claiming_full_quote(tiers):
+    from backend.services.broker_sync.binance.earn import public_observation
+    client = Mock(config=SimpleNamespace(account_id="123"))
+    client.exchange_time_ms.return_value = 2_000_000_000_000
+    row = dict(asset="USDT", productId="synthetic", latestAnnualPercentageRate="0.01", tierAnnualPercentageRate=tiers)
+    client.get.side_effect = lambda path, params: (
+        dict(uid="123", accountType="SPOT") if path == "/api/v3/account"
+        else dict(total=1, rows=[row]) if path.endswith("/list") else dict(total=0, rows=[]))
+    collected = collect(client)
+    for page in [collected["endpoints"]["list"], public_observation(collected)["endpoints"]["list"],
+                 public_observation({"endpoints": {"list": {"status": "OBSERVED", "rows": [row]}}})["endpoints"]["list"]]:
+        assert page["status"] == "PARTIAL"
+        assert page["rows"][0]["latestAnnualPercentageRate"] == "0.01"
+        assert "BINANCE_EARN_TIERS_UNVERIFIED" in page["reason"]
+
+
+@pytest.mark.parametrize("collateral", [None, "", {}, -1, True])
+def test_invalid_collateral_does_not_hide_inventory(collateral):
+    from backend.services.broker_sync.binance.earn import public_observation
+    observation = {"spot_observation": {"free": "7", "locked": "3"}, "endpoints": {
+        "position": {"status": "OBSERVED", "rows": [{"asset": "USDT", "totalAmount": "100", "collateralAmount": collateral}]}}}
+    result = public_observation(observation)
+    assert result["earn_native_total"] == "100"
+    assert result["combined_native_reference"] == "110"
+    assert result["earn_collateral_total"] is None
+    assert result["earn_trade_available"] is None
+    assert result["endpoints"]["position"]["status"] == "PARTIAL"

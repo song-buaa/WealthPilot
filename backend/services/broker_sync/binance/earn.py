@@ -140,19 +140,11 @@ def collect(client, *, start_ms=None, end_ms=None):
                     queries[name].update(window)
         try:
             page = _observed_page(client, endpoint, params)
-            if endpoint == "list":
-                for row in page["rows"]:
-                    if not row.get("productId"):
-                        raise ValueError("BINANCE_EARN_RESPONSE_INVALID")
-                    _decimal(row.get("latestAnnualPercentageRate"))
-                    tiers = row.get("tierAnnualPercentageRate", {})
-                    if not isinstance(tiers, dict):
-                        raise ValueError("BINANCE_EARN_RESPONSE_INVALID")
-                    for value in tiers.values():
-                        _decimal(str(value))
-            if endpoint == "position":
-                for row in page["rows"]:
-                    _decimal(row.get("totalAmount"))
+            if endpoint in {"list", "position"}:
+                qualified = _qualify_inventory_page(endpoint, page)
+                # Preserve provider rows in the source receipt; the public
+                # projection applies the same field validation.
+                page = {**qualified, "rows": page["rows"]}
             result["endpoints"][endpoint] = page
         except ValueError as exc:
             result["endpoints"][endpoint] = {"status": "UNKNOWN", "reason": str(exc), "rows": None}
@@ -192,7 +184,7 @@ def read_reference(connection, portfolio_id, account_id, *, start_ms=None, end_m
     good = {"OBSERVED", "OBSERVED_EMPTY"}
     for endpoint in ("list", "position"):
         current = result["endpoints"].get(endpoint, {})
-        if current.get("status") in good:
+        if current.get("status") in good | {"PARTIAL"}:
             continue
         for prior_id, prior in observations[1:]:
             prior_page = prior.get("endpoints", {}).get(endpoint, {})
@@ -257,13 +249,13 @@ def annual_reference(amount, product):
     import re
 
     principal = _decimal(amount)
-    base = _decimal(product["latestAnnualPercentageRate"])
+    base = _decimal(product.get("latestAnnualPercentageRate"))
     tiers = []
     raw_tiers = product.get("tierAnnualPercentageRate")
     if not isinstance(raw_tiers, dict):
         raise ValueError("BINANCE_EARN_TIERS_UNVERIFIED")
     for label, raw_rate in raw_tiers.items():
-        match = re.fullmatch(r"(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)USDT", label)
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)USDT", label) if isinstance(label, str) else None
         if not match:
             raise ValueError("BINANCE_EARN_TIERS_UNVERIFIED")
         lower, upper = map(_decimal, match.groups())
@@ -278,6 +270,47 @@ def annual_reference(amount, product):
     return {"amount": str(principal), "base_apr": str(base),
             "annual_reference_reward": str(principal * base + bonus),
             "qualification": "RATE_SCENARIO_NOT_REALIZED_REWARD"}
+
+
+def _qualify_inventory_page(endpoint, page):
+    """Apply identical field qualification to live and archived observations."""
+    if page.get("rows") is None:
+        return page
+    rows, reasons = [], set()
+    for original in page["rows"]:
+        row = dict(original)
+        if endpoint == "list":
+            try:
+                _decimal(row.get("latestAnnualPercentageRate"))
+            except ValueError:
+                row.pop("latestAnnualPercentageRate", None)
+                reasons.add("BINANCE_EARN_BASE_APR_UNVERIFIED")
+            try:
+                annual_reference("0", row)
+            except ValueError:
+                row.pop("tierAnnualPercentageRate", None)
+                row["tier_qualification"] = "BINANCE_EARN_TIERS_UNVERIFIED"
+                reasons.add(row["tier_qualification"])
+            else:
+                row["tier_qualification"] = "OBSERVED"
+        else:
+            for field in ("totalAmount", "collateralAmount"):
+                try:
+                    _decimal(row.get(field))
+                except ValueError:
+                    row.pop(field, None)
+                    reasons.add("BINANCE_EARN_" + ("TOTAL" if field == "totalAmount" else "COLLATERAL") + "_UNVERIFIED")
+        rows.append(row)
+    if not reasons:
+        return {**page, "rows": rows}
+    status = "PARTIAL" if page.get("status") in {"OBSERVED", "PARTIAL"} else page.get("status", "UNKNOWN")
+    return {**page, "rows": rows, "status": status, "reason": page.get("reason") or ",".join(sorted(reasons))}
+
+
+def _inventory_total(rows, field):
+    if rows is None or any(field not in row for row in rows):
+        return None
+    return str(sum((_decimal(row[field]) for row in rows), Decimal(0)))
 
 
 def spot_reference(response):
@@ -298,7 +331,7 @@ def public_observation(observation, *, start_ms=None, end_ms=None):
     if not isinstance(observation, dict):
         return {"status": "UNKNOWN", "reason": "BINANCE_EARN_OBSERVATION_UNAVAILABLE"}
     fields = {
-        "list": ("asset", "productId", "latestAnnualPercentageRate", "tierAnnualPercentageRate", "minPurchaseAmount",
+        "list": ("asset", "productId", "latestAnnualPercentageRate", "tierAnnualPercentageRate", "tier_qualification", "minPurchaseAmount",
                  "canPurchase", "canRedeem", "isSoldOut", "status", "subscriptionStartTime"),
         "position": ("asset", "productId", "totalAmount", "canRedeem", "collateralAmount", "autoSubscribe",
                      "yesterdayRealTimeRewards", "cumulativeBonusRewards", "cumulativeRealTimeRewards", "cumulativeTotalRewards"),
@@ -312,6 +345,8 @@ def public_observation(observation, *, start_ms=None, end_ms=None):
               "asset_valuation_qualification": "SEPARATE_REFERENCE_ONLY", "formal_return_qualification": "UNVERIFIED"}
     for endpoint, allowed in fields.items():
         page = observation.get("endpoints", {}).get(endpoint, {})
+        if endpoint in {"list", "position"}:
+            page = _qualify_inventory_page(endpoint, page)
         rows = page.get("rows")
         status = page.get("status", "UNKNOWN")
         if rows is not None and endpoint.startswith("history/") and start_ms is not None:
@@ -326,8 +361,7 @@ def public_observation(observation, *, start_ms=None, end_ms=None):
             "reference_run_ids": page.get("reference_run_ids"), "coverage_observation_clocks": page.get("coverage_observation_clocks")}
     positions = result["endpoints"]["position"]["rows"]
     result["spot_usdt"] = observation.get("spot_observation")
-    result["earn_native_total"] = (str(sum((_decimal(row["totalAmount"]) for row in positions), Decimal(0)))
-                                   if positions is not None else None)
+    result["earn_native_total"] = _inventory_total(positions, "totalAmount")
     result["combined_native_reference"] = None
     if result["spot_usdt"] is not None and result["earn_native_total"] is not None:
         spot = result["spot_usdt"]
@@ -335,8 +369,7 @@ def public_observation(observation, *, start_ms=None, end_ms=None):
         result["combined_qualification"] = "ASYNCHRONOUS_WALLET_REFERENCE_TRANSFER_COVERAGE_UNVERIFIED"
     result["earn_trade_available"] = None
     result["earn_redeemable"] = None
-    result["earn_collateral_total"] = (str(sum((_decimal(row["collateralAmount"]) for row in positions), Decimal(0)))
-        if positions is not None and all("collateralAmount" in row for row in positions) else None)
+    result["earn_collateral_total"] = _inventory_total(positions, "collateralAmount")
     return result
 
 
@@ -362,8 +395,6 @@ def refresh_quote(account_id):
             verify_spot_identity(client.get("/api/v3/account", {"omitZeroBalances": "false"}), account_id)
             page = _page(client, "list", {})
             observed = public_observation({"endpoints": {"list": page}})["endpoints"]["list"]
-            for row in observed["rows"]:
-                annual_reference('0', row)
             observed["cache_hit"] = False
             set_cached(key, observed, 60)
             return observed
@@ -457,7 +488,7 @@ def read_boundary_reference(session, portfolio_id, owner, document, cutoff):
     # is not a posting and cannot establish formal cash or return coverage.
     return {'run_id': int(run_id), 'qualification': 'EARN_BOUNDARY_REFERENCE_ONLY',
             'observed_at': stamp, 'earn_native_total': value['earn_native_total'], 'spot_usdt': value.get('spot_usdt'),
-            'status': position.get('status'), 'position_evidence_sha256': position.get('page_sha256', []),
+            'status': value['endpoints']['position']['status'], 'position_evidence_sha256': position.get('page_sha256', []),
             'formal_return_qualification': 'UNVERIFIED'}
 
 
