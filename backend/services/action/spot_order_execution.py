@@ -343,7 +343,7 @@ def durable_claim_validator(factory, portfolio_id, *, policy_reader, clock, requ
     submission survives revocation/change/expiration. Recovery can inspect an
     already-owned claim even if the original policy version has changed.
     """
-    def validate(claim, action):
+    def validate(claim, action, order_id=None, cancel_client_id=None):
         if action not in {"submit", "send", "query", "cancel", "cancel_send"}:
             return False
         with factory() as tx:
@@ -378,8 +378,13 @@ def durable_claim_validator(factory, portfolio_id, *, policy_reader, clock, requ
                     return False
                 if action == "send":
                     state["submit_attempted"] = True
+            elif action == "query":
+                if (row.broker_order_id is not None and str(order_id) != row.broker_order_id) or (row.broker_order_id is None and order_id is not None):
+                    return False
             elif action in {"cancel", "cancel_send"}:
-                if not row.broker_order_id or not state.get("cancel_client_id") or state.get("cancel_attempted"):
+                if (not row.broker_order_id or str(order_id) != row.broker_order_id
+                        or not state.get("cancel_client_id") or cancel_client_id != state["cancel_client_id"]
+                        or state.get("cancel_attempted")):
                     return False
                 if action == "cancel_send":
                     state["cancel_attempted"] = True

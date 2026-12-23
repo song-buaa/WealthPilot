@@ -96,10 +96,10 @@ class BinanceSpotExecution(BrokerAdapter):
             raise ValueError("BINANCE_SPOT_PERMISSION_UNKNOWN")
         return account
 
-    def _check(self, claim, action):
+    def _check(self, claim, action, order_id=None, cancel_client_id=None):
         if (claim.account != self._account_id or not re.fullmatch(r"s8-[0-9a-f]{28}", claim.client_id)
                 or claim.side not in {"BUY", "SELL"}
-                or not self._validate_claim(claim, action)):
+                or not self._validate_claim(claim, action, order_id, cancel_client_id)):
             raise ValueError("SPOT_CLAIM_UNQUALIFIED")
         if action in {"submit", "send"} and int(self._clock()*1000) >= claim.deadline_ms:
             raise ValueError("SPOT_WINDOW_EXPIRED")
@@ -195,12 +195,12 @@ class BinanceSpotExecution(BrokerAdapter):
         return {"symbol": "BTCUSDT", "orderId": str(order_id)}
 
     def query(self, claim, *, order_id=None):
-        self._check(claim, "query")
+        self._check(claim, "query", order_id)
         self._identity()
         return self._send("GET", "/api/v3/order", self._order_parameters(claim, order_id))
 
     def trades(self, claim, order_id):
-        self._check(claim, "query")
+        self._check(claim, "query", order_id)
         self._identity()
         params = self._order_parameters(claim, order_id)
         if order_id is None:
@@ -221,11 +221,11 @@ class BinanceSpotExecution(BrokerAdapter):
         raise ValueError("SPOT_FILL_COVERAGE_UNKNOWN")
 
     def cancel(self, claim, *, order_id=None, cancel_client_id=None):
-        self._check(claim, "cancel")
+        self._check(claim, "cancel", order_id, cancel_client_id)
         self._identity()
-        self._check(claim, "cancel")
+        self._check(claim, "cancel", order_id, cancel_client_id)
         if order_id is None or not re.fullmatch(r"s8c-[0-9a-f]{28}", cancel_client_id or ""):
             raise ValueError("SPOT_CANCEL_IDENTITY_REQUIRED")
-        self._check(claim, "cancel_send")
+        self._check(claim, "cancel_send", order_id, cancel_client_id)
         return self._send("DELETE", "/api/v3/order", dict(
             self._order_parameters(claim, order_id), newClientOrderId=cancel_client_id))

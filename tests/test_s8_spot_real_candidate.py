@@ -69,7 +69,7 @@ class Exchange:
         return 200, {}, json.dumps(response).encode()
 
 
-def adapter(exchange, validator=lambda claim, action: True):
+def adapter(exchange, validator=lambda claim, action, *refs: True):
     return BinanceSpotExecution(Configuration("123", "fake-key", "fake-secret", 1),
                                 transport=exchange, validate_claim=validator, clock=lambda: NOW/1000)
 
@@ -351,6 +351,8 @@ def test_runtime_validator_claim_one_shot_and_policy_change(tmp_path):
     assert ex.calls.count(("POST","/api/v3/order"))==1
     with factory() as session:
         assert json.loads(session.get(OrderRecord,oid).fill_sync_json)["submit_attempted"] is True
+        assert not validator(claim,"query","999")
+        assert not validator(claim,"cancel","999","s8c-"+"b"*28)
 
 
 # Original PolicySession synthetic release fixture; no production store.
