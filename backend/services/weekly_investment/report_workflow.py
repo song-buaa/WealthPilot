@@ -12,6 +12,7 @@ import re
 from zoneinfo import ZoneInfo
 
 from .archive import Archive, ReportFiles
+from .daily_html import TEMPLATES, make_artifact, verify_artifact
 
 BJT = ZoneInfo("Asia/Shanghai")
 SCHEMA = "wealthpilot.report-workflow.v2"
@@ -131,14 +132,16 @@ class ReportWorkflow(Archive):
     """
 
     source_reader = None
+    source_reader_html = None
 
-    def qualify_source(self, kind, cutoff):
+    def qualify_source(self, kind, cutoff, *, html=False):
         if cutoff > datetime.now(BJT).date():
             raise ReportWorkflowError("REPORT_PERIOD_NOT_CLOSED")
-        if self.source_reader is None:
+        reader = self.source_reader_html if html else self.source_reader
+        if reader is None:
             raise ReportWorkflowError("REPORT_SOURCE_UNAVAILABLE")
         try:
-            source = self.source_reader(kind, cutoff)
+            source = reader(kind, cutoff)
             return source_qualification(kind, self.portfolio_id, cutoff, source)
         except (KeyError, TypeError, AttributeError):
             raise ReportWorkflowError("REPORT_SOURCE_INVALID") from None
@@ -146,7 +149,7 @@ class ReportWorkflow(Archive):
     def _validate_source(self, kind, cutoff, document):
         if kind not in SOURCE_KINDS:
             return None
-        qualified = self.qualify_source(kind, cutoff)
+        qualified = self.qualify_source(kind, cutoff, html=document.get("template_version") in TEMPLATES.values())
         if digest(document["evidence"]) != digest(qualified["required_evidence"]):
             raise ReportWorkflowError("REPORT_SOURCE_BINDING_MISMATCH")
         if digest(document["metrics"]) != digest(qualified["required_metrics"]):
@@ -207,6 +210,10 @@ class ReportWorkflow(Archive):
                         document=payload)
         if draft != {**expected, "fingerprint": digest(expected)}:
             raise ReportWorkflowError("CORRUPT_REPORT")
+        try:
+            verify_artifact(kind, cutoff, payload)
+        except ValueError as exc:
+            raise ReportWorkflowError(str(exc)) from None
         if confirmation is not None and (
                 confirmation.get("fingerprint") != draft["fingerprint"]
                 or confirmation.get("sha256") != digest(
@@ -236,6 +243,11 @@ class ReportWorkflow(Archive):
                 or not isinstance(document["charts"], list)
                 or not isinstance(document["evidence"], list)):
             raise ReportWorkflowError("INVALID_DOCUMENT")
+        if document["template_version"] in TEMPLATES.values():
+            try:
+                document = {**document, "html_artifact": make_artifact(kind, cutoff, document)}
+            except ValueError as exc:
+                raise ReportWorkflowError(str(exc)) from None
         if len(canonical(document)) > MAX_DOCUMENT:
             raise ReportWorkflowError("REPORT_TOO_LARGE")
         with self.files.locked():
