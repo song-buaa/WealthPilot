@@ -276,7 +276,7 @@ def _investment(document):
     for source, activity in (decision.get("observed_activity") or {}).items():
         for item in activity.get("entries", []):
             if not (item.get("transfer_scope") or item.get("kind") in {
-                "DEPOSIT", "WITHDRAWAL", "TRANSFER", "EXTERNAL_CASH", "INTERNAL_TRANSFER"
+                "DEPOSIT", "WITHDRAWAL", "TRANSFER", "CASH_TRANSFER", "EXTERNAL_CASH", "INTERNAL_TRANSFER"
             }):
                 continue
             observed.append((ACCOUNTS.get(source, source), item.get("business_date") or item.get("source_business_date"),
