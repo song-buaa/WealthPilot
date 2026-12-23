@@ -95,6 +95,26 @@ def _valid_history_parameters(path, params):
     return 0 <= params["offset"] <= 20000 and 1 <= params["limit"] <= 1000
 
 
+def connect_spot_transport(config, method, path, query, headers, timeout=6):
+    # CONNECT sends only the destination to the local proxy. HTTPSConnection
+    # verifies the official endpoint before sending the signed request.
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.load_default_certs()
+    conn = http.client.HTTPSConnection(
+        "127.0.0.1", config.https_connect_port, timeout=timeout, context=tls,
+    )
+    conn.set_tunnel("api.binance.com", 443)
+    try:
+        conn.request(method, path + ("?" + query if query else ""), headers=headers)
+        with conn.getresponse() as response:
+            limit = 65536 if response.status >= 300 else 4 * 1024 * 1024
+            return response.status, dict(response.getheaders()), response.read(limit)
+    except (OSError, http.client.HTTPException):
+        raise ConnectionError("BINANCE_CONNECTION_UNAVAILABLE") from None
+    finally:
+        conn.close()
+
+
 class BinanceReadonlyClient:
     HOST = "https://api.binance.com"
     PUBLIC = {"/api/v3/time", "/api/v3/ticker/price", "/api/v3/aggTrades", "/api/v3/ticker/24hr", "/api/v3/klines"}
@@ -128,23 +148,7 @@ class BinanceReadonlyClient:
             raise ConnectionError("BINANCE_CONNECTION_UNAVAILABLE") from None
 
     def _send_via_connect(self, path, query, headers):
-        # CONNECT sends only the destination to the local proxy. HTTPSConnection
-        # verifies the official endpoint before sending the signed request.
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        tls.load_default_certs()
-        conn = http.client.HTTPSConnection(
-            "127.0.0.1", self.config.https_connect_port, timeout=self.timeout, context=tls,
-        )
-        conn.set_tunnel(parse.urlsplit(self.HOST).hostname, 443)
-        try:
-            conn.request("GET", path + ("?" + query if query else ""), headers=headers)
-            with conn.getresponse() as response:
-                limit = 65536 if response.status >= 300 else 4 * 1024 * 1024
-                return response.status, dict(response.getheaders()), response.read(limit)
-        except (OSError, http.client.HTTPException):
-            raise ConnectionError("BINANCE_CONNECTION_UNAVAILABLE") from None
-        finally:
-            conn.close()
+        return connect_spot_transport(self.config, "GET", path, query, headers, self.timeout)
 
     def server_time(self):
         value = self.get("/api/v3/time")
