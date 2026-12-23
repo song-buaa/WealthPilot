@@ -95,7 +95,7 @@ def test_late_analytics_and_ledger_independence(tmp_path, monkeypatch):
     b = book("TIGER", "b")
     archive.publish(folder, b)
     client = Mock()
-    client.get_fund_details.return_value = pd.DataFrame(page())
+    client.get_fund_details.side_effect = lambda **kw: pd.DataFrame([dict(r,business_date=kw["end_date"]) for r in page()])
     archive.refresh(session, "TIGER", "wrong", client)
     assert not client.mock_calls
     client.get_analytics_asset.return_value = tiger(date(2026, 11, 30), 11)
@@ -104,7 +104,7 @@ def test_late_analytics_and_ledger_independence(tmp_path, monkeypatch):
     client.get_analytics_asset.return_value = tiger(date(2026, 11, 30), 12)
     archive.refresh(session, "TIGER", "test", client)
     assert archive.load(folder, "TIGER").daily[-1].day == END
-    assert client.get_fund_details.call_count == 1
+    assert client.get_fund_details.call_count == 2
 
 
 def test_committed_flex_only_and_keep_last_good(tmp_path, monkeypatch):
@@ -155,3 +155,41 @@ def test_weekly_attribution_requires_one_spanning_page(tmp_path):
     all_rows[0]["amount"] = 101
     store(tmp_path, all_rows, saturday + timedelta(days=3))
     assert not weekly()
+
+
+def test_current_booking_page_and_funding_are_independent_of_previous_day(tmp_path):
+    day = END + timedelta(days=1)
+    client = Mock()
+    rows = [dict(page()[0], business_date=day.isoformat(), type='出金', amount=-100,
+                 currency='HKD', item_count=1)]
+    client.get_fund_details.return_value = pd.DataFrame(rows)
+    client.get_funding_history.return_value = pd.DataFrame([dict(id='fund', amount=-100)])
+    b = book('TIGER', 'b')
+    archive._archive_tiger_current_observation(tmp_path, b, 'test', client, day)
+    assert client.get_fund_details.call_args.kwargs['start_date'] == day.isoformat()
+    assert client.get_fund_details.call_args.kwargs['end_date'] == day.isoformat()
+    assert client.get_funding_history.call_count == 1
+    archive._archive_tiger_current_observation(tmp_path, b, 'test', client, day)
+    assert client.get_fund_details.call_count == client.get_funding_history.call_count == 1
+    assert len(list(tmp_path.iterdir())) == 2
+
+
+def test_failed_gateway_can_refresh_private_flex_reference_without_event_commit(tmp_path, monkeypatch):
+    db = tmp_path / 'data' / 'test.db'; folder = tmp_path / 'config'; folder.mkdir()
+    monkeypatch.setenv('WEALTHPILOT_DB_PATH', str(db))
+    session = SimpleNamespace(info={'portfolio_id': 1}, get_bind=lambda: SimpleNamespace(
+        url=SimpleNamespace(database=str(db))), rollback=Mock())
+    monkeypatch.setattr(period_inputs, '_account_aliases', lambda *a: {('IBKR','test'):{'a'}})
+    b=book(); archive.publish(folder,b)
+    body=b'<FlexQueryResponse><FlexStatements><FlexStatement accountId="test" toDate="20261211"><ChangeInNAV currency="USD" toDate="20261211" fromDate="20261211" endingValue="125" depositsWithdrawals="25"/></FlexStatement></FlexStatements></FlexQueryResponse>'
+    from services.broker_sync.snowball import performance_history
+    provider=SimpleNamespace(receipt={'status':'archived','committed':False},report=SimpleNamespace(body=body),fetch=Mock())
+    ctor=Mock(return_value=provider)
+    monkeypatch.setattr(performance_history,'PerformanceHistory',ctor)
+    archive.refresh(session,'IBKR','wrong',None,archived_reference_only=True)
+    assert not ctor.called
+    archive.refresh(session,'IBKR','test',None,archived_reference_only=True)
+    provider.fetch.assert_called_once()
+    session.rollback.assert_called_once()
+    assert archive.load(folder,'IBKR').daily[-1].day==END
+    assert provider.receipt['committed'] is False

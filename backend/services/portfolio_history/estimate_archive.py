@@ -86,7 +86,7 @@ def flex_days(book, data, account):
     return merge_days(book, rows)
 
 
-def refresh(session, source, account, provider):
+def refresh(session, source, account, provider, *, archived_reference_only=False):
     """Optional side effect only for an enrolled, bound, scheduled production run."""
     try:
         db = os.getenv("WEALTHPILOT_DB_PATH")
@@ -121,7 +121,16 @@ def refresh(session, source, account, provider):
             except Exception:
                 logging.getLogger(__name__).warning("OPTIONAL_ESTIMATE_REFRESH_FAILED TIGER")
             # Late NAV does not invalidate a separate complete ledger page, or vice versa.
-            _archive_tiger_ledger(folder, book, account, provider, end)
+            try:
+                _archive_tiger_ledger(folder, book, account, provider, end)
+            except Exception:
+                logging.getLogger(__name__).warning("TIGER_PRIOR_LEDGER_UNAVAILABLE")
+            # The BJT evening observation is still on the current NY business
+            # day. A prior-day ledger cannot establish its cash movements.
+            try:
+                _archive_tiger_current_observation(folder, book, account, provider, end + timedelta(days=1))
+            except Exception:
+                logging.getLogger(__name__).warning("TIGER_CURRENT_CASH_OBSERVATION_UNAVAILABLE")
             from .tiger_hsbc import refresh as refresh_tiger_hsbc
             refresh_tiger_hsbc(session, folder, book, account, provider, end)
             return
@@ -130,7 +139,18 @@ def refresh(session, source, account, provider):
             from .spot_wallet_archive import archive
             archive(folder, book, provider, end=datetime.now(BJT).date())
             return
-        elif source == "IBKR" and provider and provider.receipt.get("committed") and provider.report:
+        elif source == "IBKR":
+            if archived_reference_only and provider is None:
+                # The configured Flex source is independent of the Gateway.
+                # Preserve failed holdings status; only the existing private
+                # reference book may consume a verified archive in this path.
+                from services.broker_sync.snowball.performance_history import PerformanceHistory, PERFORMANCE_BUDGET_SECONDS
+                session.rollback()  # release the owner lookup before I/O
+                provider = PerformanceHistory(account)
+                provider.fetch(budget=PERFORMANCE_BUDGET_SECONDS)
+            if (not provider or not provider.report or not (provider.receipt.get("committed")
+                    or archived_reference_only and provider.receipt.get("status") == "archived")):
+                return
             updated = flex_days(book, provider.report.body, account)
         else:
             return
@@ -174,6 +194,45 @@ def _archive_tiger_ledger(folder, book, account, provider, end):
     payload = dumps(dict(owner=book.owner_digest, end=end.isoformat(), rows=rows,
                          fetched_at=datetime.now(timezone.utc).isoformat()))
     _replace(path, dumps(dict(payload=payload, sha256=sha256(payload.encode()).hexdigest())))
+
+
+
+def _archive_tiger_current_observation(folder, book, account, provider, day):
+    """A bounded current-date SEC page after the normal holdings sync.
+
+    This is a booking-clock observation, not a closed NY day. The independent
+    cash bridge checks its fetch time against the specific ending Run.
+    """
+    from tigeropen.common.consts import SegmentType
+    path = Path(folder) / f"tiger-sec-window-{book.owner_digest}-{day.isoformat()}-{day.isoformat()}.json"
+    if not path.exists():
+        frame = provider.get_fund_details(seg_types=["SEC"], account=account, start=0, limit=100,
+                                          start_date=day.isoformat(), end_date=day.isoformat())
+        rows = frame.astype(object).where(frame.notna(), None).to_dict(orient="records")
+        _check_page(rows, day)
+        if (any(_ledger_day(r["business_date"]) != day for r in rows)
+                or any(str(r[k]) != str(account) for r in rows for k in ("account", "account_id") if k in r)):
+            raise ValueError("TIGER_CURRENT_LEDGER_SCOPE")
+        payload = dumps(dict(owner=book.owner_digest, start=day.isoformat(), end=day.isoformat(),
+                             rows=rows, fetched_at=datetime.now(timezone.utc).isoformat()))
+        _replace(path, dumps(dict(payload=payload, sha256=sha256(payload.encode()).hexdigest())))
+    else:
+        outer = json.loads(_read(path)); payload = outer["payload"]
+        if sha256(payload.encode()).hexdigest() != outer["sha256"]:
+            raise ValueError("TIGER_CURRENT_LEDGER_HASH")
+        data = json.loads(payload)
+        if data["owner"] != book.owner_digest or data["start"] != day.isoformat() or data["end"] != day.isoformat():
+            raise ValueError("TIGER_CURRENT_LEDGER_SCOPE")
+        rows = data["rows"]
+        _check_page(rows, day)
+    # Unlike transfer pairing, account cash reconciliation needs completed
+    # funding even before a counterparty bank notification has arrived.
+    funding_path = Path(folder) / f"tiger-funding-{book.owner_digest}-{day.isoformat()}.json"
+    if any(r["type"] in {"入金", "出金"} for r in rows) and not funding_path.exists():
+        frame = provider.get_funding_history(seg_type=SegmentType.SEC)
+        funding = frame.astype(object).where(frame.notna(), None).to_dict(orient="records")
+        payload = dumps(dict(owner=book.owner_digest, day=day.isoformat(), rows=funding))
+        _replace(funding_path, dumps(dict(payload=payload, sha256=sha256(payload.encode()).hexdigest())))
 
 
 def _sale_rows(rows, digest, owner, start, end):

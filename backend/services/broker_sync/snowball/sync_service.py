@@ -249,10 +249,18 @@ class SnowballSyncService:
             if performance:
                 performance.publish(session, run_id)
 
-        run_id = repo.synchronize(
-            "snowball", self.account_id, fetch, triggered_by=triggered_by,
-            metadata=lambda:self._source_metadata, after_upsert=publish,
-            retries=self.MAX_RETRIES, retry_delay=self.RETRY_DELAY_SECONDS)
+        try:
+            run_id = repo.synchronize(
+                "snowball", self.account_id, fetch, triggered_by=triggered_by,
+                metadata=lambda:self._source_metadata, after_upsert=publish,
+                retries=self.MAX_RETRIES, retry_delay=self.RETRY_DELAY_SECONDS)
+        except ValueError as exc:
+            if (triggered_by == "cron" and str(exc) == "SYNC_SOURCE_FAILED"
+                    and self._source_metadata.get("ibkr_fetch_stage") == "account_download"
+                    and performance is None and os.getenv(PERFORMANCE_QUERY_ENV)):
+                from backend.services.portfolio_history.estimate_archive import refresh
+                refresh(db_session, "IBKR", self.account_id, None, archived_reference_only=True)
+            raise
         if triggered_by == "cron":
             from backend.services.portfolio_history.estimate_archive import refresh
             refresh(db_session, "IBKR", self.account_id, performance)
