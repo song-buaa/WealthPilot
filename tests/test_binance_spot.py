@@ -1212,3 +1212,15 @@ def test_incomplete_history_after_full_page_never_imports_partial_results(contex
         assert receipt["last_returned_id"] is None and not receipt["terminal_page"]
         assert "history_import_id" not in row
     assert all(p not in {"/api/v3/ticker/price", "/api/v3/aggTrades"} for p, _ in source.calls)
+
+
+def test_native_order_id_is_distinct_from_execution_id():
+    from backend.services.broker_sync.binance.sync_service import trade_events
+    rows = [{**fill(0), "orderId": 42}, {**fill(1), "orderId": 42}]
+    events = trade_events(rows)
+    assert [event["external_id"] for event in events] == ["BTCUSDT:0", "BTCUSDT:1"]
+    assert [event["broker_order_id"] for event in events] == ["42", "42"]
+    assert trade_events([fill()])[0]["broker_order_id"] is None
+    for invalid in (-1, True, "42"):
+        with pytest.raises(ValueError, match="BINANCE_RESPONSE_INVALID"):
+            trade_events([{**fill(), "orderId": invalid}])
