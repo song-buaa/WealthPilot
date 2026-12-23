@@ -65,7 +65,8 @@ def bank_mark(session, pid, source, day, owners):
     total, notes, refs = Decimal(0), [], []
     native_balances, fx_rates = defaultdict(Decimal), {}
     native_complete = True
-    from .bank_history_reference import cmb_historical_reference, hsbc_historical_reference
+    from .bank_history_reference import (cmb_historical_reference, hsbc_historical_reference,
+                                         hsbc_historical_provenance)
     for item in items:
         if source == "CMB_CHAOCHAOBAO":
             historical = cmb_historical_reference(session, item, cutoff)
@@ -119,6 +120,10 @@ def bank_mark(session, pid, source, day, owners):
                 if amount < 0:
                     return None
                 total += amount
+                provenance = hsbc_historical_provenance(session, item, record, cutoff)
+                if provenance is not None:
+                    note += f"；汇丰结单原质量 {provenance['recorded_quality']}"
+                    refs.extend([provenance["audit_ref"], provenance["receipt_sha256"]])
                 notes.append(note + "；历史币种分量、到期流转或汇率未充分核验")
                 continue
             # A simple manually registered single-currency balance remains usable
