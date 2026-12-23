@@ -1212,3 +1212,43 @@ def test_incomplete_history_after_full_page_never_imports_partial_results(contex
         assert receipt["last_returned_id"] is None and not receipt["terminal_page"]
         assert "history_import_id" not in row
     assert all(p not in {"/api/v3/ticker/price", "/api/v3/aggTrades"} for p, _ in source.calls)
+
+
+@pytest.mark.parametrize('failed_path', ['/api/v3/time', '/api/v3/account'])
+def test_earn_preflight_throttle_preserves_spot_and_stops_optional_refresh(context, monkeypatch, failed_path):
+    from backend.services.portfolio_history import estimate_archive
+    from services.broker_sync.models import PositionSnapshotRun
+    source = Source()
+    seen = []
+    original = source.transport
+    def transport(path, query, headers):
+        seen.append(path)
+        if path == failed_path and seen.count(path) == 2:
+            return 429, {'Retry-After': '9'}, b'{"code":-1003}'
+        return original(path, query, headers)
+    client = BinanceReadonlyClient(CONFIG, transport=transport, sleep=lambda _: None)
+    refresh = Mock()
+    monkeypatch.setattr(estimate_archive, 'refresh', refresh)
+    service = BinanceSyncService(CONFIG, client=client)
+    with context.sessions() as db:
+        result = service.sync_and_persist(db, triggered_by='cron')
+        run = db.get(PositionSnapshotRun, result)
+        assert run.status == 'success'
+        observation = json.loads(run.context_json)['usdt_flexible_observation']
+        assert observation['rate_limited'] is True and observation['retry_after_seconds'] == 9
+    assert seen[-1] == failed_path and not refresh.called
+
+
+def test_earn_known_positive_balance_marks_unqualified_portfolio_gap(context):
+    from app.sync_status import unvalued_source_assets
+    from services.broker_sync.models import PositionSnapshotRun
+    source = Source()
+    run_id = publish(context, source)
+    with context.sessions() as db:
+        run = db.get(PositionSnapshotRun, run_id)
+        meta = json.loads(run.context_json)
+        meta['usdt_flexible_observation'] = {'endpoints': {'position': {'status':'OBSERVED', 'rows':[{'asset':'USDT','productId':'synthetic','totalAmount':'10'}]}}}
+        run.context_json = json.dumps(meta)
+        db.commit()
+        gaps = unvalued_source_assets(db.connection(), run.portfolio_id)
+        assert any(gap['symbol']=='USDT-EARN:CRYPTO' and gap['quantity']=='10' and gap['market_value_cny'] is None for gap in gaps)

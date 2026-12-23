@@ -164,6 +164,8 @@ def read_overview(path, portfolio_id, *, cash_configured=False, now=None, databa
                 if source_gaps:
                     issues.extend("GUOJIN_CASH_BALANCE_UNKNOWN" if g["broker"] == "guojin"
                                   else "BINANCE_UNVALUED_ASSETS" for g in source_gaps)
+                    if any(g.get("reason_code") == "BINANCE_EARN_VALUATION_RECONCILIATION_REQUIRED" for g in source_gaps):
+                        issues.append("BINANCE_EARN_VALUATION_RECONCILIATION_REQUIRED")
                 totals = wealth._current_totals(portfolio_id)
                 has_cash = any(p.broker == "tiger" and p.vehicle_type == "CASH" for p in positions)
                 cash_status = "stored_native_cash" if has_cash else "not_synced" if cash_configured else "not_configured"

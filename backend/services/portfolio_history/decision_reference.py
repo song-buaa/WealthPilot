@@ -470,6 +470,22 @@ def project(session, pid, folder, result):
                                       "reasons": ["BANK_OBSERVATIONS_UNAVAILABLE"]}
                 rows = [row for row in rows if row.source != source]
                 notes[source] = "银行独立通知证据读取不可用"
+        from backend.services.broker_sync.binance.earn import read_boundary_reference, reconcile_boundary_references, period_scope_issue
+        from .weekly_returns import boundary
+        earn_reference = {}
+        if 'BINANCE_SPOT' in owners:
+            for label, day in (("opening", period.start), ("closing", period.end)):
+                value = read_boundary_reference(session, pid, owners['BINANCE_SPOT'],
+                    document.get(label + '_boundary'), boundary(day))
+                if value is not None:
+                    earn_reference[label] = value
+        spot_scope_incomplete = ('BINANCE_SPOT' in owners and period_scope_issue(
+            session, pid, owners['BINANCE_SPOT'], document.get('opening_boundary'),
+            document.get('closing_boundary'), boundary(period.start), boundary(period.end)) is not None)
+        spot_only = next((row for row in rows if row.source == 'BINANCE_SPOT'), None) if spot_scope_incomplete else None
+        if spot_scope_incomplete:
+            rows = [row for row in rows if row.source != 'BINANCE_SPOT']
+            notes['BINANCE_SPOT'] = 'USDT活期理财边界或本金待核，原现货条件结果单列，完整账户收益暂不计算'
         ibkr_scenarios = ()
         if 'IBKR' in owners and len(source_accounts['IBKR']) == 1 and not any(r.source == 'IBKR' for r in rows):
             try:
@@ -495,6 +511,13 @@ def project(session, pid, folder, result):
                        "reference_account_ref": owners[source][1].account_ref if source in owners else None,
                        "opening": _mark(before), "closing": _mark(after),
                        "conditional_estimate": conditional, "reason": notes.get(source)}
+            if source == 'BINANCE_SPOT' and earn_reference:
+                account['earn_boundary_reference'] = earn_reference
+                bridge = reconcile_boundary_references(session, pid, owners.get('BINANCE_SPOT'), earn_reference)
+                if bridge is not None:
+                    account['earn_native_observation_bridge'] = bridge
+                if spot_only is not None:
+                    account['spot_only_conditional_estimate'] = returns([spot_only], period).model_dump(mode='json')
             if source == 'IBKR' and ibkr_scenarios:
                 account['decision_scenarios'] = [dict(qualification='DECISION_SCENARIO_NOT_ACTUAL_POSTING',
                     state=assumption['state'], performance=returns([scenario_row],period).model_dump(mode='json'),
