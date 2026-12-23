@@ -75,8 +75,8 @@ def cmb_historical_reference(session, item, cutoff):
                 cutoff=cutoff.isoformat(), issues=["BANK_NOTICE_COVERAGE_UNVERIFIED"])
 
 
-def hsbc_historical_reference(session, item, snapshot, cutoff):
-    """Return only the components recorded with this exact historical snapshot."""
+def hsbc_historical_provenance(session, item, snapshot, cutoff):
+    """Verify the original recorded snapshot and receipt, even after maturity."""
     if (not _clock(cutoff) or item.id != 7 or not _eligible(item, "HKD")
             or snapshot.item_id != item.id or not _available(session)):
         return None
@@ -102,6 +102,17 @@ def hsbc_historical_reference(session, item, snapshot, cutoff):
         return None
     if bank.get("confirmed_at") and not _before(bank["confirmed_at"], cutoff):
         return None
+    return dict(bank, quality="REFERENCE_PARTIAL", recorded_quality=bank["quality"],
+                audit_ref=proof["key"], receipt_sha256=sha256(receipt[0].encode()).hexdigest(), committed_at=receipt[1], cutoff=cutoff.isoformat(),
+                snapshot_id=snapshot.id, issues=sorted(set(bank["issues"]) | {"BANK_NOTICE_COVERAGE_UNVERIFIED"}))
+
+
+def hsbc_historical_reference(session, item, snapshot, cutoff):
+    """Return components eligible for historical currency valuation."""
+    bank = hsbc_historical_provenance(session, item, snapshot, cutoff)
+    if bank is None:
+        return None
+    day = cutoff.astimezone(BJT).date()
     components = bank.get("components", [])
     if not components or any(c.get("maturity_date") and date.fromisoformat(c["maturity_date"]) <= day
                              for c in components):
@@ -110,6 +121,4 @@ def hsbc_historical_reference(session, item, snapshot, cutoff):
         amount = Decimal(component["amount"])
         if not amount.is_finite() or amount < 0 or not component.get("currency"):
             return None
-    return dict(bank, quality="REFERENCE_PARTIAL", recorded_quality=bank["quality"],
-                audit_ref=proof["key"], receipt_sha256=sha256(receipt[0].encode()).hexdigest(), committed_at=receipt[1], cutoff=cutoff.isoformat(),
-                snapshot_id=snapshot.id, issues=sorted(set(bank["issues"]) | {"BANK_NOTICE_COVERAGE_UNVERIFIED"}))
+    return bank
