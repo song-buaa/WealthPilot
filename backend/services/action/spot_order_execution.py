@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
+import re
 from sqlalchemy import text
 from sqlalchemy.orm import sessionmaker
 
@@ -41,7 +42,7 @@ def prepare(signal, snapshot, quote, limits, now, *, allocation_proof, risk_resu
             or not isinstance(allocation_proof, AllocationEvidence) or allocation_proof.complete is not True
             or allocation_proof.account != snapshot.account
             or allocation_proof.observed_at != snapshot.observed_at
-            or len(allocation_proof.receipt_sha256) != 64
+            or not re.fullmatch(r"[0-9a-f]{64}", allocation_proof.receipt_sha256)
             or number(allocation_proof.allocated_btc) != number(snapshot.allocated_btc)
             or number(allocation_proof.settled_allocated_usdt) != number(snapshot.cash_total)
             or risk_result is None or not risk_result.passed):
@@ -122,15 +123,16 @@ def claim_order(manager, strategy_id, intent, approval, now):
         strategy = tx.get(SymbolStrategy, strategy_id)
         if strategy is None or strategy.symbol != "BTCUSDT" or strategy.status != "active" or strategy.side != intent["side"]:
             raise ValueError("SPOT_STRATEGY_UNQUALIFIED")
-        if tx.query(OrderRecord).filter_by(broker_name="binance", broker_account_id=owner.account_id).filter(
-                ~OrderRecord.status.in_(OrderStatus.TERMINAL)).first():
+        scope_rows = tx.query(OrderRecord).filter_by(broker_name="binance", broker_account_id=owner.account_id).all()
+        if any(item.status not in OrderStatus.TERMINAL or
+               json.loads(item.fill_sync_json or "{}").get("reconciliation_pending") for item in scope_rows):
             raise ValueError("ACCOUNT_RECONCILIATION_REQUIRED")
         claim = SpotClaim(owner.account_id, intent["client_id"], intent["side"], format(qty, "f"), format(price, "f"),
                           intent["expires_at"], intent["policy_ref"], fingerprint(approval),
                           intent["reserve_usdt"], intent["max_fee_rate"])
         row = OrderRecord(strategy_id=strategy_id, broker_name="binance", portfolio_id=owner.portfolio_id,
                           broker_account_id=owner.account_id, submission_key=key,
-                          submission_payload_json=canonical({"spot": asdict(claim), "intent": intent}),
+                          submission_payload_json=canonical({"spot": asdict(claim), "intent": intent, "approval": approval}),
                           symbol="BTCUSDT", side=claim.side, quantity=0, filled_quantity=0,
                           spot_quantity=str(qty), spot_filled_quantity="0",
                           order_type="LIMIT", status=OrderStatus.UNKNOWN,
@@ -155,13 +157,10 @@ def reconcile(manager, order_id, claim, observed, trades):
         row = tx.get(OrderRecord, order_id)
         if (row is None or row.broker_account_id != owner.account_id or row.portfolio_id != owner.portfolio_id
                 or json.loads(row.submission_payload_json)["spot"] != asdict(claim)
-                or observed.get("symbol") != "BTCUSDT" or observed.get("clientOrderId") != claim.client_id
-                or observed.get("side") != claim.side):
+                or observed.get("symbol") != "BTCUSDT" or observed.get("side") != claim.side):
             raise ValueError("SPOT_OBSERVATION_IDENTITY")
         old = json.loads(row.fill_sync_json)
-        order_ref = str(observed["orderId"])
-        if row.broker_order_id and row.broker_order_id != order_ref:
-            raise ValueError("SPOT_ORDER_ID_CHANGED")
+        order_ref = _observation_identity(row, claim, observed, old)
         receipts = dict(old["trades"])
         for trade in trades:
             if (str(trade["orderId"]) != order_ref or trade.get("symbol") != "BTCUSDT"
@@ -185,7 +184,8 @@ def reconcile(manager, order_id, claim, observed, trades):
                 raise ValueError("SPOT_FEE_ASSET_UNQUALIFIED")
             fees[asset] = fees.get(asset, Decimal(0)) + number(trade["commission"])
         quantity = number(claim.quantity)
-        if filled > quantity or filled != number(observed["executedQty"]) or quote_total != number(observed["cummulativeQuoteQty"]):
+        if (filled > quantity or (observed["status"] == "FILLED" and filled != quantity)
+                or filled != number(observed["executedQty"]) or quote_total != number(observed["cummulativeQuoteQty"])):
             raise ValueError("SPOT_FILL_COVERAGE_UNKNOWN")
         status = project_broker_status(row.status, STATUSES.get(observed["status"], OrderStatus.UNKNOWN),
                                        previous_filled=number(old["filled"]), cumulative_filled=filled, quantity=quantity)
@@ -198,7 +198,7 @@ def reconcile(manager, order_id, claim, observed, trades):
         deltas = {"BTC": sign * filled, "USDT": -sign * quote_total, "BNB": Decimal(0)}
         for asset, fee in fees.items():
             deltas[asset] -= fee
-        row.fill_sync_json = canonical({"trades": receipts, "filled": str(filled), "quote_total": str(quote_total),
+        row.fill_sync_json = canonical({**old, "reconciliation_pending": observed["status"] not in STATUSES, "trades": receipts, "filled": str(filled), "quote_total": str(quote_total),
                                         "fees": {asset: str(value) for asset, value in fees.items()},
                                         "asset_deltas": {asset: str(value) for asset, value in deltas.items()}})
         row.last_synced_at = datetime.now(timezone.utc)
@@ -206,18 +206,94 @@ def reconcile(manager, order_id, claim, observed, trades):
         tx.commit()
         return row
 
+def _observation_identity(row, claim, observed, state):
+    order_ref = str(observed["orderId"])
+    if not order_ref.isdigit() or int(order_ref) <= 0:
+        raise ValueError("SPOT_ORDER_ID_INVALID")
+    if row.broker_order_id and row.broker_order_id != order_ref:
+        raise ValueError("SPOT_ORDER_ID_CHANGED")
+    if (observed.get("symbol") != "BTCUSDT" or observed.get("side") != claim.side
+            or number(observed.get("origQty")) != number(claim.quantity)
+            or number(observed.get("price")) != number(claim.price)):
+        raise ValueError("SPOT_OBSERVATION_IDENTITY")
+    client_id = observed.get("clientOrderId")
+    if client_id != claim.client_id:
+        # A cancel may replace the original identifier, but only for a previously
+        # proven exchange order and our durably reserved cancellation identifier.
+        if not (row.broker_order_id == order_ref and state.get("cancel_client_id")
+                and client_id == state["cancel_client_id"]):
+            raise ValueError("SPOT_OBSERVATION_IDENTITY")
+    if "origClientOrderId" in observed and observed["origClientOrderId"] != claim.client_id:
+        raise ValueError("SPOT_CANCEL_ORIGINAL_ID_CHANGED")
+    return order_ref
+
+
+def _save_observation(manager, order_id, claim, observed=None, *, cancellation=False):
+    """Commit identity before subsequent network calls; freeze until fills reconcile."""
+    factory = _transaction(manager)
+    with factory() as tx:
+        tx.execute(text("BEGIN IMMEDIATE"))
+        tx.info.update(manager.session.info)
+        owner = execution_owner(tx, manager.broker_adapter)
+        row = tx.get(OrderRecord, order_id)
+        if (row is None or row.portfolio_id != owner.portfolio_id or row.broker_account_id != owner.account_id
+                or json.loads(row.submission_payload_json)["spot"] != asdict(claim)):
+            raise ValueError("SPOT_CLAIM_UNQUALIFIED")
+        state = json.loads(row.fill_sync_json)
+        if observed is not None:
+            row.broker_order_id = _observation_identity(row, claim, observed, state)
+        state["reconciliation_pending"] = True
+        if cancellation:
+            if observed.get("status") != "CANCELED" or observed.get("origClientOrderId") != claim.client_id:
+                raise ValueError("SPOT_CANCEL_RECEIPT_UNQUALIFIED")
+            state["cancel_receipt"] = {key: observed.get(key) for key in (
+                "symbol", "orderId", "origClientOrderId", "clientOrderId", "status", "executedQty", "cummulativeQuoteQty")}
+        row.fill_sync_json = canonical(state)
+        tx.commit()
+        return row.broker_order_id
+
+
+def _reserve_cancel(manager, order_id, claim):
+    factory = _transaction(manager)
+    with factory() as tx:
+        tx.execute(text("BEGIN IMMEDIATE"))
+        tx.info.update(manager.session.info)
+        owner = execution_owner(tx, manager.broker_adapter)
+        row = tx.get(OrderRecord, order_id)
+        if (row is None or row.portfolio_id != owner.portfolio_id or row.broker_account_id != owner.account_id
+                or json.loads(row.submission_payload_json)["spot"] != asdict(claim)
+                or not row.broker_order_id):
+            raise ValueError("SPOT_CANCEL_IDENTITY_REQUIRED")
+        state = json.loads(row.fill_sync_json)
+        if row.status in OrderStatus.TERMINAL or state.get("cancel_client_id"):
+            return None
+        cancel_id = "s8c-" + fingerprint([claim.account, claim.client_id, row.broker_order_id])[:28]
+        state.update(cancel_client_id=cancel_id, reconciliation_pending=True)
+        row.fill_sync_json = canonical(state)
+        tx.commit()
+        return cancel_id
+
+
 def recover_order(manager, order_id, *, cancel=False):
-    """Query a persisted claim; cancellation never resubmits a new order."""
+    """Recover by stable exchange order ID; at most one reserved cancel request."""
     owner = execution_owner(manager.session, manager.broker_adapter)
     row = manager.session.get(OrderRecord, order_id)
     if (row is None or row.portfolio_id != owner.portfolio_id or row.broker_account_id != owner.account_id
             or row.broker_name != "binance" or row.spot_quantity is None):
         raise ValueError("SPOT_CLAIM_UNQUALIFIED")
     claim = SpotClaim(**json.loads(row.submission_payload_json)["spot"])
-    if cancel:
-        manager.broker_adapter.cancel_order(claim)
-    observation = manager.broker_adapter.get_order_status(claim)
-    trades = manager.broker_adapter.trades(claim, observation["orderId"])
+    known_id = row.broker_order_id
+    _save_observation(manager, order_id, claim)
+    observation = manager.broker_adapter.get_order_status(claim, order_id=known_id)
+    order_ref = _save_observation(manager, order_id, claim, observation)
+    if cancel and observation.get("status") in {"NEW", "PARTIALLY_FILLED"}:
+        cancel_id = _reserve_cancel(manager, order_id, claim)
+        if cancel_id is not None:
+            response = manager.broker_adapter.cancel_order(claim, order_id=order_ref, cancel_client_id=cancel_id)
+            _save_observation(manager, order_id, claim, response, cancellation=True)
+        observation = manager.broker_adapter.get_order_status(claim, order_id=order_ref)
+        _save_observation(manager, order_id, claim, observation)
+    trades = manager.broker_adapter.trades(claim, order_ref)
     return reconcile(manager, order_id, claim, observation, trades)
 
 
@@ -225,7 +301,164 @@ def dispatch_order(manager, strategy_id, intent, approval, now):
     order_id, claim = claim_order(manager, strategy_id, intent, approval, now)
     if claim is None:
         return order_id
-    # Claim committed before I/O. Errors leave UNKNOWN without resending.
-    manager.broker_adapter.place_order(claim)
+    observation = manager.broker_adapter.place_order(claim)
+    _save_observation(manager, order_id, claim, observation)
     recover_order(manager, order_id)
     return order_id
+
+
+def recover_due(manager, now_ms):
+    """Existing scheduler may call this private recovery-only entry after approval.
+
+    No new submissions. A stored order with uncertain evidence remains frozen.
+    """
+    owner = execution_owner(manager.session, manager.broker_adapter)
+    rows = manager.session.query(OrderRecord).filter_by(
+        broker_name="binance", portfolio_id=owner.portfolio_id, broker_account_id=owner.account_id
+    ).all()
+    pending = []
+    for row in rows:
+        if row.spot_quantity is None:
+            continue
+        state = json.loads(row.fill_sync_json or "{}")
+        if row.status not in OrderStatus.TERMINAL or state.get("reconciliation_pending"):
+            claim = SpotClaim(**json.loads(row.submission_payload_json)["spot"])
+            pending.append((row.id, now_ms >= claim.deadline_ms))
+    manager.session.rollback()
+    results = []
+    for order_id, expired in pending:
+        try:
+            recovered = recover_order(manager, order_id, cancel=expired)
+            results.append({"order_id": order_id, "status": recovered.status})
+        except (ValueError, ConnectionError, KeyError, TypeError):
+            manager.session.rollback()
+            results.append({"order_id": order_id, "status": "RECONCILIATION_REQUIRED"})
+    return results
+
+
+def durable_claim_validator(factory, portfolio_id, *, policy_reader, clock, require_authority=True):
+    """Bind the private runtime adapter to an original persisted approval.
+
+    policy_reader must be the existing Policy owner resolution. No new risk
+    submission survives revocation/change/expiration. Recovery can inspect an
+    already-owned claim even if the original policy version has changed.
+    """
+    def validate(claim, action):
+        if action not in {"submit", "send", "query", "cancel", "cancel_send"}:
+            return False
+        with factory() as tx:
+            tx.execute(text("BEGIN IMMEDIATE"))
+            key = fingerprint([portfolio_id, claim.account, claim.client_id])
+            row = tx.query(OrderRecord).filter_by(submission_key=key, portfolio_id=portfolio_id,
+                                                  broker_name="binance", broker_account_id=claim.account).one_or_none()
+            if not row or row.symbol != "BTCUSDT" or row.spot_quantity is None:
+                return False
+            payload = json.loads(row.submission_payload_json)
+            approval = payload.get("approval", {})
+            if payload.get("spot") != asdict(claim) or fingerprint(approval) != claim.approval_digest:
+                return False
+            review = tx.get(AuditLog, approval.get("review_id"))
+            if review is None or review.event_type != "spot_order_reviewed":
+                return False
+            reviewed = json.loads(review.payload)
+            if (reviewed["portfolio_id"] != portfolio_id or reviewed["account"] != claim.account
+                    or reviewed["strategy_id"] != row.strategy_id
+                    or reviewed["intent_digest"] != fingerprint(payload["intent"])
+                    or approval.get("confirmed") is not True):
+                return False
+            state = json.loads(row.fill_sync_json or "{}")
+            if action in {"submit", "send"}:
+                if (require_authority and (not payload["intent"].get("policy_asset_snapshot_id")
+                                              or not payload["intent"].get("policy_evidence_digest"))):
+                    return False
+                if (clock() >= claim.deadline_ms or reviewed["expires_at"] != claim.deadline_ms
+                        or policy_reader(portfolio_id) != claim.policy_ref
+                        or row.status != OrderStatus.UNKNOWN or row.broker_order_id
+                        or state.get("submit_attempted")):
+                    return False
+                if action == "send":
+                    state["submit_attempted"] = True
+            elif action in {"cancel", "cancel_send"}:
+                if not row.broker_order_id or not state.get("cancel_client_id") or state.get("cancel_attempted"):
+                    return False
+                if action == "cancel_send":
+                    state["cancel_attempted"] = True
+            if action in {"send", "cancel_send"}:
+                row.fill_sync_json = canonical(state)
+                tx.commit()
+            return True
+    return validate
+
+
+def prepare_from_policy(signal, snapshot, quote, limits, now, *, allocation_proof,
+                        policy_session, fx_usdt_cny, other_pending_buy_cny, allocated_budget_cny):
+    """Server-owned candidate boundary; missing approved facts fail closed.
+
+    The caller must bind its allocation receipt and FX to the same qualified
+    account snapshot. No Earn balance or unsettled income enters settled cash.
+    """
+    from .risk_engine import qualified_spot_budget
+    if policy_session.assets is None:
+        return {"reason": "POLICY_RISK_UNQUALIFIED", "intent": None}
+    captured = datetime.fromisoformat(policy_session.assets.as_of.replace("Z", "+00:00"))
+    if captured.tzinfo is None or not 0 <= now-int(captured.timestamp()*1000) <= 300_000:
+        return {"reason": "POLICY_EVIDENCE_STALE", "intent": None}
+    rate = number(fx_usdt_cny, positive=True)
+    risk, room = qualified_spot_budget(
+        policy_session, policy_ref=limits.policy_ref,
+        allocated_btc_value_cny=number(snapshot.allocated_btc)*number(snapshot.mark)*rate,
+        allocated_cash_cny=number(snapshot.cash_total)*rate,
+        other_pending_buy_cny=number(other_pending_buy_cny),
+        allocated_budget_cny=number(allocated_budget_cny))
+    if not risk.passed or room is None:
+        return {"reason": "POLICY_RISK_UNQUALIFIED", "intent": None}
+    bounded = replace(limits, max_exposure_usdt=str(min(number(limits.max_exposure_usdt), room/rate)))
+    result = prepare(signal, snapshot, quote, bounded, now, allocation_proof=allocation_proof,
+                     risk_result=risk, policy_ref=limits.policy_ref)
+    intent = result["intent"]
+    if intent:
+        intent["policy_asset_snapshot_id"] = policy_session.assets.snapshot_id
+        intent["policy_evidence_digest"] = fingerprint(policy_session.assets.model_dump(mode="json"))
+    if intent and intent["side"] == "SELL":
+        from backend.services.investment_policy.contracts import parse_snapshot
+        policy = parse_snapshot(policy_session.context["snapshot"])
+        assets = policy_session.assets
+        # Do not assume an unapproved Earn subscription or an immediate transfer.
+        projected = assets.bucket_weights["cash"].value + (number(intent["quantity"])*number(intent["limit"])*rate/assets.denominator_cny)
+        if projected > policy.allocation.temporary_cash_max:
+            return {"reason": "TEMPORARY_CASH_REVIEW_REQUIRED", "intent": None}
+    return result
+
+
+def create_runtime_adapter(factory, portfolio_id, *, runtime_authorized=False):
+    """Unregistered private construction, default-disabled; no order is emitted."""
+    import time
+    from backend.services.investment_policy.runtime import resolve
+    from .brokers.binance_spot_execution import BinanceSpotExecution
+
+    def active_digest(pid):
+        policy = resolve(pid)
+        if policy.get("mode") != "POLICY_ACTIVE":
+            return None
+        return (policy.get("policy_reference") or {}).get("bundle_sha256")
+
+    validator = durable_claim_validator(factory, portfolio_id, policy_reader=active_digest,
+                                        clock=lambda: int(time.time()*1000))
+    return BinanceSpotExecution.from_runtime(validate_claim=validator, runtime_authorized=runtime_authorized)
+
+
+def read_spot_order(manager, order_id):
+    """Private exact readback projection; never falls back to stock integers."""
+    owner = execution_owner(manager.session, manager.broker_adapter)
+    row = manager.session.get(OrderRecord, order_id)
+    if (row is None or row.portfolio_id != owner.portfolio_id or row.broker_account_id != owner.account_id
+            or row.broker_name != "binance" or row.spot_quantity is None):
+        raise ValueError("SPOT_CLAIM_UNQUALIFIED")
+    claim = json.loads(row.submission_payload_json)["spot"]
+    state = json.loads(row.fill_sync_json)
+    return {"order_id": row.id, "symbol": row.symbol, "status": row.status,
+            "exchange_order_id": row.broker_order_id, "quantity": row.spot_quantity,
+            "filled_quantity": row.spot_filled_quantity, "limit": claim["price"],
+            "original_client_id": claim["client_id"], "cancel_client_id": state.get("cancel_client_id"),
+            "fees": state.get("fees", {}), "asset_deltas": state.get("asset_deltas", {}),
+            "reconciliation_pending": state.get("reconciliation_pending", False)}

@@ -101,7 +101,7 @@ class BinanceSpotExecution(BrokerAdapter):
                 or claim.side not in {"BUY", "SELL"}
                 or not self._validate_claim(claim, action)):
             raise ValueError("SPOT_CLAIM_UNQUALIFIED")
-        if action == "submit" and int(self._clock()*1000) >= claim.deadline_ms:
+        if action in {"submit", "send"} and int(self._clock()*1000) >= claim.deadline_ms:
             raise ValueError("SPOT_WINDOW_EXPIRED")
 
     def authenticate(self, credentials):
@@ -115,15 +115,15 @@ class BinanceSpotExecution(BrokerAdapter):
             raise ValueError("EXACT_SPOT_CLAIM_REQUIRED")
         return self.place(request)
 
-    def cancel_order(self, broker_order_id):
+    def cancel_order(self, broker_order_id, *, order_id=None, cancel_client_id=None):
         if not isinstance(broker_order_id, SpotClaim):
             raise ValueError("EXACT_SPOT_CLAIM_REQUIRED")
-        return self.cancel(broker_order_id)
+        return self.cancel(broker_order_id, order_id=order_id, cancel_client_id=cancel_client_id)
 
-    def get_order_status(self, broker_order_id):
+    def get_order_status(self, broker_order_id, *, order_id=None):
         if not isinstance(broker_order_id, SpotClaim):
             raise ValueError("EXACT_SPOT_CLAIM_REQUIRED")
-        return self.query(broker_order_id)
+        return self.query(broker_order_id, order_id=order_id)
 
     def get_account_info(self):
         return self._identity()
@@ -179,24 +179,53 @@ class BinanceSpotExecution(BrokerAdapter):
         account = self._identity()
         self._qualification(claim, account)
         self._check(claim, "submit")
+        self._check(claim, "send")
         return self._send("POST", "/api/v3/order", {
             "symbol": "BTCUSDT", "side": claim.side, "type": "LIMIT", "timeInForce": "GTC",
             "quantity": claim.quantity, "price": claim.price, "newClientOrderId": claim.client_id,
             "newOrderRespType": "RESULT",
         }, deadline_ms=claim.deadline_ms)
 
-    def query(self, claim):
+    @staticmethod
+    def _order_parameters(claim, order_id):
+        if order_id is None:
+            return {"symbol": "BTCUSDT", "origClientOrderId": claim.client_id}
+        if not re.fullmatch(r"[1-9][0-9]*", str(order_id)):
+            raise ValueError("SPOT_ORDER_ID_INVALID")
+        return {"symbol": "BTCUSDT", "orderId": str(order_id)}
+
+    def query(self, claim, *, order_id=None):
         self._check(claim, "query")
         self._identity()
-        return self._send("GET", "/api/v3/order", {"symbol": "BTCUSDT", "origClientOrderId": claim.client_id})
+        return self._send("GET", "/api/v3/order", self._order_parameters(claim, order_id))
 
     def trades(self, claim, order_id):
         self._check(claim, "query")
         self._identity()
-        return self._send("GET", "/api/v3/myTrades", {"symbol": "BTCUSDT", "orderId": order_id, "limit": 1000})
+        params = self._order_parameters(claim, order_id)
+        if order_id is None:
+            raise ValueError("SPOT_ORDER_ID_REQUIRED")
+        rows = []
+        # Binance supports orderId + fromId. Never treat a saturated page as complete.
+        for _ in range(100):
+            page = self._send("GET", "/api/v3/myTrades", dict(params, limit=1000))
+            if not isinstance(page, list) or len(page) > 1000:
+                raise ValueError("SPOT_FILL_PAGE_INVALID")
+            ids = [int(row["id"]) for row in page]
+            if ids != sorted(set(ids)) or (ids and params.get("fromId", 0) > ids[0]):
+                raise ValueError("SPOT_FILL_PAGE_INVALID")
+            rows.extend(page)
+            if len(page) < 1000:
+                return rows
+            params["fromId"] = ids[-1] + 1
+        raise ValueError("SPOT_FILL_COVERAGE_UNKNOWN")
 
-    def cancel(self, claim):
+    def cancel(self, claim, *, order_id=None, cancel_client_id=None):
         self._check(claim, "cancel")
         self._identity()
         self._check(claim, "cancel")
-        return self._send("DELETE", "/api/v3/order", {"symbol": "BTCUSDT", "origClientOrderId": claim.client_id})
+        if order_id is None or not re.fullmatch(r"s8c-[0-9a-f]{28}", cancel_client_id or ""):
+            raise ValueError("SPOT_CANCEL_IDENTITY_REQUIRED")
+        self._check(claim, "cancel_send")
+        return self._send("DELETE", "/api/v3/order", dict(
+            self._order_parameters(claim, order_id), newClientOrderId=cancel_client_id))

@@ -256,3 +256,62 @@ def portfolio_order_risk(session, *, portfolio_id, symbol, side, quantity, limit
             "warnings": [vars(w) for w in result.warnings], "portfolio_total_value": float(total),
             **({"fx_reference": fx_reference} if fx_reference else {}),
             "confirmation_text_required": CONFIRMATION_TEXT if result.requires_confirmation else None}
+
+
+def qualified_spot_budget(policy_session, *, policy_ref, allocated_btc_value_cny,
+                          allocated_cash_cny, other_pending_buy_cny, allocated_budget_cny):
+    """M6 candidate consumes the existing authoritative PolicyAssets.
+
+    Strategy budget and actual BTC weight stay separate. The remaining risk
+    budget after other assets and pending orders is conservative; this function
+    cannot confer a trade or Earn authorization.
+    """
+    from backend.services.investment_policy.runtime import assets_qualified
+    from backend.services.investment_policy.contracts import parse_snapshot
+
+    policy_session.ensure_current()
+    context = policy_session.consumer("m6_execution_candidate")
+    result = RiskCheckResult()
+    ref = context.get("policy_reference") or {}
+    assets = policy_session.assets
+    if (context.get("mode") != "POLICY_ACTIVE" or ref.get("bundle_sha256") != policy_ref
+            or not assets_qualified(policy_session, complete=True)
+            or assets.btc_weight is None or not assets.btc_weight.complete
+            or not assets.btc_weight.identity_verified or not assets.btc_weight.fresh
+            or not assets.btc_weight.denominator_qualified or assets.btc_weight.value is None):
+        result.passed = False
+        result.warnings.append(RiskWarning("data_quality", "warning", "BTC完整政策分母或实际敞口未认证", {}))
+        return result, None
+    snapshot = parse_snapshot(context["snapshot"])
+    values = (allocated_btc_value_cny, allocated_cash_cny, other_pending_buy_cny, allocated_budget_cny)
+    if any(not isinstance(v, Decimal) or not v.is_finite() or v < 0 for v in values):
+        result.passed = False
+        return result, None
+    denominator = assets.denominator_cny
+    cash = assets.bucket_weights.get("cash")
+    if (cash is None or cash.value is None or not cash.complete or not cash.fresh
+            or not cash.identity_verified or not cash.denominator_qualified
+            or cash.value > snapshot.allocation.temporary_cash_max
+            or allocated_cash_cny > cash.value * denominator):
+        result.passed = False
+        result.warnings.append(RiskWarning("cash", "warning", "临时现金预算未认证或超限", {}))
+        return result, None
+    actual = assets.btc_weight.value * denominator
+    neutral = snapshot.allocation.neutral["btc"] * denominator
+    if allocated_btc_value_cny > actual:
+        result.passed = False
+        return result, None
+    other = actual - allocated_btc_value_cny + other_pending_buy_cny
+    room = max(Decimal(0), min(allocated_budget_cny, neutral - other))
+    if allocated_btc_value_cny + allocated_cash_cny > allocated_budget_cny:
+        result.passed = False
+        result.warnings.append(RiskWarning("allocation", "warning", "M6分配资产超出独立授权预算", {}))
+        return result, None
+    # Actual policy warnings remain human-review requirements. No automatic sale.
+    for rule in snapshot.rules:
+        if rule.metric == "btc_weight":
+            hit = assets.btc_weight.value > rule.threshold if rule.operator == "gt" else assets.btc_weight.value >= rule.threshold
+            if hit:
+                result.passed = False
+                result.warnings.append(RiskWarning("policy", "warning", "BTC达到原政策复核条件", {"rule": rule.rule_id}))
+    return result, room
