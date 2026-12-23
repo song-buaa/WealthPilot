@@ -20,7 +20,7 @@ def test_multi_day_native_pair_with_different_account_fx_and_weighted_external_f
             quality="FACT",transfer_scope=scope)
     day=p.start
     bank=flow("out","HSBC_ONE",day,-100,-85)
-    broker=flow("in","IBKR",day,100,85.08)
+    broker=flow("in","IBKR",day,100,"85.08")
     dep=flow("dep","GUOJIN",date(2026,1,3),20,20,"EXTERNAL")
     raw=N(sources=accounts,opening_boundary=state,closing_boundary=state,events=(bank,broker,dep))
     flows={"HSBC_ONE":((day,D(-85)),),"IBKR":((day,D("85.05")),),
