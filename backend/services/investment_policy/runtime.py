@@ -229,6 +229,8 @@ def context(portfolio_id=None, *, consumer="policy", view="full", symbol=None, b
         governance = snap["btc_governance"]
         value["btc_governance"] = governance
         value["obligations"].update(governance["source_clauses"])
+    if "strategy_earn" in snap and view != "philosophy":
+        value["strategy_earn"] = snap["strategy_earn"]
     if "short_direction" in snap and view != "philosophy":
         value["short_direction"] = snap["short_direction"]
         value["obligations"]["5.3"] = snap["contextual_clauses"]["5.3"]
