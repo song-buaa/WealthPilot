@@ -97,7 +97,6 @@ def test_terminal_failure_and_account_mismatch(evening, sync):
 
 
 def test_performance_recovery_preserves_original_range_and_activity(evening, sync, monkeypatch):
-    from tests.test_provider_performance import IBKR
     from backend.services.portfolio_history.sources import dumps
     monkeypatch.setenv("IBKR_PERFORMANCE_FLEX_QUERY_ID", "103")
     with sync.db() as db:
@@ -112,7 +111,13 @@ def test_performance_recovery_preserves_original_range_and_activity(evening, syn
 
     def download(self, start, end, *, budget):
         calls.append((start, end))
-        return FlexReport(IBKR, "2026-12-02T17:00:00+00:00")
+        document = b"""<FlexQueryResponse type="AF"><FlexStatements>
+        <FlexStatement accountId="fixture" fromDate="20261201" toDate="20261201">
+        <EquitySummaryInBase><EquitySummaryByReportDateInBase reportDate="20261201" currency="USD" total="200"/></EquitySummaryInBase>
+        <CashReport><CashReportCurrency currency="USD" levelOfDetail="Currency" endingCash="18" endingSettledCash="16"/></CashReport>
+        <CashTransactions/><StmtFunds/>
+        </FlexStatement></FlexStatements></FlexQueryResponse>"""
+        return FlexReport(document, "2026-12-02T17:00:00+00:00")
 
     monkeypatch.setattr(FlexClient, "download", download)
     evening.check(10, "performance_flex_query")
@@ -121,7 +126,7 @@ def test_performance_recovery_preserves_original_range_and_activity(evening, syn
     assert evening.read()["performance_flex_query"]["committed"]
     assert evening.read()["flex_history_query"] == data["flex_history_query"]
     with sync.db() as db:
-        assert db.query(HistoryEvent).count() == 2
+        assert db.query(HistoryEvent).count() == 1
 
 
 def test_superseded_claim_cannot_publish(evening, sync, monkeypatch):
