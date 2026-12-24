@@ -205,6 +205,9 @@ async def lifespan(app: FastAPI):
         register_m6_signal(scheduler, get_session, m6_portfolio_id)
         from backend.services.action.m6_execution_job import register_scheduler as register_m6_execution
         register_m6_execution(scheduler, get_session, m6_portfolio_id)
+        if _os.environ.get("WEALTHPILOT_S2_SCHEDULER_ENABLED") == "1":
+            from backend.services.action.s2_scheduler import register_host_scheduler
+            register_host_scheduler(scheduler, getattr(app.state, "s2_private_runtime", None))
         print("[scheduler] daily_portfolio_asset_state registered (00:10 Asia/Shanghai, gated)", flush=True)
     scheduler.start()
     print("[scheduler] 定时同步(22:00) + 触发评估(每15分钟) 已启动")

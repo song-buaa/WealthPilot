@@ -161,6 +161,7 @@ def report_state(state, health=None):
         "S2_PROTECTION_RESIZE_ALERT": ("PROTECTION_RESIZE_REQUIRED", "ERROR"),
         "S2_RUNTIME_BLOCKED_RECONCILIATION_REQUIRED": ("RUNTIME_FAILURE", "ERROR"),
         "EMERGENCY_CLOSE_ALERT": ("PROTECTION_FAILURE", "ERROR"),
+        "S2_HOST_BINDING_UNAVAILABLE": ("HOST_BINDING_UNAVAILABLE", "ERROR"),
         "S2_SOURCE_OR_LEDGER_UNAVAILABLE": ("QUALIFIED_INPUT_UNAVAILABLE", "WARNING"),
     }
     if state in alerts:
@@ -193,3 +194,13 @@ def register_scheduler(scheduler, tick, *, enabled=False, health=None):
         max_instances=1, coalesce=True, misfire_grace_time=2, replace_existing=True,
     )
     return True
+
+
+def register_host_scheduler(scheduler, runtime):
+    """Require both private execution and an existing alert consumer at host startup."""
+    tick = getattr(runtime, "tick", None)
+    health = getattr(runtime, "health", None)
+    if not callable(tick) or not callable(health):
+        report_state("S2_HOST_BINDING_UNAVAILABLE")
+        return False
+    return register_scheduler(scheduler, tick, enabled=True, health=health)

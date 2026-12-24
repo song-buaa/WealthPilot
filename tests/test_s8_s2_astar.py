@@ -791,3 +791,72 @@ def test_default_off_cycle_never_requests_owner_books(factory, owner_receipts):
                          qualify=lambda *_: pytest.fail("no candidate qualified"), status=lambda state: state)
     assert cycle(False) == "PAUSED_RECOVERY_ONLY" and not touched
     assert cycle(True) == "NO_QUALIFIED_ENTRY" and touched == ["native"]
+
+
+@pytest.mark.parametrize("mode", ["off", "no_consumer", "bound"])
+def test_backend_lifespan_registers_only_bound_s2_runtime(monkeypatch, mode, caplog):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from apscheduler.schedulers import asyncio as apscheduler
+    from fastapi import FastAPI
+    from backend.core import demo_mode, env
+    from backend.services.action import m6_execution_job, m6_signal_job, order_poller
+    from backend.services.action.brokers import mock
+    from backend.services.daily_wealth import service as daily_wealth
+    from backend.services.portfolio_history import daily_state, weekly_job
+    from backend.services.weekly_investment import daily_report_job
+    from app import fx_service
+
+    monkeypatch.setattr(env, "load_project_environment", lambda _: None)
+    from backend import main
+
+    monkeypatch.setattr(main, "startup", Mock())
+    monkeypatch.setattr(main.action_api, "_cached_adapter", None)
+    monkeypatch.setattr(main, "_settings", SimpleNamespace(ibkr_account=None))
+    monkeypatch.setattr(demo_mode, "PUBLIC_DEMO_MODE", False)
+    monkeypatch.setenv("BROKER_MODE", "mock")
+    monkeypatch.setenv("WEALTHPILOT_SQLITE_CONTRACT", "isolated")
+    monkeypatch.setenv("WEALTHPILOT_S2_SCHEDULER_ENABLED", "0" if mode == "off" else "1")
+    for name in ("GUOJIN_NATIVE_CONFIG", "WEALTHPILOT_CONSUMPTION_SYNC_CONFIG",
+                 "WEALTHPILOT_ANALYSIS_PREPARE_TOKEN_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(mock, "get_mock_adapter", Mock())
+    monkeypatch.setattr(mock, "shutdown_mock_adapter", Mock())
+    monkeypatch.setattr(order_poller, "scan_orphan_orders", Mock(return_value=0))
+    poller = SimpleNamespace(start=AsyncMock(), stop=AsyncMock())
+    monkeypatch.setattr(order_poller, "OrderPoller", Mock(return_value=poller))
+    monkeypatch.setattr(fx_service, "configured_daily_path", Mock(return_value=None))
+    monkeypatch.setattr(daily_wealth, "bind_capture", Mock(return_value=None))
+    for module in (daily_state, weekly_job, daily_report_job, m6_signal_job, m6_execution_job):
+        monkeypatch.setattr(module, "register_scheduler", Mock())
+
+    jobs = {}
+    scheduler = SimpleNamespace(add_job=lambda handler, *_, id, **__: jobs.setdefault(id, handler),
+                                start=Mock(), shutdown=Mock())
+    monkeypatch.setattr(apscheduler, "AsyncIOScheduler", Mock(return_value=scheduler))
+
+    app = FastAPI()
+    tick = Mock(side_effect=lambda *, status: status("EMERGENCY_CLOSE_ALERT"))
+    receiver = Mock()
+    app.state.s2_private_runtime = SimpleNamespace(tick=tick, health=None if mode == "no_consumer" else receiver)
+
+    async def start_and_stop():
+        async with main.lifespan(app):
+            scheduler.start.assert_called_once()
+            m6_signal_job.register_scheduler.assert_called_once()
+            m6_execution_job.register_scheduler.assert_called_once()
+            tick.assert_not_called()
+            receiver.assert_not_called()
+            if mode == "bound":
+                jobs["s2_usdm_qualification"]()
+                receiver.assert_called_once_with(
+                    {"component": "s2_usdm", "code": "PROTECTION_FAILURE", "severity": "ERROR"}
+                )
+            else:
+                assert "s2_usdm_qualification" not in jobs
+        scheduler.shutdown.assert_called_once()
+
+    asyncio.run(start_and_stop())
+    assert ("code=HOST_BINDING_UNAVAILABLE" in caplog.text) == (mode == "no_consumer")
