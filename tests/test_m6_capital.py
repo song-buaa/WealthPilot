@@ -74,3 +74,54 @@ def test_earn_principal_remains_strategy_equity_without_becoming_spot_funds():
     assert len(reconciled_capital(opening_receipt,deposits,inv,cash_total="81",**kwargs)) == 2
     with pytest.raises(ValueError,match="CASH_BRIDGE"):
         reconciled_capital(opening_receipt,deposits,inv,cash_total="111",**kwargs)
+
+
+def test_s2_bank_legs_are_owned_and_idempotent_not_external_principal(monkeypatch):
+    from dataclasses import replace
+    from backend.services.action import m6_capital
+    from backend.services.action.m6_monthly import net_principal, prefunded_cash
+
+    class ReadOnly:
+        def get(self, path, params):
+            assert path == "/api/v3/account"
+            return {"uid": 123, "accountType": "SPOT"}
+
+    pages = {k: ([{"total": 0}] if t else [[]]) for k, _, t in _routes()}
+    monkeypatch.setattr(m6_capital, "collect_interval", lambda *_: pages)
+
+    def leg(route, ref, at, amount, before, after):
+        raw = dict(status="CONFIRMED", asset="USDT", type=route, tranId=ref, amount=amount, timestamp=at)
+        pages[route] = [{"total": 1, "rows": [raw]}]
+        return dict(owner=[4, "123"], asset="USDT", native_ref=str(ref), amount=amount,
+                    operation="SPOT_TO_UM" if route == "MAIN_UMFUTURE" else "UM_TO_SPOT",
+                    funding_mode="MANUAL_PREFUND", attribution="S2_ONLY",
+                    opening_at=at-10, closing_at=at+20, other_activity=False, history_complete=True, status="SETTLED",
+                    before=dict(spot=before[0], um=before[1], earn="0"),
+                    after=dict(spot=after[0], um=after[1], earn="0"),
+                    native_receipt_sha256="1"*64, allocation_receipt_sha256="2"*64)
+
+    out = leg("MAIN_UMFUTURE", 65, 1200, "75", ("200", "0"), ("125", "75"))
+    back = leg("UMFUTURE_MAIN", 66, 1500, "15", ("125", "75"), ("140", "60"))
+    def capture(proofs):
+        return settled_deposits(ReadOnly(), "123", 1000, 2000, portfolio_id=4, prefund_proofs=proofs)[0]
+
+    moves = capture([out, back])
+    base = CapitalMovement("opening", "OPENING_ALLOCATION", "200", 900, True)
+    pending = CapitalMovement("month-01", "EXTERNAL_DEPOSIT", "25", 2100, True)
+    deposit = replace(pending, effective_at=1700)
+    assert net_principal([base, *moves, pending], as_of=2000) == 200
+    assert prefunded_cash([*moves, *moves], as_of=2000) == 60
+    qualified = reconciled_capital({"account":"123", "event":base.__dict__},
+                                  [*moves, *moves, deposit, deposit], {"net_trade_usdt":Decimal(0)},
+                                  account="123", cash_total="165", now=2000)
+    assert net_principal(qualified, as_of=2000) == 225
+    with pytest.raises(ValueError, match="UNCLASSIFIED"):
+        capture(())
+    for rejected in ([out | {"owner": [4, "999"]}, back],
+                     [out | {"attribution": "FOREIGN_UM"}, back],
+                     [out | {"amount": "74"}, back]):
+        with pytest.raises(ValueError):
+            capture(rejected)
+    pages["MAIN_UMFUTURE"][0]["rows"][0]["status"] = "PENDING"
+    with pytest.raises(ValueError, match="SOURCE_UNQUALIFIED"):
+        capture([out, back])

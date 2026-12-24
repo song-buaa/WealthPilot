@@ -11,7 +11,7 @@ from backend.services.broker_sync.binance.earn import _page
 from .m6_authorization import runtime_reader
 from .m6_earn import Transfer, buy_redemption, idle_subscription, journal, settle, subscription_terms
 from .m6_inventory import inventory
-from .m6_monthly import current_target, net_principal
+from .m6_monthly import current_target, net_principal, prefunded_cash
 from .m6_signal_job import clock_ms
 from .spot_sizing import calculate_intent, fingerprint, number
 
@@ -282,7 +282,9 @@ def projected_buy(signal, evidence, result, now):
     principal = number(evidence["account_receipt"].get("m6_earn_principal",0))
     if not principal or not bounded or not result.get("risk_result") or not result["risk_result"].passed:
         return None
-    target = current_target(signal,snapshot,net_external_principal=net_principal(evidence["capital_events"],as_of=now),now=now)
+    events = evidence["capital_events"]
+    target = current_target(signal, snapshot, net_external_principal=net_principal(events, as_of=now),
+                            now=now, s2_prefunded=prefunded_cash(events, as_of=now))
     if target["signal"] is None:
         return None
     projected = replace(snapshot,account_free_usdt=str(number(snapshot.account_free_usdt)+principal))
@@ -322,6 +324,12 @@ def redeem_for_buy(factory, portfolio_id, account, signal, evidence, result, *, 
         required_cash=number(before["spot_free"])+gap,owned_redeemable=principal,
         quota=before["earn_total"],cap=principal if sweeps_all_idle(config) else config["max_transfer"])
     if not amount:
+        intent = result.get("intent")
+        # A verified zero under the existing cap creates no funding claim.
+        # The qualified Spot BUY can still use its actual free cash.
+        if (intent and intent["side"] == "BUY"
+                and prefunded_cash(evidence.get("capital_events", ()), as_of=now)):
+            return None
         return "EARN_REDEMPTION_LIMIT"
     end = int(datetime.fromtimestamp(now/1000,timezone.utc).replace(minute=5,second=0,microsecond=0).timestamp()*1000)
     transfer = Transfer(portfolio_id,account,product,"redeem",format(amount,"f"),signal.opportunity,

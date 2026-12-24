@@ -11,6 +11,9 @@ from .spot_sizing import FrozenSignal, fingerprint, number
 
 METHOD = "S8-R3.4-M6:d43451ab89d163c49f127fe34fff5ef56d9cd050"
 ZERO = Decimal(0)
+PREFUND_ROUTES = {"MAIN_UMFUTURE": 1, "UMFUTURE_MAIN": -1}
+PREFUND_CAP = Decimal("105")
+PREFUND_PREFIX = "s2-prefund:"
 
 
 @dataclass(frozen=True)
@@ -67,7 +70,7 @@ def target_weight(signal: MonthlySignal, *, equity, net_external_principal):
     return gross/value
 
 
-def current_target(signal: MonthlySignal, snapshot, *, net_external_principal, now):
+def current_target(signal: MonthlySignal, snapshot, *, net_external_principal, now, s2_prefunded=ZERO):
     """Compute the exact target at the actual execution clock, not on frozen history."""
     if not signal.opens_at <= now < signal.expires_at:
         return {"reason": "OUTSIDE_M6_WINDOW", "signal": None}
@@ -76,7 +79,12 @@ def current_target(signal: MonthlySignal, snapshot, *, net_external_principal, n
     equity = number(snapshot.cash_total) + number(snapshot.allocated_btc)*number(snapshot.mark, positive=True)
     if not equity:
         return {"reason": "NO_SETTLED_STRATEGY_CAPITAL", "signal": None}
-    weight = target_weight(signal, equity=equity, net_external_principal=net_external_principal)
+    # Recreate the target before the known internal reallocation. Its cash
+    # stays outside Snapshot and all execution/risk limits.
+    basis = equity + number(s2_prefunded)
+    weight = target_weight(signal, equity=basis, net_external_principal=net_external_principal)
+    if basis != equity:
+        weight = min(Decimal(1), weight*basis/equity)
     return {"reason": "TARGET_ONLY", "signal": FrozenSignal(
         "M6", METHOD, signal.opportunity, signal.signal_at, signal.signal_at,
         signal.expires_at, True, str(weight)), "market_signal_digest": fingerprint(signal.__dict__)}
@@ -121,6 +129,29 @@ def net_principal(events, *, as_of):
     if principal < ZERO:
         raise ValueError("M6_CAPITAL_PRINCIPAL_NEGATIVE")
     return principal
+
+
+def prefunded_cash(events, *, as_of):
+    """Outstanding verified S2 allocation for the M6 target basis only."""
+    seen = {}
+    for event in events:
+        if not event.event_ref.startswith(PREFUND_PREFIX):
+            continue
+        _, route, ref = event.event_ref.split(":")
+        if (event.kind != "INTERNAL_TRANSFER" or route not in PREFUND_ROUTES or not ref.isascii()
+                or not ref.isdecimal() or event.settled is not True
+                or type(event.effective_at) is not int or not 0 < event.effective_at <= as_of):
+            raise ValueError("M6_S2_PREFUND_UNQUALIFIED")
+        if ref in seen and seen[ref] != event:
+            raise ValueError("M6_S2_PREFUND_CONFLICT")
+        seen[ref] = event
+    outstanding = ZERO
+    for event in sorted(seen.values(), key=lambda row: (row.effective_at, int(row.event_ref.rsplit(":", 1)[1]))):
+        route = event.event_ref.split(":")[1]
+        outstanding += PREFUND_ROUTES[route]*number(event.amount, positive=True)
+        if not ZERO <= outstanding <= PREFUND_CAP:
+            raise ValueError("M6_S2_PREFUND_OUT_OF_SCOPE")
+    return outstanding
 
 
 @dataclass(frozen=True)

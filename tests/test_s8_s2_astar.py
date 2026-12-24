@@ -1095,7 +1095,7 @@ def prefund_receipts(owner_receipts):
     authority, native, allocation = owner_receipts
     authority.update(funding_mode=MANUAL_PREFUND, source=MANUAL_PREFUND_SOURCE,
                      operations=list(ORDER_OPERATIONS), cap_usdt="250")
-    native.update(transfer_allowed=False, um_available="110", symbols=[eth_contract()],
+    native.update(transfer_allowed=False, um_available="110", non_s2_um_excluded=True, symbols=[eth_contract()],
                   configurations=[dict(symbol="ETHUSDT", marginType="ISOLATED", leverage=1)])
     native["wallet_settled"]["um"] = "140"
     allocation["shared_sleeves"]["um"] = "140"
@@ -1188,7 +1188,9 @@ def test_manual_prefund_priority_observable_before_signal(factory, prefund_recei
     assert run_cycle(factory, OWNER, no_io, clock=lambda: stamp, enabled=True, input_at=source,
                      restore=no_io, qualify=no_io, status=lambda s: report_state(s, receiver), wallet=no_io) == "M6_PRIORITY"
     no_io.assert_not_called()
-    receiver.assert_called_once_with({"component": "s2_usdm", "code": "M6_PRIORITY", "severity": "WARNING"})
+    assert [call.args[0]["code"] for call in receiver.call_args_list] == (
+        ["PREFUND_M6_GAP_UNKNOWN", "M6_PRIORITY"] if case in {"unknown_gap", "pending"} else ["M6_PRIORITY"]
+    )
 
 
 def test_manual_prefund_admission_uses_90_percent_and_reserved_once():
@@ -1251,7 +1253,7 @@ def test_manual_prefund_no_wallet_writes_even_on_partial_or_flat(factory, prefun
         venue.execute_once.assert_not_called()
     if exists:
         wallet.observe.assert_not_called()
-        assert "S2_PREFUND_M6_MANUAL_REVIEW" in statuses
+        assert "S2_PREFUND_M6_GAP_UNKNOWN" in statuses
     if case == "flat":
         assert "S2_PREFUND_CLOSE_EVIDENCE_REQUIRED" in statuses
     if case == "low_um":
@@ -1322,3 +1324,55 @@ def test_manual_prefund_flat_receipt_releases_slot_on_next_cycle(factory, proof_
     native.execute_once.assert_not_called()
     wallet.observe.assert_not_called()
     wallet.execute_once.assert_not_called()
+
+
+def test_prefund_not_due_is_distinct_from_unknown_and_foreign_wallet(prefund_receipts):
+    from backend.services.action.s2_owner_inputs import project_entry_book
+    from backend.services.action.spot_sizing import fingerprint
+    auth, native, allocation = prefund_receipts
+    def read():
+        allocation["native_digest"] = fingerprint(native)
+        return project_entry_book(OWNER, now=NOW, authority=auth, native=native, allocation=allocation)
+    allocation["m6_gap"] = None
+    assert read()[0]["m6_gap"] is None
+    allocation["m6_gap_status"] = "NOT_DUE"
+    book, _ = read()
+    assert book["m6_gap"] == "0" and book["eligible_cash"] == "105"
+    native["non_s2_um_excluded"] = False
+    with pytest.raises(ValueError, match="NON_STRATEGY_UM"):
+        read()
+
+
+def test_manual_return_notifies_once_until_confirmed_clear(factory, prefund_receipts):
+    from unittest.mock import Mock
+    from backend.services.action.s2_owner_inputs import bind_entry_reader
+    from backend.services.action.s2_scheduler import register_scheduler, run_cycle
+
+    authority, native, allocation = prefund_receipts
+    allocation.update(m6_gap="8", s2_idle_returnable_usdt="5")
+    never = Mock(side_effect=AssertionError("no broker or wallet writes"))
+    receiver = Mock()
+    source = bind_entry_reader(OWNER, clock=lambda: NOW, authority_read=lambda *_: authority,
+                               native_read=lambda *_: native, allocation_read=lambda *_: allocation, signal_read=lambda *_: [])
+    def tick(*, status):
+        return run_cycle(factory, OWNER, never, clock=lambda: NOW, enabled=True, input_at=source, restore=never,
+                         qualify=never, status=status, wallet=never)
+    scheduler = Mock()
+    assert register_scheduler(scheduler,tick,enabled=True,health=receiver)
+    run = scheduler.add_job.call_args.args[0]
+    run()
+    run()
+    allocation["m6_gap"] = None
+    run()
+    allocation["m6_gap"] = "8"
+    run()
+    allocation["m6_gap"] = "0"
+    run()
+    allocation["m6_gap"] = "8"
+    run()
+    notices = [c.args[0] for c in receiver.call_args_list if c.args[0]["code"]=="PREFUND_M6_MANUAL_REVIEW"]
+    assert notices == [{"code":"PREFUND_M6_MANUAL_REVIEW","severity":"WARNING",
+                        "component":"s2_usdm","returnable_usdt":"5"}]*2
+    unknown, = [c.args[0] for c in receiver.call_args_list if c.args[0]["code"]=="PREFUND_M6_GAP_UNKNOWN"]
+    assert "returnable_usdt" not in unknown
+    never.assert_not_called()

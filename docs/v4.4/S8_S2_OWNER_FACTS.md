@@ -59,3 +59,15 @@
 - 手动模式总预算取 105 USDT、正式授权、扣除 M6 和其他保留后的共享资金、S2 已清合约分袋四者最小值。适用原 90% 缓冲及现有占用扣减一次，行业格点前再受原生已扣占用的可用余额限制。执行前仍须从钱包 Owner 读同户、同机会、同个案并带 MANUAL_PREFUND 的新鲜凭证，且实际归属 S2 的合约净可用够付约束费用。没有真实到账证据时不填可用额。105 是上限，不能作为授权金额或余额。
 - M6 月初保护窗口、正缺口、缺口未知及资金未决停新增，区分 M6_PRIORITY 与需人工回收检查的 PREFUND_M6_MANUAL_REVIEW。合格原存量继续保护、撤其余单与按原风险退出，不为回款凭空发起强制资金腿。平仓核销后资金留 U 本位，仍沿原终态证据解除占用，不自动回流。无自动申赎、转入、补款或转出。正式接收器实收、资金和签发另验。
 - 4.1 存量读取器在终态时附 order_reconciliation 原生证据，须与 position 同时间、同样本和同终态，含原 client_id/native_ref、owner、asset，明确 terminal、reconciled、flat、remaining=0、history_complete 和 no_siblings。只有原观测门禁及此证据均真实时，沿原 durable RECONCILED 结清入场认领，当前轮不补单，下个合格决策时点释放席位。缺证告警并保留占用，资金留 U 本位。
+
+## R03 实际 M6 优先与已清内部调拨
+
+按 [PO 补充决定](https://github.com/song-buaa/WealthPilot-Delivery/issues/27#issuecomment-8029201816)，首次核额可在月前进行。4.5 可在同截点、当前保留齐备时提供 m6_gap_status=NOT_DUE，与当前资金缺证分开。原月初窗口、正缺口和未决停新增。4.1 的 non_s2_um_excluded=true 要有原生资金、挂单和持仓隔离证据，未知或未剥离的外部仓及赠金不能进入 S2 分袋。
+
+4.5 可提供 s2_idle_returnable_usdt，须已清、无 S2 占用，且不超过该户实际可用额和 S2 分袋。提示金额取已证正缺口、无占用的可转闲资与正式上限三者最小值，只提示本人处理。真实缺口未知时使用 PREFUND_M6_GAP_UNKNOWN，且无金额。回收提示同一调度进程只提示一次，确认缺口清零后允许再次提示。原说明的三字段状态适用于其他事件。进程重启及真实收件未验。
+
+M6 复用现有分页查询、同户身份和三钱包精确对账。仅数字划转号、USDT、CONFIRMED、MAIN_UMFUTURE 或 UMFUTURE_MAIN 与 Owner 凭证对应时消费。[Binance Universal Transfer History](https://developers.binance.com/en/docs/catalog/core-trading-wallet/api/rest-api/asset#query-user-universal-transfer-history-user_data)
+
+Owner 候选输入为 SQLite 合同相邻的 0600 s2-m6-prefund-settlements.json。封套字段是 schema=wp.s2.m6-prefund-settlements.v1、owner=[portfolio_id, account]、proofs。每条由 4.1、4.5 核实，提供 native_ref、owner、asset=USDT、operation、amount、opening_at、closing_at、before/after 的 spot/um/earn、status=SETTLED、history_complete=true、other_activity=false、funding_mode=MANUAL_PREFUND、attribution=S2_ONLY，以及 native_receipt_sha256 和 allocation_receipt_sha256。文件和原件保留私域，按原 Owner 流程安装。当前未安装。
+
+已证划出减少现货、已证划回增加现货，同一原生编号只计一次，未回净额不得为负或大于 105。未回额只用于还原 M6 原策略目标。订单仍按实际现货现金、原费用及最小额和 ACTIVE 风控裁剪。原信号确实要求的减仓保留。未签发的外部分袋、不守恒和未决划转拒绝。只有实到账清算的合格新增本金改变 M6 本金。Earn 收益与内部调拨排除。隔离证据不作为真实划转、启用、成交或收件验收。

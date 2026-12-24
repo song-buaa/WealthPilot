@@ -8,7 +8,7 @@ from backend.services.broker_sync.binance.sync_service import BinanceSyncService
 from backend.services.allocation_service import _assembled_policy_assets
 from backend.services.investment_policy.btc_governance import ExposureEvidence, Position, Funding, StrategyBudgetEvidence, OpenOrder
 from backend.services.investment_policy.runtime import assets_qualified
-from .m6_capital import _opening, opening, settled_deposits, reconciled_capital, capital_history, checkpoint
+from .m6_capital import _opening, opening, settled_deposits, reconciled_capital, capital_history, checkpoint, read_prefund_proofs
 from .m6_signal_job import clock_ms
 from .spot_order_execution import AllocationEvidence, capture_spot_account, create_runtime_adapter, prepare_monthly_policy
 from .spot_sizing import Snapshot, Quote, Limits, PendingOrder, calculate_intent, number, fingerprint, floor_units
@@ -222,8 +222,9 @@ def read_capital(factory, portfolio_id, account, service, receipt, authority, in
 
     if pending:
         raise ValueError("M6_EARN_SETTLEMENT_PENDING")
+    prefund_proofs = read_prefund_proofs(portfolio_id, account)
     if not saved:
-        if not initialize:
+        if prefund_proofs or not initialize:
             raise ValueError("M6_CAPITAL_OPENING_UNQUALIFIED")
         if earn_principal:
             from .m6_earn_runtime import wallet
@@ -240,7 +241,8 @@ def read_capital(factory, portfolio_id, account, service, receipt, authority, in
     if cutoff<start:
         raise ValueError("M6_CAPITAL_OBSERVATION_REGRESSED")
     if cutoff>start:
-        deposits,digest=settled_deposits(service.client,account,start,cutoff)
+        deposits,digest=settled_deposits(service.client,account,start,cutoff,
+                                         portfolio_id=portfolio_id,prefund_proofs=prefund_proofs)
         fresh=capture_spot_account(service)
         if (fresh["orders"] or fresh["balance_inventory"]!=receipt["balance_inventory"]
                 or not 0<=fresh["observed_at"]-cutoff<=MAX_AGE_MS):

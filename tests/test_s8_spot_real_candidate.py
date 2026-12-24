@@ -839,3 +839,55 @@ def test_quant_credentials_reuse_private_file_without_normal_key(tmp_path,monkey
     creds.chmod(0o644)
     with pytest.raises(ValueError,match='SHARED_PRIVATE_OWNER_REQUIRED'):
         BinanceSpotExecution.from_runtime(validate_claim=lambda *a:False,runtime_authorized=True)
+
+
+def test_m6_prefund_changes_spendable_cash_not_target_or_sell_direction(active, monkeypatch):
+    from types import SimpleNamespace
+    from backend.services.action import independent_spot_risk as scope
+    from backend.services.action.m6_monthly import CapitalMovement
+    from backend.services.action.spot_order_execution import prepare_monthly_policy
+    from tests.test_s8_m6_monthly import BASE, signal
+
+    context = policy_fixture().context
+    auth = {"authorization_ref": "approved"}
+    monkeypatch.setattr(scope, "active_scope", lambda _: (context, SimpleNamespace()))
+    monkeypatch.setattr("backend.services.action.m6_authorization.runtime_reader", lambda *a, **k: auth)
+    risk = {"policy_reference": context["policy_reference"], "risk_diagnostic": {
+        "status": "UNKNOWN", "asset_issues": ["POLICY_FULL_INVESTABLE_DENOMINATOR_UNVERIFIED"]},
+        "concentration": {"snapshot_id": "current", "btc": {}}}
+    _, b, q, l = candidate()
+    l = replace(l, policy_ref=context["policy_reference"]["bundle_sha256"])
+    q = replace(q, min_notional="5")
+    frozen = signal()
+    base = CapitalMovement("opening", "OPENING_ALLOCATION", "200", BASE, True)
+    sent = CapitalMovement("s2-prefund:MAIN_UMFUTURE:11", "INTERNAL_TRANSFER", "100", NOW-2000, True)
+
+    def run(cash, held, events, frozen_signal=frozen):
+        balance = replace(b, allocated_btc=held, cash_total=cash, account_free_usdt=cash)
+        equity = Decimal(cash)+Decimal(held)*Decimal(b.mark)
+        limits = replace(l, max_exposure_usdt=str(equity), max_order_usdt=str(equity))
+        receipt = {"account": balance.account, "observed_at": balance.observed_at, "orders_observed_at": NOW-500,
+                   "balance_inventory": [
+                       {"asset": "BTC", "free": balance.account_free_btc, "quantity": balance.total_account_btc},
+                       {"asset": "USDT", "free": cash, "quantity": cash}], "orders": []}
+        allocation = replace(proof(balance), receipt_sha256=fingerprint(receipt))
+        return prepare_monthly_policy(7, frozen_signal, balance, q, limits, NOW,
+            capital_events=events, allocation_proof=allocation, account_receipt=receipt,
+            exposure=None, fx_usdt_cny="7", sell_price_ceiling="1000000",
+            independent_context=risk, strategy_authority=auth)
+
+    before = run("110", ".0018", [base])
+    after = run("10", ".0018", [base, sent])
+    for result in (before, after):
+        assert result["intent"]["side"] == "BUY"
+        assert Decimal(result["intent"]["desired_btc"]) == Decimal(".002")
+        assert result["intent"]["net_external_principal"] == "200"
+        assert result["intent"]["market_signal_digest"] == before["intent"]["market_signal_digest"]
+    assert Decimal(after["intent"]["quantity"]) < Decimal(before["intent"]["quantity"])
+    assert Decimal(after["intent"]["reserve_usdt"]) <= 10
+    assert run("100", ".0020", [base])["reason"] == "AT_TARGET"
+    assert run("0", ".0020", [base, sent])["reason"] == "AT_TARGET"
+    assert run("0", ".0020", [base])["intent"]["side"] == "SELL"
+    assert run("0", ".0020", [base, sent], replace(frozen, long=False))["intent"]["side"] == "SELL"
+    print("legacy intent -> full BUY -> cash-limited BUY:", before["intent"]["quantity"], after["intent"]["quantity"],
+          "reserved", after["intent"]["reserve_usdt"], "; same existing BTC -> AT_TARGET")

@@ -211,3 +211,30 @@ def test_full_idle_requires_explicit_auto_mode_with_no_fixed_reserve_or_expiry()
     assert sweeps_all_idle({"mode":"AUTO","sweep_all_idle":True})
     assert deadline({"expires_at_ms":None},100,200)==100
     assert deadline({"expires_at_ms":50},100,200)==50
+
+
+def test_known_earn_cap_allows_prefund_limited_spot_buy_without_transfer(factory, monkeypatch):
+    from types import SimpleNamespace
+    from backend.services.action import m6_earn_runtime as earn
+    from backend.services.action.m6_monthly import CapitalMovement
+    from tests.test_s8_m6_monthly import WINDOW, signal
+
+    handler = "backend.services.broker_sync.binance.sync_service.BinanceSyncService"
+    monkeypatch.setattr(handler, lambda: SimpleNamespace(account_id="123", client=object()))
+    monkeypatch.setattr("backend.services.action.spot_order_execution.capture_spot_account", lambda _: {})
+    monkeypatch.setattr(earn, "projected_buy", lambda *_: Decimal("4"))
+    monkeypatch.setattr(earn, "authority", lambda *_: {"mode":"AUTO", "product":"p", "max_transfer":"1"})
+    monkeypatch.setattr(earn, "journal", lambda *_: (Decimal("5"), Decimal("0"), "p", None))
+    monkeypatch.setattr(earn, "wallet", lambda *_: {"spot_free":"10", "redeemable":True, "earn_total":"5"})
+    def forbidden(*args, **kwargs):
+        pytest.fail("no funding claim or exchange transport is authorized in this replay")
+    monkeypatch.setattr("backend.services.action.spot_order_execution.create_runtime_adapter", forbidden)
+    evidence = {"snapshot":SimpleNamespace(account_free_usdt="10"),
+                "capital_events":[CapitalMovement("s2-prefund:MAIN_UMFUTURE:77","INTERNAL_TRANSFER","50",WINDOW-100,True)]}
+    intent = {"intent":{"side":"BUY"}}
+    args = (factory, 1, "123", signal())
+    assert earn.redeem_for_buy(*args, evidence, intent, clock=lambda: WINDOW) is None
+    assert earn.redeem_for_buy(*args, evidence | {"capital_events":[]}, intent,
+                              clock=lambda: WINDOW) == "EARN_REDEMPTION_LIMIT"
+    monkeypatch.setattr(earn, "journal", lambda *_: (Decimal("5"), Decimal("0"), "p", object()))
+    assert earn.redeem_for_buy(*args, evidence, intent, clock=lambda: WINDOW) == "EARN_RECONCILIATION_PENDING"

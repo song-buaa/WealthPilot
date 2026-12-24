@@ -1,14 +1,15 @@
 """Owner-scoped opening allocation and exact settlement-to-cash reconciliation."""
 from dataclasses import asdict
-from decimal import Decimal
 import json
+import os
+from pathlib import Path
 import re
 
 from sqlalchemy import text
 
 from backend.services.broker_sync.binance.client import verify_spot_identity
 from backend.services.portfolio_history.spot_wallet_archive import collect_interval, _routes, _rows
-from .m6_monthly import CapitalMovement, net_principal
+from .m6_monthly import CapitalMovement, PREFUND_PREFIX, PREFUND_ROUTES, net_principal, prefunded_cash
 from .models import AuditLog
 from .spot_sizing import canonical, fingerprint, number
 
@@ -61,8 +62,53 @@ def opening(session, portfolio_id, account, receipt, *, authority, inventory, el
     return data
 
 
-def settled_deposits(client, account, lower, upper):
-    """All official allowed Spot wallet routes, complete pages and exact native IDs.
+def read_prefund_proofs(portfolio_id, account):
+    """Consume privately installed 4.1/4.5 settlement evidence, never UM balances."""
+    from app.shared_sqlite import private_file
+    contract = os.environ.get("WEALTHPILOT_SQLITE_CONTRACT")
+    if not contract:
+        return ()
+    path = Path(contract).parent / "s2-m6-prefund-settlements.json"
+    if not path.exists() and not path.is_symlink():
+        return ()
+    payload = json.loads(private_file(path, 0o600).read_bytes())
+    if (payload.get("schema") != "wp.s2.m6-prefund-settlements.v1"
+            or payload.get("owner") != [portfolio_id, account]
+            or not isinstance(payload.get("proofs"), list)):
+        raise ValueError("M6_S2_PREFUND_OWNER_MISMATCH")
+    return payload["proofs"]
+
+
+def _prefund_event(route, raw, proofs, owner, lower, upper):
+    from .s2_execution import verify_transfer
+    ref = str(raw.get("tranId") or "")
+    at = raw.get("timestamp")
+    matches = [p for p in proofs if p.get("native_ref") == ref]
+    if (len(matches) != 1 or owner is None or not re.fullmatch(r"[0-9]{1,30}", ref)
+            or raw.get("type") != route or raw.get("asset") != "USDT" or raw.get("status") != "CONFIRMED"
+            or type(at) is not int or not lower <= at < upper):
+        raise ValueError("M6_S2_PREFUND_SOURCE_UNQUALIFIED")
+    proof = matches[0]
+    if (proof.get("funding_mode") != "MANUAL_PREFUND" or proof.get("attribution") != "S2_ONLY"
+            or not all(isinstance(proof.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", proof[key])
+                       for key in ("native_receipt_sha256", "allocation_receipt_sha256"))
+            or type(proof.get("opening_at")) is not int or type(proof.get("closing_at")) is not int
+            or not proof["opening_at"] <= at <= proof["closing_at"] <= upper):
+        raise ValueError("M6_S2_PREFUND_OWNER_UNQUALIFIED")
+    amount = number(raw["amount"], positive=True)
+    action = "SPOT_TO_UM" if route == "MAIN_UMFUTURE" else "UM_TO_SPOT"
+    verify_transfer(action, amount, proof, owner=owner, native_ref=ref, client_id=None)
+    return CapitalMovement(f"{PREFUND_PREFIX}{route}:{ref}", "INTERNAL_TRANSFER", str(amount), at, True)
+
+
+def _allowed_movement(event):
+    return event.kind == "EXTERNAL_DEPOSIT" or (
+        event.kind == "INTERNAL_TRANSFER" and event.event_ref.startswith(PREFUND_PREFIX)
+    )
+
+
+def settled_deposits(client, account, lower, upper, *, portfolio_id=None, prefund_proofs=()):
+    """Read qualified deposits and separately attributed S2 legs.
 
     Other movement types remain unqualified for this automatic strategy ledger;
     a detected cash discrepancy also refuses the result, rather than inferring
@@ -80,6 +126,15 @@ def settled_deposits(client, account, lower, upper):
         evidence.append(fingerprint([start, end, pages]))
         for label, _, transfer in _routes():
             rows = _rows(pages[label], transfer)
+            if label in PREFUND_ROUTES and rows and prefund_proofs:
+                for raw in rows:
+                    event = _prefund_event(label, raw, prefund_proofs,
+                                           [portfolio_id, account] if portfolio_id is not None else None,
+                                           start, end)
+                    if event.event_ref in found and found[event.event_ref] != event:
+                        raise ValueError("M6_CAPITAL_EVENT_CONFLICT")
+                    found[event.event_ref] = event
+                continue
             if label != "deposit" and rows:
                 raise ValueError("M6_CAPITAL_UNCLASSIFIED_MOVEMENT")
             for raw in rows if label == "deposit" else ():
@@ -93,11 +148,12 @@ def settled_deposits(client, account, lower, upper):
                     raise ValueError("M6_CAPITAL_DEPOSIT_UNQUALIFIED")
                 event = CapitalMovement("binance:deposit:"+ref,"EXTERNAL_DEPOSIT",
                                         str(number(raw["amount"], positive=True)),settled,True)
-                if ref in found and found[ref] != event:
+                if event.event_ref in found and found[event.event_ref] != event:
                     raise ValueError("M6_CAPITAL_EVENT_CONFLICT")
-                found[ref] = event
+                found[event.event_ref] = event
         start = end
-    return tuple(sorted(found.values(), key=lambda row: (row.effective_at, row.event_ref))), fingerprint(evidence)
+    events = tuple(sorted(found.values(), key=lambda row: (row.effective_at, row.event_ref)))
+    return events, fingerprint([evidence, prefund_proofs] if prefund_proofs else evidence)
 
 
 def reconciled_capital(opening_receipt, deposits, inventory, *, account, cash_total, now, earn_principal=0, earn_spot_rewards=0):
@@ -107,12 +163,12 @@ def reconciled_capital(opening_receipt, deposits, inventory, *, account, cash_to
     base = CapitalMovement(**opening_receipt["event"])
     if base.kind != "OPENING_ALLOCATION" or not base.settled or not base.effective_at <= now:
         raise ValueError("M6_CAPITAL_OPENING_UNQUALIFIED")
-    if any(event.kind != "EXTERNAL_DEPOSIT" or not event.settled
+    if any(not _allowed_movement(event) or event.settled is not True
            or not base.effective_at <= event.effective_at <= now for event in deposits):
         raise ValueError("M6_CAPITAL_DEPOSIT_UNQUALIFIED")
     events = [base, *deposits]
     expected = (net_principal(events, as_of=now) + inventory["net_trade_usdt"]
-                - number(earn_principal) + number(earn_spot_rewards))
+                - number(earn_principal) + number(earn_spot_rewards) - prefunded_cash(events, as_of=now))
     if expected != number(cash_total):
         raise ValueError("M6_CAPITAL_CASH_BRIDGE_UNQUALIFIED")
     return events
@@ -136,7 +192,7 @@ def capital_history(session, portfolio_id, account, opening_receipt):
             raise ValueError("M6_CAPITAL_CHECKPOINT_CONFLICT")
         for item in payload["deposits"]:
             event=CapitalMovement(**item)
-            if (event.kind!="EXTERNAL_DEPOSIT" or not event.settled
+            if (not _allowed_movement(event) or event.settled is not True
                     or not start<=event.effective_at<payload["end"]):
                 raise ValueError("M6_CAPITAL_CHECKPOINT_CONFLICT")
             deposits.append(event)
