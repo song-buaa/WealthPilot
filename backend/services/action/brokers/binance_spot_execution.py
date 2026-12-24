@@ -103,6 +103,8 @@ class BinanceSpotExecution(BrokerAdapter):
             raise ValueError("SPOT_WINDOW_EXPIRED")
         if before_transport is not None:
             before_transport()
+        if deadline_ms is not None and int(self._clock()*1000) >= deadline_ms:
+            raise ValueError("SPOT_WINDOW_EXPIRED")
         try:
             status, _, raw = self._transport(method, path, query, headers)
             if status != 200:
@@ -119,20 +121,22 @@ class BinanceSpotExecution(BrokerAdapter):
             raise ValueError("BINANCE_SPOT_PERMISSION_UNKNOWN")
         return account
 
-    def transfer_earn_cash(self, factory, transfer, *, qualify):
+    def transfer_earn_cash(self, factory, transfer, *, qualify, opening=None, verify_wallet=None):
         """Use the dedicated owner credential and the append-only Earn claim."""
         from ..m6_earn import Transfer, dispatch_once
 
         if not isinstance(transfer, Transfer) or transfer.account != self._account_id:
             raise ValueError("M6_EARN_TRANSFER_UNQUALIFIED")
         self._identity()
+        if verify_wallet is not None and verify_wallet() is not True:
+            raise ValueError("M6_EARN_WALLET_CHANGED")
         return dispatch_once(
             factory, transfer, qualify=qualify,
             send=lambda method, path, params: self._send(
                 method, path, params, deadline_ms=transfer.deadline_ms, earn_transfer=transfer,
                 before_transport=lambda: self._require_active_earn_authority(qualify, transfer),
             ),
-            clock=lambda: int(self._clock() * 1000),
+            clock=lambda: int(self._clock() * 1000), opening=opening,
         )
 
     @staticmethod

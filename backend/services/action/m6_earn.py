@@ -80,7 +80,7 @@ def _key(transfer):
     return fingerprint([transfer.portfolio_id, transfer.account, transfer.operation, transfer.opportunity])
 
 
-def dispatch_once(factory, transfer, *, qualify, send, clock):
+def dispatch_once(factory, transfer, *, qualify, send, clock, opening=None):
     """Persist the exact claim before POST. A timeout is query-only, even after restart.
 
     The sender is a private authenticated transport. Qualification binds the
@@ -113,7 +113,7 @@ def dispatch_once(factory, transfer, *, qualify, send, clock):
             return matching[-1]["state"], matching[-1].get("broker_id")
         if open_keys:
             return "PRIOR_TRANSFER_REQUIRES_RECONCILIATION", None
-        record = {"key": key, "owner": owner, "transfer": claim, "state": "CLAIMED"}
+        record = {"key": key, "owner": owner, "transfer": claim, "state": "CLAIMED", "opening": opening}
         session.add(AuditLog(event_type=EVENT, payload=canonical(record)))
         session.commit()
 
@@ -137,18 +137,19 @@ def dispatch_once(factory, transfer, *, qualify, send, clock):
     return "ACCEPTED", broker_id
 
 
-def settle(factory, transfer, *, native_record, opening, closing):
+def settle(factory, transfer, *, native_record, opening, closing, rewards=()):
     """Accept only exact history plus a reconciled, freshly verified two-wallet observation.
 
     Opening and closing evidence come from the account owner, never from an
     advisory quote, order response, or a caller-supplied report.
     """
     if any(row["account"] != transfer.account or row["product"] != transfer.product
-           for row in (opening, closing)) or closing["observed_at"] <= opening["observed_at"]:
+           for row in (opening, closing)) or closing["observed_at"] <= opening["observed_at"] \
+            or any(opening.get(key) != closing.get(key) for key in ("orders_sha","locked_usdt")):
         raise ValueError("M6_EARN_SETTLEMENT_SCOPE")
     subscribe = transfer.operation == "subscribe"
     id_field = "purchaseId" if subscribe else "redeemId"
-    if (native_record.get("productId") != transfer.product
+    if ((native_record.get("productId") or native_record.get("projectId")) != transfer.product
             or native_record.get("status") != ("SUCCESS" if subscribe else "PAID")
             or number(native_record.get("amount")) != number(transfer.amount)):
         raise ValueError("M6_EARN_SETTLEMENT_SCOPE")
@@ -156,9 +157,10 @@ def settle(factory, transfer, *, native_record, opening, closing):
         opening["spot_free"], opening["earn_total"], closing["spot_free"], closing["earn_total"],
         subscriptions=[native_record] if subscribe else [],
         redemptions=[] if subscribe else [native_record],
-        rewards=[],
+        rewards=rewards,
     )
-    if result["qualification"] != "CONDITIONAL_NATIVE_RECONCILIATION":
+    if (result["qualification"] != "CONDITIONAL_NATIVE_RECONCILIATION"
+            or result["reward_identity_coverage"] != "UNIQUE_OBSERVED"):
         raise ValueError("M6_EARN_SETTLEMENT_UNVERIFIED")
     with factory() as session:
         session.execute(text("BEGIN IMMEDIATE"))
@@ -166,10 +168,11 @@ def settle(factory, transfer, *, native_record, opening, closing):
                     if (row := json.loads(log.payload))["key"] == _key(transfer)]
         if (not matching or matching[-1]["state"] not in {"ACCEPTED", "SETTLED"}
                 or matching[-1]["transfer"] != asdict(transfer)
-                or matching[-1]["broker_id"] != str(native_record.get(id_field))):
+                or matching[-1]["broker_id"] != str(native_record.get(id_field))
+                or matching[-1].get("opening") not in (None, opening)):
             raise ValueError("M6_EARN_SETTLEMENT_IDENTITY")
         accepted = matching[-1]
-        proof = fingerprint([native_record, opening, closing])
+        proof = fingerprint([native_record, opening, closing, rewards])
         if accepted["state"] == "SETTLED":
             if accepted["proof"] != proof:
                 raise ValueError("M6_EARN_SETTLEMENT_CONFLICT")
@@ -178,3 +181,26 @@ def settle(factory, transfer, *, native_record, opening, closing):
         session.add(AuditLog(event_type=EVENT, payload=canonical(settled)))
         session.commit()
         return settled
+
+
+def journal(session, portfolio_id, account):
+    """Current internal principal, independently identified Spot rewards and the outstanding claim."""
+    rows = {}
+    for log in session.query(AuditLog).filter_by(event_type=EVENT).order_by(AuditLog.id):
+        row = json.loads(log.payload)
+        if row["owner"] == [portfolio_id, account]:
+            rows[row["key"]] = row
+    settled = [row for row in rows.values() if row["state"] == "SETTLED"]
+    pending = [row for row in rows.values() if row["state"] != "SETTLED"]
+    products = {row["transfer"]["product"] for row in rows.values()}
+    if len(pending) > 1 or len(products) > 1:
+        raise ValueError("M6_EARN_JOURNAL_CONFLICT")
+    principal = sum((number(row["transfer"]["amount"]) *
+                     (1 if row["transfer"]["operation"] == "subscribe" else -1)
+                     for row in settled), Decimal(0))
+    if principal < 0:
+        raise ValueError("M6_EARN_PRINCIPAL_CONFLICT")
+    spot_rewards = sum((Decimal(row["spot_delta"]) + number(row["transfer"]["amount"]) *
+                        (1 if row["transfer"]["operation"] == "subscribe" else -1)
+                        for row in settled), Decimal(0))
+    return principal, spot_rewards, next(iter(products), None), next(iter(pending), None)

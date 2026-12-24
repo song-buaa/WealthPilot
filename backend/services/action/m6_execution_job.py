@@ -60,7 +60,8 @@ def ensure_strategy(session, portfolio_id, account, intent, opportunity):
 
 
 def execute_once(factory, portfolio_id, account, *, evidence_reader, adapter_factory,
-                 authority_reader=runtime_reader, policy_check=qualified_policy, clock=clock_ms):
+                 authority_reader=runtime_reader, policy_check=qualified_policy, clock=clock_ms,
+                 fund_buy=None):
     """Read one on-time signal; consume same-clock qualified Owner evidence and dispatch once.
 
     `evidence_reader` is an internal source-owner implementation, never request
@@ -97,6 +98,25 @@ def execute_once(factory, portfolio_id, account, *, evidence_reader, adapter_fac
     if opportunity_now(now) != opportunity:
         return "OUTSIDE_M6_WINDOW"
     result = prepare_monthly_policy(portfolio_id, signal, now=now, **evidence)
+    if fund_buy is not None and number(evidence.get("account_receipt", {}).get("m6_earn_principal", 0)):
+        funding = fund_buy(signal, evidence, result)
+        if funding is not None:
+            if funding != "EARN_SETTLED_REBUILD":
+                return funding
+            now = clock()
+            if opportunity_now(now) != opportunity:
+                return "OUTSIDE_M6_WINDOW"
+            current_authority = authority_reader(portfolio_id,account,now_ms=now)
+            if not current_authority or current_authority["authorization_ref"] != authority["authorization_ref"]:
+                return "M6_AUTHORITY_OR_RISK_CHANGED"
+            evidence = evidence_reader(portfolio_id,account,signal,current_authority,prior)
+            now = clock()
+            if opportunity_now(now) != opportunity:
+                return "OUTSIDE_M6_WINDOW"
+            if (evidence is None or number(evidence["snapshot"].allocated_btc) != prior["allocated_btc"]
+                    or evidence["snapshot"].account != account):
+                return "M6_OWNER_EVIDENCE_UNAVAILABLE"
+            result = prepare_monthly_policy(portfolio_id,signal,now=now,**evidence)
     intent = result.get("intent")
     if intent is None:
         return result["reason"]
@@ -141,6 +161,8 @@ def register_scheduler(scheduler, factory, portfolio_id):
     from functools import partial
     from backend.core.env import normalized_optional_env
     from .m6_owner_inputs import evidence_reader
+    from .m6_earn_runtime import idle_tick, recover_pending, redeem_for_buy
+    from .m6_earn import journal
     from .spot_order_execution import create_runtime_adapter
 
     def configured_account():
@@ -154,10 +176,31 @@ def register_scheduler(scheduler, factory, portfolio_id):
             return
         try:
             state = execute_once(factory,portfolio_id,account,
-                evidence_reader=partial(evidence_reader,factory),adapter_factory=create_runtime_adapter)
+                evidence_reader=partial(evidence_reader,factory,warm_earn=lambda: earn_recovery(account)),
+                adapter_factory=create_runtime_adapter,fund_buy=partial(redeem_for_buy,factory,portfolio_id,account))
             logger.info("M6 monthly execution: %s",state)
         except (ValueError, OSError, TypeError, KeyError, ArithmeticError):
             logger.warning("M6 monthly execution refused or reconciliation required")
+
+    def earn_recovery(account):
+        with factory() as session:
+            if journal(session,portfolio_id,account)[3] is None:
+                return
+        from backend.services.broker_sync.binance.sync_service import BinanceSyncService
+        from .spot_order_execution import capture_spot_account
+        service = BinanceSyncService()
+        if service.account_id != account:
+            raise ValueError("M6_EARN_OWNER_MISMATCH")
+        recover_pending(factory,portfolio_id,account,service,capture_spot_account,now=clock_ms())
+        return True
+
+    def idle():
+        account = configured_account()
+        if account:
+            try:
+                logger.info("M6 Earn idle: %s",idle_tick(factory,portfolio_id,account))
+            except (ValueError,OSError,TypeError,KeyError,ArithmeticError):
+                logger.warning("M6 Earn idle refused or reconciliation required")
 
     def recovery():
         account = configured_account()
@@ -176,7 +219,13 @@ def register_scheduler(scheduler, factory, portfolio_id):
             recover(factory,portfolio_id,account,adapter_factory=create_runtime_adapter)
         except (ValueError, OSError, TypeError, KeyError, ArithmeticError):
             logger.warning("M6 existing claim recovery unavailable")
+        try:
+            earn_recovery(account)
+        except (ValueError, OSError, TypeError, KeyError, ArithmeticError):
+            logger.warning("M6 Earn existing claim recovery unavailable")
 
+    scheduler.add_job(idle,"cron",id="m6_earn_idle",hour=2,minute=10,timezone="UTC",max_instances=1,
+                      coalesce=True,misfire_grace_time=10,replace_existing=True)
     scheduler.add_job(tick,"cron",id="m6_monthly_execution",day=1,hour=1,minute="0-4",second="5,35",
                       timezone="UTC",max_instances=1,coalesce=True,misfire_grace_time=3,replace_existing=True)
     scheduler.add_job(recovery,"interval",minutes=1,id="m6_claim_recovery",max_instances=1,

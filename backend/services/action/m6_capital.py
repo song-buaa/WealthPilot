@@ -27,7 +27,7 @@ def _opening(session, portfolio_id, account):
     return found[0] if found else None
 
 
-def opening(session, portfolio_id, account, receipt, *, authority, inventory, eligible_reserved_usdt="0"):
+def opening(session, portfolio_id, account, receipt, *, authority, inventory, eligible_reserved_usdt="0", earn_principal=0, earn_spot_rewards=0):
     """Persist original opening USDT from the exact account receipt, once.
 
     Approved legacy reservations are counted only when independently bound;
@@ -40,8 +40,11 @@ def opening(session, portfolio_id, account, receipt, *, authority, inventory, el
     balance = [r for r in receipt["balance_inventory"] if r["asset"] == "USDT"]
     if len(balance) != 1:
         raise ValueError("M6_CAPITAL_OPENING_UNQUALIFIED")
-    value = number(balance[0]["free"]) + number(eligible_reserved_usdt)
-    if value > number(balance[0]["quantity"]):
+    spot = number(balance[0]["free"]) + number(eligible_reserved_usdt)
+    if spot > number(balance[0]["quantity"]) or number(earn_spot_rewards) > spot:
+        raise ValueError("M6_CAPITAL_OPENING_UNQUALIFIED")
+    value = spot + number(earn_principal) - number(earn_spot_rewards)
+    if earn_principal and number(receipt.get("m6_earn_principal", 0)) != number(earn_principal):
         raise ValueError("M6_CAPITAL_OPENING_UNQUALIFIED")
     session.rollback()
     session.execute(text("BEGIN IMMEDIATE"))
@@ -97,7 +100,7 @@ def settled_deposits(client, account, lower, upper):
     return tuple(sorted(found.values(), key=lambda row: (row.effective_at, row.event_ref))), fingerprint(evidence)
 
 
-def reconciled_capital(opening_receipt, deposits, inventory, *, account, cash_total, now):
+def reconciled_capital(opening_receipt, deposits, inventory, *, account, cash_total, now, earn_principal=0, earn_spot_rewards=0):
     """Exact USDT bridge: opening + qualified flows + actual M6 trade deltas."""
     if opening_receipt["account"] != account:
         raise ValueError("M6_CAPITAL_OWNER_MISMATCH")
@@ -108,7 +111,8 @@ def reconciled_capital(opening_receipt, deposits, inventory, *, account, cash_to
            or not base.effective_at <= event.effective_at <= now for event in deposits):
         raise ValueError("M6_CAPITAL_DEPOSIT_UNQUALIFIED")
     events = [base, *deposits]
-    expected = net_principal(events, as_of=now) + inventory["net_trade_usdt"]
+    expected = (net_principal(events, as_of=now) + inventory["net_trade_usdt"]
+                - number(earn_principal) + number(earn_spot_rewards))
     if expected != number(cash_total):
         raise ValueError("M6_CAPITAL_CASH_BRIDGE_UNQUALIFIED")
     return events
@@ -142,7 +146,7 @@ def capital_history(session, portfolio_id, account, opening_receipt):
 
 
 def checkpoint(session, portfolio_id, account, opening_receipt, *, start, end, previous,
-               deposits, source_digest, account_receipt, inventory):
+               deposits, source_digest, account_receipt, inventory, earn_principal=0, earn_spot_rewards=0):
     if end==start:
         return
     if (end<start or not source_digest or account_receipt["account"]!=account
@@ -157,7 +161,7 @@ def checkpoint(session, portfolio_id, account, opening_receipt, *, start, end, p
     if len(cash)!=1 or number(cash[0]["locked"]):
         raise ValueError("M6_CAPITAL_CHECKPOINT_UNQUALIFIED")
     reconciled_capital(opening_receipt,old+tuple(deposits),inventory,account=account,
-                       cash_total=cash[0]["free"],now=end)
+                       cash_total=cash[0]["free"],now=end,earn_principal=earn_principal,earn_spot_rewards=earn_spot_rewards)
     payload={"start":start,"end":end,"previous":previous,"deposits":[asdict(event) for event in deposits],
              "source_sha256":source_digest,"account_receipt_sha256":fingerprint(account_receipt),
              "inventory_sha256":inventory["receipt_sha256"]}

@@ -111,3 +111,54 @@ def test_subscription_terms_pins_one_live_product_and_reads_quota():
     assert subscription_terms(client) == ("USDT001", Decimal("0.01"), Decimal("100"))
     with pytest.raises(ValueError, match="PARAMETER_REJECTED"):
         client.get(EARN_PREFIX + "personalLeftQuota", {"productId": "BTC001"})
+
+
+def test_wallet_requires_exact_product_and_preserves_open_order(monkeypatch):
+    from backend.services.action import m6_earn_runtime as runtime
+
+    calls = []
+    def page(*args):
+        calls.append(args)
+        return {"rows":[{"productId":"USDT001","autoSubscribe":False,"collateralAmount":"0",
+                         "totalAmount":"21","canRedeem":True}]}
+    monkeypatch.setattr(runtime,"_page",page)
+    receipt={"account":"123","observed_at":120,"orders":[],
+             "balance_inventory":[{"asset":"USDT","free":"50","locked":"0"}]}
+    assert runtime.wallet(None,receipt,"USDT001")["redeemable"]
+    with pytest.raises(ValueError,match="SPOT_RESERVED"):
+        runtime.wallet(None,receipt | {"orders":[{"native_id":"1"}]},"USDT001")
+    assert len(calls) == 1
+
+
+def test_real_format_redeem_record_binds_both_wallets_and_journal(factory):
+    from backend.services.action.m6_earn import journal
+    transfer = Transfer(1,"123","USDT001","subscribe","10","2026-12-24","a"*64,200)
+    opening={"account":"123","product":"USDT001","observed_at":100,"spot_free":"100","earn_total":"0"}
+    closing=opening | {"observed_at":160,"spot_free":"90","earn_total":"10"}
+    dispatch_once(factory,transfer,opening=opening,qualify=lambda _:True,
+                  send=lambda *_:{"purchaseId":77,"success":True},clock=lambda:101)
+    settle(factory,transfer,native_record={"purchaseId":77,"productId":"USDT001","asset":"USDT",
+           "amount":"10","sourceAccount":"SPOT","status":"SUCCESS"},opening=opening,closing=closing)
+    with factory() as session:
+        assert journal(session,1,"123") == (Decimal(10),Decimal(0),"USDT001",None)
+    next_transfer = Transfer(1,"123","USDT001","redeem","2","2027-01-01","a"*64,300)
+    dispatch_once(factory,next_transfer,opening=closing,qualify=lambda _:True,
+                  send=lambda *_:{"redeemId":88,"success":True},clock=lambda:180)
+    settle(factory,next_transfer,native_record={"redeemId":88,"projectId":"USDT001","asset":"USDT",
+            "amount":"2","destAccount":"SPOT","status":"PAID"},opening=closing,
+            closing=closing | {"observed_at":200,"spot_free":"92","earn_total":"8"})
+    with factory() as session:
+        assert journal(session,1,"123") == (Decimal(8),Decimal(0),"USDT001",None)
+
+
+def test_existing_reservation_can_be_bound_without_releasing_order():
+    from backend.services.action.m6_earn_runtime import reservation
+    order = {"native_id": 77,"symbol":"BTCUSDT:SPOT","side":"BUY","order_type":"LIMIT",
+             "time_in_force":"GTC","status":"NEW","remaining_quantity":"0.002","limit_price":"50000"}
+    receipt = {"orders":[order]}
+    cash, sha, refs = reservation(receipt,["77"])
+    assert cash == Decimal("100") and refs == ["77"]
+    assert reservation({"orders":[order | {"unused":"change"}]},["77"])[1] == sha
+    assert reservation({"orders":[order | {"remaining_quantity":"0.001"}]},["77"])[1] != sha
+    with pytest.raises(ValueError,match="SPOT_RESERVED"):
+        reservation(receipt,[])
