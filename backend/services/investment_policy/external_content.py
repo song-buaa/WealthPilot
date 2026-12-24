@@ -260,10 +260,16 @@ def derive_revision(base, previous_philosophy, previous_policy, philosophy, poli
     denominator = base.allocation.denominator
     from .short_direction import NOTICE, ShortDirection, revised_policy
     from .independent_spot import IndependentSpotStrategy, EDITS as SPOT_EDITS, revised_policy as spot_revision
+    from .strategy_earn import NOTICE as EARN_NOTICE, StrategyEarn, revised_policy as revise_earn
+    earn_change = False
     short_change = False
     independent_change = False
     manual_guidance = {}
-    if NOTICE.encode() in policy and getattr(base, "short_direction", None) is None:
+    if EARN_NOTICE.encode() in policy and getattr(base, "strategy_earn", None) is None:
+        if philosophy != previous_philosophy or policy != revise_earn(old_raw) or not hasattr(base, "btc_governance"):
+            raise PolicyError("STRATEGY_EARN_MUST_BE_STANDALONE")
+        earn_change = True
+    elif NOTICE.encode() in policy and getattr(base, "short_direction", None) is None:
         if philosophy != previous_philosophy or policy != revised_policy(old_raw):
             raise PolicyError("SHORT_SCOPE_MUST_BE_STANDALONE")
         short_change = True
@@ -320,6 +326,11 @@ def derive_revision(base, previous_philosophy, previous_policy, philosophy, poli
     independent_scope=IndependentSpotStrategy() if independent_change else getattr(base,"independent_spot_strategy",None)
     if independent_scope is not None:
         fields["independent_spot_strategy"]=independent_scope
+    earn_scope = StrategyEarn() if earn_change else getattr(base, "strategy_earn", None)
+    if earn_scope is not None:
+        if EARN_NOTICE.encode() not in policy:
+            raise PolicyError("STRATEGY_EARN_SCOPE_MISSING")
+        fields["strategy_earn"] = earn_scope
     if hasattr(base, "btc_governance"):
         from .btc_governance import SECTIONS
         snapshot = ExternalBtcSnapshot(**fields, btc_governance=base.btc_governance.model_dump() | {
@@ -328,7 +339,9 @@ def derive_revision(base, previous_philosophy, previous_policy, philosophy, poli
         snapshot = ExternalSnapshot(**fields)
     changes = {"executable_thresholds":{key:{"before":pct(prior_rules[key].threshold), "after":pct(value)}
                for key,value in changed_rules.items()}, "descriptive_diff":{}}
-    if short_change:
+    if earn_change:
+        changes["strategy_earn"] = earn_scope.model_dump(mode="json")
+    elif short_change:
         changes["short_direction"] = short_scope.model_dump(mode="json")
     elif independent_change:
         changes["independent_spot_strategy"]=independent_scope.model_dump(mode="json")

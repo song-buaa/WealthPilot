@@ -487,3 +487,39 @@ def test_reviewed_non_applicable_principal_kind_needs_interval_and_yields_to_con
     fact = {"account_ref": "a", "kind": "SECURITY_TRANSFER", "business_date": "2026-12-04",
             "quality": "FACT", "issues": []}
     assert _coverage("a", [receipt], [fact], a, b)["principal_coverage"] == "PARTIAL"
+
+
+def test_bound_earn_reward_reaches_period_inputs_once_without_complete_returns(database):
+    import json
+    from services.broker_sync.models import PositionSnapshotRun
+    from backend.services.portfolio_history.period_performance_contracts import PeriodInputsV1
+    path, contract, _ = database
+    start, end = date(2026, 12, 21), date(2026, 12, 22)
+    engine = create_engine(f'sqlite:///{path}')
+    for run, day in ((4, start), (5, end)):
+        clock = daily.boundary(day) - timedelta(hours=2)
+        view = _view(day)
+        view['data_quality']['accounts'][0].update(broker='binance', source='binance_spot_account', last_good_run_id=run)
+        for item in view['data_quality']['security_inputs']:
+            item['broker']='binance'
+        daily.publish(path, contract, 7, daily.project(day, view), reason='DAILY_CAPTURE')
+        rewards = [] if run == 4 else [dict(asset='USDT',productId='p',rewardId=1,type='BONUS',rewards='0.1',time=int(daily.boundary(start).timestamp()*1000))]
+        receipt = dict(usdt_flexible_observation=dict(endpoints={'position':dict(status='OBSERVED_EMPTY',rows=[],observed_at=clock.isoformat()),
+            'history/rewardsRecord':dict(status='OBSERVED' if rewards else 'OBSERVED_EMPTY',rows=rewards,observed_at=clock.isoformat(),page_sha256=['a'*64])}))
+        with Session(engine) as session:
+            session.add(PositionSnapshotRun(id=run,portfolio_id=7,broker='binance',account_id='fixture',status='success',sync_source='api',finished_at=clock.replace(tzinfo=None),context_json=json.dumps(receipt)))
+            session.commit()
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA query_only=ON")
+        connection.exec_driver_sql("BEGIN")
+        with Session(bind=connection) as session:
+            result=read_period_inputs(session,7,start,end)
+            again=read_period_inputs(session,7,start,end)
+    facts=[event for event in result['events'] if event['source_type']=='BINANCE_SPOT' and event['kind']=='INTEREST']
+    assert len(facts)==1 and facts[0]['native_amount']=='0.1' and facts[0]['cny_amount'] is None
+    assert facts[0]['event_ref'] in {row['event_ref'] for row in again['events']}
+    assert PeriodInputsV1.model_validate(result)
+    source=next(row for row in result['sources'] if row['source']=='BINANCE_SPOT')
+    assert 'BINANCE_EARN_PERIOD_ACTIVITY_UNVERIFIED' in source['reasons']
+    assert source['accounts'][0]['principal_coverage'] != 'COMPLETE'
+    engine.dispose()

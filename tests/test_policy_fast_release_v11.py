@@ -214,6 +214,22 @@ def test_real_v4_archive_reissues_exact_btc_content_in_isolation(isolated, tmp_p
     l1, _ = preview(publisher,SCOPE,from_snapshot(after),trust["listings"],code_sha=CODE)
     run_publish(publisher,l1,sign(key,l1),trust,tmp_path)
     assert parse_snapshot(current(publisher)["snapshot"]).btc_governance.eligible_instrument == "UNLEVERAGED_SPOT"
+    from backend.services.investment_policy.strategy_earn import revised_policy
+    ph, old_policy = sources_for(publisher)
+    new_policy = revised_policy(old_policy)
+    earn = preview_content(publisher, SCOPE, (ph, new_policy), code_sha=CODE)
+    assert earn["operation"] == "PUBLISH_L3"
+    assert earn["changes"]["strategy_earn"]["execution_authorized"] is False
+    with pytest.raises(PolicyError):
+        preview_content(publisher, SCOPE, (ph, new_policy + b"\nunauthorized"), code_sha=CODE)
+    run(isolated, tmp_path, earn, (ph, new_policy))
+    earn_snapshot = parse_snapshot(current(publisher)["snapshot"])
+    assert earn_snapshot.strategy_earn.asset == "USDT"
+    assert earn_snapshot.btc_governance.stablecoin_yield == "NOT_AUTHORIZED"
+    assert from_snapshot(earn_snapshot) == from_snapshot(after)
+    l1, _ = preview(publisher, SCOPE, from_snapshot(earn_snapshot), trust["listings"], code_sha=CODE)
+    run_publish(publisher, l1, sign(key, l1), trust, tmp_path)
+    assert parse_snapshot(current(publisher)["snapshot"]).strategy_earn == earn_snapshot.strategy_earn
 
 
 def test_cli_one_confirmed_reference_routes_by_frozen_candidate(isolated, tmp_path, monkeypatch, capsys):

@@ -90,6 +90,7 @@ def unvalued_source_assets(connection, portfolio_id):
         "AND broker='binance' AND sync_source='api' AND status='success' ORDER BY rowid DESC"),
         {"pid": portfolio_id}).mappings()
     import json
+    from decimal import Decimal
     seen, result = set(), []
     for row in rows:
         if row["account_id"] in seen:
@@ -103,6 +104,20 @@ def unvalued_source_assets(connection, portfolio_id):
             result.append({"broker": "binance", "account_ref": ref, **{k:item.get(k) for k in (
                 "asset", "symbol", "quantity", "free", "locked", "valuation", "market_value_cny",
                 "reason_code", "last_good_retained")}})
+        # Earn is a different wallet. Until the account-level timing and
+        # formal asset classification are qualified, keep any amount visible
+        # as a gap instead of overstating the complete current net asset value.
+        from backend.services.broker_sync.binance.earn import read_reference, public_observation
+        earned = read_reference(connection, portfolio_id, row["account_id"])
+        if earned is not None:
+            observation = public_observation(earned["observation"])
+            amount = observation.get("earn_native_total")
+            position = observation.get("endpoints", {}).get("position", {})
+            if amount is None or Decimal(amount) != 0 or position.get("status") not in {"OBSERVED", "OBSERVED_EMPTY"} or earned["freshness"] != "STORED_OBSERVATION_ONLY":
+                result.append(dict(broker="binance", account_ref=ref, asset="USDT", symbol="USDT-EARN:CRYPTO",
+                    quantity=amount, free=None, locked=None, valuation="UNKNOWN", market_value_cny=None,
+                    reason_code="BINANCE_EARN_VALUATION_RECONCILIATION_REQUIRED",
+                    last_good_retained=position.get("status") == "LAST_GOOD_NOT_CURRENT"))
     for account in guojin_cash_gaps(connection, portfolio_id):
         from backend.services.action.ownership import stored_account_ref
         from types import SimpleNamespace
