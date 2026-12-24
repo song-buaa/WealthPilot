@@ -39,14 +39,30 @@ def authority(portfolio_id, account, now):
             or not isinstance(config.get("approval_ref"), str) or not config["approval_ref"].strip()
             or not re_product(config.get("product"))):
         raise ValueError("M6_EARN_AUTHORITY_UNQUALIFIED")
-    for key in ("max_principal", "max_transfer", "spot_reserve"):
-        number(config[key], positive=True)
-    if number(config["max_transfer"]) > number(config["max_principal"]):
+    full_idle = sweeps_all_idle(config)
+    if config.get("sweep_all_idle", False) is not full_idle:
         raise ValueError("M6_EARN_AUTHORITY_UNQUALIFIED")
     start, stop = config["not_before_ms"], config["expires_at_ms"]
-    if type(start) is not int or type(stop) is not int or not start <= now < stop:
+    if full_idle:
+        if stop is not None or any(key in config for key in ("max_principal", "max_transfer", "spot_reserve")):
+            raise ValueError("M6_EARN_AUTHORITY_UNQUALIFIED")
+    else:
+        for key in ("max_principal", "max_transfer", "spot_reserve"):
+            number(config[key], positive=True)
+        if type(stop) is not int or number(config["max_transfer"]) > number(config["max_principal"]):
+            raise ValueError("M6_EARN_AUTHORITY_UNQUALIFIED")
+    if type(start) is not int or now < start or (stop is not None and now >= stop):
         return None
     return config | {"digest": fingerprint(config), "spot": spot}
+
+
+def sweeps_all_idle(config):
+    return config.get("mode") == "AUTO" and config.get("sweep_all_idle") is True
+
+
+def deadline(config, *bounds):
+    stop = config["expires_at_ms"]
+    return min(*bounds, stop) if stop is not None else min(bounds)
 
 
 def re_product(value):
@@ -130,7 +146,7 @@ def send(factory, adapter, transfer, config, opening, read_wallet, *, clock=cloc
         current = authority(candidate.portfolio_id,candidate.account,clock())
         return (current is not None and current["digest"] == config["digest"] == candidate.authority_ref
                 and current["product"] == candidate.product
-                and number(candidate.amount) <= number(current["max_transfer"]))
+                and (sweeps_all_idle(current) or number(candidate.amount) <= number(current["max_transfer"])))
     return adapter.transfer_earn_cash(factory,transfer,qualify=qualify,opening=opening,
         verify_wallet=lambda: read_wallet() == {k:v for k,v in opening.items() if k != "observed_at"})
 
@@ -179,16 +195,20 @@ def idle_tick(factory, portfolio_id, account, *, clock=clock_ms):
     actual = number(before["earn_total"])
     if actual < principal or (product is None and actual):
         raise ValueError("M6_EARN_PRINCIPAL_UNQUALIFIED")
-    quote, limits, _, _ = quote_and_limits(service.client,policy_ref=config["policy_ref"],equity=equity_cash,clock=clock)
-    reserve = max(number(config["spot_reserve"]),number(quote.min_notional)*(1+number(limits.max_fee_rate)))
+    if sweeps_all_idle(config):
+        reserve, cap = Decimal(0), number(before["spot_free"])
+    else:
+        quote, limits, _, _ = quote_and_limits(service.client,policy_ref=config["policy_ref"],equity=equity_cash,clock=clock)
+        reserve = max(number(config["spot_reserve"]),number(quote.min_notional)*(1+number(limits.max_fee_rate)))
+        cap = min(number(config["max_transfer"]),max(Decimal(0),number(config["max_principal"])-principal))
     amount = idle_subscription(band_open=True,spot_free=before["spot_free"],owned_settled=before["spot_free"],
         reserve=reserve,venue_minimum=minimum,quota=quota,
-        cap=min(number(config["max_transfer"]),max(Decimal(0),number(config["max_principal"])-principal)))
+        cap=cap)
     amount = amount.quantize(UNIT,rounding=ROUND_DOWN)
     if amount < minimum:
         return "EARN_NO_IDLE_CASH"
     transfer = Transfer(portfolio_id,account,product_read,"subscribe",format(amount,"f"),
-                        stamp.date().isoformat(),config["digest"],min(now+60_000,config["expires_at_ms"]))
+                        stamp.date().isoformat(),config["digest"],deadline(config,now+60_000))
     if proof:
         with factory() as session:
             checkpoint(session,portfolio_id,account,inventory=owned,account_receipt=receipt,**proof)
@@ -244,7 +264,7 @@ def trial_tick(factory, portfolio_id, account, *, clock=clock_ms):
             raise ValueError("M6_EARN_TRIAL_PRINCIPAL_UNQUALIFIED")
         operation = "subscribe"
     transfer = Transfer(portfolio_id,account,product,operation,format(amount,"f"),attempt,config["digest"],
-                        min(now+60_000,config["expires_at_ms"]))
+                        deadline(config,now+60_000))
     adapter = create_runtime_adapter(factory,portfolio_id,runtime_authorized=True)
     venue_state,_=send(factory,adapter,transfer,config,before,lambda: _fresh_wallet(
         service,capture_spot_account,product,allowed_refs=before["open_refs"]),clock=clock)
@@ -300,12 +320,12 @@ def redeem_for_buy(factory, portfolio_id, account, signal, evidence, result, *, 
         return "EARN_REDEMPTION_UNAVAILABLE"
     amount = buy_redemption(qualified_buy=True,in_window=True,spot_free=before["spot_free"],
         required_cash=number(before["spot_free"])+gap,owned_redeemable=principal,
-        quota=before["earn_total"],cap=config["max_transfer"])
+        quota=before["earn_total"],cap=principal if sweeps_all_idle(config) else config["max_transfer"])
     if not amount:
         return "EARN_REDEMPTION_LIMIT"
     end = int(datetime.fromtimestamp(now/1000,timezone.utc).replace(minute=5,second=0,microsecond=0).timestamp()*1000)
     transfer = Transfer(portfolio_id,account,product,"redeem",format(amount,"f"),signal.opportunity,
-        config["digest"],min(end,signal.expires_at,config["expires_at_ms"],now+60_000,
+        config["digest"],deadline(config,end,signal.expires_at,now+60_000,
                              evidence["quote"].observed_at+result["bounded_limits"].max_age_ms))
     adapter = create_runtime_adapter(factory,portfolio_id,runtime_authorized=True)
     state,_ = send(factory,adapter,transfer,config,before,lambda: _fresh_wallet(service,capture_spot_account,product),clock=clock)
