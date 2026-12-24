@@ -24,6 +24,8 @@ def service_existing(factory, owner, plan, venue, facts, *, now, entries_enabled
         step=facts["quantity_step"], net_release=facts["net_release"],
     )
     action = step["action"]
+    if step.get("protection_failure") and status is not None:
+        status("EMERGENCY_CLOSE_ALERT")
     if action == "ENTRY":
         return "QUERY_ONLY_ALERT"
     if action == "UM_TO_SPOT":
@@ -54,8 +56,6 @@ def service_existing(factory, owner, plan, venue, facts, *, now, entries_enabled
     if action == "RESIZE_OWN_PROTECTION":
         return "S2_PROTECTION_RESIZE_ALERT"
     if "operation" in step:
-        if action == "EMERGENCY_CLOSE_ALERT" and status is not None:
-            status(action)
         payload = intent | {
             "sequence": step["sequence"], "quantity": step["params"]["quantity"],
             "remaining_short": position["position"],
@@ -151,7 +151,7 @@ def wallet_plan(owner, intent, receipt, *, now, returning=False):
     )
 
 
-def report_state(state, health):
+def report_state(state, health=None):
     """Project the stable event to the existing 4.0 consumer without order data."""
     alerts = {
         "PAUSED_RECOVERY_ONLY": ("PAUSED", "INFO"),
@@ -165,10 +165,12 @@ def report_state(state, health):
     }
     if state in alerts:
         code, severity = alerts[state]
-        try:
-            health({"component": "s2_usdm", "code": code, "severity": severity})
-        except (OSError, ValueError, RuntimeError):
-            logger.error("S2_HEALTH_DELIVERY_FAILED code=%s", code)
+        logger.log(getattr(logging, severity), "component=s2_usdm code=%s", code)
+        if health is not None:
+            try:
+                health({"component": "s2_usdm", "code": code, "severity": severity})
+            except (OSError, ValueError, RuntimeError):
+                logger.error("S2_HEALTH_DELIVERY_FAILED code=%s", code)
     return state
 
 
@@ -177,14 +179,14 @@ def register_scheduler(scheduler, tick, *, enabled=False, health=None):
     if enabled is not True:
         return False
 
+    def status(state):
+        return report_state(state, health)
+
     def guarded_tick():
         try:
-            result = tick()
+            tick(status=status)
         except (OSError, ValueError, TypeError, ArithmeticError, KeyError):
-            result = "S2_RUNTIME_BLOCKED_RECONCILIATION_REQUIRED"
-            logger.warning(result)
-        if health is not None:
-            report_state(result, health)
+            status("S2_RUNTIME_BLOCKED_RECONCILIATION_REQUIRED")
 
     scheduler.add_job(
         guarded_tick, "cron", id="s2_usdm_qualification", second="5,20,35,50", timezone="UTC",

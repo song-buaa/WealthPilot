@@ -183,6 +183,11 @@ def service_tick(intent, facts, *, now, paused, m6_gap, managed, step, net_relea
     from .s2_execution import next_action, order_parameters, reclaim
     action = next_action(intent, facts, now=now, paused=paused, m6_gap=m6_gap)
     result = {"action":action, "sample_id":intent["sample_id"]}
+    if action == "EMERGENCY_CLOSE_ALERT" or (
+        action == "CANCEL_ENTRY" and number(facts["position"]) > 0
+        and (facts["protect_state"] == "FAILED" or facts["trigger"] == "LIQUIDATION")
+    ):
+        result["protection_failure"] = True
     if action == "ENTRY" and (managed is not True or paused is not False):
         return result | {"action":"SKIP"}
     if action in {"CANCEL_ENTRY","CANCEL_OWN_SIBLING"}:

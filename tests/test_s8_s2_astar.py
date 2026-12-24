@@ -569,6 +569,58 @@ def test_paused_cycle_protects_partial_even_when_m6_gap_unknown(factory):
     assert calls == [("STOP", "0.3")]
 
 
+@pytest.mark.parametrize(("protection", "consumer_fails"), [
+    ("FAILED", False), ("FAILED", True), ("VERIFIED", False),
+])
+def test_protection_failure_reaches_consumer_when_cancel_succeeds(factory, caplog, protection, consumer_fails):
+    from backend.services.action.s2_scheduler import register_scheduler, run_cycle
+
+    order = claim(factory, OWNER, intent(), "ENTRY", now=NOW, recheck=lambda: True)
+    observe_result(factory, OWNER, order["key"], client_id=order["client_id"], state="ACCEPTED",
+                   native_ref="7", proof={"client_id": order["client_id"], "native_ref": "7"})
+    calls = []
+    jobs = []
+
+    class Native:
+        def execute_once(self, factory, owner, payload, action, *, qualify):
+            assert action == "CANCEL_ENTRY"
+            assert payload["cancel_of"]["key"] == order["key"]
+            calls.append(action)
+            return "ACCEPTED_VERIFY"
+
+    class Scheduler:
+        def add_job(self, call, *args, **kwargs):
+            jobs.append(call)
+
+    def restore(row):
+        return {"m6_gap": None, "quantity_step": ".001", "net_release": "100",
+                "position": fact(position=".3", entered=".3", entry_state="PARTIALLY_FILLED",
+                                 stop_qty=".3", take_qty=".3", protect_state=protection, revision=2, owned_entry_id=row["client_id"])}
+
+    def tick(*, status):
+        return run_cycle(factory, OWNER, Native(), clock=lambda: NOW, enabled=False,
+                         input_at=lambda *_: pytest.fail("paused read"), restore=restore,
+                         qualify=lambda *_: True, status=status)
+
+    delivered = []
+    def consume(event):
+        delivered.append(event)
+        if event["code"] == "PROTECTION_FAILURE":
+            calls.append("ALERT")
+            if consumer_fails:
+                raise OSError("fixture transport unavailable")
+
+    assert not register_scheduler(Scheduler(), tick, health=consume)
+    assert jobs == [] and delivered == []
+    assert register_scheduler(Scheduler(), tick, enabled=True, health=consume)
+    jobs[0]()
+    expected = int(protection == "FAILED")
+    assert calls == ["ALERT"] * expected + ["CANCEL_ENTRY"]
+    assert delivered.count({"component": "s2_usdm", "code": "PROTECTION_FAILURE", "severity": "ERROR"}) == expected
+    assert caplog.text.count("component=s2_usdm code=PROTECTION_FAILURE") == expected
+    assert ("S2_HEALTH_DELIVERY_FAILED code=PROTECTION_FAILURE" in caplog.text) == consumer_fails
+
+
 def test_safe_scheduler_opt_in_and_isolated_status_projection():
     from backend.services.action.s2_scheduler import register_scheduler, report_state
     jobs = []
@@ -579,7 +631,7 @@ def test_safe_scheduler_opt_in_and_isolated_status_projection():
     assert not register_scheduler(Scheduler(), lambda: None, health=health.append)
     assert not jobs
     states = iter(["PAUSED_RECOVERY_ONLY", "QUERY_ONLY_ALERT", "EMERGENCY_CLOSE_ALERT"])
-    assert register_scheduler(Scheduler(), lambda: next(states), enabled=True, health=health.append)
+    assert register_scheduler(Scheduler(), lambda *, status: status(next(states)), enabled=True, health=health.append)
     assert len(jobs) == 1
     for _ in range(3):
         jobs[0]()

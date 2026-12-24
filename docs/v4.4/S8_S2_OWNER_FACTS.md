@@ -37,3 +37,5 @@
 - 钱包 `observe(owner,intent)` 仍使用两秒内同所有者、授权、机会的真实已清 USDT 快照。字段 `owner/authority/sample_id/asset/observed/settled/m6_gap/m6_pending/inflight`，以及 `owned_free_um/owned_free_spot/owned_earn/redeem_quota/transfer_cap/authority_expires`，回流另需 `flat_reconciled`。必须按原资金授权、关联原生唯一标识并回读账实。不因余额静态相同而解除待清状态。
 - 4.0 复跑原隔离停止/保护/结果未知用例，新增 `S2_SOURCE_OR_LEDGER_UNAVAILABLE`。状态输出 `component/code/severity`，无账户、委托、金额或凭据。授权的现有告警渠道绑定和收件验收待 PM，隔离测试使用记录器。
 - 当前 4.5 正式期初与 M6 占用缺证时，输出缺证并保持关闭。无账户配置、资金动作、测试订单或生产部署授权在此接口签发。
+
+- 调度将同一状态接收器传入完整运行周期。保护失败先留告警，即使当步只撤剩余入场单且撤单成功；普通撤单不会报保护失败。事件进入现有服务日志，亦可转交已授权的 4.0 接收器。隔离回归核查了日志与回调。生产接收器是否绑定及实际收件仍需独立验收。
