@@ -111,6 +111,11 @@ def dispatch_once(factory, transfer, *, qualify, send, clock, opening=None):
             if matching[0]["transfer"] != claim:
                 raise ValueError("M6_EARN_TRANSFER_CONFLICT")
             return matching[-1]["state"], matching[-1].get("broker_id")
+        # Serialize only the actual shared USDT settlement window. S2 has
+        # no registered writer; with no S2 claim the existing path is unchanged.
+        from .s2_execution import cash_blocked
+        if cash_blocked(session, transfer.portfolio_id, transfer.account):
+            return "S2_TRANSFER_REQUIRES_RECONCILIATION", None
         if open_keys:
             return "PRIOR_TRANSFER_REQUIRES_RECONCILIATION", None
         record = {"key": key, "owner": owner, "transfer": claim, "state": "CLAIMED", "opening": opening}

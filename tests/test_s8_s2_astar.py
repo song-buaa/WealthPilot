@@ -1,0 +1,424 @@
+"""Isolated R01 rehearsal. The venue receives no requests, including test orders."""
+from datetime import datetime, timezone
+from dataclasses import replace
+from decimal import Decimal as D
+from hashlib import sha256
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from app.database import Base
+from backend.services.action.m6_earn import Transfer, dispatch_once
+from backend.services.action.m6_monthly import CapitalMovement
+from backend.services.action.s2_astar import (
+    POOL, METHOD, HOUR, Plan, select, cash_route, qualified_cash, case_authority, eligibility)
+from backend.services.action.s2_execution import (
+    accounting, cash_blocked, claim, ledger, next_action, observe_result, order_parameters, reclaim)
+from backend.services.action.s2_runtime import prepare_batch, m6_priority, transition
+
+T = int(datetime(2026,12,24,5,tzinfo=timezone.utc).timestamp()*1000)
+NOW = T+180000
+OWNER=[7,"123"]
+CONTRACT=dict(status="TRADING",contract="PERPETUAL",margin="USDT",quote="USDT",
+              order_types=["LIMIT","MARKET","STOP_MARKET","TAKE_PROFIT_MARKET"])
+VENUE={a:dict(tick=".01",lot=".001",minimum=".001",maximum="10000",min_notional="5",
+              gate="QUALIFIED") for a in POOL}
+
+
+@pytest.fixture
+def factory(tmp_path):
+    engine=create_engine(f"sqlite:///{tmp_path/'s2.sqlite'}")
+    Base.metadata.create_all(engine)
+    return sessionmaker(bind=engine)
+
+
+def plan(asset="ETH",stop="102",entry="100"):
+    ref=sha256(f"{asset}:{T}:Astar".encode()).hexdigest()[:24]
+    return Plan(asset,ref,T,entry,stop,"97","d"*64,T+120000)
+
+
+def choose(*plans,now=NOW,occupied=None,principal="360",cash="500",venue=VENUE):
+    return select(plans,now=now,principal=principal,eligible_cash=cash,occupied=occupied or {},venue=venue)
+
+
+def intent():
+    p=choose(plan())[0]
+    p.update(owner=OWNER,authority="b"*64,method=METHOD,liquid_cap="500",sequence=0,expiry=p.pop("expires_at"))
+    return p
+
+
+def fact(**overrides):
+    return dict(asset="ETH",sample_id=plan().sample_id,owner=OWNER,at=NOW,complete=True,exclusive=True,
+                side="SHORT",unknown=False,entry_state="NEW",position="0",entered="0",reduced="0",
+                protect_state="NONE",stop_qty="0",take_qty="0",first_fill=NOW,trigger=None,
+                owned_entry_id="s2-fixture",funds_confirmed=True,settled=False) | overrides
+
+
+def test_fixed_pool_and_account_scope(tmp_path):
+    assert len(POOL)==20 and "BTC" not in POOL
+    assert case_authority(tmp_path,portfolio_id=7,account="123",policy=None,now=NOW) is None
+    assert choose(plan("BTC"))[0]["reason"]=="ASSET_EXCLUDED"
+    for config,hedge,multi in [(("CROSSED",20),True,True),(("ISOLATED",1),False,False),
+                               (("ISOLATED",2),True,False),(("ISOLATED",1),True,True)]:
+        assert eligibility(CONTRACT,config,hedge=hedge,multi_asset=multi,authorized=True)!="QUALIFIED"
+    assert eligibility(CONTRACT,("ISOLATED",1),hedge=True,multi_asset=False,authorized=False)!="QUALIFIED"
+    assert eligibility(CONTRACT,("ISOLATED",1),hedge=True,multi_asset=False,authorized=True)=="QUALIFIED"
+
+
+def test_frozen_sizing_and_exact_buffer():
+    one=choose(plan())[0]
+    assert D(one["target"])==90 and D(one["qty"])==D(".90") and D(one["reserve"])==D("90.126")
+    assert D(choose(plan(stop="105"))[0]["target"])==36
+    assert choose(plan(),cash="100")[0]["reason"]=="CASH_BUFFER"
+    assert choose(plan(),cash="100.14")[0]["reason"]=="PLANNED"
+    assert choose(plan(),principal="1")[0]["reason"]=="VENUE_MIN_OR_MAX"
+    assert choose(plan(),venue={})[0]["reason"]=="VENUE_UNQUALIFIED"
+    for stamp in [T+120000,T+179999,T+24*HOUR]:
+        assert choose(plan(),now=stamp)[0]["reason"]=="SIGNAL_WINDOW_OR_ID"
+    assert choose(replace(plan(),observed=T+180000))[0]["reason"]=="SIGNAL_WINDOW_OR_ID"
+    assert choose(replace(plan(),sample_id="spoof"))[0]["reason"]=="SIGNAL_WINDOW_OR_ID"
+
+
+def test_fcfs_four_no_same_asset_and_no_refill():
+    batch=[plan(a) for a in ("ETH","SOL","DOGE","ALGO","ENA")]
+    out=choose(*batch[::-1])
+    assert [x["sample_id"] for x in out]==sorted(x.sample_id for x in batch)
+    assert [x["reason"] for x in out]==["PLANNED"]*4+["FOUR_SLOTS"]
+    assert choose(plan(),occupied={"ETH":"30"})[0]["reason"]=="SAME_ASSET"
+    with pytest.raises(ValueError,match="DUPLICATE"):
+        choose(plan(),plan())
+    assert len([x for x in choose(*batch,cash="150") if x["reason"]=="PLANNED"])==1
+
+
+def test_no_duplicate_principal_or_allocation():
+    rows=[CapitalMovement("x","OPENING_ALLOCATION","300",1,True),
+          CapitalMovement("y","EXTERNAL_DEPOSIT","80",2,True),
+          CapitalMovement("z","EXTERNAL_WITHDRAWAL","20",3,True),
+          CapitalMovement("release","ORDER_RELEASE","20",4,True),
+          CapitalMovement("move","INTERNAL_TRANSFER","200",5,True)]
+    def check(**edits):
+        return qualified_cash(rows+[rows[1]],**(dict(now=NOW,independent_cap="360",strategy_settled="400",
+            spot_eligible="30",flexible_principal="250",um_owned="120",m6_reserved="100",withheld="20",settled_complete=True)|edits))
+    assert check()==(360,280)
+    with pytest.raises(ValueError,match="BRIDGE"):
+        check(spot_eligible="280")
+    with pytest.raises(ValueError,match="INCOMPLETE"):
+        check(settled_complete=False)
+
+
+def test_exact_gap_and_no_action_before_credit():
+    cash=dict(demand="90.126",spot="20",redeemable="100",quota="200",m6_need=False,
+              idle="0",minimum="1",cap="200")
+    assert cash_route(**cash)==("REDEEM",D("70.126"))
+    assert cash_route(**(cash|{"spot":"90.126"}))==("SPOT_TO_UM",D("90.126"))
+    assert cash_route(**(cash|{"quota":"70"}))[1]==0
+    assert cash_route(**(cash|{"m6_need":True}))[1]==0
+    assert cash_route(**(cash|{"demand":"0","idle":"16"}))==("SUBSCRIBE",16)
+    assert next_action(intent(),fact(entry_state="ABSENT",funds_confirmed=False),now=NOW)=="WAIT_FUNDS"
+
+
+def test_cash_roundtrip_lost_receipt_restart_and_no_double_spend(factory):
+    balances={"spot":D(20),"um":D(0),"earn":D(100)}
+    def move(op,value,seq):
+        ref=intent() | {"amount":value,"sequence":seq}
+        row=claim(factory,OWNER,ref,op,now=NOW,recheck=lambda:True)
+        opening=dict(balances)
+        for k,sign in zip(("spot","um","earn"),{"REDEEM":(1,0,-1),"SPOT_TO_UM":(-1,1,0),
+                                           "UM_TO_SPOT":(1,-1,0),"SUBSCRIBE":(-1,0,1)}[op]):
+            balances[k]+=sign*D(value)
+        assert claim(factory,OWNER,ref,op,now=NOW,recheck=lambda:True) is None
+        proof=dict(owner=OWNER,asset="USDT",operation=op,native_ref=str(seq),client_id=row["client_id"],
+                   status="SETTLED",history_complete=True,other_activity=False,opening_at=1,closing_at=2,
+                   before=opening,after=dict(balances),amount=value)
+        def reconcile(data):
+            return observe_result(factory,OWNER,row["key"],client_id=row["client_id"],state="RECONCILED",
+                                  native_ref=str(seq),proof=data)
+        with pytest.raises(ValueError):
+            reconcile(proof | {"after":opening})
+        with factory() as db:
+            assert cash_blocked(db,*OWNER)
+        args=Transfer(*OWNER,"USDT001","subscribe","1.00","idle","b"*64,NOW+1000)
+        assert dispatch_once(factory,args,qualify=lambda _:True,send=lambda *_:pytest.fail("double use"),
+                             clock=lambda:NOW)[1] is None
+        assert reconcile(proof)==reconcile(proof)
+        assert sum(balances.values())==120
+    move("REDEEM","70.126",1)
+    move("SPOT_TO_UM","90.126",2)
+    move("UM_TO_SPOT","90.126",3)
+    move("SUBSCRIBE","90.126",4)
+    assert balances=={"spot":0,"um":0,"earn":120}
+    with factory() as db:
+        assert not cash_blocked(db,*OWNER) and len(ledger(db,OWNER))==4
+
+
+def test_partial_protection_exit_and_ownership():
+    i=intent()
+    partial=fact(entry_state="PARTIALLY_FILLED",position=".3",entered=".3")
+    assert next_action(i,partial,now=NOW)=="PROTECT_STOP_FIRST"
+    partial.update(stop_qty=".3")
+    assert next_action(i,partial,now=NOW)=="PROTECT_TAKE"
+    partial.update(take_qty=".3",protect_state="VERIFIED")
+    assert next_action(i,partial,now=NOW,paused=True)=="CANCEL_ENTRY"
+    partial.update(entry_state="CANCELED")
+    assert next_action(i,partial,now=NOW,paused=True)=="PROTECTED"
+    assert next_action(i,partial|{"position":".4","entered":".4"},now=NOW)=="PROTECT_STOP_FIRST"
+    for reason in ("STOP","TAKE"):
+        assert next_action(i,partial|{"trigger":reason},now=NOW)=="CLOSE_SHORT"
+    assert next_action(i,partial|{"protect_state":"FAILED"},now=NOW)=="EMERGENCY_CLOSE_ALERT"
+    later=NOW+14*24*HOUR
+    assert next_action(i,partial|{"at":later},now=later)=="CLOSE_SHORT"
+    assert next_action(i,partial|{"position":"0","reduced":".3"},now=NOW)=="CANCEL_OWN_SIBLING"
+    assert next_action(i,fact(at=i["expiry"]),now=i["expiry"])=="CANCEL_ENTRY"
+    assert next_action(i,fact(exclusive=False),now=NOW)=="HALT_AND_ALERT"
+    assert next_action(i,fact(unknown=True),now=NOW)=="QUERY_ONLY_ALERT"
+    for op in ("STOP","TAKE","EXIT"):
+        params=order_parameters(i,op,quantity=".3",remaining_short=".3",client_id="s2-abc")
+        assert params["side"]=="BUY" and params["positionSide"]=="SHORT" and "reduceOnly" not in params
+        with pytest.raises(ValueError,match="EXCEEDS"):
+            order_parameters(i,op,quantity=".31",remaining_short=".3",client_id="s2-abc")
+
+
+def test_restart_after_ambiguous_effect(factory):
+    class Lost:
+        offline_only=True
+        calls=0
+        def __call__(self,row):
+            self.calls+=1
+            raise TimeoutError()
+    venue=Lost()
+    def run():
+        return transition(factory,intent(),"ENTRY",now=NOW,recheck=lambda:True,
+                          isolated_transport=venue)
+    assert run()=="QUERY_ONLY_ALERT"
+    assert run()=="QUERY_ONLY" and venue.calls==1
+    with pytest.raises(ValueError,match="REVOKED"):
+        claim(factory,OWNER,intent()|{"sequence":3},"ENTRY",now=NOW,recheck=lambda:False)
+
+
+def test_m6_priority_and_accounting():
+    first=int(datetime(2027,1,1,1,tzinfo=timezone.utc).timestamp()*1000)
+    assert m6_priority(first,0,False)
+    assert m6_priority(first+300000,1,False)
+    assert not m6_priority(first+300000,0,False)
+    other=dict(owner="MANUAL",role="ENTRY",ref="manual",known=True,at=1)
+    row=other | dict(owner="S2",ref="a")
+    pos=row | dict(role="SHORT",ref="b",qty="2",step=".01",net_unit="50")
+    assert reclaim([other,pos,row],gap="11")==[("CANCEL_ENTRY","a")]
+    assert reclaim([other,pos],gap="11")==[("REDUCE_FOR_M6","b","0.22")]
+    assert accounting(opening="100",sold="80",bought="74",fees=".10",
+                      funding=[("a","-.30"),("a","-.30"),("b",".20")],closing="105.80",
+                      funding_complete=True,fills_complete=True)==D("5.80")
+    with pytest.raises(ValueError,match="CONFLICT"):
+        accounting(opening="100",sold="80",bought="74",fees=".10",
+                   funding=[("a","-.30"),("a",".30")],closing="105.8",
+                   funding_complete=True,fills_complete=True)
+
+
+def test_clock_through_m6_batch_and_venue(factory):
+    from backend.services.action.s2_runtime import contract_grid
+    def cfg(step="0.001"):
+        return dict(symbol="ETHUSDT",baseAsset="ETH",contractType="PERPETUAL",status="TRADING",
+                    marginAsset="USDT",quoteAsset="USDT",orderTypes=CONTRACT["order_types"],
+                    filters=[dict(filterType="PRICE_FILTER",tickSize="0.01"),
+                             dict(filterType="LOT_SIZE",stepSize=".001",minQty=".001",maxQty="999"),
+                             dict(filterType="MARKET_LOT_SIZE",stepSize=step,minQty=".001",maxQty="800"),
+                             dict(filterType="MIN_NOTIONAL",notional="5")])
+    config=[dict(symbol="ETHUSDT",marginType="ISOLATED",leverage=1)]
+    args=dict(identity=True,hedge=True,multi_asset=False,futures=True,transfer=True,
+              authorization=True,at=NOW,observed_at=NOW)
+    actual=contract_grid([cfg()],config,**args)
+    assert len(actual)==20 and actual["ETH"]["gate"]=="QUALIFIED"
+    for field,value in [("identity",False),("transfer",False),("observed_at",NOW-60001)]:
+        assert contract_grid([cfg()],config,**(args|{field:value}))["ETH"]["gate"]!="QUALIFIED"
+    assert contract_grid([cfg(".1")],config,**args)["ETH"]["gate"]!="QUALIFIED"
+    assert contract_grid([cfg(),cfg()],config,**args)["ETH"]["gate"]!="QUALIFIED"
+    auth=dict(method=METHOD,account=OWNER[1],portfolio_id=OWNER[0],enabled=True,approved_at=T,
+              expires_at=T+HOUR,authorization_ref="b"*64,cap_usdt="360")
+    def preview(**overrides):
+        return prepare_batch(factory,OWNER,[plan()],**(dict(now=NOW,authority=auth,venue=actual,occupied={},
+            principal="360",eligible_cash="190",m6_gap="0",m6_pending=False,risk_passed=True,
+            reconciled=True,paused=False)|overrides))
+    assert preview(authority=None)==("DISABLED",[])
+    assert preview(m6_gap="1")[0]=="M6_PRIORITY"
+    assert preview(risk_passed=None)[0]=="RISK_PAUSE"
+    assert preview(paused=True)[0]=="RISK_PAUSE"
+    mode,rows=preview()
+    assert mode=="PREVIEW_ONLY" and D(rows[0]["qty"])==D(".9")
+    claim(factory,OWNER,rows[0],"ENTRY",now=NOW,recheck=lambda:True)
+    assert preview()[0]=="RECONCILE_FIRST"
+
+
+def test_wallet_handoff_and_protected_lifecycle():
+    from backend.services.action.s2_runtime import funding_step, service_tick
+    i=intent()
+    def route(spot,um,**edit):
+        return funding_step(i,**(dict(um_available=um,spot_available=spot,owner_redeemable="80",
+                quota="100",cap="100",wallet_fresh=True,m6_block=False,guard=True,
+                expires=NOW+60000,now=NOW)|edit))
+    op,gap=route("20","0")
+    assert op=="REDEEM" and D(gap)==D("70.126")
+    assert route("90.126","0")[0]=="SPOT_TO_UM"
+    assert route("0","90.126")[0]=="FUNDS_READY"
+    assert route("20","0",m6_block=True)[0]=="FREEZE"
+    assert route("20","0",wallet_fresh=False)[0]=="FREEZE"
+    def step(**changes):
+        return service_tick(i,fact(revision=1,**changes),now=NOW,paused=False,m6_gap="0",managed=True,
+                            step=".001",net_release="95")
+    assert step(entry_state="ABSENT")["params"]["side"]=="SELL"
+    partial=dict(entry_state="PARTIALLY_FILLED",position=".30",entered=".30")
+    assert step(**partial)["params"]["type"]=="STOP_MARKET"
+    assert step(**partial,stop_qty=".30")["params"]["type"]=="TAKE_PROFIT_MARKET"
+    partial.update(stop_qty=".30",take_qty=".30",protect_state="VERIFIED",entry_state="CANCELED")
+    assert step(**partial,trigger="STOP")["params"]["side"]=="BUY"
+    assert step(**partial,trigger="TAKE")["params"]["positionSide"]=="SHORT"
+    assert step(**partial)["action"]=="PROTECTED"
+    assert step(entry_state="FILLED",entered=".9",reduced=".9",take_qty=".9",
+                owned_protection_ids=["manual"])["action"]=="RECONCILE_ALERT"
+    assert step(entry_state="FILLED",entered=".9",reduced=".9",settled=True,
+                owned_free_um="20")["action"]=="UM_TO_SPOT"
+
+
+def test_terminal_order_scope_replay_and_slot_proof(factory):
+    i=intent()
+    row=claim(factory,OWNER,i,"ENTRY",now=NOW,recheck=lambda:True)
+    data=dict(owner=OWNER,asset=i["asset"],native_ref="ref",client_id=row["client_id"],
+              terminal=True,reconciled=True,flat=False,history_complete=True,no_siblings=True,remaining="0")
+    def finish(proof):
+        return observe_result(factory,OWNER,row["key"],client_id=row["client_id"],state="RECONCILED",
+                              native_ref="ref",proof=proof)
+    with pytest.raises(ValueError,match="SLOT"):
+        finish(data)
+    data["flat"]=True
+    assert finish(data)==finish(data)
+    with pytest.raises(ValueError):
+        claim(factory,OWNER,i|{"sequence":1},"ENTRY",now=NOW,recheck=lambda:True)
+    assert claim(factory,OWNER,i,"ENTRY",now=NOW,recheck=lambda:True) is None
+    with pytest.raises(ValueError):
+        claim(factory,OWNER,i,"ENTRY",now=NOW+60000,recheck=lambda:True)
+    with pytest.raises(ValueError):
+        transition(factory,i,"ENTRY",now=NOW,recheck=lambda:True,isolated_transport=lambda _:None)
+
+
+def test_protection_native_templates_and_scoped_cancel(factory):
+    from backend.services.action.s2_runtime import command
+    def claim_row(op,**changes):
+        i=intent()|dict(quantity=".9",remaining_short="0",sequence=0)|changes
+        return claim(factory,OWNER,i,op,now=NOW,recheck=lambda:True)
+    entry=claim_row("ENTRY")
+    assert command(entry)[:2]==("POST","/fapi/v1/order")
+    assert command(entry)[2]["price"]==intent()["entry"]
+    stop=claim_row("STOP",remaining_short=".3",quantity=".3",sequence=1)
+    assert command(stop)[1]=="/fapi/v1/algoOrder"
+    assert command(stop)[2]["clientAlgoId"]==stop["client_id"]
+    assert command(stop)[2]["triggerPrice"]==intent()["stop"]
+    entry=observe_result(factory,OWNER,entry["key"],client_id=entry["client_id"],state="ACCEPTED",
+        native_ref="oref",proof=dict(native_ref="oref",client_id=entry["client_id"]))
+    cancel=claim_row("CANCEL_ENTRY",cancel_of=entry)
+    assert command(cancel)[2]["origClientOrderId"]==entry["client_id"]
+    with pytest.raises(ValueError,match="NOT_OWNED"):
+        command(cancel|{"intent":cancel["intent"]|{"cancel_of":entry|{"owner":[8,"other"]}}})
+    with pytest.raises(ValueError,match="UNCERTAIN"):
+        claim_row("STOP",remaining_short=".3",quantity=".3",sequence=2)
+
+
+@pytest.mark.parametrize("flow,kind",[("SPOT_TO_UM","MAIN_UMFUTURE"),("UM_TO_SPOT","UMFUTURE_MAIN"),
+                                     ("REDEEM","redeem"),("SUBSCRIBE","subscribe")])
+def test_only_exact_usdt_routes(flow,kind,factory):
+    from backend.services.action.s2_runtime import command
+    row=claim(factory,OWNER,intent()|dict(product="USDT001",amount="12.34"),
+              flow,now=NOW,recheck=lambda:True)
+    method,path,params=command(row)
+    assert method=="POST" and params["amount"]=="12.34"
+    if flow.endswith("SPOT") or flow.endswith("UM"):
+        assert path=="/sapi/v1/asset/transfer" and params["type"]==kind and params["asset"]=="USDT"
+    else:
+        assert path.endswith("/"+kind) and params["productId"]=="USDT001"
+    with pytest.raises(ValueError):
+        command(row|{"owner":[8,"other"]})
+
+
+def test_cumulative_fill_m6_and_window_clocks():
+    from backend.services.action.s2_runtime import service_tick
+    data=fact(revision=1,entry_state="CANCELED",position=".3",entered=".3",
+              stop_qty=".3",take_qty=".3",protect_state="VERIFIED")
+    def calc(amt="0",now=NOW,**edits):
+        return service_tick(intent(),data|{"at":now}|edits,now=now,paused=True,m6_gap=amt,
+                            managed=True,step=".001",net_release="95")
+    assert D(calc("9.50")["params"]["quantity"])==D(".1")
+    assert calc("9.50",entry_state="PARTIALLY_FILLED")["cancel_id"]=="s2-fixture"
+    assert calc("0",now=NOW+14*24*HOUR-1)["action"]=="PROTECTED"
+    assert calc("0",now=NOW+14*24*HOUR)["action"]=="CLOSE_SHORT"
+    assert calc("0",position=".2",reduced=".1")["action"]=="RESIZE_OWN_PROTECTION"
+    assert next_action(intent(),fact(entry_state="ABSENT"),now=NOW,paused=True)=="SKIP"
+    assert next_action(intent(),fact(entry_state="ABSENT",at=NOW+60000),now=NOW+60000)=="SKIP"
+
+
+def test_owner_approval_exact_clock_and_risk_separation(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from backend.services.investment_policy.short_direction import ShortDirection
+    ctx={"policy_reference":{"bundle_sha256":"9"*64,"scope":"portfolio:7"},"mode":"POLICY_ACTIVE","status":"ACTIVE"}
+    doc=dict(schema="wp.s2.astar.v1",account=OWNER[1],portfolio_id=7,method=METHOD,
+             policy_ref="9"*64,symbols=sorted(a+"USDT" for a in POOL),instrument="USDT_PERPETUAL",
+             margin="ISOLATED",leverage=1,strategy="S2",side="SHORT",source="INDEPENDENT_SETTLED_USDT",
+             enabled=True,operations=["OPEN_SHORT","PROTECT","CANCEL_OWN","CLOSE_SHORT","EARN_GAP",
+                                "SPOT_TO_UM","UM_TO_SPOT","IDLE_RETURN"],approved_at=T,expires_at=NOW+1,
+             approval_ref="fixture-only",cap_usdt="360")
+    def check(at=NOW,scope=ctx,**edits):
+        f=tmp_path/"s2-astar-authorization.json"
+        f.write_text(json.dumps(doc|edits))
+        f.chmod(0o600)
+        return case_authority(tmp_path,portfolio_id=7,account=OWNER[1],
+                            policy=(scope,SimpleNamespace(short_direction=ShortDirection())),now=at)
+    assert check()["authorization_ref"]
+    for bad in [dict(enabled=False),dict(enabled=1),dict(account="999"),dict(leverage=True),
+                dict(policy_ref="8"*64),dict(source="LONG_TERM_SPOT"),dict(symbols=["BTCUSDT"]),
+                dict(method="unbound"),dict(at=T-1),dict(at=NOW+1),dict(scope=ctx|{"status":"NOT_ACTIVE"})]:
+        assert check(**bad) is None
+
+
+def test_parallel_intents_cannot_spend_same_cash(factory):
+    from concurrent.futures import ThreadPoolExecutor
+    def reserve(asset):
+        req=choose(plan(asset))[0]
+        req.update(owner=OWNER,authority="b"*64,method=METHOD,sequence=0,
+                   liquid_cap="102",expiry=req.pop("expires_at"))
+        try:
+            return claim(factory,OWNER,req,"ENTRY",now=NOW,recheck=lambda:True)["state"]
+        except ValueError as err:
+            return str(err)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses=list(pool.map(reserve,("SOL","ETH")))
+    assert responses.count("CLAIMED")==1
+    assert any("QUERY" in r or "BUDGET" in r for r in responses)
+    with factory() as db:
+        assert len(ledger(db,OWNER))==1
+
+
+def test_operator_scope_stale_alert_and_missed_clock():
+    from backend.services.action.s2_runtime import hourly_batch
+    assert next_action(intent(),fact(at=NOW-2001),now=NOW)=="HALT_AND_ALERT"
+    assert next_action(intent(),fact(owner=[7,"other"]),now=NOW)=="HALT_AND_ALERT"
+    assert next_action(intent(),fact(side="LONG"),now=NOW)=="HALT_AND_ALERT"
+    assert next_action(intent(),fact(entry_state="PARTIALLY_FILLED",position=".2",entered=".2",
+                         first_fill=NOW-1),now=NOW)=="RECONCILE_ALERT"
+    assert next_action(intent(),fact(trigger="STOP"),now=NOW)=="CANCEL_ENTRY"
+    assert choose(plan(),now=NOW+60_000)[0]["reason"]=="SIGNAL_WINDOW_OR_ID"
+    missing,rows=hourly_batch(None,{},decision=T,received_at={},now=NOW)
+    assert len(missing)==21 and not rows
+    assert choose(plan(),venue={"ETH":VENUE["ETH"]|dict(price_max="101")})[0]["reason"]=="INVALID_GRID"
+
+
+def test_revoke_before_effect_no_retry(factory):
+    approvals=iter([True,False])
+    class NoWrite:
+        offline_only=True
+        def __call__(self,row):
+            pytest.fail("unexpected isolated effect")
+    assert transition(factory,intent(),"ENTRY",now=NOW,recheck=lambda:next(approvals),
+                      isolated_transport=NoWrite())=="REVOKED_RECONCILE"
+    assert transition(factory,intent(),"ENTRY",now=NOW,recheck=lambda:True,
+                      isolated_transport=NoWrite())=="QUERY_ONLY"
+    with pytest.raises(ValueError):
+        observe_result(factory,OWNER,"missing",client_id="s2-fixture",state="ACCEPTED",
+                     native_ref="missing",proof=dict(native_ref="missing",client_id="s2-fixture"))
