@@ -709,7 +709,8 @@ def owner_receipts():
                  "budget_basis": "QUALIFIED_SHARED_SETTLED_USDT"}
     native = common | dict(
         issuer="4.1", denomination="USDT", wallet_settled={"spot": "200", "earn": "900", "um": "100"},
-        identity_verified=True, independent_credential=True, connect_reachable=True, region_product_eligible=True,
+        identity_verified=True, credential_source="BINANCE_QUANT", credential_source_verified=True,
+        connect_reachable=True, region_product_eligible=True,
         withdrawals_enabled=False, futures_allowed=True, transfer_allowed=True, hedge=True,
         multi_asset=False, orders_complete=True, position_complete=True, history_complete=True,
         inflight=False, occupied_s2={}, symbols=[], configurations=[], venue_observed_at=NOW,
@@ -732,7 +733,7 @@ def owner_receipts():
 
 
 @pytest.mark.parametrize("network_metadata", [{}, {"ip_restrict": False}, {"fixed_egress_verified": False}])
-def test_owner_projection_proves_p_and_eligible_cash_separately(owner_receipts, network_metadata):
+def test_owner_projection_accepts_shared_quant_key_and_proves_p(owner_receipts, network_metadata):
     from backend.services.action.s2_owner_inputs import project_entry_book
     from backend.services.action.spot_sizing import fingerprint
     authority, native, allocation = owner_receipts
@@ -748,7 +749,8 @@ def test_owner_projection_proves_p_and_eligible_cash_separately(owner_receipts, 
 @pytest.mark.parametrize("case", ["WRONG_DIGEST", "WRONG_OWNER", "STALE", "MISSING_OPENING",
                                   "UNKNOWN_M6", "FUTURE_EVENT", "DUPLICATE_OCCUPANCY", "OVERALLOCATED",
                                   "P_FROM_EARN", "OPENING_UNPROVEN", "CONNECT_DOWN", "CONNECT_UNPROVEN",
-                                  "REGION_UNQUALIFIED", "FOREIGN_CREDENTIAL", "FUTURES_UNAUTHORIZED",
+                                  "REGION_UNQUALIFIED", "WRONG_CREDENTIAL_SOURCE", "UNVERIFIED_CREDENTIAL_SOURCE",
+                                  "MISSING_CREDENTIAL_SOURCE", "WRONG_CREDENTIAL_ACCOUNT", "FUTURES_UNAUTHORIZED",
                                   "TRANSFER_UNAUTHORIZED", "WITHDRAWALS_ENABLED"])
 def test_owner_projection_missing_or_conflicting_facts_stay_blocked(owner_receipts, case):
     from backend.services.action.s2_owner_inputs import project_entry_book
@@ -758,6 +760,12 @@ def test_owner_projection_missing_or_conflicting_facts_stay_blocked(owner_receip
         allocation["native_digest"] = "7"*64
     elif case == "WRONG_OWNER":
         native["owner"] = [8, "other"]
+        allocation["native_digest"] = fingerprint(native)
+    elif case == "WRONG_CREDENTIAL_ACCOUNT":
+        native["owner"] = [OWNER[0], "other"]
+        allocation["native_digest"] = fingerprint(native)
+    elif case == "WRONG_CREDENTIAL_SOURCE":
+        native["credential_source"] = "BINANCE_ACCOUNT_READER"
         allocation["native_digest"] = fingerprint(native)
     elif case == "STALE":
         native["observed_at"] = NOW - 2001
@@ -781,12 +789,13 @@ def test_owner_projection_missing_or_conflicting_facts_stay_blocked(owner_receip
             "CONNECT_DOWN": "connect_reachable",
             "CONNECT_UNPROVEN": "connect_reachable",
             "REGION_UNQUALIFIED": "region_product_eligible",
-            "FOREIGN_CREDENTIAL": "independent_credential",
+            "UNVERIFIED_CREDENTIAL_SOURCE": "credential_source_verified",
+            "MISSING_CREDENTIAL_SOURCE": "credential_source",
             "FUTURES_UNAUTHORIZED": "futures_allowed",
             "TRANSFER_UNAUTHORIZED": "transfer_allowed",
             "WITHDRAWALS_ENABLED": "withdrawals_enabled",
         }[case]
-        if case == "CONNECT_UNPROVEN":
+        if case in {"CONNECT_UNPROVEN", "MISSING_CREDENTIAL_SOURCE"}:
             native.pop(field)
         else:
             native[field] = case == "WITHDRAWALS_ENABLED"
