@@ -589,6 +589,18 @@ def test_current_policy_consumes_owner_budget_and_exact_allocation(active, monke
     assert out["intent"]["side"] == "BUY"
     assert out["intent"]["strategy_authorization_ref"] == "approved-fixture"
     assert out["intent"]["strategy_budget_digest"]
+    from backend.services.action.m6_monthly import CapitalMovement, monthly_signal
+    from backend.services.action.spot_order_execution import prepare_monthly_policy
+    from tests.test_s8_m6_monthly import MONTHS, BASE
+    month=monthly_signal(datetime(2027,1,1,tzinfo=timezone.utc).date(),
+        MONTHS[:-1]+[("2026-12-31","110")],known_at=BASE+60_000)
+    monthly=prepare_monthly_policy(7,month,b,q,l,NOW,
+        capital_events=[CapitalMovement("opening","OPENING_ALLOCATION","100",BASE,True)],
+        allocation_proof=allocation_proof,account_receipt=account_receipt,exposure=exposure,fx_usdt_cny="7")
+    assert monthly["intent"]["side"]=="BUY"
+    assert monthly["intent"]["net_external_principal"]=="100"
+    assert monthly["intent"]["capital_event_digest"]
+    assert monthly["intent"]["market_signal_digest"]
 
     # Exact private prepare -> human-confirmation record -> durable one-shot
     # claim. The transport is the same intercepted, no-network exchange.

@@ -642,6 +642,31 @@ def prepare_from_current_policy(portfolio_id, signal, snapshot, quote, limits, n
         return {"reason": "POLICY_RISK_UNQUALIFIED", "detail": str(exc), "intent": None}
 
 
+def prepare_monthly_policy(portfolio_id, market_signal, snapshot, quote, limits, now, *,
+                           capital_events, allocation_proof, account_receipt, exposure,
+                           fx_usdt_cny, sell_price_ceiling=None, unsettled_credit_cny=None):
+    """R3.4 target + owner-qualified budget through the original execution preview.
+
+    The caller must obtain the complete capital events from the settlement
+    owner. This preview does not confer an automatic or human approval.
+    """
+    from .m6_monthly import current_target, net_principal
+
+    principal = net_principal(capital_events, as_of=now)
+    target = current_target(market_signal, snapshot, net_external_principal=principal, now=now)
+    if target["signal"] is None:
+        return {"reason": target["reason"], "intent": None}
+    result = prepare_from_current_policy(portfolio_id, target["signal"], snapshot, quote, limits, now,
+        allocation_proof=allocation_proof, account_receipt=account_receipt, exposure=exposure,
+        fx_usdt_cny=fx_usdt_cny, sell_price_ceiling=sell_price_ceiling,
+        unsettled_credit_cny=unsettled_credit_cny)
+    if result["intent"] is not None:
+        result["intent"]["capital_event_digest"] = fingerprint([asdict(event) for event in capital_events])
+        result["intent"]["net_external_principal"] = str(principal)
+        result["intent"]["market_signal_digest"] = target["market_signal_digest"]
+    return result
+
+
 def create_runtime_adapter(factory, portfolio_id, *, runtime_authorized=False):
     """Unregistered private construction, default-disabled; no order is emitted."""
     import time
