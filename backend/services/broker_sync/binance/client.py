@@ -123,6 +123,14 @@ def _valid_history_parameters(path, params):
 
 
 def connect_spot_transport(config, method, path, query, headers, timeout=6):
+    return _connect_transport(config, "api.binance.com", method, path, query, headers, timeout)
+
+
+def connect_usdm_transport(config, method, path, query, headers, timeout=6):
+    return _connect_transport(config, "fapi.binance.com", method, path, query, headers, timeout)
+
+
+def _connect_transport(config, host, method, path, query, headers, timeout):
     # CONNECT sends only the destination to the local proxy. HTTPSConnection
     # verifies the official endpoint before sending the signed request.
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -130,7 +138,7 @@ def connect_spot_transport(config, method, path, query, headers, timeout=6):
     conn = http.client.HTTPSConnection(
         "127.0.0.1", config.https_connect_port, timeout=timeout, context=tls,
     )
-    conn.set_tunnel("api.binance.com", 443)
+    conn.set_tunnel(host, 443)
     try:
         conn.request(method, path + ("?" + query if query else ""), headers=headers)
         with conn.getresponse() as response:

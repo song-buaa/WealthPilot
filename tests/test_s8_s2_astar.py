@@ -422,3 +422,97 @@ def test_revoke_before_effect_no_retry(factory):
     with pytest.raises(ValueError):
         observe_result(factory,OWNER,"missing",client_id="s2-fixture",state="ACCEPTED",
                      native_ref="missing",proof=dict(native_ref="missing",client_id="s2-fixture"))
+
+
+def test_native_signed_lost_reply_only_get_on_restart(factory):
+    import json
+    from urllib.parse import parse_qs
+    from backend.services.action.brokers.binance_s2_execution import S2NativeExecution
+    from backend.services.broker_sync.binance.client import Configuration
+    calls = []
+    def transport(config, method, path, query, headers):
+        calls.append((method, path))
+        if path.endswith("/time"):
+            return 200, {}, json.dumps({"serverTime": NOW}).encode()
+        assert "signature" in parse_qs(query) and headers["X-MBX-APIKEY"] == "fixture"
+        if method == "POST":
+            raise ConnectionError()
+        return 400, {}, b'{"code":-2013}'
+    i = intent() | {"quantity": ".90", "remaining_short": "0"}
+    venue = S2NativeExecution(Configuration(OWNER[1], "fixture", "synthetic", 8080),
+                              lambda: NOW, transport=transport)
+    with pytest.raises(ValueError, match="REVOKED"):
+        venue.execute_once(factory, OWNER, i, "ENTRY", qualify=lambda *_: False)
+    assert venue.execute_once(factory, OWNER, i, "ENTRY", qualify=lambda *_: True) == "QUERY_ONLY_ALERT"
+    assert venue.execute_once(factory, OWNER, i, "ENTRY", qualify=lambda *_: True) == "QUERY_ONLY"
+    with factory() as db:
+        key = next(iter(ledger(db, OWNER)))
+    with pytest.raises(ConnectionError, match="UNKNOWN"):
+        venue.query(factory, OWNER, key)
+    assert calls.count(("POST", "/fapi/v1/order")) == 1
+    assert calls[-1] == ("GET", "/fapi/v1/order")
+
+
+def test_signed_dynamic_cap_without_unsigned_fallback(factory):
+    auth = dict(method=METHOD, account=OWNER[1], portfolio_id=OWNER[0], enabled=True, approved_at=T,
+                expires_at=T+HOUR, authorization_ref="b"*64, cap_usdt=None)
+    kwargs = dict(now=NOW, venue=VENUE, occupied={}, principal="360", eligible_cash="40",
+                  m6_gap="0", m6_pending=False, risk_passed=True, reconciled=True, paused=False)
+    assert prepare_batch(factory, OWNER, [plan()], authority=auth, **kwargs) == ("APPROVED_CAP_UNKNOWN", [])
+    signed = auth | {"budget_basis": "QUALIFIED_SHARED_SETTLED_USDT"}
+    status, rows = prepare_batch(factory, OWNER, [plan(stop="104")], authority=signed, **kwargs)
+    assert status == "PREVIEW_ONLY" and rows[0]["reason"] == "CASH_BUFFER"
+    assert prepare_batch(factory, OWNER, [plan()], authority=signed, **(kwargs | {"risk_passed": False})) == ("RISK_PAUSE", [])
+
+
+def test_live_delta_contiguous_and_receipt_no_backfill():
+    from backend.services.action.s2_runtime import archived_delta
+    from backend.services.action.spot_sizing import fingerprint
+    class Detector:
+        digest = staticmethod(fingerprint)
+
+        @staticmethod
+        def validate(bars, n):
+            assert len(bars) == n
+            assert all(r["t"] - l["t"] == HOUR for l, r in zip(bars, bars[1:]))
+
+        @staticmethod
+        def hour_bars(minutes):
+            return [{"t": int(minutes[0][0])}]
+
+    before = [{"t": T-k*HOUR} for k in range(722, 1, -1)]
+    minutes = [[t, 0, 0, 0, 0, 0, t+59_999] for t in range(T-HOUR, T, 60000)]
+    receipt = dict(observed=T+50_000, rows=minutes, sha256=fingerprint(minutes))
+    assert archived_delta(Detector, before, receipt, decision=T, now=T+120_000)[-1]["t"] == T-HOUR
+    with pytest.raises(ValueError, match="DELTA"):
+        archived_delta(Detector, before, receipt, decision=T, now=T+180_000)
+    broken = minutes[1:] + minutes[-1:]
+    with pytest.raises(ValueError, match="GAP"):
+        archived_delta(Detector, before, receipt | {"rows": broken, "sha256": fingerprint(broken)},
+                       decision=T, now=T+120_000)
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_native_fill_requires_exact_quantity_and_usdt_fee(factory, late):
+    import json
+    from backend.services.action.brokers.binance_s2_execution import S2NativeExecution
+    from backend.services.broker_sync.binance.client import Configuration
+    i = intent() | {"quantity": ".90", "remaining_short": "0"}
+    row = claim(factory, OWNER, i, "ENTRY", now=NOW, recheck=lambda: True)
+    reply = {"clientOrderId": row["client_id"], "orderId": 44, "symbol": "ETHUSDT",
+             "positionSide": "SHORT", "side": "SELL", "executedQty": ".30"}
+    def transport(config, method, path, query, headers):
+        assert method == "GET"
+        value = reply if path.endswith("/order") else [
+            {"id": 7, "orderId": 44, "symbol": "ETHUSDT", "positionSide": "SHORT",
+             "side": "SELL", "qty": ".20" if late else ".30", "commission": "0.015", "commissionAsset": "USDT"}
+        ]
+        return 200, {}, json.dumps(value).encode()
+    venue = S2NativeExecution(Configuration(OWNER[1], "fixture", "synthetic", 8080),
+                              lambda: NOW, transport=transport)
+    if late:
+        with pytest.raises(ConnectionError, match="INCOMPLETE"):
+            venue.entry_trades(factory, OWNER, row["key"])
+    else:
+        order, trades = venue.entry_trades(factory, OWNER, row["key"])
+        assert order["orderId"] == trades[0]["orderId"] == 44

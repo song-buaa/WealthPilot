@@ -84,7 +84,11 @@ def prepare_batch(factory, owner, plans, *, now, authority, venue, occupied, pri
         return "RISK_PAUSE", []
     if m6_priority(now,m6_gap,m6_pending):
         return "M6_PRIORITY", []
-    if number(principal) > number(authority["cap_usdt"],positive=True):
+    cash = number(eligible_cash)
+    limit = authority["cap_usdt"]
+    if limit is None and authority.get("budget_basis") != "QUALIFIED_SHARED_SETTLED_USDT":
+        return "APPROVED_CAP_UNKNOWN", []
+    if limit is not None and number(principal) > number(limit, positive=True):
         return "APPROVED_CAP_EXCEEDED", []
     with factory() as db:
         if journal(db,*owner)[3] or cash_blocked(db,*owner):
@@ -102,14 +106,15 @@ def prepare_batch(factory, owner, plans, *, now, authority, venue, occupied, pri
     plans=list(plans)
     if any(authority["approved_at"]>p.observed for p in plans):
         return "APPROVED_AFTER_SIGNAL", []
+    cash = cash if limit is None else min(cash, number(limit, positive=True))
     result=select([p for p in plans if p.sample_id not in used],now=now,principal=principal,
-                  eligible_cash=min(number(eligible_cash),number(authority["cap_usdt"])),
+                  eligible_cash=cash,
                   occupied=occupied,venue=venue)
     for row in result:
         if row["reason"]=="PLANNED":
             row.update(method=METHOD,owner=owner,authority=authority["authorization_ref"],
                        expiry=row.pop("expires_at"),sequence=0,
-                       liquid_cap=str(min(number(eligible_cash),number(authority["cap_usdt"]))),
+                       liquid_cap=str(cash),
                        funds_digest=fingerprint([str(principal),str(eligible_cash),occupied]))
     return "PREVIEW_ONLY", result
 
@@ -269,3 +274,45 @@ def command(row):
                             remaining_short=plan["remaining_short"])
     route="/fapi/v1/algoOrder" if action in {"STOP","TAKE"} else "/fapi/v1/order"
     return "POST",route,params
+
+
+def archived_delta(detector, before, receipt, *, decision, now):
+    """Reconstruct the exact original prefix from a timely closed-minute receipt.
+
+    The source owner supplies a verified prior prefix and receipt. The
+    per-symbol acquisition timestamp is independent of the observation sheet
+    completion time. Advance the publication clock only while it is live.
+    """
+    from .s2_astar import HOUR
+    observed = receipt["observed"]
+    rows = receipt["rows"]
+    if (type(observed) is not int or not decision <= observed <= now < decision + 180_000
+            or detector.digest(rows) != receipt["sha256"]):
+        raise ValueError("S2_DELTA_UNQUALIFIED")
+    detector.validate(before, 721)
+    start = before[-1]["t"] + HOUR
+    if not 0 < decision - start <= 24 * HOUR:
+        raise ValueError("S2_PREFIX_STALE")
+    expected = range(start, decision, 60_000)
+    if len(rows) != len(expected) or any(
+        int(row[0]) != ts or int(row[6]) != ts + 59_999 for row, ts in zip(rows, expected)
+    ):
+        raise ValueError("S2_MINUTE_GAP")
+    after = (before + detector.hour_bars(rows))[-721:]
+    detector.validate(after, 721)
+    if after[-1]["t"] + HOUR != decision:
+        raise ValueError("S2_PREFIX_NOT_CLOSED")
+    return after
+
+
+def observe_live_prefix(detector, before, receipt, *, asset, decision, clock):
+    """Publish once before the end of the original minute, using the current clock."""
+    from .s2_astar import observe
+    now = clock()
+    if not decision + 120_000 <= now < decision + 180_000:
+        raise ValueError("S2_LATE_OR_EARLY_PUBLICATION")
+    bars = archived_delta(detector, before, receipt, decision=decision, now=now)
+    plan = observe(detector, asset, bars, decision=decision, observed=clock())
+    if clock() >= decision + 180_000:
+        raise ValueError("S2_LATE_OR_EARLY_PUBLICATION")
+    return plan

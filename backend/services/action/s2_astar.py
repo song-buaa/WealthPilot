@@ -89,7 +89,11 @@ def case_authority(folder, *, portfolio_id, account, policy, now):
                     side="SHORT", source="INDEPENDENT_SETTLED_USDT", enabled=True,
                     operations=["OPEN_SHORT", "PROTECT", "CANCEL_OWN", "CLOSE_SHORT",
                                 "EARN_GAP", "SPOT_TO_UM", "UM_TO_SPOT", "IDLE_RETURN"])
-    if (not isinstance(doc,dict) or set(doc) != set(expected)|{"approved_at","expires_at","approval_ref","cap_usdt"}
+    required = set(expected) | {"approved_at", "expires_at", "approval_ref", "cap_usdt"}
+    dynamic = isinstance(doc, dict) and doc.get("budget_basis") == "QUALIFIED_SHARED_SETTLED_USDT"
+    if dynamic:
+        required.add("budget_basis")
+    if (not isinstance(doc,dict) or set(doc) != required
             or any(type(doc[k]) is not type(v) or doc[k] != v for k,v in expected.items())
             or not isinstance(doc["approval_ref"],str) or not doc["approval_ref"].strip()
             or not isinstance(ref,str) or len(ref)!=64 or context["policy_reference"].get("scope")!=f"portfolio:{portfolio_id}"
@@ -100,7 +104,8 @@ def case_authority(folder, *, portfolio_id, account, policy, now):
                                  identity_verified=True,individual_approval_verified=True)["status"]
             != "INDIVIDUALLY_APPROVED_DIRECTION_REQUIRES_EXECUTION_GATES"):
         return None
-    number(doc["cap_usdt"],positive=True)
+    if not dynamic or doc["cap_usdt"] is not None:
+        number(doc["cap_usdt"],positive=True)
     return doc | {"authorization_ref":fingerprint(doc)}
 
 

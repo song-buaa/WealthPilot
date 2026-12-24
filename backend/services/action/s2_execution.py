@@ -61,6 +61,10 @@ def claim(factory, owner, intent, action, *, now, recheck):
             if prior[key]["intent"] != intent:
                 raise ValueError("S2_INTENT_CONFLICT")
             return None
+        if action in {"CANCEL_ENTRY","CANCEL_PROTECTION"}:
+            origin = intent.get("cancel_of") or {}
+            if not origin or prior.get(origin.get("key")) != origin:
+                raise ValueError("S2_CANCEL_REFERENCE_NOT_CURRENT")
         if recheck() is not True:
             raise ValueError("S2_REVOKED_OR_CHANGED")
         if any(old["action"]==action and old["state"] not in FINAL

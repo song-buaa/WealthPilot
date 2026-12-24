@@ -20,3 +20,9 @@
 ## 离线验证
 
 按仓库 mock 隔离环境运行 `python -B -m pytest -q tests/test_s8_s2_astar.py tests/test_m6_*.py tests/test_s8_m6_monthly.py tests/test_s8_spot_*.py tests/test_policy_short_direction.py tests/test_binance_usdt_earn.py`。禁止从测试启动正式 backend 或向交易所发测试单。无新增公共 MCP、Web UI、数据库和常驻服务。
+
+## Round 02 候选增量
+
+- 按 UTC 决策小时去重检查原观测，单币 K 线接收时间与整张观察快照的落盘时间分开。候选可从逐币原生分钟回执验证摘要、连续性和真实已闭合时间，仍须在实际 120–180 秒内运行检出，在 180–240 秒原候选窗口内消费。历史回放时钟不能作为真实观察凭证。
+- [USD-M 原生适配边界](../../backend/services/action/brokers/binance_s2_execution.py) 复用固定 Binance HTTPS CONNECT 与原账本，最小接口为单笔预留、官方签名、普通/条件回执、超时只查及普通订单成交勾稽。撤单先绑定原持久凭据和最新自有状态。以上入口没有调度注册或凭据加载。资金费、条件触发后的成交续查、分账、实时输入及故障报警仍需接到原 Owner。参见 [USD-M 官方交易与查询合同](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade)。
+- 原固定本金上限合同仍可读。仅正式签发的动态范围可使用合格的当前共享余额，不授予自动续期，有限额与动态余额并存时取严。真实分账和独立风控依然是准入事实。
