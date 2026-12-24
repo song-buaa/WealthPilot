@@ -5,7 +5,7 @@ import json
 from urllib.parse import urlencode
 
 from backend.services.broker_sync.binance.client import connect_usdm_transport
-from ..s2_execution import claim, ledger, observe_result
+from ..s2_execution import TERMINAL, claim, ledger, observe_result
 from ..s2_runtime import command
 from ..spot_sizing import number
 
@@ -105,6 +105,9 @@ class S2NativeExecution:
         receipt = self.query(factory, owner, key)
         if row["state"] == "CLAIMED":
             _, path, _ = command(row)
+            if (row["action"] == "CANCEL_ENTRY" and receipt.get("status") not in TERMINAL
+                    or row["action"] == "CANCEL_PROTECTION" and receipt.get("algoStatus") not in {"CANCELED", "FINISHED", "EXPIRED", "REJECTED"}):
+                raise ConnectionError("S2_CANCEL_RESULT_UNKNOWN")
             native_id = self._match(row, receipt, path)
             observe_result(
                 factory, owner, key, client_id=row["client_id"], state="ACCEPTED",

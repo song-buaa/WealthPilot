@@ -75,7 +75,11 @@ def run_cycle(factory, owner, venue, *, clock, enabled, input_at, restore, quali
             restore(row)
         except (OSError, ValueError, TypeError, ArithmeticError, KeyError):
             status("QUERY_ONLY_ALERT")
-    occupied = [row for row in existing if row["action"] == "ENTRY" and row["state"] not in FINAL]
+    uncertain_samples = {row["intent"]["sample_id"] for row in unresolved}
+    occupied = [
+        row for row in existing if row["action"] == "ENTRY" and row["state"] not in FINAL
+        and row["intent"]["sample_id"] not in uncertain_samples
+    ]
     new_risk_blocked = False
     for row in occupied:
         try:
@@ -161,6 +165,7 @@ def report_state(state, health=None):
         "S2_PROTECTION_RESIZE_ALERT": ("PROTECTION_RESIZE_REQUIRED", "ERROR"),
         "S2_RUNTIME_BLOCKED_RECONCILIATION_REQUIRED": ("RUNTIME_FAILURE", "ERROR"),
         "EMERGENCY_CLOSE_ALERT": ("PROTECTION_FAILURE", "ERROR"),
+        "S2_HOST_CONNECTION_UNQUALIFIED": ("CONNECTION_UNQUALIFIED", "ERROR"),
         "S2_HOST_BINDING_UNAVAILABLE": ("HOST_BINDING_UNAVAILABLE", "ERROR"),
         "S2_SOURCE_OR_LEDGER_UNAVAILABLE": ("QUALIFIED_INPUT_UNAVAILABLE", "WARNING"),
     }

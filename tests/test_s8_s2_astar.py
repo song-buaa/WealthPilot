@@ -860,3 +860,72 @@ def test_backend_lifespan_registers_only_bound_s2_runtime(monkeypatch, mode, cap
 
     asyncio.run(start_and_stop())
     assert ("code=HOST_BINDING_UNAVAILABLE" in caplog.text) == (mode == "no_consumer")
+
+
+@pytest.mark.parametrize("case", ["unbound_connection", "paused", "unqualified_funds", "claim", "cancel_open", "cancel_terminal"])
+def test_assembled_tick_isolated_owner_services(factory, owner_receipts, case):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from backend.services.action.brokers.binance_s2_execution import S2NativeExecution
+    from backend.services.action.s2_host import assemble_runtime
+    from backend.services.action.s2_scheduler import register_host_scheduler
+    from backend.services.broker_sync.binance.client import Configuration
+
+    authority, native, allocation = owner_receipts
+    allocation["capital_complete"] = False
+    recovering = case in {"claim", "cancel_open", "cancel_terminal"}
+    if recovering:
+        order = claim(factory, OWNER, intent() | {"quantity": ".90", "remaining_short": "0"},
+                      "ENTRY", now=NOW, recheck=lambda: True)
+        if case.startswith("cancel_"):
+            order = observe_result(factory, OWNER, order["key"], client_id=order["client_id"], state="ACCEPTED",
+                                   native_ref="44", proof={"client_id": order["client_id"], "native_ref": "44"})
+            cancel = claim(factory, OWNER, intent() | {"cancel_of": order, "sequence": 2},
+                           "CANCEL_ENTRY", now=NOW, recheck=lambda: True)
+
+    def transport(config, method, path, query, headers):
+        assert recovering and method == "GET" and path == "/fapi/v1/order"
+        assert order["client_id"] in query
+        receipt = dict(clientOrderId=order["client_id"], orderId=44, symbol="ETHUSDT",
+                       positionSide="SHORT", side="SELL",
+                       status="CANCELED" if case == "cancel_terminal" else "NEW")
+        return 200, {}, json.dumps(receipt).encode()
+
+    venue = S2NativeExecution(Configuration(OWNER[1], "fixture", "synthetic", 8080),
+                              lambda: NOW, transport=Mock(side_effect=transport))
+    native_read = Mock(return_value=native)
+    reject = Mock(side_effect=AssertionError("must not run"))
+    receiver = Mock()
+    runtime = assemble_runtime(
+        factory, OWNER, venue, clock=lambda: NOW,
+        connection_ready=lambda *_: case != "unbound_connection",
+        entries_enabled=lambda *_: case != "paused",
+        authority_read=lambda *_: authority, native_read=native_read,
+        allocation_read=lambda *_: allocation, signal_read=lambda *_: [plan()],
+        position_read=reject, qualify=reject, health=receiver,
+    )
+    scheduler = SimpleNamespace(add_job=Mock())
+    assert register_host_scheduler(scheduler, runtime)
+    scheduler.add_job.call_args.args[0]()
+    assert venue.transport.call_count == int(recovering)
+    assert native_read.call_count == int(case == "unqualified_funds")
+    reject.assert_not_called()
+    codes = [call.args[0]["code"] for call in receiver.call_args_list]
+    assert codes == {
+        "unbound_connection": ["CONNECTION_UNQUALIFIED"],
+        "paused": ["PAUSED"],
+        "unqualified_funds": ["QUALIFIED_INPUT_UNAVAILABLE"],
+        "claim": ["RECONCILIATION_REQUIRED"],
+        "cancel_open": ["RESULT_UNKNOWN", "RECONCILIATION_REQUIRED"],
+        "cancel_terminal": ["RECONCILIATION_REQUIRED"],
+    }[case]
+    if recovering:
+        with factory() as db:
+            state = ledger(db, OWNER)
+        assert state[order["key"]]["state"] == "ACCEPTED"
+        if case == "cancel_open":
+            assert state[cancel["key"]]["state"] == "CLAIMED"
+        elif case == "cancel_terminal":
+            assert state[cancel["key"]]["state"] == "ACCEPTED"
