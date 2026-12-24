@@ -174,12 +174,8 @@ def claim_order(manager, strategy_id, intent, approval, now):
                           broker_account_id=owner.account_id, submission_key=key,
                           submission_payload_json=canonical({"spot": asdict(claim), "intent": intent, "approval": approval}),
                           symbol="BTCUSDT", side=claim.side, quantity=0, filled_quantity=0,
-                          spot_quantity=str(qty), spot_filled_quantity="0",
                           order_type="LIMIT", status=OrderStatus.UNKNOWN,
                           fill_sync_json=canonical({"trades": {}, "filled": "0", "fees": {}}))
-        strategy.spot_target_quantity = str(number(intent.get("desired_btc", intent["quantity"])))
-        if strategy.spot_cumulative_filled_quantity is None:
-            strategy.spot_cumulative_filled_quantity = "0"
         tx.add(row)
         tx.flush()
         manager.__class__(tx, manager.broker_adapter)._audit("SPOT_CLAIM", {"order_id": row.id, "key": key})
@@ -229,9 +225,8 @@ def reconcile(manager, order_id, claim, observed, trades):
             raise ValueError("SPOT_FILL_COVERAGE_UNKNOWN")
         status = project_broker_status(row.status, STATUSES.get(observed["status"], OrderStatus.UNKNOWN),
                                        previous_filled=number(old["filled"]), cumulative_filled=filled, quantity=quantity)
-        strategy = tx.get(SymbolStrategy, row.strategy_id)
-        strategy.spot_cumulative_filled_quantity = str(number(strategy.spot_cumulative_filled_quantity) + filled - number(old["filled"]))
-        row.spot_filled_quantity = str(filled)
+        if tx.get(SymbolStrategy, row.strategy_id) is None:
+            raise ValueError("SPOT_STRATEGY_UNQUALIFIED")
         row.broker_order_id = order_ref
         row.status = status
         sign = Decimal(1) if claim.side == "BUY" else Decimal(-1)
@@ -335,7 +330,7 @@ def recover_order(manager, order_id, *, cancel=False):
     owner = execution_owner(manager.session, manager.broker_adapter)
     row = manager.session.get(OrderRecord, order_id)
     if (row is None or row.portfolio_id != owner.portfolio_id or row.broker_account_id != owner.account_id
-            or row.broker_name != "binance" or row.spot_quantity is None):
+            or row.broker_name != "binance" or not row.is_exact_spot_order):
         raise ValueError("SPOT_CLAIM_UNQUALIFIED")
     claim = SpotClaim(**json.loads(row.submission_payload_json)["spot"])
     known_id = row.broker_order_id
@@ -374,7 +369,7 @@ def recover_due(manager, now_ms):
     ).all()
     pending = []
     for row in rows:
-        if row.spot_quantity is None:
+        if not row.is_exact_spot_order:
             continue
         state = json.loads(row.fill_sync_json or "{}")
         if row.status not in OrderStatus.TERMINAL or state.get("reconciliation_pending"):
@@ -411,7 +406,7 @@ def durable_claim_validator(factory, portfolio_id, *, policy_reader, clock, requ
             key = fingerprint([portfolio_id, claim.account, claim.client_id])
             row = tx.query(OrderRecord).filter_by(submission_key=key, portfolio_id=portfolio_id,
                                                   broker_name="binance", broker_account_id=claim.account).one_or_none()
-            if not row or row.symbol != "BTCUSDT" or row.spot_quantity is None:
+            if not row or row.symbol != "BTCUSDT" or not row.is_exact_spot_order:
                 return False
             payload = json.loads(row.submission_payload_json)
             approval = payload.get("approval", {})
@@ -684,12 +679,24 @@ def create_runtime_adapter(factory, portfolio_id, *, runtime_authorized=False):
     return BinanceSpotExecution.from_runtime(validate_claim=validator, runtime_authorized=runtime_authorized)
 
 
+def spot_strategy_progress(session, strategy_id):
+    """Derive exact progress from the existing immutable claims and fill ledger."""
+    rows = session.query(OrderRecord).filter_by(strategy_id=strategy_id).order_by(
+        OrderRecord.created_at, OrderRecord.id).all()
+    exact = [row for row in rows if row.is_exact_spot_order]
+    if not exact:
+        return {"target_quantity": None, "cumulative_filled_quantity": "0"}
+    intent = json.loads(exact[-1].submission_payload_json)["intent"]
+    return {"target_quantity": str(number(intent.get("desired_btc", intent["quantity"]))),
+            "cumulative_filled_quantity": str(sum((number(row.spot_filled_quantity) for row in exact), Decimal(0)))}
+
+
 def read_spot_order(manager, order_id):
     """Private exact readback projection; never falls back to stock integers."""
     owner = execution_owner(manager.session, manager.broker_adapter)
     row = manager.session.get(OrderRecord, order_id)
     if (row is None or row.portfolio_id != owner.portfolio_id or row.broker_account_id != owner.account_id
-            or row.broker_name != "binance" or row.spot_quantity is None):
+            or row.broker_name != "binance" or not row.is_exact_spot_order):
         raise ValueError("SPOT_CLAIM_UNQUALIFIED")
     claim = json.loads(row.submission_payload_json)["spot"]
     state = json.loads(row.fill_sync_json)

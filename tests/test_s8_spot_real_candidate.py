@@ -19,7 +19,6 @@ from backend.services.broker_sync.binance.client import Configuration
 from backend.services.action.spot_sizing import FrozenSignal, Snapshot, Quote, Limits, fingerprint
 from backend.services.action.spot_order_execution import prepare, AllocationEvidence
 from backend.services.action.risk_engine import RiskCheckResult
-from scripts.migrate_s8_spot_decimal import migrate
 
 NOW = int(datetime(2027, 1, 1, 1, 1, tzinfo=timezone.utc).timestamp()*1000)
 
@@ -149,22 +148,29 @@ def test_durable_claim_partial_replay_and_fee(tmp_path):
         assert json.loads(row.fill_sync_json)["fees"]=={"BTC":"0.000001","USDT":"0.05","BNB":"0.0002"}
         manager.reconcile_spot_order(oid,claim,observed,fills)
         session.expire_all()
-        assert session.get(SymbolStrategy,"strategy").spot_cumulative_filled_quantity=="0.003"
+        from backend.services.action.spot_order_execution import spot_strategy_progress
+        assert spot_strategy_progress(session,"strategy")["cumulative_filled_quantity"]=="0.003"
         with pytest.raises(ValueError,match="CONFLICT"):
             manager.reconcile_spot_order(oid,claim,observed,[dict(fills[0],commission=".1")])
 
 
-def test_additive_migration(tmp_path):
-    import sqlite3
-    with sqlite3.connect(tmp_path/"old.sqlite") as db:
-        db.execute("create table symbol_strategies(id text, target_quantity integer)")
-        db.execute("create table order_records(id text, quantity integer)")
-        db.execute("insert into symbol_strategies values('stock',7)")
-        db.execute("insert into order_records values('stock',7)")
-        migrate(db)
-        migrate(db)
-        assert db.execute("select quantity,spot_quantity from order_records").fetchone()==(7,None)
-        assert db.execute("select target_quantity,spot_target_quantity from symbol_strategies").fetchone()==(7,None)
+def test_existing_stock_schema_requires_no_migration(tmp_path):
+    from sqlalchemy import inspect
+    engine = create_engine("sqlite:///" + str(tmp_path / "original.sqlite"))
+    Base.metadata.create_all(engine)
+    assert not {"spot_quantity", "spot_filled_quantity"} & {c["name"] for c in inspect(engine).get_columns("order_records")}
+    assert not {"spot_target_quantity", "spot_cumulative_filled_quantity"} & {c["name"] for c in inspect(engine).get_columns("symbol_strategies")}
+    factory = sessionmaker(engine)
+    with factory.begin() as session:
+        session.add(SymbolStrategy(id="stock", symbol="TEST", side="BUY", target_quantity=7))
+        session.add(OrderRecord(id="stock", strategy_id="stock", broker_name="mock", symbol="TEST", side="BUY", quantity=7))
+    with factory() as session:
+        row = session.get(OrderRecord, "stock")
+        assert row.quantity == 7 and row.spot_quantity is None and not row.is_exact_spot_order
+    corrupt = OrderRecord(broker_name="binance", symbol="BTCUSDT", quantity=0, submission_payload_json="{}")
+    assert corrupt.is_exact_spot_order
+    with pytest.raises(KeyError):
+        _ = corrupt.spot_quantity
 
 
 def test_dispatch_timeout_durable_no_resend(tmp_path):

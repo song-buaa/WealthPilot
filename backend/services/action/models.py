@@ -22,6 +22,7 @@ WealthPilot v3.2 投资行动模块 ORM 模型。
 - audit_log.id Integer → BIGSERIAL
 """
 from datetime import datetime, timezone
+import json
 import uuid
 
 from sqlalchemy import (
@@ -147,8 +148,6 @@ class SymbolStrategy(Base):
     target_quantity = Column(Integer, nullable=True)  # 目标数量（股数）
     target_quantity_pct = Column(Numeric(10, 4), nullable=True)  # 目标仓位百分比
     cumulative_filled_quantity = Column(Integer, nullable=False, default=0)
-    spot_target_quantity = Column(Text, nullable=True)
-    spot_cumulative_filled_quantity = Column(Text, nullable=True)
 
     order_type = Column(String(30), nullable=False, default="LIMIT")
     # order_type: LIMIT / CONDITIONAL_LIMIT
@@ -217,8 +216,6 @@ class OrderRecord(Base):
     side = Column(String(10), nullable=False)  # BUY / SELL
     quantity = Column(Integer, nullable=False)
     filled_quantity = Column(Integer, nullable=False, default=0)
-    spot_quantity = Column(Text, nullable=True)
-    spot_filled_quantity = Column(Text, nullable=True)
 
     order_type = Column(String(30), nullable=False, default="LIMIT")
     limit_price = Column(Numeric(20, 4), nullable=True)
@@ -237,6 +234,24 @@ class OrderRecord(Base):
     raw_broker_response = Column(Text, nullable=True)  # JSON: 券商原始回报
 
     created_at = Column(DateTime, nullable=False, default=_utcnow)
+
+    @property
+    def is_exact_spot_order(self):
+        # Existing integer lots are zero only for this isolated Spot contract.
+        # A corrupt payload remains a Spot order, never a generic stock order.
+        return self.broker_name == "binance" and self.symbol == "BTCUSDT" and self.quantity == 0
+
+    @property
+    def spot_quantity(self):
+        if not self.is_exact_spot_order:
+            return None
+        return json.loads(self.submission_payload_json)["spot"]["quantity"]
+
+    @property
+    def spot_filled_quantity(self):
+        if not self.is_exact_spot_order:
+            return None
+        return json.loads(self.fill_sync_json)["filled"]
 
     __table_args__ = (
         Index("uq_order_records_submission_key", "submission_key", unique=True,

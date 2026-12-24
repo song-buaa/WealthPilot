@@ -444,7 +444,7 @@ class OrderManager:
           c) 网络异常 → 置 UNKNOWN，交 poller 后续收敛
         """
         order = self.get_order(order_id)
-        if order is not None and order.spot_quantity is not None:
+        if order is not None and order.is_exact_spot_order:
             raise ValueError("EXACT_SPOT_RECONCILIATION_REQUIRED")
         if order is None:
             raise ValueError(f"订单不存在: {order_id}")
@@ -822,7 +822,7 @@ class OrderManager:
         5. 如果 cumulative >= target → strategy.status = completed
         """
         order = self.get_order(order_id)
-        if order is not None and order.spot_quantity is not None:
+        if order is not None and order.is_exact_spot_order:
             raise ValueError("EXACT_SPOT_RECONCILIATION_REQUIRED")
         if order is None:
             raise ValueError(f"订单不存在: {order_id}")
@@ -885,7 +885,7 @@ class OrderManager:
             self.session.execute(text("UPDATE order_records SET id=id WHERE 0"))
         self.session.expire_all()
         order = self.get_order(order_id)
-        if order is not None and order.spot_quantity is not None:
+        if order is not None and order.is_exact_spot_order:
             raise ValueError("EXACT_SPOT_RECONCILIATION_REQUIRED")
         if order is None:
             raise ValueError("订单不存在")

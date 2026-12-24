@@ -104,7 +104,7 @@ def scan_orphan_orders(get_session, get_broker_adapter, get_broker_adapter_for_o
     with get_session() as session:
         rows = [(o.id, o.broker_name) for o in session.query(OrderRecord).filter(
             OrderRecord.status.in_(POLLABLE_STATUSES) | ((OrderRecord.filled_quantity>0) & OrderRecord.fill_sync_json.isnot(None))).all()
-            if o.spot_quantity is None and (o.status in POLLABLE_STATUSES or due([o.__dict__]))]
+            if not o.is_exact_spot_order and (o.status in POLLABLE_STATUSES or due([o.__dict__]))]
     count = 0
     for order_id, broker_name in rows:
         try:

@@ -5,7 +5,7 @@
 ## 接线与证据
 
 - 复用 #324 Decimal 下单差额计算；模拟入口继续要求 SIM 身份。现货入口额外需要 M6、月首 UTC 01:00–01:05、及时冻结的信号、当前 Policy 与正式分配凭据。卖出按最坏 BTC 费率预留。
-- 原 OrderManager 中的私有 review、claim、dispatch、recover 使用原 AuditLog、OrderRecord、SymbolStrategy、所有权和 epoch、唯一提交键。先提交 UNKNOWN 再一次发送。重启仅按原客户订单号查询；部分成交、费用与累计数量使用 exact Decimal 字符串。新增四个可空 TEXT 列，股票整数无变化。迁移脚本只在隔离数据库执行验证。
+- 原 OrderManager 中的私有 review、claim、dispatch、recover 使用原 AuditLog、OrderRecord、SymbolStrategy、所有权和 epoch、唯一提交键。先提交 UNKNOWN 再一次发送。重启仅按原客户订单号查询；部分成交、费用与累计数量使用 exact Decimal 字符串。复用原 submission_payload_json 和 fill_sync_json 精确字符串及唯一订单关联，累计进度由原成交账本求和，不新增数据库列，股票整数保持。
 - 专用请求适配复用原 4.1 HTTPS CONNECT 与身份验证。GET只读入口公共白名单保持原样；专用写请求限定 BTCUSDT LIMIT GTC 与指定订单。量化 Key/Secret 仅在未来受权运行显式配置下加载。响应不确定、异常或限流先查；无自动重发。
 - API 规格见 [Spot REST](https://developers.binance.com/en/docs/products/spot/rest-api)、[Trade](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/trade)、[Account](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/account)、[Filters](https://developers.binance.com/en/docs/products/spot/filters)。2026-12-23 查阅，测试仿真请求构造，不调用 testOrder 或真实接口。
 
@@ -42,3 +42,7 @@ PO 12/24 正式决定仅 M6、同一指定账户全部合格可用 USDT、持续
 旧委托计划只在有效买入差额、全量身份及原政策风险资格下选择已确认占用本策略 USDT 的普通手工买单；不选其他资金、保护单、策略存量单。逐笔终态、完整成交、费用、解冻与更新余额均合格后才能重新准备。此计划及恢复门禁为确定性离线候选，不触发实际撤单。真实旧单执行授权、账户资本归属及持续授权合同仍须原 Owner 接入并确认。
 
 12/24 实际生产只读检查：ACTIVE v10 保持 strategy_live_budget=NOT_AUTHORIZED，风险 UNKNOWN 且 POLICY_FULL_INVESTABLE_DENOMINATOR_UNVERIFIED；BTCUSDT 活动委托 COMPLETE，买单1条。现有 Mini 生产版本仍 28a247c5，当前候选未安装。未发生当期自然信号，历史11/30收盘诊断 MA10 下方，下一窗口2027-01-01 UTC 01:00–01:05。保留旧挂单。正式自动授权、调度注册、真实交易 Key 权限及生产发布需 PM/4.0/4.1/4.3/4.5 共同核准，不可凭本文件或合成审批启用。Earn 独立，禁止申赎或划转。
+
+## Round 03 PM 发布兼容最小差量
+
+现役共享库与 V2.1 发布门禁复用，不需要 Schema 变更。数量和已成交量直接从原不可变 claim 和 fill_sync_json 读回；策略进度从原策略订单逐条精确加总，不再维护重复 decimal 列。现役 ORM 两表及索引 DDL 与已发布版本字节相同，未生成迁移、真实订单或资金变更。原整数股票路径仍显式拒绝候选中 BTCUSDT 零整数占位订单，损坏载荷禁止退回股票路径。
