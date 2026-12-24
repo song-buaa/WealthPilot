@@ -1,0 +1,45 @@
+# S2 R03 · 4.1 / 4.5 联调合同
+
+候选方法 `S2-Astar-B-v1`。方法指纹 `c462c5b3ca370efab0dbeaa9dd7e1893a33d48fe4f864dc9a05616d76c71da28`。接口版本 `wp.s2.owner-input.v1`。接口版本变化与策略方法分开。只用现有私有 Owner 入口，本文示例字段不授予账户权限，也不作为实时资金凭证。GitHub 仅留字段、摘要和脱敏判定。
+
+## 4.1 同户原生快照 `native`
+
+共同封套用于两方数据。字段 `schema`、`issuer`（`4.1` 或 `4.5`）、`owner`（私域中原 `[portfolio_id, account]`）、`method`、`policy_ref`、`authority_ref`、`complete`、`observed_at`（UTC 毫秒）。账户、方法与已签独立授权必须完全一致。两份资金观察各自有最长 2 秒时效。
+
+|字段|含义|
+|---|---|
+|`denomination`|`USDT`|
+|`identity_verified`、`independent_credential`、`fixed_egress_verified`、`withdrawals_enabled`、`futures_allowed`、`transfer_allowed`|原有私有来源逐项核验。提款必须关闭。不得根据 GET 能力推断划转或签发|
+|`hedge`、`multi_asset`|双向、单资产要求；配置实值|
+|`orders_complete`、`position_complete`、`history_complete`、`inflight`|全量证据及在途检查，缺失或不确定时阻断新增|
+|`wallet_settled`|精确十进制字符串，`spot`、`earn`、`um` 各为当期原生已清范围；不可用或未清不进字段|
+|`occupied_s2`|仅 S2 自有仓与挂单占用，每个币一个桶，金额为 USDT。部分成交与余单不可重复占槽|
+|`symbols`、`configurations`、`venue_observed_at`|原生交易规则和逐标的设置，经原 `contract_grid` 适配，该部分最近 60 秒。只接受目标池、isolated 1x、合法交易格点及额度|
+
+保护恢复仍使用 `restore(row)` 返回 `position`、`m6_gap`、`quantity_step`、`net_release`。Position 含 `owner`、`sample_id`、`asset`、`at`、`complete`、`exclusive`、`side`、`unknown`、`entry_state`、累计 `entered/reduced/position`、保护 `stop_qty/take_qty/protect_state`、`first_fill`、`trigger`、`owned_entry_id`、`owned_protection_ids`、`revision`、`settled`、`owned_free_um`。现役恢复使用原审计键，子单填充归属须由父单交易所回执确认。M6 缺口未知时禁止新增，并在已有退出授权内保护已知存量。
+
+## 4.5 同截点资金及风险凭证 `allocation`
+
+沿用共同封套，另绑定 `native_digest=fingerprint(native)`、`native_at=native.observed_at`。4.5 资格确认时间不得早于原生快照。金额为十进制字符串，无数值、源时点或口径证据即保持未知。
+
+|字段|含义|
+|---|---|
+|`capital_basis`、`capital_complete`、`opening_evidence_sha256`|必须为 `QUALIFIED_EXTERNAL_NET_CONTRIBUTIONS`、完整资格、绑定唯一核准期初的私有证据摘要|
+|`capital_events`|复用 CapitalMovement 字段 `event_ref/kind/amount/effective_at/settled`；唯一正式期初，净外部入金/提款；已清且不晚于统一截点。内部移动、收益、费用及 Earn 归属不计本金|
+|`shared_sleeves`、`shared_settled`、`settled_complete`|仅可共享且已清的 Spot/Earn/UM，各自不超过原生钱包，三者总和严格等于共享账。长期配置、手工及未清款不入|
+|`m6_reserved`、`withheld`、`m6_gap`、`m6_pending`|先扣 M6 现有占用，再扣独立的其他保留，只扣一次。M6 实际缺口大于零或未知、已有未决资金时暂停新增|
+|`occupied_s2`、`risk_passed`|与 4.1 同币集合，预算保留额不得低估，禁止重复扣除。风险结论以相同口径的正式结果为准|
+
+投影结果为现有 `prepare_batch` 关键字集合及 `owner_evidence`。输出的本金 P 和可调度额分别计算。后者按已清共享额减 `m6_reserved` 与 `withheld` 后再受获准上限约束；90% 及 S2 已有预留由原计划层扣除。凭证摘要、方法与截点绑定到计划资金指纹。联调用 `bind_entry_reader` 连接 `authority_read(owner, now)`、`native_read(owner, authority)`、`allocation_read(owner, authority, native)` 和 `signal_read(decision, now)`。默认关闭不读取新增风险凭证。该工厂不加到现役启动入口。
+
+## 调度、钱包和 4.0 复核
+
+- 钱包 `observe(owner,intent)` 仍使用两秒内同所有者、授权、机会的真实已清 USDT 快照。字段 `owner/authority/sample_id/asset/observed/settled/m6_gap/m6_pending/inflight`，以及 `owned_free_um/owned_free_spot/owned_earn/redeem_quota/transfer_cap/authority_expires`，回流另需 `flat_reconciled`。必须按原资金授权、关联原生唯一标识并回读账实。不因余额静态相同而解除待清状态。
+- 4.0 复跑原隔离停止/保护/结果未知用例，新增 `S2_SOURCE_OR_LEDGER_UNAVAILABLE`。状态输出 `component/code/severity`，无账户、委托、金额或凭据。授权的现有告警渠道绑定和收件验收待 PM，隔离测试使用记录器。
+- 当前 4.5 正式期初与 M6 占用缺证时，输出缺证并保持关闭。无账户配置、资金动作、测试订单或生产部署授权在此接口签发。
+
+- 调度将同一状态接收器传入完整运行周期。保护失败先留告警，即使当步只撤剩余入场单且撤单成功；普通撤单不会报保护失败。事件进入现有服务日志，亦可转交已授权的 4.0 接收器。隔离回归核查了日志与回调。生产接收器是否绑定及实际收件仍需独立验收。
+
+- 后台仅在现有私域 SQLite 启动分支且 `WEALTHPILOT_S2_SCHEDULER_ENABLED=1` 时尝试注册。宿主必须预绑定 `app.state.s2_private_runtime`，同时提供 `tick(status=...)` 和现有授权接收器 `health(event)`。配置缺项时留 `HOST_BINDING_UNAVAILABLE` 并跳过 S2，M6/Earn 沿原路径。该开关只允许注册恢复周期，新增交易仍由原授权和资金门禁决定。线上尚未提供经核验的宿主绑定或外部收件回执。
+
+- 私域宿主用 [assemble_runtime](../../backend/services/action/s2_host.py) 将原执行适配器、原 Owner 输入、对账事实和既有告警接收器装配为上述对象。独立凭据与出口资格由独立读取器逐次提供，缺证时不触碰原生执行适配器或资金读取器；执行仍复核原授权。恢复已认领但未确认的订单先沿原生 GET 查询，受影响样本本轮不再推进写操作；仍无法核实时报告 `PROTECTION_RECONCILIATION_BLOCKED`。同样本仅有资金认领未决时，只允许对已证实的存量空头按原门禁加保护或紧急平仓，资金仍只走原 Owner 的查证入口。

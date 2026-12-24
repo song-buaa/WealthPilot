@@ -1,0 +1,119 @@
+"""Project read-only Owner evidence into the S2 entry gate; no credential or network access."""
+from .m6_monthly import CapitalMovement
+from .s2_astar import METHOD, POOL, qualified_cash
+from .s2_runtime import contract_grid
+from .spot_sizing import fingerprint, number
+
+SCHEMA = "wp.s2.owner-input.v1"
+SLEEVES = ("spot", "earn", "um")
+
+
+def _digest(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _bind(proof, source, owner, now, policy_ref, authority_ref):
+    if (proof["schema"] != SCHEMA or proof["issuer"] != source or proof["owner"] != owner
+            or proof["method"] != METHOD or proof["policy_ref"] != policy_ref
+            or proof["authority_ref"] != authority_ref or proof["complete"] is not True
+            or type(proof["observed_at"]) is not int or not 0 <= now - proof["observed_at"] <= 2000):
+        raise ValueError("S2_OWNER_EVIDENCE_UNQUALIFIED")
+
+
+def project_entry_book(owner, *, now, authority, native, allocation):
+    """Bind the same account, policy, approval, clock and native snapshot in both books."""
+    if not authority or authority.get("owner", owner) != owner:
+        raise ValueError("S2_INDEPENDENT_AUTHORITY_REQUIRED")
+    if (authority["method"] != METHOD or authority["portfolio_id"] != owner[0]
+            or authority["account"] != owner[1] or authority["enabled"] is not True
+            or not authority["approved_at"] <= now < authority["expires_at"]
+            or not _digest(authority["policy_ref"]) or not _digest(authority["authorization_ref"])):
+        raise ValueError("S2_INDEPENDENT_AUTHORITY_REQUIRED")
+    policy_ref, auth_ref = authority["policy_ref"], authority["authorization_ref"]
+    _bind(native, "4.1", owner, now, policy_ref, auth_ref)
+    _bind(allocation, "4.5", owner, now, policy_ref, auth_ref)
+    native_digest = fingerprint(native)
+    if (allocation["native_digest"] != native_digest or allocation["observed_at"] < native["observed_at"]
+            or allocation["native_at"] != native["observed_at"] or native["denomination"] != "USDT"):
+        raise ValueError("S2_CROSS_OWNER_SNAPSHOT_MISMATCH")
+    if (native["identity_verified"] is not True or native["independent_credential"] is not True
+            or native["fixed_egress_verified"] is not True or native["withdrawals_enabled"] is not False
+            or native["futures_allowed"] is not True or native["transfer_allowed"] is not True
+            or native["hedge"] is not True or native["multi_asset"] is not False
+            or native["orders_complete"] is not True or native["position_complete"] is not True
+            or native["history_complete"] is not True):
+        raise ValueError("S2_VENUE_QUALIFICATION_MISSING")
+    if (allocation["settled_complete"] is not True or allocation["risk_passed"] is not True
+            or allocation["m6_pending"] is not False or native["inflight"] is not False):
+        raise ValueError("S2_SHARED_RISK_OR_SETTLEMENT_UNQUALIFIED")
+    m6_gap = number(allocation["m6_gap"], positive=False)
+    if set(native["wallet_settled"]) != set(SLEEVES) or set(allocation["shared_sleeves"]) != set(SLEEVES):
+        raise ValueError("S2_WALLET_SCOPE_MISMATCH")
+    sleeves = {name: number(allocation["shared_sleeves"][name]) for name in SLEEVES}
+    if any(sleeves[name] > number(native["wallet_settled"][name]) for name in SLEEVES):
+        raise ValueError("S2_WALLET_SCOPE_MISMATCH")
+    events = [CapitalMovement(**row) for row in allocation["capital_events"]]
+    opening = [e for e in events if e.kind == "OPENING_ALLOCATION"]
+    if (allocation["capital_basis"] != "QUALIFIED_EXTERNAL_NET_CONTRIBUTIONS"
+            or allocation["capital_complete"] is not True or not _digest(allocation["opening_evidence_sha256"])
+            or not opening or any(e != opening[0] for e in opening)
+            or any(e.settled is not True or type(e.effective_at) is not int
+                   or not 0 <= e.effective_at <= native["observed_at"] for e in events)):
+        raise ValueError("S2_EXTERNAL_CAPITAL_UNQUALIFIED")
+    if any(e.effective_at < opening[0].effective_at for e in events):
+        raise ValueError("S2_EXTERNAL_CAPITAL_UNQUALIFIED")
+    occupied = allocation["occupied_s2"]
+    if set(occupied) != set(native["occupied_s2"]) or not set(occupied) <= POOL or len(occupied) > 4:
+        raise ValueError("S2_OCCUPANCY_UNQUALIFIED")
+    if any(number(occupied[a], positive=True) < number(native["occupied_s2"][a], positive=True) for a in occupied):
+        raise ValueError("S2_OCCUPANCY_UNQUALIFIED")
+    gross = number(allocation["shared_settled"])
+    m6 = number(allocation["m6_reserved"])
+    other = number(allocation["withheld"])
+    if m6 + other > gross:
+        raise ValueError("S2_SHARED_ALLOCATION_MISMATCH")
+    cap = authority["cap_usdt"]
+    if cap is None and authority.get("budget_basis") != "QUALIFIED_SHARED_SETTLED_USDT":
+        raise ValueError("S2_FUNDING_AUTHORITY_UNQUALIFIED")
+    principal, eligible = qualified_cash(
+        events, now=native["observed_at"], independent_cap=gross if cap is None else cap,
+        strategy_settled=gross, spot_eligible=sleeves["spot"], flexible_principal=sleeves["earn"],
+        um_owned=sleeves["um"], m6_reserved=m6, withheld=other, settled_complete=True,
+    )
+    venue_at = native["venue_observed_at"]
+    if type(venue_at) is not int or not 0 <= now - venue_at <= 60_000:
+        raise ValueError("S2_VENUE_CLOCK_UNQUALIFIED")
+    venue = contract_grid(
+        native["symbols"], native["configurations"], identity=True, hedge=True, multi_asset=False,
+        futures=True, transfer=True, authorization=authority, at=now, observed_at=venue_at,
+    )
+    book = {
+        "authority": authority, "venue": venue, "occupied": occupied,
+        "principal": str(principal), "eligible_cash": str(eligible), "m6_gap": str(m6_gap),
+        "m6_pending": False, "risk_passed": True, "reconciled": True, "paused": False,
+    }
+    provenance = {"schema": SCHEMA, "method": METHOD, "native_digest": native_digest,
+                  "capital_digest": fingerprint(allocation), "as_of_ms": native["observed_at"]}
+    return book, provenance
+
+
+def bind_entry_reader(owner, *, clock, authority_read, native_read, allocation_read, signal_read):
+    """Bind qualified private readers to the scheduler's existing input_at hook."""
+    def input_at(decision, now):
+        try:
+            authority = authority_read(owner, now)
+            if authority is None:
+                return None
+            plans = list(signal_read(decision, now))
+            if not plans:
+                return None
+            native = native_read(owner, authority)
+            allocation = allocation_read(owner, authority, native)
+            book, provenance = project_entry_book(
+                owner, now=clock(), authority=authority, native=native, allocation=allocation,
+            )
+        except (OSError, ValueError, TypeError, ArithmeticError, KeyError):
+            return None
+        return plans, book | {"owner_evidence": provenance}
+
+    return input_at
