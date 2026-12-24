@@ -9,7 +9,7 @@
 |字段|含义|
 |---|---|
 |`denomination`|`USDT`|
-|`identity_verified`、`independent_credential`、`fixed_egress_verified`、`withdrawals_enabled`、`futures_allowed`、`transfer_allowed`|原有私有来源逐项核验。提款必须关闭。不得根据 GET 能力推断划转或签发|
+|`identity_verified`、`credential_source`、`credential_source_verified`、`connect_reachable`、`region_product_eligible`、`withdrawals_enabled`、`futures_allowed`、`transfer_allowed`|4.1 在同一新鲜快照证明已批准 CONNECT 可达、现有受控 BTC/M6 量化凭据来源 `BINANCE_QUANT` 与原生账户一致，并核实际权限及地区/产品资格。提款必须关闭。公共时钟仅证可达性，账户和权限须由同一凭据的原生签名回执证明|
 |`hedge`、`multi_asset`|双向、单资产要求；配置实值|
 |`orders_complete`、`position_complete`、`history_complete`、`inflight`|全量证据及在途检查，缺失或不确定时阻断新增|
 |`wallet_settled`|精确十进制字符串，`spot`、`earn`、`um` 各为当期原生已清范围；不可用或未清不进字段|
@@ -42,4 +42,8 @@
 
 - 后台仅在现有私域 SQLite 启动分支且 `WEALTHPILOT_S2_SCHEDULER_ENABLED=1` 时尝试注册。宿主必须预绑定 `app.state.s2_private_runtime`，同时提供 `tick(status=...)` 和现有授权接收器 `health(event)`。配置缺项时留 `HOST_BINDING_UNAVAILABLE` 并跳过 S2，M6/Earn 沿原路径。该开关只允许注册恢复周期，新增交易仍由原授权和资金门禁决定。线上尚未提供经核验的宿主绑定或外部收件回执。
 
-- 私域宿主用 [assemble_runtime](../../backend/services/action/s2_host.py) 将原执行适配器、原 Owner 输入、对账事实和既有告警接收器装配为上述对象。独立凭据与出口资格由独立读取器逐次提供，缺证时不触碰原生执行适配器或资金读取器；执行仍复核原授权。恢复已认领但未确认的订单先沿原生 GET 查询，受影响样本本轮不再推进写操作；仍无法核实时报告 `PROTECTION_RECONCILIATION_BLOCKED`。同样本仅有资金认领未决时，只允许对已证实的存量空头按原门禁加保护或紧急平仓，资金仍只走原 Owner 的查证入口。
+- 私域宿主用 [assemble_runtime](../../backend/services/action/s2_host.py) 将原执行适配器、原 Owner 输入、对账事实和既有告警接收器装配为上述对象。受控量化凭据来源和已批准 CONNECT 的实时可达资格由原 Owner 读取器逐次提供，缺证时不触碰原生执行适配器或资金读取器；执行仍复核原授权。恢复已认领但未确认的订单先沿原生 GET 查询，受影响样本本轮不再推进写操作；仍无法核实时报告 `PROTECTION_RECONCILIATION_BLOCKED`。同样本仅有资金认领未决时，只允许对已证实的存量空头按原门禁加保护或紧急平仓，资金仍只走原 Owner 的查证入口。
+
+- 按 [#304 PO 裁决](https://github.com/song-buaa/WealthPilot/issues/304#issuecomment-8026653792)，固定公网 IP 与 IP 白名单不再作为资格字段。带旧网络元数据的快照仍须提供当期 CONNECT 可达及地区/产品资格，单凭旧字段无法准入。现役 M6 路径和权限沿用原配置。
+
+- 按 [#304 PO 同 Key 裁决](https://github.com/song-buaa/WealthPilot/issues/304#issuecomment-8026681833)，S2 复用现有受控 BTC/M6 量化来源。宿主须复用原私域配置引用，不复制凭据、不使用普通账户读取 Key。S2 与 M6 的个案授权、账本、资金占用及委托归属继续独立；共享凭据的实际权限不等于 S2 操作授权。

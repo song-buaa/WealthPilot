@@ -214,24 +214,26 @@ def test_m6_priority_and_accounting():
                    funding_complete=True,fills_complete=True)
 
 
+def eth_contract(step="0.001"):
+    return dict(symbol="ETHUSDT",baseAsset="ETH",contractType="PERPETUAL",status="TRADING",
+                marginAsset="USDT",quoteAsset="USDT",orderTypes=CONTRACT["order_types"],
+                filters=[dict(filterType="PRICE_FILTER",tickSize="0.01"),
+                         dict(filterType="LOT_SIZE",stepSize=".001",minQty=".001",maxQty="999"),
+                         dict(filterType="MARKET_LOT_SIZE",stepSize=step,minQty=".001",maxQty="800"),
+                         dict(filterType="MIN_NOTIONAL",notional="5")])
+
+
 def test_clock_through_m6_batch_and_venue(factory):
     from backend.services.action.s2_runtime import contract_grid
-    def cfg(step="0.001"):
-        return dict(symbol="ETHUSDT",baseAsset="ETH",contractType="PERPETUAL",status="TRADING",
-                    marginAsset="USDT",quoteAsset="USDT",orderTypes=CONTRACT["order_types"],
-                    filters=[dict(filterType="PRICE_FILTER",tickSize="0.01"),
-                             dict(filterType="LOT_SIZE",stepSize=".001",minQty=".001",maxQty="999"),
-                             dict(filterType="MARKET_LOT_SIZE",stepSize=step,minQty=".001",maxQty="800"),
-                             dict(filterType="MIN_NOTIONAL",notional="5")])
     config=[dict(symbol="ETHUSDT",marginType="ISOLATED",leverage=1)]
     args=dict(identity=True,hedge=True,multi_asset=False,futures=True,transfer=True,
               authorization=True,at=NOW,observed_at=NOW)
-    actual=contract_grid([cfg()],config,**args)
+    actual=contract_grid([eth_contract()],config,**args)
     assert len(actual)==20 and actual["ETH"]["gate"]=="QUALIFIED"
     for field,value in [("identity",False),("transfer",False),("observed_at",NOW-60001)]:
-        assert contract_grid([cfg()],config,**(args|{field:value}))["ETH"]["gate"]!="QUALIFIED"
-    assert contract_grid([cfg(".1")],config,**args)["ETH"]["gate"]!="QUALIFIED"
-    assert contract_grid([cfg(),cfg()],config,**args)["ETH"]["gate"]!="QUALIFIED"
+        assert contract_grid([eth_contract()],config,**(args|{field:value}))["ETH"]["gate"]!="QUALIFIED"
+    assert contract_grid([eth_contract(".1")],config,**args)["ETH"]["gate"]!="QUALIFIED"
+    assert contract_grid([eth_contract(),eth_contract()],config,**args)["ETH"]["gate"]!="QUALIFIED"
     auth=dict(method=METHOD,account=OWNER[1],portfolio_id=OWNER[0],enabled=True,approved_at=T,
               expires_at=T+HOUR,authorization_ref="b"*64,cap_usdt="360")
     def preview(**overrides):
@@ -707,7 +709,8 @@ def owner_receipts():
                  "budget_basis": "QUALIFIED_SHARED_SETTLED_USDT"}
     native = common | dict(
         issuer="4.1", denomination="USDT", wallet_settled={"spot": "200", "earn": "900", "um": "100"},
-        identity_verified=True, independent_credential=True, fixed_egress_verified=True,
+        identity_verified=True, credential_source="BINANCE_QUANT", credential_source_verified=True,
+        connect_reachable=True, region_product_eligible=True,
         withdrawals_enabled=False, futures_allowed=True, transfer_allowed=True, hedge=True,
         multi_asset=False, orders_complete=True, position_complete=True, history_complete=True,
         inflight=False, occupied_s2={}, symbols=[], configurations=[], venue_observed_at=NOW,
@@ -729,18 +732,26 @@ def owner_receipts():
     return authority, native, allocation
 
 
-def test_owner_projection_proves_p_and_eligible_cash_separately(owner_receipts):
+@pytest.mark.parametrize("network_metadata", [{}, {"ip_restrict": False}, {"fixed_egress_verified": False}])
+def test_owner_projection_accepts_shared_quant_key_and_proves_p(owner_receipts, network_metadata):
     from backend.services.action.s2_owner_inputs import project_entry_book
+    from backend.services.action.spot_sizing import fingerprint
     authority, native, allocation = owner_receipts
+    native.update(network_metadata, symbols=[eth_contract()],
+                  configurations=[dict(symbol="ETHUSDT", marginType="ISOLATED", leverage=1)])
+    allocation["native_digest"] = fingerprint(native)
     book, evidence = project_entry_book(OWNER, now=NOW, authority=authority, native=native, allocation=allocation)
     assert (D(book["principal"]), D(book["eligible_cash"])) == (D(360), D(620))
     assert evidence["method"] == METHOD and evidence["native_digest"] == allocation["native_digest"]
-    assert not any(x["gate"] == "QUALIFIED" for x in book["venue"].values())
+    assert [asset for asset, value in book["venue"].items() if value["gate"] == "QUALIFIED"] == ["ETH"]
 
 
 @pytest.mark.parametrize("case", ["WRONG_DIGEST", "WRONG_OWNER", "STALE", "MISSING_OPENING",
                                   "UNKNOWN_M6", "FUTURE_EVENT", "DUPLICATE_OCCUPANCY", "OVERALLOCATED",
-                                  "P_FROM_EARN", "OPENING_UNPROVEN", "UNRESTRICTED_CREDENTIAL"])
+                                  "P_FROM_EARN", "OPENING_UNPROVEN", "CONNECT_DOWN", "CONNECT_UNPROVEN",
+                                  "REGION_UNQUALIFIED", "WRONG_CREDENTIAL_SOURCE", "UNVERIFIED_CREDENTIAL_SOURCE",
+                                  "MISSING_CREDENTIAL_SOURCE", "WRONG_CREDENTIAL_ACCOUNT", "FUTURES_UNAUTHORIZED",
+                                  "TRANSFER_UNAUTHORIZED", "WITHDRAWALS_ENABLED"])
 def test_owner_projection_missing_or_conflicting_facts_stay_blocked(owner_receipts, case):
     from backend.services.action.s2_owner_inputs import project_entry_book
     from backend.services.action.spot_sizing import fingerprint
@@ -749,6 +760,12 @@ def test_owner_projection_missing_or_conflicting_facts_stay_blocked(owner_receip
         allocation["native_digest"] = "7"*64
     elif case == "WRONG_OWNER":
         native["owner"] = [8, "other"]
+        allocation["native_digest"] = fingerprint(native)
+    elif case == "WRONG_CREDENTIAL_ACCOUNT":
+        native["owner"] = [OWNER[0], "other"]
+        allocation["native_digest"] = fingerprint(native)
+    elif case == "WRONG_CREDENTIAL_SOURCE":
+        native["credential_source"] = "BINANCE_ACCOUNT_READER"
         allocation["native_digest"] = fingerprint(native)
     elif case == "STALE":
         native["observed_at"] = NOW - 2001
@@ -767,8 +784,21 @@ def test_owner_projection_missing_or_conflicting_facts_stay_blocked(owner_receip
         allocation["capital_basis"] = "EARN_PRINCIPAL"
     elif case == "OPENING_UNPROVEN":
         allocation["opening_evidence_sha256"] = ""
-    elif case == "UNRESTRICTED_CREDENTIAL":
-        native["fixed_egress_verified"] = False
+    else:
+        field = {
+            "CONNECT_DOWN": "connect_reachable",
+            "CONNECT_UNPROVEN": "connect_reachable",
+            "REGION_UNQUALIFIED": "region_product_eligible",
+            "UNVERIFIED_CREDENTIAL_SOURCE": "credential_source_verified",
+            "MISSING_CREDENTIAL_SOURCE": "credential_source",
+            "FUTURES_UNAUTHORIZED": "futures_allowed",
+            "TRANSFER_UNAUTHORIZED": "transfer_allowed",
+            "WITHDRAWALS_ENABLED": "withdrawals_enabled",
+        }[case]
+        if case in {"CONNECT_UNPROVEN", "MISSING_CREDENTIAL_SOURCE"}:
+            native.pop(field)
+        else:
+            native[field] = case == "WITHDRAWALS_ENABLED"
         allocation["native_digest"] = fingerprint(native)
     with pytest.raises(ValueError):
         project_entry_book(OWNER, now=NOW, authority=authority, native=native, allocation=allocation)

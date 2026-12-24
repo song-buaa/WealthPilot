@@ -36,8 +36,10 @@ def project_entry_book(owner, *, now, authority, native, allocation):
     if (allocation["native_digest"] != native_digest or allocation["observed_at"] < native["observed_at"]
             or allocation["native_at"] != native["observed_at"] or native["denomination"] != "USDT"):
         raise ValueError("S2_CROSS_OWNER_SNAPSHOT_MISMATCH")
-    if (native["identity_verified"] is not True or native["independent_credential"] is not True
-            or native["fixed_egress_verified"] is not True or native["withdrawals_enabled"] is not False
+    if (native["identity_verified"] is not True or native.get("credential_source") != "BINANCE_QUANT"
+            or native.get("credential_source_verified") is not True
+            or native.get("connect_reachable") is not True or native.get("region_product_eligible") is not True
+            or native["withdrawals_enabled"] is not False
             or native["futures_allowed"] is not True or native["transfer_allowed"] is not True
             or native["hedge"] is not True or native["multi_asset"] is not False
             or native["orders_complete"] is not True or native["position_complete"] is not True
