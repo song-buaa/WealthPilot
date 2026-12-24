@@ -147,6 +147,8 @@ class SymbolStrategy(Base):
     target_quantity = Column(Integer, nullable=True)  # 目标数量（股数）
     target_quantity_pct = Column(Numeric(10, 4), nullable=True)  # 目标仓位百分比
     cumulative_filled_quantity = Column(Integer, nullable=False, default=0)
+    spot_target_quantity = Column(Text, nullable=True)
+    spot_cumulative_filled_quantity = Column(Text, nullable=True)
 
     order_type = Column(String(30), nullable=False, default="LIMIT")
     # order_type: LIMIT / CONDITIONAL_LIMIT
@@ -215,6 +217,8 @@ class OrderRecord(Base):
     side = Column(String(10), nullable=False)  # BUY / SELL
     quantity = Column(Integer, nullable=False)
     filled_quantity = Column(Integer, nullable=False, default=0)
+    spot_quantity = Column(Text, nullable=True)
+    spot_filled_quantity = Column(Text, nullable=True)
 
     order_type = Column(String(30), nullable=False, default="LIMIT")
     limit_price = Column(Numeric(20, 4), nullable=True)
