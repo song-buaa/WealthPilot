@@ -215,6 +215,8 @@ def _read_details(path, portfolio_id, operation, arguments, *, database_contract
             if source_gaps:
                 issues.extend("GUOJIN_CASH_BALANCE_UNKNOWN" if g["broker"] == "guojin"
                                   else "BINANCE_UNVALUED_ASSETS" for g in source_gaps)
+                if any(g.get("reason_code") == "BINANCE_EARN_VALUATION_RECONCILIATION_REQUIRED" for g in source_gaps):
+                    issues.append("BINANCE_EARN_VALUATION_RECONCILIATION_REQUIRED")
                 if arguments.get("account_ref"):
                     source_gaps = [g for g in source_gaps if g["account_ref"] == arguments["account_ref"]]
                 if arguments.get("symbol"):
