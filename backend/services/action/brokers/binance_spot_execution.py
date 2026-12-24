@@ -14,6 +14,33 @@ from backend.core.env import normalized_optional_env
 from .base import BrokerAdapter
 
 
+def quant_configuration():
+    """Read the existing private BTC/M6 configuration without acquiring execution authority."""
+    # Account owner is independently bound by the existing readonly contract.
+    uid = normalized_optional_env("BINANCE_UID")
+    key = normalized_optional_env("BINANCE_QUANT_API_KEY")
+    secret = normalized_optional_env("BINANCE_QUANT_API_SECRET")
+    # Reuse the already-provisioned owner-only quant credential file; never
+    # fall back to the ordinary account-reading key or duplicate secrets in env.
+    if key is None and secret is None:
+        from pathlib import Path
+        import os
+        from app.shared_sqlite import private_file
+        contract = os.environ.get("WEALTHPILOT_SQLITE_CONTRACT")
+        if contract:
+            path = Path(contract).parent / "binance-quant-credentials.json"
+            if path.exists() or path.is_symlink():
+                credentials = json.loads(private_file(path,0o600).read_bytes())
+                if (not isinstance(credentials,dict) or set(credentials) != {"BINANCE_QUANT_API_KEY","BINANCE_QUANT_API_SECRET"}
+                        or any(not isinstance(value,str) or not re.fullmatch(r"[A-Za-z0-9]{16,256}",value) for value in credentials.values())):
+                    raise ValueError("BINANCE_QUANT_CONFIG_REQUIRED")
+                key,secret=credentials["BINANCE_QUANT_API_KEY"],credentials["BINANCE_QUANT_API_SECRET"]
+    port = connect_port()
+    if not uid or not key or not secret or port is None:
+        raise ValueError("BINANCE_QUANT_CONFIG_REQUIRED")
+    return Configuration(uid, key, secret, port)
+
+
 @dataclass(frozen=True)
 class SpotClaim:
     account: str
@@ -48,29 +75,7 @@ class BinanceSpotExecution(BrokerAdapter):
     def from_runtime(cls, *, validate_claim, runtime_authorized=False):
         if runtime_authorized is not True or normalized_optional_env("ENABLE_BINANCE_QUANT_SPOT_TRADING") != "true":
             raise ValueError("BINANCE_SPOT_DISABLED")
-        # Account owner is independently bound by the existing readonly contract.
-        uid = normalized_optional_env("BINANCE_UID")
-        key = normalized_optional_env("BINANCE_QUANT_API_KEY")
-        secret = normalized_optional_env("BINANCE_QUANT_API_SECRET")
-        # Reuse the already-provisioned owner-only quant credential file; never
-        # fall back to the ordinary account-reading key or duplicate secrets in env.
-        if key is None and secret is None:
-            from pathlib import Path
-            import os
-            from app.shared_sqlite import private_file
-            contract = os.environ.get("WEALTHPILOT_SQLITE_CONTRACT")
-            if contract:
-                path = Path(contract).parent / "binance-quant-credentials.json"
-                if path.exists() or path.is_symlink():
-                    credentials = json.loads(private_file(path,0o600).read_bytes())
-                    if (not isinstance(credentials,dict) or set(credentials) != {"BINANCE_QUANT_API_KEY","BINANCE_QUANT_API_SECRET"}
-                            or any(not isinstance(value,str) or not re.fullmatch(r"[A-Za-z0-9]{16,256}",value) for value in credentials.values())):
-                        raise ValueError("BINANCE_QUANT_CONFIG_REQUIRED")
-                    key,secret=credentials["BINANCE_QUANT_API_KEY"],credentials["BINANCE_QUANT_API_SECRET"]
-        port = connect_port()
-        if not uid or not key or not secret or port is None:
-            raise ValueError("BINANCE_QUANT_CONFIG_REQUIRED")
-        config = Configuration(uid, key, secret, port)
+        config = quant_configuration()
         return cls(config, transport=lambda method, path, query, headers:
                    connect_spot_transport(config, method, path, query, headers),
                    validate_claim=validate_claim)

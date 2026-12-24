@@ -1007,3 +1007,75 @@ def test_partial_short_with_same_sample_unresolved_action(factory, pending_actio
     assert any(call.args == ("S2_PROTECTION_RECONCILIATION_BLOCKED",) for call in status.call_args_list)
     with factory() as db:
         assert ledger(db, OWNER)[pending["key"]]["state"] == "CLAIMED"
+
+
+@pytest.mark.parametrize("case", ["off", "wrong_owner", "no_authority", "no_funds", "expired_after_signal"])
+def test_quant_host_binding_refuses_unqualified_entry_before_io(factory, owner_receipts, monkeypatch, case):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from fastapi import FastAPI
+    from backend.services.action.brokers import binance_s2_execution
+    from backend.services.action.s2_host import bind_quant_runtime
+    from backend.services.action.s2_scheduler import register_host_scheduler
+
+    for name, value in {
+        "BINANCE_UID": "987" if case == "wrong_owner" else OWNER[1],
+        "BINANCE_QUANT_API_KEY": "isolated-fixture-key",
+        "BINANCE_QUANT_API_SECRET": "isolated-fixture-secret",
+        "BINANCE_HTTPS_CONNECT_PORT": "8080",
+        "ENABLE_BINANCE_QUANT_SPOT_TRADING": "false",
+    }.items():
+        monkeypatch.setenv(name, value)
+
+    app = FastAPI()
+    construct = binance_s2_execution.S2NativeExecution
+    forbid_transport = Mock(side_effect=AssertionError("fixture forbids any network I/O"))
+    configured = Mock(side_effect=lambda config, clock: construct(config, clock, transport=forbid_transport))
+    monkeypatch.setattr(binance_s2_execution, "S2NativeExecution", configured)
+    authority, native, allocation = owner_receipts
+    if case == "no_authority":
+        authority["enabled"] = False
+    if case == "no_funds":
+        allocation["capital_complete"] = False
+
+    stamp = NOW
+
+    def signal(*_):
+        nonlocal stamp
+        assert case == "expired_after_signal"
+        stamp += 2001
+        return [plan()]
+
+    prepare_signal = Mock(side_effect=signal)
+    read_native = Mock(return_value=native)
+    receiver = Mock()
+    args = dict(
+        clock=lambda: stamp, connection_ready=lambda *_: True, entries_enabled=lambda *_: True,
+        authority_read=lambda *_: authority, native_read=read_native,
+        allocation_read=lambda *_: allocation, signal_read=prepare_signal,
+        position_read=Mock(side_effect=AssertionError("empty ledger")),
+        qualify=Mock(side_effect=AssertionError("no executable authority")), health=receiver,
+    )
+    if case == "off":
+        assert not bind_quant_runtime(app, factory, OWNER, **args)
+        configured.assert_not_called()
+        assert not hasattr(app.state, "s2_private_runtime")
+    elif case == "wrong_owner":
+        with pytest.raises(ValueError, match="S2_HOST_BINDING_UNAVAILABLE"):
+            bind_quant_runtime(app, factory, OWNER, enabled=True, **args)
+        assert not hasattr(app.state, "s2_private_runtime")
+    else:
+        assert bind_quant_runtime(app, factory, OWNER, enabled=True, **args)
+        assert configured.call_args.args[0].account_id == OWNER[1]
+        scheduler = SimpleNamespace(add_job=Mock())
+        assert register_host_scheduler(scheduler, app.state.s2_private_runtime)
+        scheduler.add_job.call_args.args[0]()
+        receiver.assert_called_once_with({
+            "component": "s2_usdm", "code": "QUALIFIED_INPUT_UNAVAILABLE", "severity": "WARNING",
+        })
+    assert read_native.call_count == int(case in {"no_funds", "expired_after_signal"})
+    assert prepare_signal.call_count == int(case == "expired_after_signal")
+    forbid_transport.assert_not_called()
+    with factory() as db:
+        assert ledger(db, OWNER) == {}

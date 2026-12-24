@@ -1,7 +1,7 @@
 """Project read-only Owner evidence into the S2 entry gate; no credential or network access."""
 from .m6_monthly import CapitalMovement
 from .s2_astar import METHOD, POOL, qualified_cash
-from .s2_runtime import contract_grid
+from .s2_runtime import contract_grid, m6_priority
 from .spot_sizing import fingerprint, number
 
 SCHEMA = "wp.s2.owner-input.v1"
@@ -20,8 +20,7 @@ def _bind(proof, source, owner, now, policy_ref, authority_ref):
         raise ValueError("S2_OWNER_EVIDENCE_UNQUALIFIED")
 
 
-def project_entry_book(owner, *, now, authority, native, allocation):
-    """Bind the same account, policy, approval, clock and native snapshot in both books."""
+def _require_authority(owner, authority, now):
     if not authority or authority.get("owner", owner) != owner:
         raise ValueError("S2_INDEPENDENT_AUTHORITY_REQUIRED")
     if (authority["method"] != METHOD or authority["portfolio_id"] != owner[0]
@@ -29,6 +28,11 @@ def project_entry_book(owner, *, now, authority, native, allocation):
             or not authority["approved_at"] <= now < authority["expires_at"]
             or not _digest(authority["policy_ref"]) or not _digest(authority["authorization_ref"])):
         raise ValueError("S2_INDEPENDENT_AUTHORITY_REQUIRED")
+
+
+def project_entry_book(owner, *, now, authority, native, allocation):
+    """Bind the same account, policy, approval, clock and native snapshot in both books."""
+    _require_authority(owner, authority, now)
     policy_ref, auth_ref = authority["policy_ref"], authority["authorization_ref"]
     _bind(native, "4.1", owner, now, policy_ref, auth_ref)
     _bind(allocation, "4.5", owner, now, policy_ref, auth_ref)
@@ -104,16 +108,20 @@ def bind_entry_reader(owner, *, clock, authority_read, native_read, allocation_r
     def input_at(decision, now):
         try:
             authority = authority_read(owner, now)
-            if authority is None:
-                return None
-            plans = list(signal_read(decision, now))
-            if not plans:
-                return None
+            _require_authority(owner, authority, clock())
             native = native_read(owner, authority)
             allocation = allocation_read(owner, authority, native)
+            at = clock()
             book, provenance = project_entry_book(
-                owner, now=clock(), authority=authority, native=native, allocation=allocation,
+                owner, now=at, authority=authority, native=native, allocation=allocation,
             )
+            if (m6_priority(at, book["m6_gap"], book["m6_pending"])
+                    or not number(book["principal"]) or not number(book["eligible_cash"])):
+                return None
+            plans = list(signal_read(decision, now))
+            done = clock()
+            if not plans or any(not 0 <= done - receipt["observed_at"] <= 2000 for receipt in (native, allocation)):
+                return None
         except (OSError, ValueError, TypeError, ArithmeticError, KeyError):
             return None
         return plans, book | {"owner_evidence": provenance}
