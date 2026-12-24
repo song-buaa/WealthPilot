@@ -49,9 +49,14 @@ def _rows(pages, transfer):
 
 
 def collect(client, start, end):
-    lower = int(boundary(start).timestamp()) * 1000
-    upper = int(boundary(end).timestamp()) * 1000 - 1
-    if not 0 < upper-lower < 30*86400000:
+    return collect_interval(client, int(boundary(start).timestamp())*1000,
+                            int(boundary(end).timestamp())*1000)
+
+
+def collect_interval(client, lower, end_exclusive):
+    """The same bounded, terminal-page verified routes for an exact UTC interval."""
+    upper = end_exclusive - 1
+    if type(lower) is not int or type(end_exclusive) is not int or not 0 < lower <= upper < lower+30*86400000:
         raise ValueError("SPOT_WALLET_WINDOW_INVALID")
     result = {}
     for label, path, transfer in _routes():

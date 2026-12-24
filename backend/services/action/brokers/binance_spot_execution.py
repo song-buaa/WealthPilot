@@ -211,9 +211,14 @@ class BinanceSpotExecution(BrokerAdapter):
     def trades(self, claim, order_id):
         self._check(claim, "query", order_id)
         self._identity()
-        params = self._order_parameters(claim, order_id)
         if order_id is None:
             raise ValueError("SPOT_ORDER_ID_REQUIRED")
+        return self._trades_for_order(order_id)
+
+    def _trades_for_order(self, order_id):
+        if not re.fullmatch(r"[1-9][0-9]*", str(order_id)):
+            raise ValueError("SPOT_ORDER_ID_INVALID")
+        params = {"symbol": "BTCUSDT", "orderId": str(order_id)}
         rows = []
         # Without fromId Binance returns the most recent page, not the first page.
         params["fromId"] = 0

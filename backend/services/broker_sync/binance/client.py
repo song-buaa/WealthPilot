@@ -117,7 +117,7 @@ def connect_spot_transport(config, method, path, query, headers, timeout=6):
 
 class BinanceReadonlyClient:
     HOST = "https://api.binance.com"
-    PUBLIC = {"/api/v3/time", "/api/v3/ticker/price", "/api/v3/aggTrades", "/api/v3/ticker/24hr", "/api/v3/klines"}
+    PUBLIC = {"/api/v3/time", "/api/v3/ticker/price", "/api/v3/aggTrades", "/api/v3/ticker/24hr", "/api/v3/klines", "/api/v3/ticker/bookTicker", "/api/v3/exchangeInfo"}
     SIGNED = {"/api/v3/account", "/api/v3/myTrades", "/api/v3/openOrders"} | HISTORY_PARAMS.keys()
 
     def __init__(self, config, *, transport=None, clock=time.time, sleep=time.sleep, timeout=6, attempts=2):
@@ -174,7 +174,8 @@ class BinanceReadonlyClient:
             "/api/v3/myTrades": {"symbol", "fromId", "limit"},
             "/api/v3/openOrders": {"symbol"},
             "/api/v3/ticker/price": {"symbol"}, "/api/v3/aggTrades": {"symbol", "limit"},
-            "/api/v3/ticker/24hr": {"symbol"},
+            "/api/v3/ticker/24hr": {"symbol"}, "/api/v3/ticker/bookTicker": {"symbol"},
+            "/api/v3/exchangeInfo": {"symbol"},
             "/api/v3/klines": {"symbol", "interval", "limit", "startTime", "endTime"},
             **HISTORY_PARAMS,
         }[path]
@@ -189,7 +190,7 @@ class BinanceReadonlyClient:
                 else symbol in {"BTCUSDT", "USDCUSDT"})
             if not allowed_symbol or path == "/api/v3/myTrades" and symbol != "BTCUSDT":
                 raise ValueError("BINANCE_SYMBOL_UNSUPPORTED")
-        if path == "/api/v3/ticker/24hr" and params.get("symbol") != "BTCUSDT":
+        if path in {"/api/v3/ticker/24hr", "/api/v3/ticker/bookTicker", "/api/v3/exchangeInfo"} and params.get("symbol") != "BTCUSDT":
             raise ValueError("BINANCE_SYMBOL_UNSUPPORTED")
         monthly = (path == "/api/v3/klines" and params.get("interval") == "1M"
                    and set(params) == {"symbol", "interval", "limit", "endTime"}

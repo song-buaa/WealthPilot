@@ -532,6 +532,8 @@ def prepare_from_policy(signal, snapshot, quote, limits, now, *, allocation_proo
     result = prepare(signal, snapshot, quote, bounded, now, allocation_proof=allocation_proof,
                      risk_result=risk, policy_ref=limits.policy_ref)
     intent = result["intent"]
+    result["risk_result"] = risk
+    result["bounded_limits"] = bounded
     if intent:
         intent["policy_asset_snapshot_id"] = policy_session.assets.snapshot_id
         intent["policy_evidence_digest"] = fingerprint(policy_session.assets.model_dump(mode="json"))

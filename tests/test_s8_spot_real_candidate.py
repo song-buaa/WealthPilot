@@ -708,3 +708,80 @@ def test_existing_futures_permission_does_not_expand_spot_transport():
         with pytest.raises(ValueError, match="SPOT_ROUTE_UNQUALIFIED"):
             broker._send("POST", path, {"symbol": "BTCUSDT"})
     assert exchange.calls == before
+
+
+def test_m6_automatic_full_policy_review_claim_and_transport(active, monkeypatch, tmp_path):
+    from contextlib import contextmanager
+    from backend.services.action import m6_execution_job
+    from backend.services.action.m6_owner_inputs import exposure_from_policy
+    from backend.services.action.m6_monthly import METHOD, CapitalMovement, monthly_signal
+    from backend.services.action.spot_order_execution import durable_claim_validator
+    from backend.services.investment_policy import runtime
+    from tests.test_s8_m6_monthly import MONTHS, BASE
+    from backend.services.action.m6_inventory import inventory
+    stamp=datetime.fromtimestamp((NOW-1000)/1000,timezone.utc)
+    monkeypatch.setattr(runtime,'utc_now',lambda:datetime.fromtimestamp(NOW/1000,timezone.utc).isoformat())
+    policy=policy_fixture()
+    policy.assets=policy.assets.model_copy(update={'as_of':stamp.isoformat(),'btc_weight':None,'bucket_weights':{}})
+    policy.allocation_hierarchy={'secondary':{'btc':{'current_ratio':'0.004','amount_cny':'400'},
+                                            'cash':{'current_ratio':'0.007','amount_cny':'700'}}}
+    @contextmanager
+    def assemble(portfolio_id,*,strategic):
+        assert portfolio_id==7 and not strategic
+        yield policy
+    monkeypatch.setattr('backend.services.allocation_service._assembled_policy_assets',assemble)
+    method=monthly_signal(datetime(2027,1,1,tzinfo=timezone.utc).date(),MONTHS[:-1]+[("2026-12-31","110")],known_at=BASE+1000)
+    monkeypatch.setattr(m6_execution_job,'read_frozen',lambda *a:method)
+    _,balance,quote,limits=candidate()
+    balance=replace(balance,allocated_btc='0',cash_total='50',account_free_btc='.001',total_account_btc='.001',account_free_usdt='50')
+    ref=policy.context['policy_reference']['bundle_sha256']
+    limits=replace(limits,policy_ref=ref)
+    authority={'authorization_ref':'approved-fixture','account':'123','strategy':'M6','method':METHOD,
+               'symbol':'BTCUSDT','approved_at':'2026-12-24T00:00:00+00:00'}
+    authority_reader=lambda *a,**k:authority
+    monkeypatch.setattr('backend.services.action.m6_authorization.runtime_reader',authority_reader)
+    receipt={'account':'123','observed_at':balance.observed_at,'orders_observed_at':NOW-500,
+             'balance_inventory':[{'asset':'BTC','free':'.001','quantity':'.001'},
+                                  {'asset':'USDT','free':'50','quantity':'50'}],'orders':[]}
+    allocation=replace(proof(balance),receipt_sha256=fingerprint(receipt))
+    exposure=exposure_from_policy(policy,balance,authority,allocation,Decimal('7'),Decimal('50'))
+    evidence=dict(snapshot=balance,quote=quote,limits=limits,capital_events=[CapitalMovement('opening','OPENING_ALLOCATION','50',BASE,True)],
+                  allocation_proof=allocation,account_receipt=receipt,exposure=exposure,fx_usdt_cny='7')
+    engine=create_engine('sqlite:///'+str(tmp_path/'automatic.sqlite'))
+    Base.metadata.create_all(engine)
+    factory=sessionmaker(engine)
+    with factory.begin() as db:
+        db.add(Portfolio(id=7,name='fixture'))
+    class AutoExchange(Exchange):
+        def __init__(self):
+            super().__init__(); self.order=None
+        def __call__(self,method,path,query,headers):
+            if path=='/api/v3/order':
+                args=parse_qs(query)
+                self.calls.append((method,path))
+                if method=='POST':
+                    self.order={'symbol':'BTCUSDT','clientOrderId':args['newClientOrderId'][0],'side':'BUY','orderId':9,
+                                'origQty':args['quantity'][0],'price':args['price'][0],'executedQty':'0',
+                                'cummulativeQuoteQty':'0','status':'NEW'}
+                    return 200,{},json.dumps(self.order).encode()
+                order={**self.order,'status':'FILLED','executedQty':self.order['origQty'],
+                       'cummulativeQuoteQty':str(Decimal(self.order['origQty'])*Decimal(self.order['price']))}
+                return 200,{},json.dumps(order).encode()
+            if path=='/api/v3/myTrades':
+                self.calls.append((method,path))
+                order=self.order
+                return 200,{},json.dumps([{'id':1,'symbol':'BTCUSDT','orderId':9,'isBuyer':True,
+                           'qty':order['origQty'],'price':order['price'],'quoteQty':str(Decimal(order['origQty'])*Decimal(order['price'])),
+                           'commission':'0','commissionAsset':'USDT'}]).encode()
+            return super().__call__(method,path,query,headers)
+    ex=AutoExchange()
+    validator=durable_claim_validator(factory,7,policy_reader=lambda _:ref,clock=lambda:NOW)
+    def adapter_factory(*args,**kwargs):
+        return adapter(ex,validator)
+    params=dict(evidence_reader=lambda *a:evidence,adapter_factory=adapter_factory,authority_reader=authority_reader,clock=lambda:NOW)
+    assert m6_execution_job.execute_once(factory,7,'123',**params)=='M6_OPPORTUNITY_DISPATCHED'
+    assert m6_execution_job.execute_once(factory,7,'123',**params)=='M6_OPPORTUNITY_ALREADY_CLAIMED'
+    assert ex.calls.count(('POST','/api/v3/order'))==1
+    m6_execution_job.recover(factory,7,'123',adapter_factory=adapter_factory,clock=lambda:NOW)
+    with factory() as db:
+        assert inventory(db,7,'123')['allocated_btc']>0
