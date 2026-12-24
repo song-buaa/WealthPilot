@@ -77,3 +77,9 @@ Owner 候选输入为 SQLite 合同相邻的 0600 s2-m6-prefund-settlements.json
 手动模式中，4.1 的同截点原生封套须附完整的非 S2 活动仓列表 non_s2_um_positions。原生查询完整且确无外部活动仓时使用空列表。每条外部仓包含 symbol、margin_type、auto_add_margin、isolated_wallet_usdt。现有 non_s2_um_excluded 仍须证明外部资金、占用和普通及条件单均已剥离。活动全仓、自动补充逐仓保证金、未知保证金模式或缺原生逐仓钱包余额都不能作为已隔离资金。已有逐仓且未启用自动补仓的其他标的可以保留，在同标的有外部仓时不新增 S2。当前读到的黄金全仓与同 U 本位钱包耦合，因此 S2 资格仍未通过。既有仓位不由 S2 接管，不要求追溯活动来源，也不以强平或改保证金模式为恢复操作。[Binance 保证金模式限制](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/error-code#-4048-there_exists_quantity)
 
 宿主复用原 Uvicorn 入口和 bind_quant_runtime，在 lifespan 前交入真实 Owner 回调。未提供归属、已清资金、原生仓单与保护事实、冻结信号和授权的组合不得启用。冻结 R3.6 detector 要求 TA-Lib 0.7.0，应由原有固定指标环境生成并提供符合真实收盘时点的信号证据。通用后端现有 <0.7 的指标约束继续适用，历史重放和纸盘计划无实盘资格。候选开仓前可将现有 S2 注册开关置 OFF 作为回退；若已有 S2 委托或持仓，由 PM 关新增并保留原保护、退出和对账的私域绑定，核销完成后再撤调度。4.0 合格的实收证据仍由批准的既有接收端单独记录。
+
+### 冻结指标进程交接
+
+原冻结指标进程可将已核准的前序小时序列（更新缓存前保留）与原始分钟捕获回执交给 [publish_frozen_input](../../backend/services/action/s2_signal_input.py)。它复用原分钟重建、两分钟后的发布窗和冻结算法。输入按标的保存各自的捕获时钟与分钟 SHA；在私域所有者 0700 目录用 0600 文件原子发布，每个决策小时只保留第一份。原始行情与已核前序保留在数据 Owner 一侧备查。
+
+后端通过原 signal_read 回调使用 read_frozen_input，只读当下派单分钟对应的确切文件，拒绝错时钟、错方法、哈希不符或外部标的。同一宿主的信号目录应只给指定运行用户；内容摘要用于完整性检查。正式宿主仍由 Owner 提供绑定及现有告警接收器。历史回放、模拟盘计划以及本地告警回调都不能替代自然信号、正式授权或外部实收。
