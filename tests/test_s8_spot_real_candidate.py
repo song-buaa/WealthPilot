@@ -53,7 +53,7 @@ class Exchange:
             if path == "/api/v3/account":
                 response = {"uid": 123, "accountType": "SPOT", "canTrade": True, "balances":[{"asset":"USDT","free":"10000"},{"asset":"BTC","free":"1"}]}
             elif path == "/sapi/v1/account/apiRestrictions":
-                response = {"enableSpotAndMarginTrading": True}
+                response = {"enableSpotAndMarginTrading": True, "enableFutures": True}
             elif path == "/api/v3/order":
                 assert args["symbol"] == ["BTCUSDT"]
                 if method == "POST":
@@ -697,3 +697,14 @@ def test_independent_strategy_authority_revocable(tmp_path, monkeypatch):
         assert validator(claim,'submit')
         current[0]=None
         assert not validator(claim,'submit')
+
+
+def test_existing_futures_permission_does_not_expand_spot_transport():
+    exchange = Exchange()
+    broker = adapter(exchange)
+    assert broker.authenticate(None)
+    before = list(exchange.calls)
+    for path in ("/fapi/v1/order", "/dapi/v1/order", "/sapi/v1/margin/order", "/sapi/v1/asset/transfer"):
+        with pytest.raises(ValueError, match="SPOT_ROUTE_UNQUALIFIED"):
+            broker._send("POST", path, {"symbol": "BTCUSDT"})
+    assert exchange.calls == before
