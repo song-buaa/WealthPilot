@@ -381,15 +381,28 @@ def investment(document, cutoff):
         if eligible:
             k,v=max(eligible,key=lambda x:abs(x[1]));findings.append(f"{CATEGORY.get(k,'其他资产')}贡献 {money(v,signed=True)}，是已覆盖归因的主要{'拖累' if v<0 else '贡献'}。")
     if week and number(week.get("net_investment_gain")) is not None:findings.append(f"本周净收益 {money(week.get('net_investment_gain'),signed=True)}，Modified Dietz 收益率 {pct(week.get('modified_dietz'))}。")
-    ibkr_alignment=(ac.get("IBKR",{}).get("aligned_attribution") or {})
     quality_label={"KNOWN":"已核","ESTIMATED":"条件估算","PARTIAL":"部分覆盖","UNKNOWN":"待核"}.get(data.get("source_quality"),"待核")
     if qualified:
-        quality_note=("IBKR 采用纽约日结参考估值；" if "纽约日结" in str(ibkr_alignment.get("closing_basis","")) else "")+"银行本金及跨账户匹配保留来源资格。"
+        quality_note="银行本金及跨账户匹配保留来源资格。"
         if not use_formal:quality_note+="正式组合收益与收益率尚未核实。"
     else:
         quality_note="历史日界估值、资金本金及应计证据尚未完整，不将观察资产变化视为收益。"
         missing_names=[ACCOUNTS.get(key,key) for key,row in ac.items() if row.get("reason")]
         if missing_names:quality_note+="当日期间收益缺证："+ "、".join(missing_names)+"。"
+    proxy = "NEW_YORK_DAILY_NAV_PROXY"
+    ibkr_estimate = ac.get("IBKR", {}).get("conditional_estimate") or {}
+    ibkr_formal = (src.get("IBKR") or {}).get("performance") or {}
+    ibkr_row_uses_proxy = (
+        number(ibkr_formal.get("net_investment_gain")) is None
+        and number((ibkr_estimate.get("performance") or {}).get("net_investment_gain")) is not None
+        and proxy in (ibkr_estimate.get("assumptions") or ())
+    )
+    portfolio_uses_proxy = qualified and not use_formal and any(
+        row.get("source") == "IBKR" and proxy in (row.get("assumptions") or ())
+        for row in (est.get("account_inputs") or ())
+    )
+    if ibkr_row_uses_proxy or portfolio_uses_proxy:
+        quality_note = "IBKR 采用纽约日结参考估值（非北京时间 00:00 的正式估值）。" + quality_note
     quality='<ul class="findings">'+''.join(f'<li>{e(x)}</li>' for x in findings)+'</ul><div class="quality"><b>数据质量 · '+e(quality_label)+'</b><br>'+e(quality_note)+'</div>'
 
     return [overview,account,attribution,executed,funding,other,quality]

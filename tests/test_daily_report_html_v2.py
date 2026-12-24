@@ -163,3 +163,39 @@ def test_matched_internal_legs_not_repeated_as_unknown_or_external():
     assert html.count('资金归属待核') == 1 and html.count('已反映于账户期末观察') == 1
     assert html.count('条件估算视作外部入金') == 1
     assert '汇丰银行动账' not in html
+
+
+@pytest.mark.parametrize(
+    "account_proxy,portfolio_proxy,formal,expected",
+    [(True, False, False, True), (False, True, False, True), (True, True, False, True),
+     (False, False, False, False), (True, True, True, False), (None, None, False, False)],
+)
+def test_ibkr_discloses_only_the_valuation_proxy_used(account_proxy, portfolio_proxy, formal, expected):
+    doc = investment_document("3" if formal else None)
+    report = doc["metrics"]["report"]
+    decision = report["decision_reference"]
+    proxy = "NEW_YORK_DAILY_NAV_PROXY"
+    performance = {key: {"status": "ESTIMATED", "value": value} for key, value in (
+        ("opening_value", "100"), ("closing_value", "103"), ("net_external_flow", "0"),
+        ("net_investment_gain", "3"), ("modified_dietz", "0.03"),
+    )}
+    if formal:
+        report["portfolio"] = performance
+        report["sources"] = [{"source": "IBKR", "performance": performance}]
+    decision["decision_portfolio"] = {"conditional_six_source": {
+        "performance": performance,
+        "account_inputs": [] if portfolio_proxy is None else [
+            {"source": "IBKR", "assumptions": [proxy] if portfolio_proxy else []}
+        ],
+    }}
+    decision["accounts"].append({
+        "source": "IBKR", "aligned_attribution": {"quality": "UNKNOWN"},
+        "conditional_estimate": None if account_proxy is None else {
+            "performance": performance, "assumptions": [proxy] if account_proxy else [],
+        },
+    })
+    html = render("investment", DAY, doc).decode()
+    notice = "IBKR 采用纽约日结参考估值（非北京时间 00:00 的正式估值）。"
+    assert html.count(notice) == int(expected)
+    assert (notice in html.split("<section>")[-1]) is expected
+    assert html.count("<section>") == 7
