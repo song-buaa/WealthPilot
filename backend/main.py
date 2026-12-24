@@ -196,6 +196,11 @@ async def lifespan(app: FastAPI):
         register_weekly(scheduler, DB_PATH, daily_state_contract)
         from backend.services.weekly_investment.daily_report_job import register_scheduler as register_daily_html
         register_daily_html(scheduler, DB_PATH, daily_state_contract)
+        from app.state import portfolio_id as m6_portfolio_id
+        from backend.services.action.m6_signal_job import register_scheduler as register_m6_signal
+        register_m6_signal(scheduler, get_session, m6_portfolio_id)
+        from backend.services.action.m6_execution_job import register_scheduler as register_m6_execution
+        register_m6_execution(scheduler, get_session, m6_portfolio_id)
         print("[scheduler] daily_portfolio_asset_state registered (00:10 Asia/Shanghai, gated)", flush=True)
     scheduler.start()
     print("[scheduler] 定时同步(22:00) + 触发评估(每15分钟) 已启动")

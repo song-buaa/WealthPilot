@@ -95,10 +95,30 @@ def _valid_history_parameters(path, params):
     return 0 <= params["offset"] <= 20000 and 1 <= params["limit"] <= 1000
 
 
+def connect_spot_transport(config, method, path, query, headers, timeout=6):
+    # CONNECT sends only the destination to the local proxy. HTTPSConnection
+    # verifies the official endpoint before sending the signed request.
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.load_default_certs()
+    conn = http.client.HTTPSConnection(
+        "127.0.0.1", config.https_connect_port, timeout=timeout, context=tls,
+    )
+    conn.set_tunnel("api.binance.com", 443)
+    try:
+        conn.request(method, path + ("?" + query if query else ""), headers=headers)
+        with conn.getresponse() as response:
+            limit = 65536 if response.status >= 300 else 4 * 1024 * 1024
+            return response.status, dict(response.getheaders()), response.read(limit)
+    except (OSError, http.client.HTTPException):
+        raise ConnectionError("BINANCE_CONNECTION_UNAVAILABLE") from None
+    finally:
+        conn.close()
+
+
 class BinanceReadonlyClient:
     HOST = "https://api.binance.com"
-    PUBLIC = {"/api/v3/time", "/api/v3/ticker/price", "/api/v3/aggTrades", "/api/v3/ticker/24hr", "/api/v3/klines"}
-    SIGNED = {"/api/v3/account", "/api/v3/myTrades", "/api/v3/openOrders"} | HISTORY_PARAMS.keys()
+    PUBLIC = {"/api/v3/time", "/api/v3/ticker/price", "/api/v3/aggTrades", "/api/v3/ticker/24hr", "/api/v3/klines", "/api/v3/ticker/bookTicker", "/api/v3/exchangeInfo"}
+    SIGNED = {"/api/v3/account", "/api/v3/account/commission", "/api/v3/myTrades", "/api/v3/openOrders"} | HISTORY_PARAMS.keys()
 
     def __init__(self, config, *, transport=None, clock=time.time, sleep=time.sleep, timeout=6, attempts=2):
         self.config = config
@@ -128,23 +148,7 @@ class BinanceReadonlyClient:
             raise ConnectionError("BINANCE_CONNECTION_UNAVAILABLE") from None
 
     def _send_via_connect(self, path, query, headers):
-        # CONNECT sends only the destination to the local proxy. HTTPSConnection
-        # verifies the official endpoint before sending the signed request.
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        tls.load_default_certs()
-        conn = http.client.HTTPSConnection(
-            "127.0.0.1", self.config.https_connect_port, timeout=self.timeout, context=tls,
-        )
-        conn.set_tunnel(parse.urlsplit(self.HOST).hostname, 443)
-        try:
-            conn.request("GET", path + ("?" + query if query else ""), headers=headers)
-            with conn.getresponse() as response:
-                limit = 65536 if response.status >= 300 else 4 * 1024 * 1024
-                return response.status, dict(response.getheaders()), response.read(limit)
-        except (OSError, http.client.HTTPException):
-            raise ConnectionError("BINANCE_CONNECTION_UNAVAILABLE") from None
-        finally:
-            conn.close()
+        return connect_spot_transport(self.config, "GET", path, query, headers, self.timeout)
 
     def server_time(self):
         value = self.get("/api/v3/time")
@@ -167,16 +171,18 @@ class BinanceReadonlyClient:
         params = dict(parameters or {})
         allowed = {
             "/api/v3/time": set(), "/api/v3/account": {"omitZeroBalances"},
+            "/api/v3/account/commission": {"symbol"},
             "/api/v3/myTrades": {"symbol", "fromId", "limit"},
             "/api/v3/openOrders": {"symbol"},
             "/api/v3/ticker/price": {"symbol"}, "/api/v3/aggTrades": {"symbol", "limit"},
-            "/api/v3/ticker/24hr": {"symbol"},
+            "/api/v3/ticker/24hr": {"symbol"}, "/api/v3/ticker/bookTicker": {"symbol"},
+            "/api/v3/exchangeInfo": {"symbol"},
             "/api/v3/klines": {"symbol", "interval", "limit", "startTime", "endTime"},
             **HISTORY_PARAMS,
         }[path]
         if set(params) - allowed or (path in HISTORY_PARAMS and not _valid_history_parameters(path, params)):
             raise ValueError("BINANCE_PARAMETER_REJECTED")
-        if path == "/api/v3/openOrders" and params.get("symbol") != "BTCUSDT":
+        if path in {"/api/v3/openOrders","/api/v3/account/commission"} and params.get("symbol") != "BTCUSDT":
             raise ValueError("BINANCE_SYMBOL_UNSUPPORTED")
         if "symbol" in params:
             symbol = params["symbol"]
@@ -185,10 +191,13 @@ class BinanceReadonlyClient:
                 else symbol in {"BTCUSDT", "USDCUSDT"})
             if not allowed_symbol or path == "/api/v3/myTrades" and symbol != "BTCUSDT":
                 raise ValueError("BINANCE_SYMBOL_UNSUPPORTED")
-        if path == "/api/v3/ticker/24hr" and params.get("symbol") != "BTCUSDT":
+        if path in {"/api/v3/ticker/24hr", "/api/v3/ticker/bookTicker", "/api/v3/exchangeInfo"} and params.get("symbol") != "BTCUSDT":
             raise ValueError("BINANCE_SYMBOL_UNSUPPORTED")
+        monthly = (path == "/api/v3/klines" and params.get("interval") == "1M"
+                   and set(params) == {"symbol", "interval", "limit", "endTime"}
+                   and params.get("limit") == 10 and type(params.get("limit")) is int)
         if path == "/api/v3/klines" and (
-            params.get("symbol") != "BTCUSDT" or params.get("interval") != "1m"
+            params.get("symbol") != "BTCUSDT" or (params.get("interval") != "1m" and not monthly)
             or type(params.get("limit")) is not int or not 1 <= params["limit"] <= 500
             or any(type(params[k]) is not int or params[k] <= 0 for k in ("startTime", "endTime") if k in params)
         ):

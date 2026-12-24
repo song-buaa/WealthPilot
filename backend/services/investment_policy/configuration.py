@@ -11,6 +11,7 @@ from backend.services.instruments.issuers import IDENTITIES, policy_target_ident
 
 from .btc_governance import BtcGovernance, SECTIONS, verify_btc_scope
 from .short_direction import NOTICE, ShortDirection
+from .independent_spot import IndependentSpotStrategy, source_bound
 from backend.services.instruments.etf_listings import ETFListing, owner_etf_listings, qualify_etf_targets
 
 from .contracts import Allocation, Contract, Rule, SnapshotV2, StrategicReviewScope, digest
@@ -140,6 +141,7 @@ class ConfiguredSnapshot(SnapshotV2):
     target_symbols: dict[str, str]
     etf_listings: dict[str, ETFListing] = Field(default_factory=dict)
     short_direction: ShortDirection | None = None
+    independent_spot_strategy: IndependentSpotStrategy | None = None
 
     @model_validator(mode="after")
     def short_direction_binding(self):
@@ -147,7 +149,7 @@ class ConfiguredSnapshot(SnapshotV2):
         present = clause is not None and NOTICE in clause.text
         if present != (self.short_direction is not None):
             raise ValueError("SHORT_DIRECTION_SOURCE_MISMATCH")
-        return self
+        return source_bound(self)
 
     @model_serializer(mode="wrap")
     def legacy_empty_etf_shape(self, serialize):
@@ -156,6 +158,8 @@ class ConfiguredSnapshot(SnapshotV2):
             payload.pop("etf_listings", None)
         if self.short_direction is None:
             payload.pop("short_direction", None)
+        if self.independent_spot_strategy is None:
+            payload.pop("independent_spot_strategy", None)
         return payload
 
     @property
@@ -337,6 +341,8 @@ def inherited_policy(base):
         inputs["btc_governance"] = governance.model_dump(mode="json")
     if getattr(base, "short_direction", None) is not None:
         inputs["short_direction"] = base.short_direction.model_dump(mode="json")
+    if getattr(base, "independent_spot_strategy", None) is not None:
+        inputs["independent_spot_strategy"] = base.independent_spot_strategy.model_dump(mode="json")
     return inputs
 
 
@@ -393,6 +399,8 @@ def compile_config(base, philosophy, template, config, listing_values, *, versio
         contextual_clauses=refs, strategic_review_scope=scope, listings=admitted, target_issuers=labels, target_symbols=symbols, etf_listings=etf_listings)
     if getattr(base, "short_direction", None) is not None:
         fields["short_direction"] = base.short_direction
+    if getattr(base, "independent_spot_strategy", None) is not None:
+        fields["independent_spot_strategy"] = base.independent_spot_strategy
     if hasattr(base, "btc_governance"):
         governance = base.btc_governance.model_dump() | {"source_clauses":{key:refs[key] for key in SECTIONS}}
         if any(refs[key].text != base.contextual_clauses[key].text for key in SECTIONS):

@@ -259,12 +259,18 @@ def derive_revision(base, previous_philosophy, previous_policy, philosophy, poli
                if old.ref(section).text.rstrip("\n") != new.ref(section).text.rstrip("\n")}
     denominator = base.allocation.denominator
     from .short_direction import NOTICE, ShortDirection, revised_policy
+    from .independent_spot import IndependentSpotStrategy, EDITS as SPOT_EDITS, revised_policy as spot_revision
     short_change = False
+    independent_change = False
     manual_guidance = {}
     if NOTICE.encode() in policy and getattr(base, "short_direction", None) is None:
         if philosophy != previous_philosophy or policy != revised_policy(old_raw):
             raise PolicyError("SHORT_SCOPE_MUST_BE_STANDALONE")
         short_change = True
+    elif getattr(base,"independent_spot_strategy",None) is None and any(after.encode() in policy for _,after in SPOT_EDITS.values()):
+        if philosophy!=previous_philosophy or policy!=spot_revision(old_raw) or not hasattr(base,"btc_governance"):
+            raise PolicyError("INDEPENDENT_SPOT_SCOPE_MUST_BE_STANDALONE")
+        independent_change=True
     elif denominator == REGISTERED_LIQUID_ASSETS and changed and changed <= MANUAL_GUIDANCE.keys():
         if philosophy != previous_philosophy:
             raise PolicyError("MANUAL_GUIDANCE_MUST_BE_STANDALONE")
@@ -311,6 +317,9 @@ def derive_revision(base, previous_philosophy, previous_policy, philosophy, poli
         if NOTICE.encode() not in policy:
             raise PolicyError("SHORT_SCOPE_MISSING")
         fields["short_direction"] = short_scope
+    independent_scope=IndependentSpotStrategy() if independent_change else getattr(base,"independent_spot_strategy",None)
+    if independent_scope is not None:
+        fields["independent_spot_strategy"]=independent_scope
     if hasattr(base, "btc_governance"):
         from .btc_governance import SECTIONS
         snapshot = ExternalBtcSnapshot(**fields, btc_governance=base.btc_governance.model_dump() | {
@@ -321,6 +330,8 @@ def derive_revision(base, previous_philosophy, previous_policy, philosophy, poli
                for key,value in changed_rules.items()}, "descriptive_diff":{}}
     if short_change:
         changes["short_direction"] = short_scope.model_dump(mode="json")
+    elif independent_change:
+        changes["independent_spot_strategy"]=independent_scope.model_dump(mode="json")
     elif manual_guidance:
         changes["manual_guidance"] = manual_guidance
     elif changed:
