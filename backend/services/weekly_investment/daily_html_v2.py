@@ -305,15 +305,22 @@ def investment(document, cutoff):
     executed+=table(("账户","已确认成交","数据覆盖"),[(ACCOUNTS.get(x.get("source"),"待核"),str(x.get("known_execution_count"))+" 笔" if x.get("known_execution_count") is not None else "待核",labels.get(x.get("status"),"待核")) for x in trade.get("coverage",[]) if x.get("source") in tuple(ACCOUNTS)[:4]],cls="trade-coverage")
     executed+='<p class="note">招商银行、汇丰银行不适用证券及现货成交统计。</p><p class="note">有成交时逐笔展示账户、买卖方向、标的、数量、成交价、成交金额及损益。卖出列已实现损益，买入列成交后至截止的未实现损益（有据时）；逐笔损益不重复计入组合收益。</p>'
     funding='<div class="flow-kpi"><span>组合净入金（'+("正式" if use_formal else "估算")+'）</span><strong class="'+tone(p.get("net_external_flow"))+'">'+e(money(p.get("net_external_flow"),signed=True))+'</strong></div><ul class="events">'
+    displayed_legs=set()
     for x in est.get("matched_internal_transfers",[]):
         names=x.get("sources",[]); vals=x.get("native_amounts",[])
         if len(names)!=2 or not vals or number(vals[0]) is None:continue
+        displayed_legs.update((source,ref) for source,ref in zip(names,x.get("legs",[])) if ref)
         currency=x.get("currency") or "原币"
         funding+=f'<li><b>{e(ACCOUNTS.get(names[0],"待核"))} → {e(ACCOUNTS.get(names[1],"待核"))}</b><small>{e(("HK$ " if currency=="HKD" else currency+" ")+amount(abs(number(vals[0]))))} · 条件匹配内部调拨</small></li>'
     external={(x.get("source"),x.get("event_ref")) for x in est.get("external_flow_evidence",[])}
     for source,activity in d.get("observed_activity",{}).items():
         for x in activity.get("entries",[]):
-            if (source,x.get("event_ref")) in external or x.get("transfer_scope")=="UNKNOWN":
+            identity=(source,x.get("event_ref"))
+            if identity in displayed_legs:
+                continue
+            if identity in external or x.get("transfer_scope")=="UNKNOWN":
+                if identity[1]:
+                    displayed_legs.add(identity)
                 qualification="条件估算视作外部入金" if (source,x.get("event_ref")) in external else "资金归属待核，未认定为组合本金或投资收益"
                 if x.get("applied_to_closing"):
                     qualification+="；已反映于账户期末观察"
