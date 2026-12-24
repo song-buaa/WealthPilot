@@ -5,9 +5,9 @@ and existing 4.0 health channel. A schedule is not authorization.
 """
 import logging
 
-from .s2_astar import HOUR
+from .s2_astar import HOUR, MANUAL_PREFUND
 from .s2_execution import FINAL, FLOW, ledger
-from .s2_runtime import funding_step, prepare_batch, service_tick
+from .s2_runtime import funding_step, m6_priority, prepare_batch, service_tick
 from .spot_sizing import fingerprint, number
 
 logger = logging.getLogger(__name__)
@@ -17,10 +17,14 @@ def service_existing(factory, owner, plan, venue, facts, *, now, entries_enabled
                      qualify, wallet=None, status=None, protection_only=False):
     """Advance one claim using fresh facts. Never restart the strategy from a fill."""
     gap = facts["m6_gap"]
-    pause = entries_enabled is not True or gap is None
     intent = plan["intent"]
+    manual = intent.get("funding_mode") == MANUAL_PREFUND
+    priority = manual and m6_priority(now, gap, facts.get("m6_pending"))
+    if priority and status is not None:
+        status("S2_PREFUND_M6_MANUAL_REVIEW")
+    pause = entries_enabled is not True or gap is None or priority
     step = service_tick(
-        intent, facts["position"], now=now, paused=pause, m6_gap="0" if gap is None else gap, managed=True,
+        intent, facts["position"], now=now, paused=pause, m6_gap="0" if manual or gap is None else gap, managed=True,
         step=facts["quantity_step"], net_release=facts["net_release"],
     )
     action = step["action"]
@@ -135,7 +139,8 @@ def run_cycle(factory, owner, venue, *, clock, enabled, input_at, restore, quali
         received = wallet.observe(owner, intent)
         action, amount = wallet_plan(owner, intent, received, now=clock())
         if action != "FUNDS_READY":
-            if action in {"REDEEM", "SPOT_TO_UM"} and qualify(owner, intent, action, clock()) is True:
+            if (intent.get("funding_mode") != MANUAL_PREFUND and action in {"REDEEM", "SPOT_TO_UM"}
+                    and qualify(owner, intent, action, clock()) is True):
                 payload = intent | {"wallet_digest": fingerprint(received)}
                 return status(wallet.execute_once(owner, payload, action, amount))
             return status(action)
@@ -155,6 +160,14 @@ def wallet_plan(owner, intent, receipt, *, now, returning=False):
             or receipt["m6_gap"] is None or receipt["m6_pending"] is not False
             or receipt["inflight"] is not False):
         return "S2_WALLET_UNQUALIFIED", "0"
+    if intent.get("funding_mode") == MANUAL_PREFUND:
+        if returning:
+            return ("PREFUND_RETAINED" if receipt.get("flat_reconciled") is True else "WAIT_RECONCILIATION"), "0"
+        if (receipt.get("funding_mode") != MANUAL_PREFUND or m6_priority(now, receipt["m6_gap"], receipt["m6_pending"])
+                or not intent["ready"] <= now < min(receipt["authority_expires"], intent["expiry"], intent["ready"] + 60_000)
+                or number(receipt["owned_free_um"]) < number(intent["reserve"], positive=True)):
+            return "S2_PREFUND_WALLET_UNQUALIFIED", "0"
+        return "FUNDS_READY", "0"
     if returning:
         # A different qualified strategy's free UM balance is not returnable.
         if receipt["flat_reconciled"] is not True:
@@ -181,6 +194,9 @@ def report_state(state, health=None):
         "QUERY_ONLY_ALERT": ("RESULT_UNKNOWN", "ERROR"),
         "RECONCILE_BEFORE_NEW_RISK": ("RECONCILIATION_REQUIRED", "WARNING"),
         "S2_PROTECTION_RECONCILIATION_BLOCKED": ("PROTECTION_RECONCILIATION_BLOCKED", "ERROR"),
+        "M6_PRIORITY": ("M6_PRIORITY", "WARNING"),
+        "S2_PREFUND_M6_MANUAL_REVIEW": ("PREFUND_M6_MANUAL_REVIEW", "WARNING"),
+        "S2_PREFUND_WALLET_UNQUALIFIED": ("PREFUND_WALLET_UNQUALIFIED", "WARNING"),
         "S2_PROTECTION_RESIZE_ALERT": ("PROTECTION_RESIZE_REQUIRED", "ERROR"),
         "S2_RUNTIME_BLOCKED_RECONCILIATION_REQUIRED": ("RUNTIME_FAILURE", "ERROR"),
         "EMERGENCY_CLOSE_ALERT": ("PROTECTION_FAILURE", "ERROR"),

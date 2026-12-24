@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import os
 
-from .s2_astar import METHOD, POOL, case_authority, eligibility, select
+from .s2_astar import MANUAL_PREFUND, MANUAL_PREFUND_CAP, METHOD, POOL, case_authority, eligibility, select
 from .s2_execution import claim, observe_result
 from .spot_sizing import fingerprint, number
 
@@ -27,7 +27,7 @@ def read_authority(portfolio_id, account, now):
 
 
 def contract_grid(symbols, configurations, *, identity, hedge, multi_asset, futures, transfer,
-                  authorization, at, observed_at):
+                  authorization, at, observed_at, transfer_required=True):
     """Venue facts are private readbacks, not product inputs. Reject any ambiguous row."""
     out = {}
     for asset in sorted(POOL):
@@ -48,7 +48,7 @@ def contract_grid(symbols, configurations, *, identity, hedge, multi_asset, futu
                             "order_types":row["orderTypes"]},
                             (cfg.get("marginType"),cfg.get("leverage")),hedge=hedge,
                             multi_asset=multi_asset,authorized=bool(authorization))
-        if identity is not True or futures is not True or transfer is not True:
+        if identity is not True or futures is not True or (transfer_required and transfer is not True):
             available="ACCOUNT_RIGHTS_UNKNOWN"
         lot,market=filters["LOT_SIZE"],filters["MARKET_LOT_SIZE"]
         step=number(lot["stepSize"],positive=True)
@@ -72,7 +72,8 @@ def m6_priority(at, current_gap, pending):
 
 
 def prepare_batch(factory, owner, plans, *, now, authority, venue, occupied, principal,
-                  eligible_cash, m6_gap, m6_pending, risk_passed, reconciled, paused, owner_evidence=None):
+                  eligible_cash, m6_gap, m6_pending, risk_passed, reconciled, paused, owner_evidence=None,
+                  available_after_reservations=None):
     """Evaluate the whole same-clock set once, without a platform write."""
     from .m6_earn import journal
     from .s2_execution import cash_blocked, ledger
@@ -85,10 +86,16 @@ def prepare_batch(factory, owner, plans, *, now, authority, venue, occupied, pri
     if m6_priority(now,m6_gap,m6_pending):
         return "M6_PRIORITY", []
     cash = number(eligible_cash)
+    mode = authority.get("funding_mode")
+    if mode not in (None, MANUAL_PREFUND):
+        return "DISABLED", []
+    manual = mode == MANUAL_PREFUND
     limit = authority["cap_usdt"]
-    if limit is None and authority.get("budget_basis") != "QUALIFIED_SHARED_SETTLED_USDT":
+    if manual and available_after_reservations is None:
+        return "S2_PREFUND_WALLET_UNQUALIFIED", []
+    if limit is None and (manual or authority.get("budget_basis") != "QUALIFIED_SHARED_SETTLED_USDT"):
         return "APPROVED_CAP_UNKNOWN", []
-    if limit is not None and number(principal) > number(limit, positive=True):
+    if not manual and limit is not None and number(principal) > number(limit, positive=True):
         return "APPROVED_CAP_EXCEEDED", []
     with factory() as db:
         if journal(db,*owner)[3] or cash_blocked(db,*owner):
@@ -107,15 +114,20 @@ def prepare_batch(factory, owner, plans, *, now, authority, venue, occupied, pri
     if any(authority["approved_at"]>p.observed for p in plans):
         return "APPROVED_AFTER_SIGNAL", []
     cash = cash if limit is None else min(cash, number(limit, positive=True))
+    if manual:
+        cash = min(cash, MANUAL_PREFUND_CAP)
     result=select([p for p in plans if p.sample_id not in used],now=now,principal=principal,
                   eligible_cash=cash,
-                  occupied=occupied,venue=venue)
+                  occupied=occupied,venue=venue,
+                  available_after_reservations=available_after_reservations if manual else None)
     for row in result:
         if row["reason"]=="PLANNED":
             row.update(method=METHOD,owner=owner,authority=authority["authorization_ref"],
                        expiry=row.pop("expires_at"),sequence=0,
                        liquid_cap=str(cash),
                        funds_digest=fingerprint([str(principal),str(eligible_cash),occupied,owner_evidence]))
+            if manual:
+                row["funding_mode"] = MANUAL_PREFUND
     return "PREVIEW_ONLY", result
 
 
@@ -196,6 +208,8 @@ def service_tick(intent, facts, *, now, paused, m6_gap, managed, step, net_relea
             return result | {"action":"RECONCILE_ALERT"}
         return result | {"cancel_id":ids[0]}
     if action == "RETURN_SETTLED_CASH":
+        if intent.get("funding_mode") == MANUAL_PREFUND:
+            return result | {"action": "PREFUND_RETAINED"}
         free = number(facts["owned_free_um"])
         return result | {"action":"UM_TO_SPOT" if free else "IDLE","amount":str(free)}
     operation = {"ENTRY":"ENTRY","PROTECT_STOP_FIRST":"STOP","PROTECT_TAKE":"TAKE",

@@ -373,6 +373,12 @@ def test_owner_approval_exact_clock_and_risk_separation(tmp_path):
         return case_authority(tmp_path,portfolio_id=7,account=OWNER[1],
                             policy=(scope,SimpleNamespace(short_direction=ShortDirection())),now=at)
     assert check()["authorization_ref"]
+    from backend.services.action.s2_astar import MANUAL_PREFUND, MANUAL_PREFUND_SOURCE, ORDER_OPERATIONS
+    manual = dict(funding_mode=MANUAL_PREFUND, source=MANUAL_PREFUND_SOURCE,
+                  operations=list(ORDER_OPERATIONS), cap_usdt="105")
+    assert check(**manual)["funding_mode"] == MANUAL_PREFUND
+    assert check(**(manual | {"operations": [*ORDER_OPERATIONS, "EARN_GAP"]})) is None
+    assert check(**(manual | {"cap_usdt": None})) is None
     for bad in [dict(enabled=False),dict(enabled=1),dict(account="999"),dict(leverage=True),
                 dict(policy_ref="8"*64),dict(source="LONG_TERM_SPOT"),dict(symbols=["BTCUSDT"]),
                 dict(method="unbound"),dict(at=T-1),dict(at=NOW+1),dict(scope=ctx|{"status":"NOT_ACTIVE"})]:
@@ -1079,3 +1085,190 @@ def test_quant_host_binding_refuses_unqualified_entry_before_io(factory, owner_r
     forbid_transport.assert_not_called()
     with factory() as db:
         assert ledger(db, OWNER) == {}
+
+
+@pytest.fixture
+def prefund_receipts(owner_receipts):
+    from backend.services.action.s2_astar import MANUAL_PREFUND, MANUAL_PREFUND_SOURCE, ORDER_OPERATIONS
+    from backend.services.action.spot_sizing import fingerprint
+
+    authority, native, allocation = owner_receipts
+    authority.update(funding_mode=MANUAL_PREFUND, source=MANUAL_PREFUND_SOURCE,
+                     operations=list(ORDER_OPERATIONS), cap_usdt="250")
+    native.update(transfer_allowed=False, um_available="110", symbols=[eth_contract()],
+                  configurations=[dict(symbol="ETHUSDT", marginType="ISOLATED", leverage=1)])
+    native["wallet_settled"]["um"] = "140"
+    allocation["shared_sleeves"]["um"] = "140"
+    allocation.update(native_digest=fingerprint(native), shared_settled="815",
+                      prefund_settlement_sha256="c"*64)
+    return authority, native, allocation
+
+
+@pytest.mark.parametrize(("native_um", "owned_um", "free", "cap", "m6_reserve", "expected"), [
+    ("0", "0", "0", "250", "100", "0"),
+    ("140", "140", "0", "250", "100", "0"),
+    ("140", "55", "55", "250", "100", "55"),
+    ("140", "140", "110", "250", "100", "105"),
+    ("140", "140", "110", "80", "100", "80"),
+    ("140", "140", "110", "250", "710", "60"),
+])
+def test_manual_prefund_owner_cap(prefund_receipts, factory, native_um, owned_um, free, cap, m6_reserve, expected):
+    from backend.services.action.s2_owner_inputs import project_entry_book
+    from backend.services.action.spot_sizing import fingerprint
+
+    auth, native, allocation = prefund_receipts
+    auth["cap_usdt"] = cap
+    native["wallet_settled"]["um"] = native_um
+    native["um_available"] = free
+    allocation["shared_sleeves"]["um"] = owned_um
+    allocation.update(native_digest=fingerprint(native), shared_settled=str(675+int(owned_um)), m6_reserved=m6_reserve)
+    book, _ = project_entry_book(OWNER, now=NOW, authority=auth, native=native, allocation=allocation)
+    assert D(book["principal"]) == D(360)
+    assert D(book["eligible_cash"]) == D(expected)
+    assert book["venue"]["ETH"]["gate"] == "QUALIFIED"
+    phase, previews = prepare_batch(factory, OWNER, [plan(stop="106")], now=NOW, **book)
+    assert phase == "PREVIEW_ONLY"
+    if D(expected) >= D("55"):
+        assert previews[0]["reason"] == "PLANNED"
+        assert previews[0]["funding_mode"] == auth["funding_mode"]
+        assert D(previews[0]["liquid_cap"]) == D(expected)
+    else:
+        assert previews[0]["reason"] == "CASH_BUFFER"
+
+
+@pytest.mark.parametrize("case", ["owner_um_mismatch", "overstated_free", "missing_settlement",
+                                  "automatic_without_transfer", "manual_with_transfer", "mixed_authority"])
+def test_manual_and_automatic_funding_contracts_do_not_mix(prefund_receipts, case):
+    from backend.services.action.s2_owner_inputs import project_entry_book
+    from backend.services.action.spot_sizing import fingerprint
+
+    authority, native, allocation = prefund_receipts
+    if case == "owner_um_mismatch":
+        native["wallet_settled"]["um"] = "139"
+    elif case == "overstated_free":
+        native["um_available"] = "141"
+    elif case == "missing_settlement":
+        allocation.pop("prefund_settlement_sha256")
+    elif case == "automatic_without_transfer":
+        authority.pop("funding_mode")
+    elif case == "manual_with_transfer":
+        native["transfer_allowed"] = True
+    else:
+        authority["operations"].append("UM_TO_SPOT")
+    allocation["native_digest"] = fingerprint(native)
+    with pytest.raises(ValueError):
+        project_entry_book(OWNER, now=NOW, authority=authority, native=native, allocation=allocation)
+
+
+@pytest.mark.parametrize("case", ["positive_gap", "unknown_gap", "pending", "month_boundary"])
+def test_manual_prefund_priority_observable_before_signal(factory, prefund_receipts, case):
+    from unittest.mock import Mock
+    from backend.services.action.s2_owner_inputs import bind_entry_reader
+    from backend.services.action.s2_scheduler import report_state, run_cycle
+    from backend.services.action.spot_sizing import fingerprint
+
+    authority, native, allocation = prefund_receipts
+    stamp = NOW
+    if case == "positive_gap":
+        allocation["m6_gap"] = "5"
+    elif case == "unknown_gap":
+        allocation["m6_gap"] = None
+    elif case == "pending":
+        allocation["m6_pending"] = True
+    else:
+        stamp = int(datetime(2027,1,1,1,3,tzinfo=timezone.utc).timestamp()*1000)
+        authority["expires_at"] = stamp + HOUR
+        native.update(observed_at=stamp, venue_observed_at=stamp)
+        allocation.update(observed_at=stamp, native_at=stamp, native_digest=fingerprint(native))
+
+    no_io = Mock(side_effect=AssertionError("no signal, native venue write or wallet write"))
+    source = bind_entry_reader(OWNER, clock=lambda: stamp, authority_read=lambda *_: authority,
+                               native_read=lambda *_: native, allocation_read=lambda *_: allocation, signal_read=no_io)
+    receiver = Mock()
+    assert run_cycle(factory, OWNER, no_io, clock=lambda: stamp, enabled=True, input_at=source,
+                     restore=no_io, qualify=no_io, status=lambda s: report_state(s, receiver), wallet=no_io) == "M6_PRIORITY"
+    no_io.assert_not_called()
+    receiver.assert_called_once_with({"component": "s2_usdm", "code": "M6_PRIORITY", "severity": "WARNING"})
+
+
+def test_manual_prefund_admission_uses_90_percent_and_reserved_once():
+    req = choose(plan(stop="104"), cash="105")[0]
+    assert req["reason"] == "PLANNED"
+    threshold = D(req["reserve"])
+    occupied = {"SOL": D("94.5") - threshold}
+    assert choose(plan(stop="104"), cash="105", occupied=occupied)[0]["reason"] == "PLANNED"
+    from backend.services.action.s2_astar import select
+    common = dict(now=NOW, principal="360", eligible_cash="105", occupied=occupied, venue=VENUE)
+    assert select([plan(stop="104")], **common, available_after_reservations=threshold)[0]["reason"] == "PLANNED"
+    assert select([plan(stop="104")], **common, available_after_reservations=threshold-D(".01"))[0]["reason"] == "CASH_BUFFER"
+
+
+@pytest.mark.parametrize("case", ["success", "low_um", "flat", "protect", "exit"])
+def test_manual_prefund_no_wallet_writes_even_on_partial_or_flat(factory, prefund_receipts, case):
+    from unittest.mock import Mock
+    from backend.services.action.s2_astar import MANUAL_PREFUND
+    from backend.services.action.s2_owner_inputs import project_entry_book
+    from backend.services.action.s2_scheduler import run_cycle
+
+    auth, native, allocation = prefund_receipts
+    book, _ = project_entry_book(OWNER, now=NOW, authority=auth, native=native, allocation=allocation)
+    reject = Mock(side_effect=AssertionError("wallet or funding mutation attempted"))
+    venue = Mock()
+    venue.execute_once.return_value = "ACCEPTED_VERIFY"
+    wallet = Mock()
+    wallet.execute_once = reject
+    statuses = []
+    exists = case in {"flat", "protect", "exit"}
+    if exists:
+        i = intent() | {"funding_mode": MANUAL_PREFUND, "liquid_cap": "105"}
+        entry = claim(factory, OWNER, i, "ENTRY", now=NOW, recheck=lambda: True)
+        observe_result(factory, OWNER, entry["key"], client_id=entry["client_id"], state="ACCEPTED",
+                       native_ref="44", proof={"client_id": entry["client_id"], "native_ref": "44"})
+
+    def restore(row):
+        state = {"flat": fact(entry_state="CANCELED", settled=True, owned_free_um="110", revision=2),
+                 "protect": fact(position=".3", entered=".3", entry_state="PARTIALLY_FILLED", revision=2),
+                 "exit": fact(position=".3", entered=".3", entry_state="CANCELED", protect_state="FAILED", revision=2)}
+        return {"m6_gap": None, "m6_pending": True, "quantity_step": ".001", "net_release": "100",
+                "position": state[case]}
+
+    def read_wallet(owner, i):
+        assert not exists
+        return dict(owner=owner, authority=i["authority"], sample_id=i["sample_id"], asset="USDT",
+                    observed=NOW, settled=True, inflight=False, m6_gap="0", m6_pending=False,
+                    funding_mode=MANUAL_PREFUND, authority_expires=NOW + HOUR,
+                    owned_free_um="110" if case == "success" else "1")
+    wallet.observe.side_effect = read_wallet
+    def status(s):
+        statuses.append(s)
+        return s
+    outcome = run_cycle(factory, OWNER, venue, clock=lambda: NOW, enabled=True, restore=restore,
+                        input_at=reject if exists else lambda *_: ([plan()], book), qualify=lambda *_: True,
+                        wallet=wallet, status=status)
+    if case in {"success", "protect", "exit"}:
+        assert venue.execute_once.call_args.args[-1] == {"success": "ENTRY", "protect": "STOP", "exit": "EXIT"}[case]
+    else:
+        venue.execute_once.assert_not_called()
+    if exists:
+        wallet.observe.assert_not_called()
+        assert "S2_PREFUND_M6_MANUAL_REVIEW" in statuses
+    if case == "flat":
+        assert "PREFUND_RETAINED" in statuses
+    if case == "low_um":
+        assert outcome == "S2_PREFUND_WALLET_UNQUALIFIED"
+    reject.assert_not_called()
+
+
+def test_manual_prefund_durable_cap_duplicate_and_all_funding_rejected(factory):
+    from backend.services.action.s2_astar import MANUAL_PREFUND
+    from backend.services.action.s2_execution import FLOW
+    i = intent() | {"funding_mode": MANUAL_PREFUND, "liquid_cap": "105"}
+    for leg in FLOW:
+        with pytest.raises(ValueError, match="S2_FUNDING_OPERATION_NOT_AUTHORIZED"):
+            claim(factory, OWNER, i, leg, now=NOW, recheck=lambda: True)
+    with pytest.raises(ValueError, match="S2_PREFUND_CAP_EXCEEDED"):
+        claim(factory, OWNER, i | {"liquid_cap": "105.01"}, "ENTRY", now=NOW, recheck=lambda: True)
+    row = claim(factory, OWNER, i, "ENTRY", now=NOW, recheck=lambda: True)
+    assert claim(factory, OWNER, i, "ENTRY", now=NOW, recheck=lambda: True) is None
+    with factory() as db:
+        assert list(ledger(db, OWNER)) == [row["key"]]

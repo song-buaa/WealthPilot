@@ -1,6 +1,6 @@
 """Project read-only Owner evidence into the S2 entry gate; no credential or network access."""
 from .m6_monthly import CapitalMovement
-from .s2_astar import METHOD, POOL, qualified_cash
+from .s2_astar import MANUAL_PREFUND, MANUAL_PREFUND_CAP, MANUAL_PREFUND_SOURCE, METHOD, ORDER_OPERATIONS, POOL, qualified_cash
 from .s2_runtime import contract_grid, m6_priority
 from .spot_sizing import fingerprint, number
 
@@ -33,6 +33,13 @@ def _require_authority(owner, authority, now):
 def project_entry_book(owner, *, now, authority, native, allocation):
     """Bind the same account, policy, approval, clock and native snapshot in both books."""
     _require_authority(owner, authority, now)
+    mode = authority.get("funding_mode")
+    if mode not in (None, MANUAL_PREFUND):
+        raise ValueError("S2_FUNDING_AUTHORITY_UNQUALIFIED")
+    manual = mode == MANUAL_PREFUND
+    if manual and (authority.get("source") != MANUAL_PREFUND_SOURCE
+                   or authority.get("operations") != list(ORDER_OPERATIONS)):
+        raise ValueError("S2_FUNDING_AUTHORITY_UNQUALIFIED")
     policy_ref, auth_ref = authority["policy_ref"], authority["authorization_ref"]
     _bind(native, "4.1", owner, now, policy_ref, auth_ref)
     _bind(allocation, "4.5", owner, now, policy_ref, auth_ref)
@@ -40,19 +47,21 @@ def project_entry_book(owner, *, now, authority, native, allocation):
     if (allocation["native_digest"] != native_digest or allocation["observed_at"] < native["observed_at"]
             or allocation["native_at"] != native["observed_at"] or native["denomination"] != "USDT"):
         raise ValueError("S2_CROSS_OWNER_SNAPSHOT_MISMATCH")
+    required_transfer_permission = not manual
     if (native["identity_verified"] is not True or native.get("credential_source") != "BINANCE_QUANT"
             or native.get("credential_source_verified") is not True
             or native.get("connect_reachable") is not True or native.get("region_product_eligible") is not True
             or native["withdrawals_enabled"] is not False
-            or native["futures_allowed"] is not True or native["transfer_allowed"] is not True
+            or native["futures_allowed"] is not True or native["transfer_allowed"] is not required_transfer_permission
             or native["hedge"] is not True or native["multi_asset"] is not False
             or native["orders_complete"] is not True or native["position_complete"] is not True
             or native["history_complete"] is not True):
         raise ValueError("S2_VENUE_QUALIFICATION_MISSING")
     if (allocation["settled_complete"] is not True or allocation["risk_passed"] is not True
-            or allocation["m6_pending"] is not False or native["inflight"] is not False):
+            or (not manual and allocation["m6_pending"] is not False) or native["inflight"] is not False):
         raise ValueError("S2_SHARED_RISK_OR_SETTLEMENT_UNQUALIFIED")
-    m6_gap = number(allocation["m6_gap"], positive=False)
+    gap = allocation["m6_gap"]
+    m6_gap = None if manual and gap is None else number(gap)
     if set(native["wallet_settled"]) != set(SLEEVES) or set(allocation["shared_sleeves"]) != set(SLEEVES):
         raise ValueError("S2_WALLET_SCOPE_MISMATCH")
     sleeves = {name: number(allocation["shared_sleeves"][name]) for name in SLEEVES}
@@ -79,25 +88,37 @@ def project_entry_book(owner, *, now, authority, native, allocation):
     if m6 + other > gross:
         raise ValueError("S2_SHARED_ALLOCATION_MISMATCH")
     cap = authority["cap_usdt"]
-    if cap is None and authority.get("budget_basis") != "QUALIFIED_SHARED_SETTLED_USDT":
+    if cap is None and (manual or authority.get("budget_basis") != "QUALIFIED_SHARED_SETTLED_USDT"):
         raise ValueError("S2_FUNDING_AUTHORITY_UNQUALIFIED")
     principal, eligible = qualified_cash(
         events, now=native["observed_at"], independent_cap=gross if cap is None else cap,
         strategy_settled=gross, spot_eligible=sleeves["spot"], flexible_principal=sleeves["earn"],
         um_owned=sleeves["um"], m6_reserved=m6, withheld=other, settled_complete=True,
     )
+    if manual:
+        if not _digest(allocation.get("prefund_settlement_sha256")):
+            raise ValueError("S2_PREFUND_SETTLEMENT_UNQUALIFIED")
+        um_free = number(native.get("um_available"))
+        if um_free > number(native["wallet_settled"]["um"]):
+            raise ValueError("S2_PREFUND_SETTLEMENT_UNQUALIFIED")
+        eligible = min(eligible, sleeves["um"], MANUAL_PREFUND_CAP)
+        if not um_free:
+            eligible = number(0)
     venue_at = native["venue_observed_at"]
     if type(venue_at) is not int or not 0 <= now - venue_at <= 60_000:
         raise ValueError("S2_VENUE_CLOCK_UNQUALIFIED")
     venue = contract_grid(
         native["symbols"], native["configurations"], identity=True, hedge=True, multi_asset=False,
-        futures=True, transfer=True, authorization=authority, at=now, observed_at=venue_at,
+        futures=True, transfer=native["transfer_allowed"], transfer_required=not manual,
+        authorization=authority, at=now, observed_at=venue_at,
     )
     book = {
         "authority": authority, "venue": venue, "occupied": occupied,
-        "principal": str(principal), "eligible_cash": str(eligible), "m6_gap": str(m6_gap),
-        "m6_pending": False, "risk_passed": True, "reconciled": True, "paused": False,
+        "principal": str(principal), "eligible_cash": str(eligible), "m6_gap": None if m6_gap is None else str(m6_gap),
+        "m6_pending": allocation["m6_pending"], "risk_passed": True, "reconciled": True, "paused": False,
     }
+    if manual:
+        book["available_after_reservations"] = str(um_free)
     provenance = {"schema": SCHEMA, "method": METHOD, "native_digest": native_digest,
                   "capital_digest": fingerprint(allocation), "as_of_ms": native["observed_at"]}
     return book, provenance
@@ -115,8 +136,11 @@ def bind_entry_reader(owner, *, clock, authority_read, native_read, allocation_r
             book, provenance = project_entry_book(
                 owner, now=at, authority=authority, native=native, allocation=allocation,
             )
-            if (m6_priority(at, book["m6_gap"], book["m6_pending"])
-                    or not number(book["principal"]) or not number(book["eligible_cash"])):
+            if m6_priority(at, book["m6_gap"], book["m6_pending"]):
+                if authority.get("funding_mode") == MANUAL_PREFUND:
+                    return [], book | {"owner_evidence": provenance}
+                return None
+            if not number(book["principal"]) or not number(book["eligible_cash"]):
                 return None
             plans = list(signal_read(decision, now))
             done = clock()

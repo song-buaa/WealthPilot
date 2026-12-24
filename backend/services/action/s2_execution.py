@@ -11,7 +11,7 @@ from sqlalchemy import text
 
 from .m6_earn import journal
 from .models import AuditLog
-from .s2_astar import HOUR, POOL, METHOD
+from .s2_astar import HOUR, MANUAL_PREFUND, MANUAL_PREFUND_CAP, POOL, METHOD
 from .spot_sizing import canonical, fingerprint, floor_units, number
 
 EVENT = "s2_astar_claim"
@@ -44,6 +44,11 @@ def claim(factory, owner, intent, action, *, now, recheck):
     if (action not in OPS or intent["asset"] not in POOL or intent["method"] != METHOD
             or not intent["sample_id"] or intent["owner"] != owner or not intent["authority"]):
         raise ValueError("S2_CLAIM_SCOPE")
+    mode = intent.get("funding_mode")
+    if mode not in (None, MANUAL_PREFUND) or (mode == MANUAL_PREFUND and action in FLOW):
+        raise ValueError("S2_FUNDING_OPERATION_NOT_AUTHORIZED")
+    if mode == MANUAL_PREFUND and action == "ENTRY" and number(intent["liquid_cap"]) > MANUAL_PREFUND_CAP:
+        raise ValueError("S2_PREFUND_CAP_EXCEEDED")
     if action=="ENTRY" and (number(intent.get("quantity",intent["qty"]),positive=True)!=number(intent["qty"],positive=True)
             or number(intent.get("remaining_short","0"))):
         raise ValueError("S2_ENTRY_CONTRACT_MISMATCH")
