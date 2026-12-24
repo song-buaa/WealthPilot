@@ -287,6 +287,9 @@ class SnowballSyncService:
                 confirmation.publish(session, run_id)
             if performance:
                 performance.publish(session, run_id)
+            if triggered_by == "cron":
+                from services.broker_sync.snowball.flex_retry import arm
+                arm(session.get(PositionSnapshotRun, run_id))
 
         try:
             run_id = repo.synchronize(

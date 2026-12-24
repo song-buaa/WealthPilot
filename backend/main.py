@@ -138,7 +138,9 @@ async def lifespan(app: FastAPI):
     )
     if _settings.ibkr_account and not _settings.snowball_account:
         from backend.services.broker_sync.snowball.midnight import register_scheduler as register_ibkr_midnight
+        from backend.services.broker_sync.snowball.flex_retry import register_scheduler as register_flex_retry
         register_ibkr_midnight(scheduler, broker_sync_api._executor)
+        register_flex_retry(scheduler, broker_sync_api._executor)
         print("[scheduler] ibkr_midnight_boundary_sync registered (00:00 Asia/Shanghai)", flush=True)
     # M6: 触发评估循环(盘中每 15 分钟)
     from apscheduler.triggers.interval import IntervalTrigger

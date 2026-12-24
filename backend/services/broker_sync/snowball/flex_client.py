@@ -82,6 +82,8 @@ class FlexClient:
             exc.close()
             if code == 429:
                 return None, None, "1018"
+            if code in (500, 502, 503, 504):
+                raise FlexError("IBKR_FLEX_SERVER_FAILED") from None
             reason = "IBKR_FLEX_AUTH_REJECTED" if code in (401, 403) else "IBKR_FLEX_HTTP_FAILED"
             raise FlexError(reason) from None
         except (OSError, ValueError, HTTPException) as exc:
