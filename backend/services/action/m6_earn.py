@@ -204,3 +204,20 @@ def journal(session, portfolio_id, account):
                         (1 if row["transfer"]["operation"] == "subscribe" else -1)
                         for row in settled), Decimal(0))
     return principal, spot_rewards, next(iter(products), None), next(iter(pending), None)
+
+
+def trial_state(session, portfolio_id, account, opportunity):
+    """Identify the approved test round from its terminal immutable receipts."""
+    settled = set()
+    for log in session.query(AuditLog).filter_by(event_type=EVENT):
+        record = json.loads(log.payload)
+        if (record["owner"] == [portfolio_id, account] and record["state"] == "SETTLED"
+                and record["transfer"]["opportunity"] == opportunity):
+            settled.add(record["transfer"]["operation"])
+    if settled == {"subscribe", "redeem"}:
+        return "COMPLETE"
+    if settled == {"subscribe"}:
+        return "SUBSCRIBED"
+    if settled:
+        raise ValueError("M6_EARN_TRIAL_CONFLICT")
+    return "NEW"

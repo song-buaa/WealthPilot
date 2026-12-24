@@ -162,3 +162,29 @@ def test_existing_reservation_can_be_bound_without_releasing_order():
     assert reservation({"orders":[order | {"remaining_quantity":"0.001"}]},["77"])[1] != sha
     with pytest.raises(ValueError,match="SPOT_RESERVED"):
         reservation(receipt,[])
+
+
+
+def test_trial_mode_is_not_scheduled_and_exact_round_cannot_relaunch(factory, monkeypatch):
+    from backend.services.action import m6_earn_runtime as runtime
+    from backend.services.action.m6_earn import trial_state
+    monkeypatch.setattr(runtime,"authority",lambda *args:{"mode":"TRIAL"})
+    assert runtime.idle_tick(factory,1,"123",clock=lambda:500) == "EARN_DISABLED"
+    ref="trial:fixed"
+    with factory() as session:
+        assert trial_state(session,1,"123",ref) == "NEW"
+    opening={"account":"123","product":"USDT001","observed_at":100,"spot_free":"20","earn_total":"0"}
+    closing=opening | {"observed_at":120,"spot_free":"19","earn_total":"1"}
+    sub=Transfer(1,"123","USDT001","subscribe","1",ref,"a"*64,500)
+    red=replace(sub,operation="redeem")
+    for transfer, before, after, id_field, native in (
+        (sub,opening,closing,"purchaseId",{"productId":"USDT001","status":"SUCCESS","sourceAccount":"SPOT"}),
+        (red,closing,opening | {"observed_at":140},"redeemId",
+         {"projectId":"USDT001","status":"PAID","destAccount":"SPOT"}),
+    ):
+        dispatch_once(factory,transfer,qualify=lambda _:True,clock=lambda:110,
+                      send=lambda *_:{"success":True,id_field:99},opening=before)
+        settle(factory,transfer,opening=before,closing=after,
+               native_record=native | {id_field:99,"asset":"USDT","amount":"1"})
+    with factory() as session:
+        assert trial_state(session,1,"123",ref) == "COMPLETE"

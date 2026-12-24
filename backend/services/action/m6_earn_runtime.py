@@ -35,6 +35,7 @@ def authority(portfolio_id, account, now):
             or type(config.get("portfolio_id")) is not int or config["portfolio_id"] != portfolio_id
             or config.get("account") != account or config.get("spot_authorization_ref") != spot["authorization_ref"]
             or config.get("policy_ref") != active[0]["policy_reference"]["bundle_sha256"]
+            or config.get("mode") not in {"TRIAL","AUTO"}
             or not isinstance(config.get("approval_ref"), str) or not config["approval_ref"].strip()
             or not re_product(config.get("product"))):
         raise ValueError("M6_EARN_AUTHORITY_UNQUALIFIED")
@@ -141,7 +142,7 @@ def idle_tick(factory, portfolio_id, account, *, clock=clock_ms):
     from .spot_order_execution import capture_spot_account, create_runtime_adapter
     now = clock()
     config = authority(portfolio_id,account,now)
-    if not config:
+    if not config or config["mode"] != "AUTO":
         return "EARN_DISABLED"
     stamp = datetime.fromtimestamp(now/1000,timezone.utc)
     # Keep the whole first UTC day free of deposits to Earn.
@@ -197,6 +198,59 @@ def idle_tick(factory, portfolio_id, account, *, clock=clock_ms):
     return state
 
 
+def trial_tick(factory, portfolio_id, account, *, clock=clock_ms):
+    """Manually invoked under separate TRIAL approval. At most one round trip."""
+    from .spot_order_execution import capture_spot_account, create_runtime_adapter
+    from backend.services.broker_sync.binance.sync_service import BinanceSyncService
+
+    now = clock()
+    config = authority(portfolio_id,account,now)
+    if not config or config["mode"] != "TRIAL" or datetime.fromtimestamp(now/1000,timezone.utc).day == 1:
+        return "EARN_TRIAL_DISABLED"
+    amount = number(config["trial_amount"],positive=True)
+    if amount > number(config["max_transfer"]) or amount != amount.quantize(UNIT):
+        raise ValueError("M6_EARN_TRIAL_AMOUNT_UNQUALIFIED")
+    product = config["product"]
+    service = BinanceSyncService()
+    if service.account_id != account:
+        raise ValueError("M6_EARN_OWNER_MISMATCH")
+    attempt = "trial:" + fingerprint([portfolio_id,account,config["approval_ref"]])[:24]
+    from .m6_earn import trial_state
+    with factory() as session:
+        principal,spot_rewards,prior_product,pending=journal(session,portfolio_id,account)
+        state=trial_state(session,portfolio_id,account,attempt)
+    if state == "COMPLETE":
+        return "EARN_TRIAL_COMPLETE"
+    if pending:
+        if pending["transfer"]["opportunity"] != attempt:
+            raise ValueError("M6_EARN_TRIAL_CONFLICT")
+        return "EARN_TRIAL_RECONCILED" if recover_pending(factory,portfolio_id,account,service,capture_spot_account,now=now) else "EARN_RECONCILIATION_PENDING"
+    receipt = capture_spot_account(service)
+    before = wallet(service.client,receipt,product,allowed_refs=config["spot"]["legacy_buy_order_refs"])
+    expected = config["reserved_opening"]
+    if (prior_product not in (None,product) or expected["orders_sha"] != before["orders_sha"]
+            or number(expected["spot_locked"]) != number(before["locked_usdt"])
+            or number(expected["spot_free"])-principal+spot_rewards != number(before["spot_free"])):
+        raise ValueError("M6_EARN_TRIAL_OPENING_CHANGED")
+    if state == "SUBSCRIBED":
+        if principal != amount or not before["redeemable"] or number(before["earn_total"]) < amount:
+            raise ValueError("M6_EARN_TRIAL_PRINCIPAL_UNQUALIFIED")
+        operation = "redeem"
+    else:
+        actual_product,minimum,quota = subscription_terms(service.client)
+        if (principal or number(before["earn_total"]) or actual_product != product
+                or not minimum <= amount <= quota
+                or number(before["spot_free"])-amount < number(config["spot_reserve"])):
+            raise ValueError("M6_EARN_TRIAL_PRINCIPAL_UNQUALIFIED")
+        operation = "subscribe"
+    transfer = Transfer(portfolio_id,account,product,operation,format(amount,"f"),attempt,config["digest"],
+                        min(now+60_000,config["expires_at_ms"]))
+    adapter = create_runtime_adapter(factory,portfolio_id,runtime_authorized=True)
+    venue_state,_=send(factory,adapter,transfer,config,before,lambda: _fresh_wallet(
+        service,capture_spot_account,product,allowed_refs=before["open_refs"]),clock=clock)
+    return venue_state
+
+
 def _fresh_wallet(service, capture, product, *, allowed_refs=()):
     observed = wallet(service.client,capture(service),product,allowed_refs=allowed_refs)
     return {k:v for k,v in observed.items() if k != "observed_at"}
@@ -230,7 +284,7 @@ def redeem_for_buy(factory, portfolio_id, account, signal, evidence, result, *, 
     if gap is None:
         return None
     config = authority(portfolio_id,account,now)
-    if not config:
+    if not config or config["mode"] != "AUTO":
         return None
     service = BinanceSyncService()
     with factory() as session:
