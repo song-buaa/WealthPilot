@@ -141,11 +141,12 @@ def test_incomplete_endpoints_are_reference_subtotals_and_unknown_principal():
     d['observed_activity'] = {'CMB_CHAOCHAOBAO':{'entries':[{'transfer_scope':'UNKNOWN','cny_amount':'12','applied_to_closing':True}]}}
     doc['metrics']['week_to_date'] = {'decision_reference':d}
     html = render('investment', DAY, doc).decode()
-    assert '期初参考资产（1/6）' in html and '期末参考资产（2/6）' in html
-    assert '共同覆盖参考资产（1/6）' in html and '不可相减认定收益' in html
-    assert '已覆盖账户条件净收益小计' in html and '本周已覆盖账户条件净收益小计' in html
+    assert '期初同范围参考资产' in html and '期末同范围参考资产' in html
+    assert '期末全部已覆盖参考资产（2/6）' in html
+    assert '共同估值范围 1/6' in html and '差额不等于收益' in html
+    assert '已覆盖账户条件净收益小计（1/6）' in html and '条件净收益小计（1/6）' in html
     assert '资金归属待核' in html and '已反映于账户期末观察' in html
-    assert '组合净收益 = 期末组合估值' not in html and '缺覆盖本金' in html
+    assert '组合净收益 = 期末组合估值' not in html and '当日期间收益缺证：IBKR' in html
 
 
 def test_matched_internal_legs_not_repeated_as_unknown_or_external():
