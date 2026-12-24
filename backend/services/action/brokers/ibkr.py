@@ -1528,6 +1528,22 @@ class IBKRBrokerAdapter(BrokerAdapter):
                             "source": "IBKR_ACCOUNT_DOWNLOAD_NET_LIQUIDATION", "account_bound": True,
                             "observed_at": info["account_queried_at"], "effective_at": None,
                         }
+                # Retain only named broker observations, without interpreting
+                # AvailableFunds or accrued/settled balances as new principal.
+                from collections import defaultdict
+                values_by_tag = defaultdict(set)
+                native_tags = {"AvailableFunds", "SettledCash", "AccruedCash", "AccruedDividend"}
+                for row in values:
+                    if (row.tag in native_tags and isinstance(row.currency, str)
+                            and row.currency.isascii() and row.currency.isalpha()
+                            and row.currency.isupper() and len(row.currency) in {3, 4}):
+                        amount = self._finite_number(row.value)
+                        if amount is not None:
+                            values_by_tag[(row.tag, row.currency)].add(str(amount))
+                info["native_account_observations"] = [
+                    {"tag": tag, "currency": currency, "amount": next(iter(amounts)),
+                     "observed_at": info["account_queried_at"], "effective_at": None}
+                    for (tag, currency), amounts in sorted(values_by_tag.items()) if len(amounts) == 1]
                 info["cash_as_of"] = None
                 info["account_snapshot_complete"] = True  # awaited accountDownloadEnd above
                 return info

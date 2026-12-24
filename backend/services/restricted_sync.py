@@ -112,7 +112,11 @@ class SyncExecutor:
             db.commit()
 
     def reserve(self, broker, triggered_by="manual", *, freshness_seconds=None):
-        if triggered_by not in ("manual", "cron", "analysis", "fill"):
+        from services.broker_sync.snowball.midnight import TRIGGER
+        if triggered_by == TRIGGER:
+            if broker != "snowball" or getattr(self.factory, "restricted", True):
+                raise ValueError("INVALID_SYNC_TRIGGER")
+        elif triggered_by not in ("manual", "cron", "analysis", "fill"):
             raise ValueError("INVALID_SYNC_TRIGGER")
         if broker != "all" and broker not in self.enabled:
             raise ValueError("BROKER_NOT_ENABLED")

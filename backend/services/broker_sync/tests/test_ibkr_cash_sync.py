@@ -154,3 +154,73 @@ def test_fx_failure_has_own_diagnostic_and_does_not_publish(db_session, monkeypa
     assert failed.status == "failed"
     assert json.loads(failed.context_json)["ibkr_attempts"][0]["stage"] == "FX"
     assert db_session.query(Position).filter_by(broker="snowball").count() == 0
+
+
+@pytest.mark.parametrize('failures,expected', [(0,'success'),(1,'success'),(3,'failed')])
+def test_midnight_single_claim_bounded_retry_and_no_flex(db_session, monkeypatch, failures, expected):
+    from datetime import datetime, timezone
+    from services.broker_sync.models import PositionSnapshotRun
+    from services.broker_sync.repository import PositionSnapshotRepository, SyncReusable, SyncBusy, context
+    from services.broker_sync.snowball.midnight import TRIGGER
+    from services.broker_sync import repository
+    configure(monkeypatch)
+    now = datetime(2026,12,24,16,0,5,tzinfo=timezone.utc)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz else now.replace(tzinfo=None)
+    monkeypatch.setattr(repository,'datetime',Clock)
+    monkeypatch.setattr('services.broker_sync.snowball.sync_service.datetime',Clock)
+    monkeypatch.setattr(repository.time,'sleep',lambda _:None)
+    c = client()
+    good = c.get_account_info.return_value
+    c.get_account_info.side_effect = [TimeoutError('private')]*failures + [good]*max(0,3-failures)
+    repo = PositionSnapshotRepository(db_session)
+    prior = PositionSnapshotRun(portfolio_id=1,broker='snowball',account_id='U1234567',status='success',
+                               triggered_by='cron',started_at=datetime(2026,12,24,14,tzinfo=timezone.utc))
+    db_session.add(prior);db_session.commit();prior_id=prior.id
+    run_id = repo.create_run('snowball','U1234567',triggered_by=TRIGGER).id
+    with pytest.raises(SyncReusable):
+        repo.create_run('snowball','U1234567',triggered_by=TRIGGER)
+    with pytest.raises(SyncBusy):
+        repo.create_run('snowball','U1234567',triggered_by='cron')
+    db_session.info['sync_run_id']=run_id
+    service=SnowballSyncService(c)
+    from app.fx_service import FXQuote
+    with patch('app.fx_service.fx_service.get_quote',return_value=FXQuote(7,'2026-12-24','fixture','fixture','current')), \
+         patch('services.broker_sync.snowball.flex_history.FlexHistory.fetch') as flex, \
+         patch('services.broker_sync.snowball.performance_history.PerformanceHistory.fetch') as performance:
+        if expected == 'success':
+            assert service.sync_and_persist(db_session,triggered_by=TRIGGER)==run_id
+        else:
+            with pytest.raises(ValueError,match='SYNC_SOURCE_FAILED'):
+                service.sync_and_persist(db_session,triggered_by=TRIGGER)
+        flex.assert_not_called();performance.assert_not_called()
+    record=db_session.get(PositionSnapshotRun,run_id)
+    assert record.status==expected
+    assert context(record)['ibkr_midnight']['business_date']=='2026-12-25'
+    assert len(context(record)['ibkr_attempts'])==min(failures+1,3)
+    assert repo.get_latest_successful_run('snowball','U1234567').id == (run_id if expected=='success' else prior_id)
+    assert 'private' not in record.context_json
+    db_session.info.pop('sync_run_id')
+    with pytest.raises(SyncReusable):
+        repo.create_run('snowball','U1234567',triggered_by=TRIGGER)
+    now = datetime(2026,12,24,16,10,tzinfo=timezone.utc)
+    with pytest.raises(ValueError,match='IBKR_MIDNIGHT_WINDOW_CLOSED'):
+        repo.create_run('snowball','U1234567',triggered_by=TRIGGER)
+
+
+def test_midnight_schedule_is_single_bjt_job_and_only_reserves_ibkr():
+    from datetime import datetime, timezone
+    from apscheduler.schedulers.background import BackgroundScheduler
+    from services.broker_sync.snowball.midnight import register_scheduler, run, TRIGGER, JOB_ID
+    scheduler=BackgroundScheduler(timezone=timezone.utc)
+    executor=MagicMock()
+    executor.reserve.return_value=([],['snowball'])
+    job=register_scheduler(scheduler,lambda:executor)
+    assert job.id==JOB_ID and job.max_instances==1 and job.coalesce and job.misfire_grace_time==60
+    next_at=job.trigger.get_next_fire_time(None,datetime(2026,12,24,15,tzinfo=timezone.utc))
+    assert next_at.astimezone(timezone.utc)==datetime(2026,12,24,16,tzinfo=timezone.utc)
+    run(lambda:executor)
+    executor.reserve.assert_called_once_with('snowball',TRIGGER)
+    executor.execute.assert_not_called()

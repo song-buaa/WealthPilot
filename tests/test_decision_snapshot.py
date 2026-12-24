@@ -132,3 +132,27 @@ def test_ibkr_funded_native_observations_require_exact_cash_bridge_and_clock():
     assert ds.ibkr_funded_cash_row(p,first,last,[event.model_copy(update={'native_amount':D(99)})],rate) is None
     assert ds.ibkr_funded_cash_row(p,first,last,[event.model_copy(update={'event_at':None})],rate) is None
     assert ds.ibkr_funded_cash_row(p,first,first,[event],rate) is None
+
+
+def test_midnight_run_after_cutoff_is_only_observation_and_cannot_replace_other_days(monkeypatch):
+    day=date(2026,12,25)
+    marker=dict(business_date='2026-12-25',boundary_at='2026-12-24T16:00:00+00:00',qualification='NEAR_BOUNDARY_OBSERVATION_ONLY')
+    data=dict(complete=True,source='ibkr_account_download',ibkr_midnight=marker,fx={'USD':dict(rate='7',rate_date='2026-12-24',fetched_at='2026-12-24T15:00:00+00:00',quality='current')},
+              native_net_liquidation=dict(currency='USD',amount='100',account_bound=True,scope='ACCOUNT',
+                  source='IBKR_ACCOUNT_DOWNLOAD_NET_LIQUIDATION',observed_at='2026-12-24T16:00:04+00:00',effective_at=None))
+    run=N(id=5,broker='snowball',triggered_by='ibkr_midnight',started_at=datetime(2026,12,24,16,0,1),finished_at=datetime(2026,12,24,16,0,30),position_count=1,context_json=json.dumps(data))
+    session=N(query=lambda *_:N(filter_by=lambda **_:N(one_or_none=lambda:run)))
+    monkeypatch.setattr(ds,'inventory',lambda *_:[N(currency='USD',quantity=100,market_value=100,broker_security_type='CASH')])
+    payload=dict(captured_at_utc='2026-12-24T16:10:00+00:00',sources=[dict(source='IBKR',accounts=[dict(account_ref='a',source_coverage='COMPLETE',source_ref='position-sync-run:5')])])
+    record=dict(evidence_sha256='a'*64,payload=payload)
+    owner=('native',N(account_ref='a'))
+    result=ds.broker_observation(session,1,'IBKR',owner,record,day)
+    assert result.near_boundary and result.mark.amount==700 and not result.mark.complete
+    period=Period(start=date(2026,12,24),end=day)
+    earlier=N(run_id=4,net_value_certified=True,near_boundary=False, cash=result.cash, positions=result.positions,
+              observed_at='2026-12-23T16:00:00+00:00',mark=result.mark)
+    assert ds.unchanged_ibkr_row(period,N(daily=[]),earlier,result,[]) is None
+    book=N(daily=[N(day=date(2026,12,23),flow=0,sha='a'),N(day=date(2026,12,24),flow=0,sha='b')])
+    assert 'NEAR_BOUNDARY_OBSERVATION_NOT_EFFECTIVE_AT_CUTOFF' in ds.unchanged_ibkr_row(period,book,earlier,result,[]).assumptions
+    payload['captured_at_utc']='2026-12-24T16:00:29+00:00'
+    assert ds.broker_observation(session,1,'IBKR',owner,record,day) is None
