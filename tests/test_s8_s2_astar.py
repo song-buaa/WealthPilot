@@ -1095,7 +1095,7 @@ def prefund_receipts(owner_receipts):
     authority, native, allocation = owner_receipts
     authority.update(funding_mode=MANUAL_PREFUND, source=MANUAL_PREFUND_SOURCE,
                      operations=list(ORDER_OPERATIONS), cap_usdt="250")
-    native.update(transfer_allowed=False, um_available="110", non_s2_um_excluded=True, symbols=[eth_contract()],
+    native.update(transfer_allowed=False, um_available="110", non_s2_um_excluded=True, non_s2_um_positions=[], symbols=[eth_contract()],
                   configurations=[dict(symbol="ETHUSDT", marginType="ISOLATED", leverage=1)])
     native["wallet_settled"]["um"] = "140"
     allocation["shared_sleeves"]["um"] = "140"
@@ -1376,3 +1376,42 @@ def test_manual_return_notifies_once_until_confirmed_clear(factory, prefund_rece
     unknown, = [c.args[0] for c in receiver.call_args_list if c.args[0]["code"]=="PREFUND_M6_GAP_UNKNOWN"]
     assert "returnable_usdt" not in unknown
     never.assert_not_called()
+
+
+@pytest.mark.parametrize("change", [
+    None,
+    {"margin_type": "CROSSED"},
+    {"auto_add_margin": True},
+    {"auto_add_margin": None},
+    {"isolated_wallet_usdt": "0"},
+])
+def test_s2_prefund_needs_native_foreign_margin_segregation(prefund_receipts, change):
+    from backend.services.action.s2_owner_inputs import project_entry_book
+    from backend.services.action.spot_sizing import fingerprint
+
+    auth, native, allocation = prefund_receipts
+    position = {"symbol": "XAUUSDT", "margin_type": "ISOLATED",
+                "auto_add_margin": False, "isolated_wallet_usdt": "30"}
+    assert native["non_s2_um_excluded"] is True
+    if change is None:
+        native.pop("non_s2_um_positions")
+    else:
+        native["non_s2_um_positions"] = [position | change]
+    allocation["native_digest"] = fingerprint(native)
+    with pytest.raises(ValueError, match="S2_NON_STRATEGY_UM_"):
+        project_entry_book(OWNER, now=NOW, authority=auth, native=native, allocation=allocation)
+
+
+def test_s2_prefund_accepts_native_isolation_but_excludes_same_symbol(prefund_receipts):
+    from backend.services.action.s2_owner_inputs import project_entry_book
+    from backend.services.action.spot_sizing import fingerprint
+
+    auth, native, allocation = prefund_receipts
+    position = {"symbol": "XAUUSDT", "margin_type": "ISOLATED",
+                "auto_add_margin": False, "isolated_wallet_usdt": "30"}
+    def read(symbol):
+        native["non_s2_um_positions"] = [position | {"symbol": symbol}]
+        allocation["native_digest"] = fingerprint(native)
+        return project_entry_book(OWNER, now=NOW, authority=auth, native=native, allocation=allocation)[0]
+    assert read("XAUUSDT")["venue"]["ETH"]["gate"] == "QUALIFIED"
+    assert read("ETHUSDT")["venue"]["ETH"]["gate"] == "NON_STRATEGY_POSITION"

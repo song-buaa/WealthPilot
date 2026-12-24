@@ -100,9 +100,20 @@ def project_entry_book(owner, *, now, authority, native, allocation):
         strategy_settled=gross, spot_eligible=sleeves["spot"], flexible_principal=sleeves["earn"],
         um_owned=sleeves["um"], m6_reserved=m6, withheld=other, settled_complete=True,
     )
+    excluded_symbols = set()
     if manual:
-        if native.get("non_s2_um_excluded") is not True:
+        foreign = native.get("non_s2_um_positions")
+        if native.get("non_s2_um_excluded") is not True or not isinstance(foreign, list):
             raise ValueError("S2_NON_STRATEGY_UM_UNQUALIFIED")
+        # An accounting exclusion alone does not stop a cross position from
+        # sharing the same native wallet or an isolated position from auto-adding.
+        for position in foreign:
+            if (not isinstance(position, dict) or not isinstance(position.get("symbol"), str)
+                    or not position["symbol"].endswith("USDT") or position.get("margin_type") != "ISOLATED"
+                    or position.get("auto_add_margin") is not False
+                    or not number(position.get("isolated_wallet_usdt", "0"))):
+                raise ValueError("S2_NON_STRATEGY_UM_MARGIN_UNSEGREGATED")
+            excluded_symbols.add(position["symbol"][:-4])
         if not _digest(allocation.get("prefund_settlement_sha256")):
             raise ValueError("S2_PREFUND_SETTLEMENT_UNQUALIFIED")
         um_free = number(native.get("um_available"))
@@ -119,6 +130,8 @@ def project_entry_book(owner, *, now, authority, native, allocation):
         futures=True, transfer=native["transfer_allowed"], transfer_required=not manual,
         authorization=authority, at=now, observed_at=venue_at,
     )
+    for asset in excluded_symbols & venue.keys():
+        venue[asset]["gate"] = "NON_STRATEGY_POSITION"
     book = {
         "authority": authority, "venue": venue, "occupied": occupied,
         "principal": str(principal), "eligible_cash": str(eligible), "m6_gap": None if m6_gap is None else str(m6_gap),

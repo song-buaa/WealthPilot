@@ -71,3 +71,9 @@ M6 复用现有分页查询、同户身份和三钱包精确对账。仅数字�
 Owner 候选输入为 SQLite 合同相邻的 0600 s2-m6-prefund-settlements.json。封套字段是 schema=wp.s2.m6-prefund-settlements.v1、owner=[portfolio_id, account]、proofs。每条由 4.1、4.5 核实，提供 native_ref、owner、asset=USDT、operation、amount、opening_at、closing_at、before/after 的 spot/um/earn、status=SETTLED、history_complete=true、other_activity=false、funding_mode=MANUAL_PREFUND、attribution=S2_ONLY，以及 native_receipt_sha256 和 allocation_receipt_sha256。文件和原件保留私域，按原 Owner 流程安装。当前未安装。
 
 已证划出减少现货、已证划回增加现货，同一原生编号只计一次，未回净额不得为负或大于 105。未回额只用于还原 M6 原策略目标。订单仍按实际现货现金、原费用及最小额和 ACTIVE 风控裁剪。原信号确实要求的减仓保留。未签发的外部分袋、不守恒和未决划转拒绝。只有实到账清算的合格新增本金改变 M6 本金。Earn 收益与内部调拨排除。隔离证据不作为真实划转、启用、成交或收件验收。
+
+## R03 启用接线与外部保证金
+
+手动模式中，4.1 的同截点原生封套须附完整的非 S2 活动仓列表 non_s2_um_positions。原生查询完整且确无外部活动仓时使用空列表。每条外部仓包含 symbol、margin_type、auto_add_margin、isolated_wallet_usdt。现有 non_s2_um_excluded 仍须证明外部资金、占用和普通及条件单均已剥离。活动全仓、自动补充逐仓保证金、未知保证金模式或缺原生逐仓钱包余额都不能作为已隔离资金。已有逐仓且未启用自动补仓的其他标的可以保留，在同标的有外部仓时不新增 S2。当前读到的黄金全仓与同 U 本位钱包耦合，因此 S2 资格仍未通过。既有仓位不由 S2 接管，不要求追溯活动来源，也不以强平或改保证金模式为恢复操作。[Binance 保证金模式限制](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/error-code#-4048-there_exists_quantity)
+
+宿主复用原 Uvicorn 入口和 bind_quant_runtime，在 lifespan 前交入真实 Owner 回调。未提供归属、已清资金、原生仓单与保护事实、冻结信号和授权的组合不得启用。冻结 R3.6 detector 要求 TA-Lib 0.7.0，应由原有固定指标环境生成并提供符合真实收盘时点的信号证据。通用后端现有 <0.7 的指标约束继续适用，历史重放和纸盘计划无实盘资格。候选开仓前可将现有 S2 注册开关置 OFF 作为回退；若已有 S2 委托或持仓，由 PM 关新增并保留原保护、退出和对账的私域绑定，核销完成后再撤调度。4.0 合格的实收证据仍由批准的既有接收端单独记录。
