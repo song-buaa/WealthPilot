@@ -108,15 +108,57 @@ def confirm_review(manager, review_id, intent, now, *, confirmed):
     return {"review_id": review_id, "confirmation_id": confirmation.id, "confirmed": True}
 
 
-def _confirmation_valid(tx, approval, reviewed, intent, *, now):
+def authorize_strategy_review(manager, review_id, intent, now, *, authorization_reader=None):
+    """Create an audit receipt for the existing independent PO authority, not a human click."""
+    from .m6_authorization import matches, runtime_reader
+    reader = authorization_reader or runtime_reader
+    owner = execution_owner(manager.session, manager.broker_adapter)
+    review = manager.session.get(AuditLog, review_id)
+    authority = reader(owner.portfolio_id, owner.account_id, now_ms=now)
+    if review is None or review.event_type != "spot_order_reviewed" or not matches(authority, intent, now=now):
+        raise ValueError("M6_STRATEGY_AUTHORIZATION_REQUIRED")
+    facts = json.loads(review.payload)
+    if (facts["portfolio_id"] != owner.portfolio_id or facts["account"] != owner.account_id
+            or facts["intent_digest"] != fingerprint(intent)
+            or facts["portfolio_epoch"] != manager._portfolio_epoch(owner.portfolio_id)
+            or facts["epoch"] != manager._order_epoch(owner)):
+        raise ValueError("SPOT_REVIEW_CHANGED")
+    receipt = AuditLog(event_type="spot_strategy_authorized", payload=canonical({
+        "review_id": review_id, "intent_digest": facts["intent_digest"],
+        "portfolio_id": owner.portfolio_id, "account": owner.account_id,
+        "authorized_at": now, "expires_at": facts["expires_at"],
+        "strategy_authorization_ref": authority["authorization_ref"],
+    }))
+    manager.session.add(receipt)
+    manager.session.flush()
+    return {"review_id": review_id, "confirmation_id": receipt.id, "approval_mode": "INDEPENDENT_STRATEGY"}
+
+
+def _approval_present(approval):
+    return approval.get("confirmed") is True or approval.get("approval_mode") == "INDEPENDENT_STRATEGY"
+
+
+def _confirmation_valid(tx, approval, reviewed, intent, *, now, authorization_reader=None):
     confirmation = tx.get(AuditLog, approval.get("confirmation_id")) if approval.get("confirmation_id") else None
-    if confirmation is None or confirmation.event_type != "spot_order_confirmed":
+    if confirmation is None:
         return False
     facts = json.loads(confirmation.payload)
+    if approval.get("approval_mode") == "INDEPENDENT_STRATEGY":
+        from .m6_authorization import matches, runtime_reader
+        if confirmation.event_type != "spot_strategy_authorized":
+            return False
+        authority = (authorization_reader or runtime_reader)(reviewed["portfolio_id"], reviewed["account"], now_ms=now)
+        if not matches(authority, intent, now=now) or facts.get("strategy_authorization_ref") != authority["authorization_ref"]:
+            return False
+        stamp = facts["authorized_at"]
+    else:
+        if approval.get("confirmed") is not True or confirmation.event_type != "spot_order_confirmed":
+            return False
+        stamp = facts["confirmed_at"]
     return (facts["review_id"] == approval["review_id"] and facts["intent_digest"] == fingerprint(intent)
             and facts["portfolio_id"] == reviewed["portfolio_id"] and facts["account"] == reviewed["account"]
             and facts["expires_at"] == reviewed["expires_at"]
-            and intent["not_before"] <= facts["confirmed_at"] <= now < facts["expires_at"])
+            and intent["not_before"] <= stamp <= now < facts["expires_at"])
 
 
 def claim_order(manager, strategy_id, intent, approval, now):
@@ -126,7 +168,7 @@ def claim_order(manager, strategy_id, intent, approval, now):
     if (date.day != 1 or date.hour != 1 or date.minute >= 5
             or owner.broker != "binance" or intent["account"] != owner.account_id
             or intent["strategy"] != "M6" or intent["symbol"] != "BTCUSDT"
-            or not approval.get("review_id") or approval.get("confirmed") is not True
+            or not approval.get("review_id") or not _approval_present(approval)
             or not intent["not_before"] <= now < intent["expires_at"]):
         raise ValueError("SPOT_APPROVAL_UNQUALIFIED")
     qty = number(intent["quantity"], positive=True)
@@ -158,7 +200,7 @@ def claim_order(manager, strategy_id, intent, approval, now):
             "expires_at": intent["expires_at"],
         }:
             raise ValueError("SPOT_REVIEW_CHANGED")
-        if intent.get("strategy_budget_digest") and not _confirmation_valid(tx, approval, reviewed, intent, now=now):
+        if (intent.get("strategy_budget_digest") or approval.get("approval_mode")) and not _confirmation_valid(tx, approval, reviewed, intent, now=now):
             raise ValueError("SPOT_DURABLE_CONFIRMATION_REQUIRED")
         strategy = tx.get(SymbolStrategy, strategy_id)
         if strategy is None or strategy.symbol != "BTCUSDT" or strategy.status != "active" or strategy.side != intent["side"]:
@@ -419,7 +461,7 @@ def durable_claim_validator(factory, portfolio_id, *, policy_reader, clock, requ
             if (reviewed["portfolio_id"] != portfolio_id or reviewed["account"] != claim.account
                     or reviewed["strategy_id"] != row.strategy_id
                     or reviewed["intent_digest"] != fingerprint(payload["intent"])
-                    or approval.get("confirmed") is not True):
+                    or not _approval_present(approval)):
                 return False
             state = json.loads(row.fill_sync_json or "{}")
             if action in {"submit", "send"}:
@@ -659,6 +701,8 @@ def prepare_monthly_policy(portfolio_id, market_signal, snapshot, quote, limits,
         result["intent"]["capital_event_digest"] = fingerprint([asdict(event) for event in capital_events])
         result["intent"]["net_external_principal"] = str(principal)
         result["intent"]["market_signal_digest"] = target["market_signal_digest"]
+        from .m6_monthly import METHOD
+        result["intent"]["strategy_method"] = METHOD
     return result
 
 

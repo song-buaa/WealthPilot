@@ -666,3 +666,34 @@ def test_capture_spot_account_reuses_readonly_balance_and_order_source():
     assert receipt["balance_inventory"][0]["asset"] == "BTC"
     assert receipt["orders"] == []
     assert set(path for path,_ in source.calls) == {"/api/v3/time","/api/v3/account","/api/v3/openOrders"}
+
+
+def test_independent_strategy_authority_revocable(tmp_path, monkeypatch):
+    from backend.services.action.m6_authorization import METHOD
+    from backend.services.action.spot_order_execution import authorize_strategy_review, durable_claim_validator
+    engine=create_engine('sqlite:///' + str(tmp_path/'authority.sqlite'))
+    Base.metadata.create_all(engine)
+    factory=sessionmaker(engine)
+    with factory.begin() as db:
+        db.add(Portfolio(id=2,name='fixture'))
+        db.add(SymbolStrategy(id='strategy',symbol='BTCUSDT',side='BUY',status='active'))
+    authority={'authorization_ref':'a'*64, 'account':'123', 'strategy':'M6', 'method':METHOD,
+               'symbol':'BTCUSDT', 'approved_at':'2026-12-24T00:00:00+00:00'}
+    current=[authority]
+    monkeypatch.setattr('backend.services.action.m6_authorization.runtime_reader',lambda *args, **kwargs: current[0])
+    signal, balance, quote, limits=candidate()
+    intent=prepare(signal,balance,quote,limits,NOW,allocation_proof=proof(balance),risk_result=RiskCheckResult(),policy_ref='v10')['intent']
+    intent.update(strategy_authorization_ref='a'*64,strategy_method=METHOD,capital_event_digest='b'*64,market_signal_digest='c'*64,strategy_budget_digest='d'*64,
+                  policy_asset_snapshot_id='fixture-snapshot',policy_evidence_digest='e'*64)
+    validator=durable_claim_validator(factory,2,policy_reader=lambda _: 'v10',clock=lambda:NOW)
+    with factory() as db:
+        db.info['portfolio_id']=2
+        manager=OrderManager(db,adapter(Exchange(),validator))
+        review=manager.review_spot_order('strategy',intent,RiskCheckResult(),NOW)
+        approval=authorize_strategy_review(manager,review,intent,NOW)
+        assert approval['approval_mode']=='INDEPENDENT_STRATEGY' and 'confirmed' not in approval
+        db.commit()
+        _,claim=manager.claim_spot_order('strategy',intent,approval,NOW)
+        assert validator(claim,'submit')
+        current[0]=None
+        assert not validator(claim,'submit')

@@ -191,8 +191,11 @@ class BinanceReadonlyClient:
                 raise ValueError("BINANCE_SYMBOL_UNSUPPORTED")
         if path == "/api/v3/ticker/24hr" and params.get("symbol") != "BTCUSDT":
             raise ValueError("BINANCE_SYMBOL_UNSUPPORTED")
+        monthly = (path == "/api/v3/klines" and params.get("interval") == "1M"
+                   and set(params) == {"symbol", "interval", "limit", "endTime"}
+                   and params.get("limit") == 10 and type(params.get("limit")) is int)
         if path == "/api/v3/klines" and (
-            params.get("symbol") != "BTCUSDT" or params.get("interval") != "1m"
+            params.get("symbol") != "BTCUSDT" or (params.get("interval") != "1m" and not monthly)
             or type(params.get("limit")) is not int or not 1 <= params["limit"] <= 500
             or any(type(params[k]) is not int or params[k] <= 0 for k in ("startTime", "endTime") if k in params)
         ):
