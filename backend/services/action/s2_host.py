@@ -55,3 +55,19 @@ def assemble_runtime(factory, owner, venue, *, clock, connection_ready, entries_
         )
 
     return SimpleNamespace(tick=tick, health=health)
+
+
+def bind_quant_runtime(app, factory, owner, *, clock, enabled=False, **owner_services):
+    """Bind once before the existing lifespan. Disabled startup reads nothing."""
+    if enabled is not True:
+        return False
+    if getattr(app.state, "s2_private_runtime", None) is not None:
+        raise ValueError("S2_HOST_ALREADY_BOUND")
+
+    from .brokers.binance_spot_execution import quant_configuration
+    from .brokers.binance_s2_execution import S2NativeExecution
+
+    venue = S2NativeExecution(quant_configuration(), clock)
+    runtime = assemble_runtime(factory, owner, venue, clock=clock, **owner_services)
+    app.state.s2_private_runtime = runtime
+    return True
