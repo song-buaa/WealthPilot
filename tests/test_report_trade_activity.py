@@ -60,7 +60,7 @@ def test_bound_execution_does_not_require_common_asset_boundary(monkeypatch):
     raw = PeriodInputsV1.model_validate(inputs({}, {}, start=start, end=end))
     proof = dict(import_id='receipt', source='binance_spot', source_sha256='a'*64)
     item = dict(kind='EXECUTION', external_id='fill', account_ref=owner, broker='binance', source='binance_spot',
-                source_channel='binance_spot', symbol='BTC:CRYPTO', side='BUY', quantity='0.01', price='100', multiplier='1',
+                source_channel='binance_spot', source_trade_id=0, symbol='BTC:CRYPTO', side='BUY', quantity='0.01', price='100', multiplier='1',
                 currency='USD', quote_quantity='1', quote_asset='USDT', time_precision='instant',
                 executed_at='2026-12-02T16:00:00+00:00', evidence_sources=[proof])
     history = dict(items=[item, {**item, 'external_id': 'next', 'executed_at': '2026-12-03T16:00:00+00:00'}],
@@ -69,6 +69,9 @@ def test_bound_execution_does_not_require_common_asset_boundary(monkeypatch):
     result = trades.project(None, 1, raw, {'events': []}, start, end, {('BINANCE_SPOT', 'native'): {'d'}})
     assert result['known_execution_count'] == 1
     assert result['executions'][0]['source_reported_quote_amount'] == '1'
+    assert result['executions'][0]['source_amount_currency'] == 'USDT'
+    assert result['executions'][0]['currency'] == 'USD'
+    assert result['executions'][0]['broker_execution_id'] == 0
     assert result['executions'][0]['buy_since_fill_pnl']['status'] == 'UNKNOWN'
     assert result['coverage'][3]['status'] == 'PARTIAL'
 

@@ -62,6 +62,9 @@ def trade_events(rows):
                 or type(row.get("isBuyer")) is not bool
                 or not valid_asset_code(row.get("commissionAsset"))):
             raise ValueError("BINANCE_RESPONSE_INVALID")
+        order_id = row.get("orderId")
+        if order_id is not None and (type(order_id) is not int or order_id < 0):
+            raise ValueError("BINANCE_RESPONSE_INVALID")
         qty, price = amount(row.get("qty")), amount(row.get("price"))
         if not qty or not price:
             raise ValueError("BINANCE_RESPONSE_INVALID")
@@ -81,7 +84,8 @@ def trade_events(rows):
             commission=str(fee), commission_currency=row["commissionAsset"], taxes=None,
             broker_realized_pnl=None, broker_cost_basis=None, fx=None,
             source_channel="binance_spot", quote_asset="USDT",
-            valuation_convention="USDT_USD_PARITY_APPROVED", source_trade_id=row["id"]))
+            valuation_convention="USDT_USD_PARITY_APPROVED", source_trade_id=row["id"],
+            broker_order_id=str(order_id) if order_id is not None else None))
     return events
 
 
