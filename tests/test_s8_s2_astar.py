@@ -516,3 +516,128 @@ def test_native_fill_requires_exact_quantity_and_usdt_fee(factory, late):
     else:
         order, trades = venue.entry_trades(factory, OWNER, row["key"])
         assert order["orderId"] == trades[0]["orderId"] == 44
+
+
+@pytest.mark.parametrize("bad_child", [False, True])
+def test_native_triggered_protection_fills(factory, bad_child):
+    import json
+    from backend.services.action.brokers.binance_s2_execution import S2NativeExecution
+    from backend.services.broker_sync.binance.client import Configuration
+
+    i = intent() | {"quantity": ".3", "remaining_short": ".3", "sequence": 1}
+    row = claim(factory, OWNER, i, "STOP", now=NOW, recheck=lambda: True)
+    child = {"orderId": 16, "symbol": i["asset"] + "USDT", "side": "BUY",
+             "positionSide": "LONG" if bad_child else "SHORT", "executedQty": ".3"}
+    parent = child | {"algoId": 12, "clientAlgoId": row["client_id"], "actualOrderId": "16",
+                      "algoType": "CONDITIONAL", "positionSide": "SHORT", "orderType": "STOP_MARKET",
+                      "quantity": ".3", "algoStatus": "FINISHED"}
+    def transport(config, method, path, query, headers):
+        assert method == "GET"
+        fills = [child | {"qty": ".3", "id": 5, "commission": ".04", "commissionAsset": "USDT"}]
+        return 200, {}, json.dumps({"/fapi/v1/algoOrder": parent, "/fapi/v1/order": child,
+                                   "/fapi/v1/userTrades": fills}[path]).encode()
+    venue = S2NativeExecution(Configuration(OWNER[1], "fixture", "synthetic", 8080),
+                              lambda: NOW, transport=transport)
+    assert venue.recover_claim(factory, OWNER, row["key"])["algoId"] == 12
+    if bad_child:
+        with pytest.raises(ConnectionError, match="CHILD_UNBOUND"):
+            venue.protection_trades(factory, OWNER, row["key"])
+    else:
+        order, actual, fills = venue.protection_trades(factory, OWNER, row["key"])
+        assert order["actualOrderId"] == str(actual["orderId"])
+        assert D(fills[0]["qty"]) == D(".3")
+
+
+def test_paused_cycle_protects_partial_even_when_m6_gap_unknown(factory):
+    from backend.services.action.s2_scheduler import run_cycle
+    i = intent()
+    order = claim(factory, OWNER, i, "ENTRY", now=NOW, recheck=lambda: True)
+    observe_result(factory, OWNER, order["key"], client_id=order["client_id"], state="ACCEPTED",
+                   native_ref="7", proof={"client_id": order["client_id"], "native_ref": "7"})
+    calls = []
+    class Native:
+        def execute_once(self, factory, owner, payload, action, *, qualify):
+            assert owner == OWNER and qualify(owner, payload, action, NOW)
+            calls.append((action, payload["quantity"]))
+            return "ACCEPTED_VERIFY"
+    def restore(row):
+        return {"m6_gap": None, "quantity_step": ".001", "net_release": "100",
+                "position": fact(position=".3", entered=".3", entry_state="PARTIALLY_FILLED", revision=2)}
+    run_cycle(factory, OWNER, Native(), clock=lambda: NOW, enabled=False,
+              input_at=lambda *_:pytest.fail("paused read"), restore=restore,
+              qualify=lambda _, __, action, ___: action == "STOP", status=lambda state: state)
+    assert calls == [("STOP", "0.3")]
+
+
+def test_safe_scheduler_opt_in_and_isolated_status_projection():
+    from backend.services.action.s2_scheduler import register_scheduler, report_state
+    jobs = []
+    health = []
+    class Scheduler:
+        def add_job(self, call, *args, **kwargs):
+            jobs.append(call)
+    assert not register_scheduler(Scheduler(), lambda: None, health=health.append)
+    assert not jobs
+    states = iter(["PAUSED_RECOVERY_ONLY", "QUERY_ONLY_ALERT", "EMERGENCY_CLOSE_ALERT"])
+    assert register_scheduler(Scheduler(), lambda: next(states), enabled=True, health=health.append)
+    assert len(jobs) == 1
+    for _ in range(3):
+        jobs[0]()
+    report_state("NO_QUALIFIED_ENTRY", health.append)
+    assert [x["code"] for x in health] == ["PAUSED", "RESULT_UNKNOWN", "PROTECTION_FAILURE"]
+    assert all(set(x) == {"code", "severity", "component"} for x in health)
+
+
+def test_m6_priority_and_fresh_wallet_receipt_round_trip():
+    from backend.services.action.s2_scheduler import wallet_plan
+    i = intent()
+    wallet = {
+        "owner": OWNER, "authority": i["authority"], "sample_id": i["sample_id"], "asset": "USDT",
+        "observed": NOW, "settled": True, "m6_gap": "0", "m6_pending": False, "inflight": False,
+        "flat_reconciled": False, "owned_free_um": "0", "owned_free_spot": "20", "owned_earn": "100",
+        "redeem_quota": "100", "transfer_cap": "100", "authority_expires": NOW + 60_000,
+    }
+    action, amount = wallet_plan(OWNER, i, wallet, now=NOW)
+    assert action == "REDEEM" and D(amount) == D("70.126")
+    assert wallet_plan(OWNER, i, wallet | {"inflight": True}, now=NOW)[0] == "S2_WALLET_UNQUALIFIED"
+    assert wallet_plan(OWNER, i, wallet | {"owned_free_spot": "90.126"}, now=NOW)[0] == "SPOT_TO_UM"
+    assert wallet_plan(OWNER, i, wallet | {"owned_free_um": "90.126"}, now=NOW)[0] == "FUNDS_READY"
+    reclaim_wallet = wallet | {"owned_free_um": "90", "m6_gap": "17"}
+    assert wallet_plan(OWNER, i, reclaim_wallet, now=NOW)[0] == "FREEZE"
+    assert wallet_plan(OWNER, i, reclaim_wallet, now=NOW, returning=True)[0] == "WAIT_RECONCILIATION"
+    assert wallet_plan(OWNER, i, reclaim_wallet | {"flat_reconciled": True}, now=NOW, returning=True) == ("UM_TO_SPOT", "17")
+
+
+def test_cycle_dispatches_only_current_plan_with_settled_cash(factory):
+    from backend.services.action.s2_scheduler import run_cycle
+    base = intent()
+    calls = []
+    class Native:
+        def execute_once(self, factory, owner, payload, action, *, qualify):
+            assert payload["wallet_digest"]
+            assert qualify(owner, payload, action, NOW)
+            calls.append(action)
+            return "ACCEPTED_VERIFY"
+    class Wallet:
+        inflight = True
+        def observe(self, owner, payload):
+            return {
+                "owner": owner, "authority": payload["authority"], "sample_id": payload["sample_id"],
+                "asset": "USDT", "observed": NOW, "settled": True, "m6_gap": "0", "m6_pending": False,
+                "inflight": self.inflight, "owned_free_um": "100", "owned_free_spot": "0",
+                "owned_earn": "0", "redeem_quota": "100", "transfer_cap": "100",
+                "authority_expires": NOW + HOUR,
+            }
+    terms = dict(method=METHOD, account=OWNER[1], portfolio_id=OWNER[0], enabled=True, approved_at=T,
+                 expires_at=NOW + HOUR, authorization_ref=base["authority"], cap_usdt="500")
+    books = dict(authority=terms, venue=VENUE, occupied={}, principal="360", eligible_cash="500",
+                 m6_gap="0", m6_pending=False, risk_passed=True, reconciled=True, paused=False)
+    wallet = Wallet()
+    def run(now):
+        return run_cycle(factory, OWNER, Native(), clock=lambda: now, enabled=True,
+                         input_at=lambda *_: ([plan()], books), restore=lambda *_: pytest.fail("no previous orders"),
+                         qualify=lambda *_: True, status=lambda s:s, wallet=wallet)
+    assert run(NOW) == "S2_WALLET_UNQUALIFIED" and not calls
+    wallet.inflight = False
+    assert run(NOW+60_000) == "OUTSIDE_ENTRY_WINDOW" and not calls
+    assert run(NOW) == "ACCEPTED_VERIFY" and calls == ["ENTRY"]

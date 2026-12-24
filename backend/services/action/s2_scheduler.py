@@ -1,0 +1,193 @@
+"""Default-off scheduling on the existing Action runtime.
+
+Host-owned callbacks bind the 4.1 facts, 4.3 authorization, 4.5 shared capital
+and existing 4.0 health channel. A schedule is not authorization.
+"""
+import logging
+
+from .s2_astar import HOUR
+from .s2_execution import FINAL, ledger
+from .s2_runtime import funding_step, prepare_batch, service_tick
+from .spot_sizing import fingerprint, number
+
+logger = logging.getLogger(__name__)
+
+
+def service_existing(factory, owner, plan, venue, facts, *, now, entries_enabled,
+                     qualify, wallet=None, status=None):
+    """Advance one claim using fresh facts. Never restart the strategy from a fill."""
+    gap = facts["m6_gap"]
+    pause = entries_enabled is not True or gap is None
+    intent = plan["intent"]
+    step = service_tick(
+        intent, facts["position"], now=now, paused=pause, m6_gap="0" if gap is None else gap, managed=True,
+        step=facts["quantity_step"], net_release=facts["net_release"],
+    )
+    action = step["action"]
+    if action == "ENTRY":
+        return "QUERY_ONLY_ALERT"
+    if action == "UM_TO_SPOT":
+        if wallet is None:
+            return "NATIVE_WALLET_RECONCILIATION_REQUIRED"
+        action, amount = wallet_plan(owner, intent, wallet.observe(owner, intent), now=now, returning=True)
+        if action != "UM_TO_SPOT":
+            return action
+        if qualify(owner, intent, action, now) is not True:
+            return "S2_RETURN_AUTHORITY_REQUIRED"
+        return wallet.execute_once(owner, intent, action, amount)
+    position = facts["position"]
+    revision = position["revision"]
+    if action in {"CANCEL_ENTRY", "CANCEL_OWN_SIBLING"}:
+        target = step["cancel_id"]
+        with factory() as db:
+            matches = [
+                row for row in ledger(db, owner).values()
+                if row["client_id"] == target and row["state"] == "ACCEPTED"
+                and row["intent"]["sample_id"] == intent["sample_id"]
+            ]
+        if len(matches) != 1:
+            return "QUERY_ONLY_ALERT"
+        cancel = "CANCEL_ENTRY" if action == "CANCEL_ENTRY" else "CANCEL_PROTECTION"
+        return venue.execute_once(
+            factory, owner, intent | {"cancel_of": matches[0], "sequence": revision}, cancel, qualify=qualify,
+        )
+    if action == "RESIZE_OWN_PROTECTION":
+        return "S2_PROTECTION_RESIZE_ALERT"
+    if "operation" in step:
+        if action == "EMERGENCY_CLOSE_ALERT" and status is not None:
+            status(action)
+        payload = intent | {
+            "sequence": step["sequence"], "quantity": step["params"]["quantity"],
+            "remaining_short": position["position"],
+        }
+        return venue.execute_once(factory, owner, payload, step["operation"], qualify=qualify)
+    return action
+
+
+def run_cycle(factory, owner, venue, *, clock, enabled, input_at, restore, qualify, status, wallet=None):
+    """Use durable claims before considering a new, live hourly signal."""
+    now = clock()
+    with factory() as db:
+        existing = tuple(ledger(db, owner).values())
+    unresolved = [row for row in existing if row["state"] == "CLAIMED"]
+    for row in unresolved:
+        try:
+            restore(row)
+        except (OSError, ValueError, TypeError, ArithmeticError, KeyError):
+            status("QUERY_ONLY_ALERT")
+    occupied = [row for row in existing if row["action"] == "ENTRY" and row["state"] not in FINAL]
+    new_risk_blocked = False
+    for row in occupied:
+        try:
+            facts = restore(row)
+            state = service_existing(
+                factory, owner, row, venue, facts, now=clock(), entries_enabled=enabled,
+                qualify=qualify, wallet=wallet, status=status,
+            )
+        except (OSError, ValueError, TypeError, ArithmeticError, KeyError):
+            state = "QUERY_ONLY_ALERT"
+        status(state)
+        new_risk_blocked |= state not in {"PROTECTED", "WORKING"}
+    if unresolved or new_risk_blocked:
+        return status("RECONCILE_BEFORE_NEW_RISK")
+    if enabled is not True:
+        return status("PAUSED_RECOVERY_ONLY")
+    decision = now // HOUR * HOUR
+    if not decision + 180_000 <= now < decision + 240_000:
+        return status("OUTSIDE_ENTRY_WINDOW")
+    batch = input_at(decision, now)
+    if batch is None:
+        return status("S2_SOURCE_OR_LEDGER_UNAVAILABLE")
+    plans, book = batch
+    plans = list(plans)
+    if any(plan.decision != decision for plan in plans):
+        return status("S2_CLOCK_MISMATCH")
+    state, preview = prepare_batch(factory, owner, plans, now=clock(), **book)
+    if state != "PREVIEW_ONLY":
+        return status(state)
+    for intent in preview:
+        if intent["reason"] != "PLANNED":
+            continue
+        if wallet is None:
+            return status("S2_WALLET_OWNER_UNAVAILABLE")
+        received = wallet.observe(owner, intent)
+        action, amount = wallet_plan(owner, intent, received, now=clock())
+        if action != "FUNDS_READY":
+            if action in {"REDEEM", "SPOT_TO_UM"} and qualify(owner, intent, action, clock()) is True:
+                payload = intent | {"wallet_digest": fingerprint(received)}
+                return status(wallet.execute_once(owner, payload, action, amount))
+            return status(action)
+        if qualify(owner, intent, "ENTRY", clock()) is not True:
+            return status("S2_FUNDING_OR_EXECUTION_UNQUALIFIED")
+        intent.update(quantity=intent["qty"], remaining_short="0",
+                      wallet_digest=fingerprint(received))
+        return status(venue.execute_once(factory, owner, intent, "ENTRY", qualify=qualify))
+    return status("NO_QUALIFIED_ENTRY")
+
+
+def wallet_plan(owner, intent, receipt, *, now, returning=False):
+    """Plan one leg at a time. Do not net an estimated or pending credit."""
+    if (receipt is None or receipt["owner"] != owner or receipt["authority"] != intent["authority"]
+            or receipt["sample_id"] != intent["sample_id"] or receipt["asset"] != "USDT"
+            or not 0 <= now - receipt["observed"] <= 2000 or receipt["settled"] is not True
+            or receipt["m6_gap"] is None or receipt["m6_pending"] is not False
+            or receipt["inflight"] is not False):
+        return "S2_WALLET_UNQUALIFIED", "0"
+    if returning:
+        # A different qualified strategy's free UM balance is not returnable.
+        if receipt["flat_reconciled"] is not True:
+            return "WAIT_RECONCILIATION", "0"
+        amount = min(number(receipt["owned_free_um"]), number(receipt["transfer_cap"]))
+        if number(receipt["m6_gap"]):
+            amount = min(amount, number(receipt["m6_gap"]))
+        if not amount or amount % number(".00000001"):
+            return "S2_RETURN_NOT_EXECUTABLE", "0"
+        return "UM_TO_SPOT", format(amount, "f")
+    return funding_step(
+        intent, um_available=receipt["owned_free_um"], spot_available=receipt["owned_free_spot"],
+        owner_redeemable=receipt["owned_earn"], quota=receipt["redeem_quota"], cap=receipt["transfer_cap"],
+        wallet_fresh=True, m6_block=bool(number(receipt["m6_gap"])), guard=True,
+        expires=receipt["authority_expires"], now=now,
+    )
+
+
+def report_state(state, health):
+    """Project the stable event to the existing 4.0 consumer without order data."""
+    alerts = {
+        "PAUSED_RECOVERY_ONLY": ("PAUSED", "INFO"),
+        "HALT_AND_ALERT": ("FACTS_UNQUALIFIED", "ERROR"),
+        "QUERY_ONLY_ALERT": ("RESULT_UNKNOWN", "ERROR"),
+        "RECONCILE_BEFORE_NEW_RISK": ("RECONCILIATION_REQUIRED", "WARNING"),
+        "S2_PROTECTION_RESIZE_ALERT": ("PROTECTION_RESIZE_REQUIRED", "ERROR"),
+        "S2_RUNTIME_BLOCKED_RECONCILIATION_REQUIRED": ("RUNTIME_FAILURE", "ERROR"),
+        "EMERGENCY_CLOSE_ALERT": ("PROTECTION_FAILURE", "ERROR"),
+        "S2_SOURCE_OR_LEDGER_UNAVAILABLE": ("QUALIFIED_INPUT_UNAVAILABLE", "WARNING"),
+    }
+    if state in alerts:
+        code, severity = alerts[state]
+        try:
+            health({"component": "s2_usdm", "code": code, "severity": severity})
+        except (OSError, ValueError, RuntimeError):
+            logger.error("S2_HEALTH_DELIVERY_FAILED code=%s", code)
+    return state
+
+
+def register_scheduler(scheduler, tick, *, enabled=False, health=None):
+    """Register only with an explicitly bound private runtime; nothing is auto-loaded."""
+    if enabled is not True:
+        return False
+
+    def guarded_tick():
+        try:
+            result = tick()
+        except (OSError, ValueError, TypeError, ArithmeticError, KeyError):
+            result = "S2_RUNTIME_BLOCKED_RECONCILIATION_REQUIRED"
+            logger.warning(result)
+        if health is not None:
+            report_state(result, health)
+
+    scheduler.add_job(
+        guarded_tick, "cron", id="s2_usdm_qualification", second="5,20,35,50", timezone="UTC",
+        max_instances=1, coalesce=True, misfire_grace_time=2, replace_existing=True,
+    )
+    return True

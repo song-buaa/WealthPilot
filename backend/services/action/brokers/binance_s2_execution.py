@@ -68,7 +68,52 @@ class S2NativeExecution:
         if row["action"] not in {"ENTRY", "EXIT"}:
             raise ValueError("S2_REGULAR_ORDER_REQUIRED")
         order = self.query(factory, owner, key)
+        return order, self._trades(order)
+
+    def protection_trades(self, factory, owner, key):
+        """Bind a triggered protection to its exact native child order and fills."""
+        with factory() as session:
+            row = ledger(session, owner).get(key)
+        self._scope(owner, row)
+        if row["action"] not in {"STOP", "TAKE"}:
+            raise ValueError("S2_PROTECTION_REQUIRED")
+        protection = self.query(factory, owner, key)
         symbol = row["intent"]["asset"] + "USDT"
+        expected_type = "STOP_MARKET" if row["action"] == "STOP" else "TAKE_PROFIT_MARKET"
+        if (protection.get("algoType") != "CONDITIONAL" or protection.get("orderType") != expected_type
+                or number(protection["quantity"], positive=True) != number(row["intent"]["quantity"], positive=True)):
+            raise ConnectionError("S2_PROTECTION_UNBOUND")
+        child_id = str(protection.get("actualOrderId", ""))
+        if not child_id:
+            if protection.get("algoStatus") not in {"NEW", "CANCELED", "EXPIRED", "REJECTED"}:
+                raise ConnectionError("S2_PROTECTION_CHILD_UNKNOWN")
+            return protection, None, []
+        if not child_id.isascii() or not child_id.isdecimal() or int(child_id) <= 0:
+            raise ConnectionError("S2_PROTECTION_CHILD_UNKNOWN")
+        child = self._request("GET", ORDER, {"symbol": symbol, "orderId": child_id})
+        if (str(child.get("orderId")) != child_id or child.get("symbol") != symbol
+                or child.get("side") != "BUY" or child.get("positionSide") != "SHORT"
+                or number(child["executedQty"]) > number(protection["quantity"], positive=True)):
+            raise ConnectionError("S2_PROTECTION_CHILD_UNBOUND")
+        return protection, child, self._trades(child)
+
+    def recover_claim(self, factory, owner, key):
+        """Lost response recovery is GET only and never releases a reserved slot."""
+        with factory() as session:
+            row = ledger(session, owner).get(key)
+        self._scope(owner, row)
+        receipt = self.query(factory, owner, key)
+        if row["state"] == "CLAIMED":
+            _, path, _ = command(row)
+            native_id = self._match(row, receipt, path)
+            observe_result(
+                factory, owner, key, client_id=row["client_id"], state="ACCEPTED",
+                native_ref=native_id, proof={"native_ref": native_id, "client_id": row["client_id"], "receipt": receipt},
+            )
+        return receipt
+
+    def _trades(self, order):
+        symbol = order["symbol"]
         batch = self._request("GET", "/fapi/v1/userTrades", {
             "symbol": symbol, "orderId": order["orderId"], "limit": 1000,
         }, result_type=list)
@@ -87,7 +132,7 @@ class S2NativeExecution:
             number(fill["commission"])
         if total != number(order["executedQty"]):
             raise ConnectionError("S2_TRADE_HISTORY_INCOMPLETE")
-        return order, batch
+        return batch
 
     def _scope(self, owner, row):
         if not row or row["owner"] != owner or owner[1] != self.config.account_id or row["action"] not in ORDER_ACTIONS:
