@@ -1253,7 +1253,7 @@ def test_manual_prefund_no_wallet_writes_even_on_partial_or_flat(factory, prefun
         wallet.observe.assert_not_called()
         assert "S2_PREFUND_M6_MANUAL_REVIEW" in statuses
     if case == "flat":
-        assert "PREFUND_RETAINED" in statuses
+        assert "S2_PREFUND_CLOSE_EVIDENCE_REQUIRED" in statuses
     if case == "low_um":
         assert outcome == "S2_PREFUND_WALLET_UNQUALIFIED"
     reject.assert_not_called()
@@ -1272,3 +1272,53 @@ def test_manual_prefund_durable_cap_duplicate_and_all_funding_rejected(factory):
     assert claim(factory, OWNER, i, "ENTRY", now=NOW, recheck=lambda: True) is None
     with factory() as db:
         assert list(ledger(db, OWNER)) == [row["key"]]
+
+
+@pytest.mark.parametrize("proof_change", [None, {"no_siblings": False}, {"history_complete": False},
+                                          {"native_ref": "wrong"}, {"at": NOW-2001}, {"flat": False}])
+def test_manual_prefund_flat_receipt_releases_slot_on_next_cycle(factory, proof_change):
+    from unittest.mock import Mock
+
+    from backend.services.action.s2_astar import MANUAL_PREFUND
+    from backend.services.action.s2_scheduler import run_cycle
+
+    i = intent() | {"funding_mode": MANUAL_PREFUND, "liquid_cap": "105"}
+    entry = claim(factory, OWNER, i, "ENTRY", now=NOW, recheck=lambda: True)
+    observe_result(factory, OWNER, entry["key"], client_id=entry["client_id"], state="ACCEPTED",
+                   native_ref="44", proof={"client_id": entry["client_id"], "native_ref": "44"})
+    original = dict(at=NOW, sample_id=i["sample_id"], entry_state="CANCELED", client_id=entry["client_id"],
+                    native_ref="44", owner=OWNER, asset=i["asset"], terminal=True, reconciled=True,
+                    flat=True, remaining="0", history_complete=True, no_siblings=True)
+    stamp = NOW
+    def restore(row):
+        return {"m6_gap": "0", "m6_pending": False, "quantity_step": ".001", "net_release": "100",
+                "position": fact(at=stamp, entry_state="CANCELED", entered=".3", reduced=".3",
+                                 settled=True, owned_free_um="105", revision=3),
+                "order_reconciliation": original | {"at": stamp} | (proof_change or {})}
+
+    native = Mock()
+    wallet = Mock()
+    source = Mock(return_value=None)
+    states = []
+    def status(s):
+        states.append(s)
+        return s
+    def tick():
+        return run_cycle(factory, OWNER, native, clock=lambda: stamp, enabled=True,
+                         input_at=source, restore=restore, qualify=lambda *_: True,
+                         wallet=wallet, status=status)
+    assert tick() == "RECONCILE_BEFORE_NEW_RISK"
+    with factory() as db:
+        assert ledger(db, OWNER)[entry["key"]]["state"] == ("RECONCILED" if proof_change is None else "ACCEPTED")
+    stamp += HOUR
+    if proof_change is None:
+        assert "PREFUND_RETAINED" in states
+        assert tick() == "S2_SOURCE_OR_LEDGER_UNAVAILABLE"
+        source.assert_called_once_with(T + HOUR, stamp)
+    else:
+        assert "S2_PREFUND_CLOSE_EVIDENCE_REQUIRED" in states
+        assert tick() == "RECONCILE_BEFORE_NEW_RISK"
+        source.assert_not_called()
+    native.execute_once.assert_not_called()
+    wallet.observe.assert_not_called()
+    wallet.execute_once.assert_not_called()

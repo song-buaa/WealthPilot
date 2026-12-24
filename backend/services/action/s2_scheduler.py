@@ -6,7 +6,7 @@ and existing 4.0 health channel. A schedule is not authorization.
 import logging
 
 from .s2_astar import HOUR, MANUAL_PREFUND
-from .s2_execution import FINAL, FLOW, ledger
+from .s2_execution import FINAL, FLOW, ledger, observe_result
 from .s2_runtime import funding_step, m6_priority, prepare_batch, service_tick
 from .spot_sizing import fingerprint, number
 
@@ -37,6 +37,17 @@ def service_existing(factory, owner, plan, venue, facts, *, now, entries_enabled
         return "S2_PROTECTION_RECONCILIATION_BLOCKED"
     if action == "ENTRY":
         return "QUERY_ONLY_ALERT"
+    if action == "PREFUND_RETAINED":
+        proof = facts.get("order_reconciliation")
+        if (not isinstance(proof, dict) or proof.get("at") != facts["position"]["at"] or proof.get("sample_id") != intent["sample_id"]
+                or proof.get("entry_state") != facts["position"]["entry_state"]):
+            return "S2_PREFUND_CLOSE_EVIDENCE_REQUIRED"
+        try:
+            observe_result(factory, owner, plan["key"], client_id=plan["client_id"],
+                           state="RECONCILED", native_ref=plan["native_ref"], proof=proof)
+        except (ValueError, KeyError):
+            return "S2_PREFUND_CLOSE_EVIDENCE_REQUIRED"
+        return action
     if action == "UM_TO_SPOT":
         if wallet is None:
             return "NATIVE_WALLET_RECONCILIATION_REQUIRED"
@@ -196,6 +207,7 @@ def report_state(state, health=None):
         "S2_PROTECTION_RECONCILIATION_BLOCKED": ("PROTECTION_RECONCILIATION_BLOCKED", "ERROR"),
         "M6_PRIORITY": ("M6_PRIORITY", "WARNING"),
         "S2_PREFUND_M6_MANUAL_REVIEW": ("PREFUND_M6_MANUAL_REVIEW", "WARNING"),
+        "S2_PREFUND_CLOSE_EVIDENCE_REQUIRED": ("PREFUND_CLOSE_EVIDENCE_REQUIRED", "WARNING"),
         "S2_PREFUND_WALLET_UNQUALIFIED": ("PREFUND_WALLET_UNQUALIFIED", "WARNING"),
         "S2_PROTECTION_RESIZE_ALERT": ("PROTECTION_RESIZE_REQUIRED", "ERROR"),
         "S2_RUNTIME_BLOCKED_RECONCILIATION_REQUIRED": ("RUNTIME_FAILURE", "ERROR"),
