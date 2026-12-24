@@ -641,3 +641,101 @@ def test_cycle_dispatches_only_current_plan_with_settled_cash(factory):
     wallet.inflight = False
     assert run(NOW+60_000) == "OUTSIDE_ENTRY_WINDOW" and not calls
     assert run(NOW) == "ACCEPTED_VERIFY" and calls == ["ENTRY"]
+
+
+@pytest.fixture
+def owner_receipts():
+    from backend.services.action.s2_owner_inputs import SCHEMA
+    from backend.services.action.spot_sizing import fingerprint
+    common = {"schema": SCHEMA, "owner": OWNER, "method": METHOD, "policy_ref": "a"*64,
+              "complete": True, "authority_ref": "b"*64, "observed_at": NOW}
+    authority = {"method": METHOD, "portfolio_id": OWNER[0], "account": OWNER[1], "enabled": True,
+                 "approved_at": T, "expires_at": NOW+60_000, "policy_ref": "a"*64,
+                 "authorization_ref": "b"*64, "cap_usdt": None,
+                 "budget_basis": "QUALIFIED_SHARED_SETTLED_USDT"}
+    native = common | dict(
+        issuer="4.1", denomination="USDT", wallet_settled={"spot": "200", "earn": "900", "um": "100"},
+        identity_verified=True, independent_credential=True, fixed_egress_verified=True,
+        withdrawals_enabled=False, futures_allowed=True, transfer_allowed=True, hedge=True,
+        multi_asset=False, orders_complete=True, position_complete=True, history_complete=True,
+        inflight=False, occupied_s2={}, symbols=[], configurations=[], venue_observed_at=NOW,
+    )
+    def event(kind, amount, ref, *, effective_at=T):
+        return dict(event_ref=ref, kind=kind, amount=amount, effective_at=effective_at, settled=True)
+    allocation = common | dict(
+        issuer="4.5", native_at=NOW, native_digest=fingerprint(native),
+        risk_passed=True, settled_complete=True, m6_pending=False, m6_gap="0",
+        shared_sleeves={"spot": "175", "earn": "500", "um": "90"}, shared_settled="765",
+        m6_reserved="100", withheld="45", occupied_s2={},
+        capital_basis="QUALIFIED_EXTERNAL_NET_CONTRIBUTIONS", capital_complete=True, opening_evidence_sha256="1"*64,
+        capital_events=[event("OPENING_ALLOCATION", "300", "opening"),
+                        event("EXTERNAL_DEPOSIT", "100", "deposit"),
+                        event("EXTERNAL_WITHDRAWAL", "40", "withdraw"),
+                        event("INTERNAL_TRANSFER", "500", "earn"),
+                        event("PROFIT", "25", "earn-profit")],
+    )
+    return authority, native, allocation
+
+
+def test_owner_projection_proves_p_and_eligible_cash_separately(owner_receipts):
+    from backend.services.action.s2_owner_inputs import project_entry_book
+    authority, native, allocation = owner_receipts
+    book, evidence = project_entry_book(OWNER, now=NOW, authority=authority, native=native, allocation=allocation)
+    assert (D(book["principal"]), D(book["eligible_cash"])) == (D(360), D(620))
+    assert evidence["method"] == METHOD and evidence["native_digest"] == allocation["native_digest"]
+    assert not any(x["gate"] == "QUALIFIED" for x in book["venue"].values())
+
+
+@pytest.mark.parametrize("case", ["WRONG_DIGEST", "WRONG_OWNER", "STALE", "MISSING_OPENING",
+                                  "UNKNOWN_M6", "FUTURE_EVENT", "DUPLICATE_OCCUPANCY", "OVERALLOCATED",
+                                  "P_FROM_EARN", "OPENING_UNPROVEN", "UNRESTRICTED_CREDENTIAL"])
+def test_owner_projection_missing_or_conflicting_facts_stay_blocked(owner_receipts, case):
+    from backend.services.action.s2_owner_inputs import project_entry_book
+    from backend.services.action.spot_sizing import fingerprint
+    authority, native, allocation = owner_receipts
+    if case == "WRONG_DIGEST":
+        allocation["native_digest"] = "7"*64
+    elif case == "WRONG_OWNER":
+        native["owner"] = [8, "other"]
+        allocation["native_digest"] = fingerprint(native)
+    elif case == "STALE":
+        native["observed_at"] = NOW - 2001
+        allocation.update(native_digest=fingerprint(native), native_at=native["observed_at"])
+    elif case == "MISSING_OPENING":
+        allocation["capital_events"] = allocation["capital_events"][1:]
+    elif case == "UNKNOWN_M6":
+        allocation["m6_reserved"] = None
+    elif case == "FUTURE_EVENT":
+        allocation["capital_events"][1]["effective_at"] = NOW + 1
+    elif case == "DUPLICATE_OCCUPANCY":
+        allocation["occupied_s2"] = {"ETH": "2"}
+    elif case == "OVERALLOCATED":
+        allocation["shared_sleeves"]["earn"] = "901"
+    elif case == "P_FROM_EARN":
+        allocation["capital_basis"] = "EARN_PRINCIPAL"
+    elif case == "OPENING_UNPROVEN":
+        allocation["opening_evidence_sha256"] = ""
+    elif case == "UNRESTRICTED_CREDENTIAL":
+        native["fixed_egress_verified"] = False
+        allocation["native_digest"] = fingerprint(native)
+    with pytest.raises(ValueError):
+        project_entry_book(OWNER, now=NOW, authority=authority, native=native, allocation=allocation)
+
+
+def test_default_off_cycle_never_requests_owner_books(factory, owner_receipts):
+    from backend.services.action.s2_owner_inputs import bind_entry_reader
+    from backend.services.action.s2_scheduler import run_cycle
+    authority, native, allocation = owner_receipts
+    touched = []
+    def read_native(*args):
+        touched.append("native")
+        return native
+    input_at = bind_entry_reader(OWNER, clock=lambda: NOW, authority_read=lambda *_: authority,
+                                 native_read=read_native, allocation_read=lambda *_: allocation,
+                                 signal_read=lambda *_: [plan()])
+    def cycle(enabled):
+        return run_cycle(factory, OWNER, None, clock=lambda: NOW, enabled=enabled,
+                         input_at=input_at, restore=lambda *_: pytest.fail("empty book"),
+                         qualify=lambda *_: pytest.fail("no candidate qualified"), status=lambda state: state)
+    assert cycle(False) == "PAUSED_RECOVERY_ONLY" and not touched
+    assert cycle(True) == "NO_QUALIFIED_ENTRY" and touched == ["native"]

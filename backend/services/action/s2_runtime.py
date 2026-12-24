@@ -72,7 +72,7 @@ def m6_priority(at, current_gap, pending):
 
 
 def prepare_batch(factory, owner, plans, *, now, authority, venue, occupied, principal,
-                  eligible_cash, m6_gap, m6_pending, risk_passed, reconciled, paused):
+                  eligible_cash, m6_gap, m6_pending, risk_passed, reconciled, paused, owner_evidence=None):
     """Evaluate the whole same-clock set once, without a platform write."""
     from .m6_earn import journal
     from .s2_execution import cash_blocked, ledger
@@ -115,7 +115,7 @@ def prepare_batch(factory, owner, plans, *, now, authority, venue, occupied, pri
             row.update(method=METHOD,owner=owner,authority=authority["authorization_ref"],
                        expiry=row.pop("expires_at"),sequence=0,
                        liquid_cap=str(cash),
-                       funds_digest=fingerprint([str(principal),str(eligible_cash),occupied]))
+                       funds_digest=fingerprint([str(principal),str(eligible_cash),occupied,owner_evidence]))
     return "PREVIEW_ONLY", result
 
 
