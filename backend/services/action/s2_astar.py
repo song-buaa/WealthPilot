@@ -22,6 +22,12 @@ METHOD = fingerprint(["S2-Astar-B-v1", DETECTOR, PARAMETERS, sorted(POOL),
                       "0.005", "0.25", "0.90", "0.0014", 4, 1, "ISOLATED"])
 
 
+MANUAL_PREFUND = "MANUAL_PREFUND"
+MANUAL_PREFUND_CAP = D("105")
+MANUAL_PREFUND_SOURCE = "MANUAL_PREFUNDED_UM_USDT"
+ORDER_OPERATIONS = ("OPEN_SHORT", "PROTECT", "CANCEL_OWN", "CLOSE_SHORT")
+
+
 @dataclass(frozen=True)
 class Plan:
     asset: str
@@ -87,8 +93,11 @@ def case_authority(folder, *, portfolio_id, account, policy, now):
                     method=METHOD, policy_ref=ref, symbols=sorted(a+"USDT" for a in POOL),
                     instrument="USDT_PERPETUAL", margin="ISOLATED", leverage=1, strategy="S2",
                     side="SHORT", source="INDEPENDENT_SETTLED_USDT", enabled=True,
-                    operations=["OPEN_SHORT", "PROTECT", "CANCEL_OWN", "CLOSE_SHORT",
-                                "EARN_GAP", "SPOT_TO_UM", "UM_TO_SPOT", "IDLE_RETURN"])
+                    operations=[*ORDER_OPERATIONS, "EARN_GAP", "SPOT_TO_UM", "UM_TO_SPOT", "IDLE_RETURN"])
+    manual = isinstance(doc, dict) and doc.get("funding_mode") == MANUAL_PREFUND
+    if manual:
+        expected.update(funding_mode=MANUAL_PREFUND, source=MANUAL_PREFUND_SOURCE,
+                        operations=list(ORDER_OPERATIONS))
     required = set(expected) | {"approved_at", "expires_at", "approval_ref", "cap_usdt"}
     dynamic = isinstance(doc, dict) and doc.get("budget_basis") == "QUALIFIED_SHARED_SETTLED_USDT"
     if dynamic:
@@ -104,6 +113,8 @@ def case_authority(folder, *, portfolio_id, account, policy, now):
                                  identity_verified=True,individual_approval_verified=True)["status"]
             != "INDIVIDUALLY_APPROVED_DIRECTION_REQUIRES_EXECUTION_GATES"):
         return None
+    if manual and doc["cap_usdt"] is None:
+        return None
     if not dynamic or doc["cap_usdt"] is not None:
         number(doc["cap_usdt"],positive=True)
     return doc | {"authorization_ref":fingerprint(doc)}
@@ -113,7 +124,8 @@ def grid(value, step, rounding):
     return (number(value,positive=True)/step).to_integral_value(rounding=rounding)*step
 
 
-def select(plans, *, now, principal, eligible_cash, occupied, venue, fee_slip="0.0014"):
+def select(plans, *, now, principal, eligible_cash, occupied, venue, fee_slip="0.0014",
+           available_after_reservations=None):
     """Single-clock FCFS. Existing reservations are counted once against gross cash.
 
     eligible_cash covers the disjoint authorized strategy wallet *including*
@@ -124,6 +136,8 @@ def select(plans, *, now, principal, eligible_cash, occupied, venue, fee_slip="0
     if rate >= 1 or not set(occupied) <= POOL or len(occupied)>4:
         raise ValueError("S2_EXPOSURE_UNQUALIFIED")
     room = number(eligible_cash)*D(".9") - sum((number(r,positive=True) for r in occupied.values()),D(0))
+    if available_after_reservations is not None:
+        room = min(room, number(available_after_reservations))
     busy = set(occupied)
     result = []
     plans=list(plans)
