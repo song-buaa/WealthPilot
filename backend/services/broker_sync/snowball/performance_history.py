@@ -23,12 +23,9 @@ class PerformanceHistory:
         self.receipt = {"status": "not_attempted", "committed": False}
         self.observation = self.report = None
 
-    def fetch(self, *, budget):
+    def fetch(self, *, budget, through=None):
         query = os.getenv(PERFORMANCE_QUERY_ENV)
         token, root = (os.getenv(key) for key in ("IBKR_FLEX_TOKEN", "IBKR_FLEX_ARCHIVE_DIR"))
-        if budget < 8:
-            self.receipt["reason_code"] = "IBKR_FLEX_BUDGET_EXHAUSTED"
-            return
         if not all((query, token, root)) or query in {
             os.getenv("IBKR_FLEX_QUERY_ID"), os.getenv("IBKR_TRADE_CONFIRMATION_QUERY_ID"),
         }:
@@ -36,7 +33,11 @@ class PerformanceHistory:
             return
         try:
             zone = os.getenv("IBKR_FLEX_SOURCE_TIMEZONE", "America/New_York")
-            end = datetime.now(ZoneInfo(zone)).date() - timedelta(days=1)
+            end = through or datetime.now(ZoneInfo(zone)).date() - timedelta(days=1)
+            self.receipt["requested_through"] = end.isoformat()
+            if budget < 8:
+                self.receipt["reason_code"] = "IBKR_FLEX_BUDGET_EXHAUSTED"
+                return
             start = end - timedelta(days=6)
             report = FlexClient(token, query).download(start, end, budget=budget)
             observation = parse_ibkr_performance(report.body, self.account, zone=zone,
