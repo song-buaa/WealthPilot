@@ -116,6 +116,8 @@ def test_bound_spot_failure_cannot_reenter_generic_mark_estimate(monkeypatch):
     book = N(account_ref="d", reviewed=())
     raw = inputs({"d": [cash(100)]}, {"d": [cash(110)]}, start=start, end=end)
     monkeypatch.setattr(ref, "read_period_inputs", lambda *_: raw)
+    from backend.services.broker_sync.binance import earn
+    monkeypatch.setattr(earn, "period_scope_issue", lambda *args: None)
     monkeypatch.setattr(ref, "bound_books", lambda *_: {"BINANCE_SPOT": ("native", book)})
     monkeypatch.setattr(ref, "marks", lambda *args: {"BINANCE_SPOT": AssetMark(D(100), "reference", {})})
     monkeypatch.setattr(ref, "account_rows", lambda *args, **kwargs: ([], {"BINANCE_SPOT": "wallet conflict"}))

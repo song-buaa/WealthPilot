@@ -53,7 +53,7 @@ def quote_and_limits(client, *, policy_ref, equity, clock=clock_ms):
     return quote, limit, valuation, number(price["maxPrice"],positive=True)
 
 
-def exposure_from_policy(policy, snapshot, authority, proof, rate, principal):
+def exposure_from_policy(policy, snapshot, authority, proof, rate, principal, *, earn_principal=0):
     """Conservative exact binding to an already complete policy valuation."""
     if not assets_qualified(policy, complete=True):
         raise ValueError("POLICY_FULL_INVESTABLE_DENOMINATOR_UNVERIFIED")
@@ -64,7 +64,7 @@ def exposure_from_policy(policy, snapshot, authority, proof, rate, principal):
     total_account_btc = number(snapshot.total_account_btc)*number(snapshot.mark)*rate
     own_btc = number(snapshot.allocated_btc)*number(snapshot.mark)*rate
     own_cash = number(snapshot.cash_total)*rate
-    if total_account_btc > policy_btc or own_cash > number(secondary["cash"]["amount_cny"]):
+    if total_account_btc > policy_btc or (own_cash - number(earn_principal)*rate) > number(secondary["cash"]["amount_cny"]):
         raise ValueError("M6_POLICY_ACCOUNT_MARK_MISMATCH")
     stamp = datetime.fromtimestamp(snapshot.observed_at/1000,timezone.utc)
     budget_cny = own_btc+own_cash
@@ -122,7 +122,8 @@ def _build(portfolio_id,account,authority,inventory,service,receipt,events,avail
         account_receipt=receipt,fx_usdt_cny=str(rate),sell_price_ceiling=str(ceiling),unsettled_credit_cny="0")
     try:
         with _assembled_policy_assets(portfolio_id,strategic=False) as policy:
-            args["exposure"]=exposure_from_policy(policy,snapshot,authority,proof,rate,principal)
+            args["exposure"]=exposure_from_policy(policy,snapshot,authority,proof,rate,principal,
+                                                  earn_principal=receipt.get("m6_earn_principal", 0))
     except (PolicyError,ValueError) as error:
         if str(error) not in {"POLICY_FULL_INVESTABLE_DENOMINATOR_UNVERIFIED","POLICY_BUCKET_CLASSIFICATION_UNVERIFIED"}:
             raise
@@ -184,26 +185,54 @@ def _legacy_preflight(factory,portfolio_id,account,signal,authority,inventory,se
                    refresh=lambda:capture_spot_account(service),authority_reader=runtime_reader,policy_reader=_policy_digest)
 
 
-def evidence_reader(factory, portfolio_id, account, signal, authority, inventory):
+def evidence_reader(factory, portfolio_id, account, signal, authority, inventory, *, warm_earn=None):
     """Build qualified current evidence; release approved legacy cash only after a valid buy."""
     service=BinanceSyncService()
     if service.account_id!=account:
         raise ValueError("M6_ACCOUNT_IDENTITY_MISMATCH")
     receipt=capture_spot_account(service)
+    if warm_earn is not None and warm_earn():
+        receipt=capture_spot_account(service)
     if pending_release(factory,portfolio_id,account):
         adapter=create_runtime_adapter(factory,portfolio_id,runtime_authorized=True)
         receipt=reconcile_release(factory,portfolio_id,account,adapter=adapter,refresh=lambda:capture_spot_account(service))
     if receipt["orders"]:
         receipt=_legacy_preflight(factory,portfolio_id,account,signal,authority,inventory,service,receipt)
+    receipt, available, events, proof = read_capital(factory, portfolio_id, account, service, receipt,
+                                                     authority, inventory, initialize=True)
+    prepared=_build(portfolio_id,account,authority,inventory,service,receipt,events,available,())
+    if not proof:
+        return prepared
+    with factory() as session:
+        checkpoint(session,portfolio_id,account,inventory=inventory,account_receipt=receipt,**proof)
+    return prepared
+
+
+def read_capital(factory, portfolio_id, account, service, receipt, authority, inventory, *, initialize=False):
+    """Original owner cash bridge, with confirmed Earn principal kept outside Spot free."""
+    from .m6_earn import journal
     balances={row["asset"]:row for row in receipt["balance_inventory"]}
     cash,btc=balances["USDT"],balances["BTC"]
-    if number(cash["locked"]) or inventory["allocated_btc"]>number(btc["free"]):
+    if receipt["orders"] or number(cash["locked"]) or inventory["allocated_btc"]>number(btc["free"]):
         raise ValueError("M6_AVAILABLE_BALANCE_UNQUALIFIED")
     available=number(cash["free"])
     with factory() as session:
         saved=_opening(session,portfolio_id,account)
-        if not saved:
-            saved=opening(session,portfolio_id,account,receipt,authority=authority,inventory=inventory)
+        earn_principal, spot_rewards, journal_product, pending = journal(session,portfolio_id,account)
+
+    if pending:
+        raise ValueError("M6_EARN_SETTLEMENT_PENDING")
+    if not saved:
+        if not initialize:
+            raise ValueError("M6_CAPITAL_OPENING_UNQUALIFIED")
+        if earn_principal:
+            from .m6_earn_runtime import wallet
+            if number(wallet(service.client,receipt,journal_product)["earn_total"]) < earn_principal:
+                raise ValueError("M6_EARN_PRINCIPAL_UNQUALIFIED")
+            receipt = receipt | {"m6_earn_principal":str(earn_principal)}
+        with factory() as session:
+            saved=opening(session,portfolio_id,account,receipt,authority=authority,inventory=inventory,
+                          earn_principal=earn_principal,earn_spot_rewards=spot_rewards)
     with factory() as session:
         start,previous,prior_deposits=capital_history(session,portfolio_id,account,saved)
     deposits=(); digest=None
@@ -212,16 +241,22 @@ def evidence_reader(factory, portfolio_id, account, signal, authority, inventory
         raise ValueError("M6_CAPITAL_OBSERVATION_REGRESSED")
     if cutoff>start:
         deposits,digest=settled_deposits(service.client,account,start,cutoff)
-        # A history query can take time. Re-read the exact balance/open order
-        # owner before sizing, while preserving the independently verified cutoff.
         fresh=capture_spot_account(service)
         if (fresh["orders"] or fresh["balance_inventory"]!=receipt["balance_inventory"]
                 or not 0<=fresh["observed_at"]-cutoff<=MAX_AGE_MS):
             raise ValueError("M6_CAPITAL_SNAPSHOT_CHANGED")
         receipt=fresh
-    events=reconciled_capital(saved,prior_deposits+deposits,inventory,account=account,cash_total=available,now=receipt["observed_at"])
-    prepared=_build(portfolio_id,account,authority,inventory,service,receipt,events,available,())
     with factory() as session:
-        checkpoint(session,portfolio_id,account,saved,start=start,end=cutoff,previous=previous,
-                   deposits=deposits,source_digest=digest,account_receipt=receipt,inventory=inventory)
-    return prepared
+        current_principal, current_rewards, product, pending = journal(session,portfolio_id,account)
+        if (current_principal, current_rewards) != (earn_principal, spot_rewards) or pending:
+            raise ValueError("M6_EARN_JOURNAL_CHANGED")
+    if earn_principal:
+        from .m6_earn_runtime import wallet
+        if number(wallet(service.client,receipt,product)["earn_total"]) < earn_principal:
+            raise ValueError("M6_EARN_PRINCIPAL_UNQUALIFIED")
+        receipt = receipt | {"m6_earn_principal": str(earn_principal)}
+    events=reconciled_capital(saved,prior_deposits+deposits,inventory,account=account,cash_total=available,
+                             now=receipt["observed_at"],earn_principal=earn_principal,earn_spot_rewards=spot_rewards)
+    proof=dict(opening_receipt=saved,start=start,end=cutoff,previous=previous,deposits=deposits,source_digest=digest,
+               earn_principal=earn_principal,earn_spot_rewards=spot_rewards)
+    return receipt, available+earn_principal, events, proof

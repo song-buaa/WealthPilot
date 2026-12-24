@@ -63,3 +63,14 @@ def test_checkpoint_reuses_qualified_prior_settlements(tmp_path):
         checkpoint(db,4,'123',baseline,start=start,end=2000,previous=previous,deposits=(deposit,),source_digest='source',account_receipt=after,inventory=inv)
         through,_,history=capital_history(db,4,'123',baseline)
         assert through==2000 and history==(deposit,)
+
+
+def test_earn_principal_remains_strategy_equity_without_becoming_spot_funds():
+    opening_receipt={"account":"123","event":{"event_ref":"owned","kind":"OPENING_ALLOCATION",
+                     "amount":"100","effective_at":1000,"settled":True}}
+    inv={"net_trade_usdt":Decimal("-10")}
+    deposits=[CapitalMovement("deposit:1","EXTERNAL_DEPOSIT","20",2000,True)]
+    kwargs=dict(account="123",now=4000,earn_principal="30",earn_spot_rewards="1")
+    assert len(reconciled_capital(opening_receipt,deposits,inv,cash_total="81",**kwargs)) == 2
+    with pytest.raises(ValueError,match="CASH_BRIDGE"):
+        reconciled_capital(opening_receipt,deposits,inv,cash_total="111",**kwargs)

@@ -180,7 +180,7 @@ def preview_content(publisher, scope, sources, *, code_sha):
         bindings = source_bindings(base)
         _, semantic_changes = derive_revision(base, bytes(previous["philosophy"]), bytes(previous["policy"]),
                                                *sources, head+1, bindings)
-        level = "L3" if any(key in semantic_changes for key in ("registered_asset_scope", "short_direction", "independent_spot_strategy")) else "L2"
+        level = "L3" if any(key in semantic_changes for key in ("registered_asset_scope", "short_direction", "independent_spot_strategy", "strategy_earn")) else "L2"
         candidate = dict(contract=CONTENT_VERSION, operation=f"PUBLISH_{level}", change_level=level,
             environment=publisher.environment, scope=scope, store_identity=fast_store_identity(store),
             before=_before(head, releases, active), code_sha=code_sha, created_at=at)
@@ -207,7 +207,7 @@ def _candidate_content(store, db, candidate, sources):
         raise PolicyError("TARGET_OWNER_BINDING_CHANGED")
     bundle, changes = make_bundle(store, db, candidate["scope"], parent, sources,
         candidate["request_id"], candidate["before"]["head"], candidate["created_at"], candidate["bindings"])
-    level = "L3" if any(key in changes for key in ("registered_asset_scope", "short_direction", "independent_spot_strategy")) else "L2"
+    level = "L3" if any(key in changes for key in ("registered_asset_scope", "short_direction", "independent_spot_strategy", "strategy_earn")) else "L2"
     if (candidate["target"] != _reference(bundle) or candidate["source_hashes"] != bundle["source_hashes"]
             or candidate["changes"] != changes or candidate["change_level"] != level
             or candidate["operation"] != f"PUBLISH_{level}"):
@@ -252,7 +252,7 @@ def verify_config_release(store, db, bundle, release):
             or release["bundle_sha256"] != digest(bundle)):
         raise PolicyError("CONFIG_RELEASE_PROOF_INVALID")
     if candidate["operation"] in CONTENT_OPERATIONS and (
-            candidate["operation"] != ("PUBLISH_L3" if any(key in candidate["changes"] for key in ("registered_asset_scope", "short_direction", "independent_spot_strategy")) else "PUBLISH_L2")
+            candidate["operation"] != ("PUBLISH_L3" if any(key in candidate["changes"] for key in ("registered_asset_scope", "short_direction", "independent_spot_strategy", "strategy_earn")) else "PUBLISH_L2")
             or candidate["change_level"] != candidate["operation"].removeprefix("PUBLISH_")
             or bundle.get("external_predecessor") != candidate["before"]["active"]["bundle_id"]
             or bundle["external_bindings"] != candidate["bindings"]

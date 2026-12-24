@@ -357,7 +357,24 @@ class BinanceSyncService:
                 self.metadata["issues"].append("USDT_PARITY_REFERENCE_UNVERIFIED")
             else:
                 self._parity_reference()
-            return self._positions(balances, received)
+            positions = self._positions(balances, received)
+            if triggered_by == "cron" and not self.market_data_limited:
+                from .earn import collect
+                try:
+                    earned = collect(self.client)
+                    self.metadata["usdt_flexible_observation"] = earned
+                    self.market_data_limited = earned["rate_limited"]
+                except ValueError as exc:
+                    self.market_data_limited = str(exc) == "BINANCE_RATE_LIMITED"
+                    self.metadata["usdt_flexible_observation"] = {
+                        "qualification": "UNKNOWN", "reason": str(exc), "scope": "USDT_FLEXIBLE_ONLY",
+                        "rate_limited": self.market_data_limited, "retry_after_seconds": self.client.retry_after}
+            if triggered_by == "cron" and "usdt_flexible_observation" not in self.metadata:
+                self.metadata["usdt_flexible_observation"] = {
+                    "qualification": "UNKNOWN", "reason": "BINANCE_EARN_SKIPPED_AFTER_RATE_LIMIT",
+                    "scope": "USDT_FLEXIBLE_ONLY", "rate_limited": True,
+                    "retry_after_seconds": self.client.retry_after}
+            return positions
 
         def reconcile(session, upsert, snapshots):
             if self.metadata.get("complete") is False:

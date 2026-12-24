@@ -182,6 +182,8 @@ def project_investable_assets(view, *, portfolio_id, snapshot_id, snapshot_sha25
     account_map = {a.get('account_ref'): a for a in accounts}
     if len(account_map) != len(accounts) or None in account_map:
         issues.append('INVESTABLE_ACCOUNT_IDENTITY_UNKNOWN')
+    if "BINANCE_EARN_VALUATION_RECONCILIATION_REQUIRED" in quality.get("issues", ()):
+        issues.append("BINANCE_EARN_VALUATION_RECONCILIATION_REQUIRED")
     for account in accounts:
         # Inventory includes excluded rows too. A failed/partial last-good
         # account cannot prove that other freely investable holdings are absent.
@@ -427,6 +429,8 @@ def _project_registered(source, at, actual_hash, *, strategic, denominator_basis
     expiry = at + timedelta(seconds=VIEW_TTL) if strategic else observation + timedelta(minutes=5)
     warnings = {code for code in quality.get("issues", ()) if not code.startswith("INVESTABLE_OWNER_")}
     blockers = set()
+    if "BINANCE_EARN_VALUATION_RECONCILIATION_REQUIRED" in warnings:
+        blockers.add("BINANCE_EARN_VALUATION_RECONCILIATION_REQUIRED")
     if not _source_current(clock, at, VIEW_TTL):
         warnings.add("STALE_ANALYSIS_VIEW")
     if expiry < at:

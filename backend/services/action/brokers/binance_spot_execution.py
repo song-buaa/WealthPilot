@@ -75,12 +75,17 @@ class BinanceSpotExecution(BrokerAdapter):
                    connect_spot_transport(config, method, path, query, headers),
                    validate_claim=validate_claim)
 
-    def _send(self, method, path, params, signed=True, deadline_ms=None, before_transport=None):
+    def _send(self, method, path, params, signed=True, deadline_ms=None, before_transport=None, *, earn_transfer=None):
         allowed = {("GET", "/api/v3/time"), ("GET", "/api/v3/exchangeInfo"),
                    ("GET", "/api/v3/account"), ("GET", "/sapi/v1/account/apiRestrictions"),
                    ("GET", "/api/v3/order"), ("GET", "/api/v3/myTrades"),
                    ("POST", "/api/v3/order"), ("DELETE", "/api/v3/order")}
-        if (method, path) not in allowed or signed is not (path not in {"/api/v3/time", "/api/v3/exchangeInfo"}):
+        if earn_transfer is not None:
+            if (method != "POST" or earn_transfer.account != self._account_id
+                    or path != earn_transfer.route() or params != earn_transfer.parameters()
+                    or signed is not True or deadline_ms != earn_transfer.deadline_ms):
+                raise ValueError("SPOT_ROUTE_UNQUALIFIED")
+        elif (method, path) not in allowed or signed is not (path not in {"/api/v3/time", "/api/v3/exchangeInfo"}):
             raise ValueError("SPOT_ROUTE_UNQUALIFIED")
         headers = {"Accept": "application/json"}
         params = dict(params)
@@ -98,6 +103,8 @@ class BinanceSpotExecution(BrokerAdapter):
             raise ValueError("SPOT_WINDOW_EXPIRED")
         if before_transport is not None:
             before_transport()
+        if deadline_ms is not None and int(self._clock()*1000) >= deadline_ms:
+            raise ValueError("SPOT_WINDOW_EXPIRED")
         try:
             status, _, raw = self._transport(method, path, query, headers)
             if status != 200:
@@ -113,6 +120,29 @@ class BinanceSpotExecution(BrokerAdapter):
         if account.get("canTrade") is not True or restrictions.get("enableSpotAndMarginTrading") is not True:
             raise ValueError("BINANCE_SPOT_PERMISSION_UNKNOWN")
         return account
+
+    def transfer_earn_cash(self, factory, transfer, *, qualify, opening=None, verify_wallet=None):
+        """Use the dedicated owner credential and the append-only Earn claim."""
+        from ..m6_earn import Transfer, dispatch_once
+
+        if not isinstance(transfer, Transfer) or transfer.account != self._account_id:
+            raise ValueError("M6_EARN_TRANSFER_UNQUALIFIED")
+        self._identity()
+        if verify_wallet is not None and verify_wallet() is not True:
+            raise ValueError("M6_EARN_WALLET_CHANGED")
+        return dispatch_once(
+            factory, transfer, qualify=qualify,
+            send=lambda method, path, params: self._send(
+                method, path, params, deadline_ms=transfer.deadline_ms, earn_transfer=transfer,
+                before_transport=lambda: self._require_active_earn_authority(qualify, transfer),
+            ),
+            clock=lambda: int(self._clock() * 1000), opening=opening,
+        )
+
+    @staticmethod
+    def _require_active_earn_authority(qualify, transfer):
+        if qualify(transfer) is not True:
+            raise ValueError("M6_EARN_TRANSFER_UNQUALIFIED")
 
     def _check(self, claim, action, order_id=None, cancel_client_id=None):
         if (claim.account != self._account_id or not re.fullmatch(r"s8-[0-9a-f]{28}", claim.client_id)

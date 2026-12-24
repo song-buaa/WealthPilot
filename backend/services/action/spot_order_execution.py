@@ -592,7 +592,7 @@ def account_snapshot_matches(snapshot, allocation_proof, account_receipt, *, now
     if (number(btc["free"]) != number(snapshot.account_free_btc)
             or number(btc["quantity"]) != number(snapshot.total_account_btc)
             or number(cash["free"]) != number(snapshot.account_free_usdt)
-            or number(snapshot.cash_total) > number(cash["quantity"])):
+            or number(snapshot.cash_total) > number(cash["quantity"]) + number(account_receipt.get("m6_earn_principal", 0))):
         return False
     from .open_orders import ACTIVE
     expected = {}
