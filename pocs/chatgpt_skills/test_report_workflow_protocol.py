@@ -305,3 +305,48 @@ def test_daily_html_attachment_exact(tmp_path, monkeypatch, kind, version):
             formal_bytes = next(c for c in formal.content if isinstance(c, EmbeddedResource)).resource.blob
             assert b64decode(formal_bytes) == raw
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["wealth", "investment"])
+def test_backend_daily_draft_mcp_read_without_preview(tmp_path, kind):
+    from base64 import b64decode
+    from contextlib import closing
+    from datetime import date
+    from hashlib import sha256
+    from mcp.types import EmbeddedResource
+    from backend.services.weekly_investment.daily_report_job import draft
+    from backend.services.weekly_investment.report_workflow import ReportWorkflow
+    from tests.test_daily_report_job import source
+
+    folder = tmp_path.resolve() / "config"
+    folder.mkdir(mode=0o700)
+    root = folder.parent / "data/report-workflow"
+    root.mkdir(parents=True, mode=0o700)
+    config = folder / "report-workflow.json"
+    config.write_text(json.dumps(dict(root=str(root), portfolio_id=7, enable_writes=True,
+        activation_cutoff="2026-12-21", auto_daily_html_first_cutoff="2026-12-21",
+        private_html_download={"base_url": "https://synthetic.example.ts.net", "owner_login": "owner@example.invalid"})))
+    config.chmod(0o600)
+    settings = SimpleNamespace(real_config=str(folder / "wealth.json"), mock_database=None,
+                               portfolio_id=7, web_base_url="")
+    day = date(2026, 12, 21)
+    assert report_workflow.read_config(folder, 7)["auto_daily_html_first_cutoff"] == day.isoformat()
+    with closing(ReportWorkflow(root, 7)) as service:
+        record, action = draft(service, kind, day, source(kind, day))
+        assert action == "CREATED"
+
+    async def run():
+        async with Client(create_server(settings), mode="legacy") as client:
+            location = dict(kind=kind, cutoff=day.isoformat(), revision=record["revision"])
+            response = await client.call_tool("get_report_workflow_html", dict(location, view="draft"))
+            assert not response.is_error
+            resource = next(c for c in response.content if isinstance(c, EmbeddedResource))
+            raw = b64decode(resource.resource.blob)
+            meta = response.structured_content or json.loads(response.content[0].text)
+            assert sha256(raw).hexdigest() == meta["sha256"] == record["document"]["html_artifact"]["sha256"]
+            assert meta["fingerprint"] == record["fingerprint"] and meta["status"] == "REVIEWING"
+            assert meta["private_download_url"] == f"https://synthetic.example.ts.net/api/report-workflow/html/{kind}/{day}/1/{record['fingerprint']}"
+            assert "owner@example.invalid" not in json.dumps(meta)
+            formal = await client.call_tool("get_report_workflow_html", location)
+            assert (formal.structured_content or json.loads(formal.content[0].text))["status"] == "MISSING"
+    asyncio.run(run())

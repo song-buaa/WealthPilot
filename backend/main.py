@@ -194,6 +194,8 @@ async def lifespan(app: FastAPI):
                                    wealth_report_capture=wealth_capture)
         from backend.services.portfolio_history.weekly_job import register_scheduler as register_weekly
         register_weekly(scheduler, DB_PATH, daily_state_contract)
+        from backend.services.weekly_investment.daily_report_job import register_scheduler as register_daily_html
+        register_daily_html(scheduler, DB_PATH, daily_state_contract)
         print("[scheduler] daily_portfolio_asset_state registered (00:10 Asia/Shanghai, gated)", flush=True)
     scheduler.start()
     print("[scheduler] 定时同步(22:00) + 触发评估(每15分钟) 已启动")
@@ -259,6 +261,8 @@ app.include_router(
 app.include_router(consumption_api.router, prefix="/api/consumption", tags=["consumption"])
 app.include_router(consumption_mcp_api.router, prefix="/api/internal/consumption", include_in_schema=False)
 app.include_router(wealth_api.router, prefix="/api/wealth", tags=["wealth"])
+from backend.api import report_download
+app.include_router(report_download.router, prefix="/api/report-workflow", include_in_schema=False)
 
 # Demo API
 from backend.api import demo as demo_api

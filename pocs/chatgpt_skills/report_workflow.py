@@ -1,9 +1,7 @@
 """Opt-in, bound-Portfolio MCP adapter for the V2 report workflow."""
-from contextlib import closing
 from datetime import date
 from functools import wraps
 import json
-import os
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -11,8 +9,9 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations, CallToolResult, TextContent, EmbeddedResource, BlobResourceContents
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, ValidationError
 
-from backend.services.weekly_investment.archive import DEFAULT_QUOTA, HEX, ReportFiles
+from backend.services.weekly_investment.archive import DEFAULT_QUOTA, HEX
 from backend.services.weekly_investment.report_workflow import ReportWorkflow, ReportWorkflowError, SOURCE_KINDS, source_qualification
+from backend.services.weekly_investment.report_config import CONFIG_NAME, ConfigFile, read_config
 from .position_store import StoreError
 
 Kind = Literal["investment", "wealth", "review", "plan"]
@@ -20,7 +19,6 @@ Cutoff = Annotated[str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")]
 Revision = Annotated[int, Field(strict=True, ge=1, le=999999)]
 Digest = Annotated[str, Field(pattern=rf"^{HEX}$")]
 Confirmation = Annotated[str, Field(min_length=1, max_length=1000)]
-CONFIG_NAME = "report-workflow.json"
 ERRORS = frozenset({
     "INVALID_PERIOD", "WEEKLY_BOUNDARY_REQUIRED", "INVALID_REVISION", "REPORT_TOO_LARGE",
     "REPORT_ARCHIVE_CAPACITY", "CORRUPT_REPORT", "CORRUPT_CONFIRMATION", "CORRUPT_ARCHIVE",
@@ -33,33 +31,6 @@ ERRORS = frozenset({
 })
 
 
-class ConfigFile(ReportFiles):
-    NAME_PATTERN = r"report-workflow\.json"
-
-
-def read_config(folder, portfolio_id):
-    """Validate the existing private configuration, including the optional cutover date."""
-    folder = Path(folder)
-    config = folder / CONFIG_NAME
-    if not config.is_absolute() or not os.path.lexists(config):
-        return None
-    try:
-        with closing(ConfigFile(folder, 8192)) as files:
-            data = json.loads(files.bounded_read(CONFIG_NAME, 8192))
-        expected_root = folder.parent / "data/report-workflow"
-        required = {"root", "portfolio_id", "enable_writes"}
-        if (not isinstance(data, dict) or not required <= set(data) <= required | {"activation_cutoff"}
-                or type(data["portfolio_id"]) is not int or data["portfolio_id"] != portfolio_id
-                or type(data["enable_writes"]) is not bool or data["root"] != str(expected_root)
-                or expected_root.resolve(strict=True) != expected_root):
-            raise ValueError
-        cutoff = data.get("activation_cutoff")
-        if cutoff is not None:
-            if not isinstance(cutoff, str) or date.fromisoformat(cutoff).isoformat() != cutoff:
-                raise ValueError
-        return {**data, "activation_cutoff": cutoff}
-    except (StoreError, OSError, ValueError, RuntimeError):
-        raise ValueError("REPORT_WORKFLOW_CONFIG_INVALID") from None
 
 
 def configured(settings):
@@ -218,7 +189,7 @@ def register(server, service, metadata, *, write_enabled, folder, client):
         description="Retrieve the exact immutable HTML bytes of an explicitly selected daily report revision. "
                     "Default formal returns only confirmed archived reports; draft must be explicitly requested. "
                     "Returns a private embedded text/html resource and its filename, SHA-256, template version "
-                    "and report fingerprint. No render, rebuild or writes. Older reports may have no HTML. "
+                    "and report fingerprint, plus an optional owner-authenticated private link to the identical bytes. No render, rebuild or writes. Older reports may have no HTML. "
                     "Deliver this resource itself if the client supports attachments; never claim a file was delivered "
                     "from metadata alone.")
     @guarded
@@ -238,6 +209,9 @@ def register(server, service, metadata, *, write_enabled, folder, client):
         result = {**{key: value for key, value in artifact.items() if key != "base64"},
                   "status": entry["status"], "kind": kind, "cutoff": cutoff, "revision": revision,
                   "fingerprint": entry["fingerprint"]}
+        if download := (read_config(folder, service.portfolio_id) or {}).get("private_html_download"):
+            result["private_download_url"] = (f"{download['base_url']}/api/report-workflow/html/"
+                f"{kind}/{cutoff}/{revision}/{entry['fingerprint']}")
         resource = EmbeddedResource(type="resource", resource=BlobResourceContents(
             uri=f"wealthpilot-report://{kind}/{cutoff}/v{revision}/{artifact['filename']}",
             mimeType=artifact["mime_type"], blob=artifact["base64"]))
