@@ -228,9 +228,27 @@ def investment(document, cutoff):
     basis="正式" if use_formal else "条件估算" if gain is not None else "待核"
     overview='<div class="return-hero">'+hero("组合净收益（"+basis+"）",money(gain,signed=True),value_class=tone(gain))+hero("Modified Dietz 收益率",pct(p.get("modified_dietz")),secondary=True,value_class=tone(p.get("modified_dietz")))+'</div>'
     refs=d.get("reference_asset_totals",{})
-    overview+='<div class="summary-grid">'+''.join(f'<div class="kpi"><span>{name}</span><strong>{e(money(value,signed=sign))}</strong></div>' for name,value,sign in (("期初组合估值",refs.get("opening") if not use_formal else p.get("opening_value"),False),("期末组合估值",refs.get("closing") if not use_formal else p.get("closing_value"),False),("净入金（估算）" if not use_formal else "净入金",p.get("net_external_flow"),True)))+'</div>'
-    overview+='<p class="note">组合净收益 = 期末组合估值 − 期初组合估值 − 净入金。<br>Modified Dietz 收益率 = 组合净收益 ÷（期初组合估值 + 按时间加权的净入金）。</p>'
     ac={x["source"]:x for x in d.get("accounts",[])}; src={x["source"]:x for x in r.get("sources",[])}
+    endpoint_sources={side:{key for key,row in ac.items() if number((row.get(side) or {}).get("value")) is not None} for side in ("opening","closing")}
+    comparable=endpoint_sources["opening"] & endpoint_sources["closing"]
+    qualified=gain is not None and all(number(p.get(key)) is not None for key in ("opening_value","closing_value","net_external_flow"))
+    endpoints=(("期初组合估值",p.get("opening_value"),False),("期末组合估值",p.get("closing_value"),False)) if qualified else tuple(
+        (label+f"参考资产（{len(endpoint_sources[side])}/{len(ACCOUNTS)}）",refs.get(side),False) for side,label in (("opening","期初"),("closing","期末")))
+    overview+='<div class="summary-grid">'+''.join(f'<div class="kpi"><span>{e(name)}</span><strong>{e(money(value,signed=sign))}</strong></div>' for name,value,sign in (*endpoints,("净入金（估算）" if not use_formal else "净入金",p.get("net_external_flow"),True)))+'</div>'
+    if qualified:
+        overview+='<p class="note">组合净收益 = 期末组合估值 − 期初组合估值 − 净入金。<br>Modified Dietz 收益率 = 组合净收益 ÷（期初组合估值 + 按时间加权的净入金）。</p>'
+    else:
+        for side,label in (("opening","期初"),("closing","期末")):
+            missing=[ACCOUNTS[key] for key in ACCOUNTS if key not in endpoint_sources[side]]
+            overview+='<p class="note">'+e(label+'缺失：'+('、'.join(missing) if missing else '无缺失参考账户')+'。')+'</p>'
+        if comparable:
+            totals=[sum((number(ac[key][side]["value"]) for key in comparable),Decimal(0)) for side in ("opening","closing")]
+            overview+='<p class="note">'+e(f"共同覆盖参考资产（{len(comparable)}/{len(ACCOUNTS)}）：期初 {money(totals[0])}，期末 {money(totals[1])}。仅资产观察，未核本金，不可相减认定收益。")+'</p>'
+    subtotal=dp.get("covered_gain_subtotal") or {}
+    if subtotal.get("status") in {"PARTIAL","ESTIMATED"} and subtotal.get("included") and number(subtotal.get("value")) is not None:
+        included=[ACCOUNTS.get(row.get("source"),"账户待核") for row in subtotal["included"]]
+        overview+='<p class="note">'+e(f"已覆盖账户条件净收益小计 {money(subtotal['value'],signed=True)}（{len(included)}/{len(ACCOUNTS)}：{'、'.join(included)}）；组合收益率待核。")+'</p>' if not qualified else ''
+
     rows=[]
     for key,name in ACCOUNTS.items():
         f=src.get(key,{}).get("performance") or {}
@@ -295,8 +313,11 @@ def investment(document, cutoff):
     external={(x.get("source"),x.get("event_ref")) for x in est.get("external_flow_evidence",[])}
     for source,activity in d.get("observed_activity",{}).items():
         for x in activity.get("entries",[]):
-            if (source,x.get("event_ref")) in external:
-                funding+=f'<li><b>{e("招商银行（朝朝宝）" if source=="CMB_CHAOCHAOBAO" else ACCOUNTS.get(source,"待核"))}动账</b><small>{e(money(x.get("cny_amount"),signed=True))} · 条件估算视作外部入金</small></li>'
+            if (source,x.get("event_ref")) in external or x.get("transfer_scope")=="UNKNOWN":
+                qualification="条件估算视作外部入金" if (source,x.get("event_ref")) in external else "资金归属待核，未认定为组合本金或投资收益"
+                if x.get("applied_to_closing"):
+                    qualification+="；已反映于账户期末观察"
+                funding+=f'<li><b>{e("招商银行（朝朝宝）" if source=="CMB_CHAOCHAOBAO" else ACCOUNTS.get(source,"待核"))}动账</b><small>{e(money(x.get("cny_amount"),signed=True))} · {e(qualification)}</small></li>'
     funding+='</ul><p class="note">匹配内部调拨排除于组合本金流；外部入金按后端资格及时间权重计算。</p>'
     other='<div class="periods">'; week=None
     for key,name in (("week_to_date","本周"),("month_to_date","本月"),("quarter_to_date","本季度"),("half_year_to_date","下半年" if cutoff.month>=7 else "上半年"),("year_to_date","本年")):
@@ -306,6 +327,15 @@ def investment(document, cutoff):
         except (ValueError,TypeError):label="日期待核"
         if key=="week_to_date":week=selected
         other+=f'<div class="kpi"><span>{name} {e(label)}</span><strong class="{tone(selected.get("net_investment_gain"))}">{e(money(selected.get("net_investment_gain"),signed=True) if number(selected.get("net_investment_gain")) is not None else "待核")}</strong><span class="sub">Modified Dietz {e(pct(selected.get("modified_dietz")))}</span></div>'
+        covered=((window.get("decision_reference") or {}).get("decision_portfolio") or {}).get("covered_gain_subtotal") or {}
+        if number(selected.get("net_investment_gain")) is None and covered.get("status") in {"PARTIAL","ESTIMATED"} and covered.get("included") and number(covered.get("value")) is not None:
+            scope="、".join(ACCOUNTS.get(row.get("source"),"账户待核") for row in covered["included"])
+            other+='<p class="note">'+e(f"{name}已覆盖账户条件净收益小计 {money(covered['value'],signed=True)}（{scope}）；组合收益率待核。")+'</p>'
+        if number(selected.get("net_investment_gain")) is None:
+            missing=[f"{ACCOUNTS.get(row.get('source'),'账户待核')}：{row.get('reason') or '期间资格不足'}" for row in covered.get("excluded",[])]
+            if missing:
+                other+='<p class="note">'+e(name+"缺证："+"；".join(missing))+ '</p>'
+
     other+='</div><p class="note">周期数值依后端资格展示；无合格组合结果时保留待核。</p>'
     findings=[f"当日组合净收益 {money(gain,signed=True)}，Modified Dietz 收益率 {pct(p.get('modified_dietz'))}，{basis}。"]
     if a.get("categories"):
@@ -317,6 +347,9 @@ def investment(document, cutoff):
     quality_note=("盈透以纽约日结作为估值参考，" if "纽约日结" in str(ibkr_alignment.get("closing_basis","")) else "")
     quality_note+="银行本金覆盖及跨账户匹配保留各来源条件资格。历史北京时间日界和完整本金范围仍需依证核实。"
     if not use_formal:quality_note+="正式组合收益与收益率为 UNKNOWN。"
+    if not qualified:
+        reasons=[f"{ACCOUNTS.get(key,key)}：{row['reason']}" for key,row in ac.items() if row.get("reason")]
+        quality_note+="两端覆盖和完整本金尚未核实。"+"；".join(reasons)
     quality='<ul class="findings">'+''.join(f'<li>{e(x)}</li>' for x in findings)+'</ul><div class="quality"><b>数据质量 · '+e(data.get("source_quality","待核"))+'</b><br>'+e(quality_note)+'</div>'
     return [overview,account,attribution,executed,funding,other,quality]
 
