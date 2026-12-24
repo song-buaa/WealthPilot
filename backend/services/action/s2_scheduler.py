@@ -6,7 +6,7 @@ and existing 4.0 health channel. A schedule is not authorization.
 import logging
 
 from .s2_astar import HOUR
-from .s2_execution import FINAL, ledger
+from .s2_execution import FINAL, FLOW, ledger
 from .s2_runtime import funding_step, prepare_batch, service_tick
 from .spot_sizing import fingerprint, number
 
@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 
 def service_existing(factory, owner, plan, venue, facts, *, now, entries_enabled,
-                     qualify, wallet=None, status=None):
+                     qualify, wallet=None, status=None, protection_only=False):
     """Advance one claim using fresh facts. Never restart the strategy from a fill."""
     gap = facts["m6_gap"]
     pause = entries_enabled is not True or gap is None
@@ -26,6 +26,11 @@ def service_existing(factory, owner, plan, venue, facts, *, now, entries_enabled
     action = step["action"]
     if step.get("protection_failure") and status is not None:
         status("EMERGENCY_CLOSE_ALERT")
+    # An uncertain wallet leg must not prevent protection of a verified short.
+    if protection_only and action not in {"PROTECT_STOP_FIRST", "PROTECT_TAKE", "EMERGENCY_CLOSE_ALERT"}:
+        if action in {"PROTECTED", "WORKING"}:
+            return action
+        return "S2_PROTECTION_RECONCILIATION_BLOCKED"
     if action == "ENTRY":
         return "QUERY_ONLY_ALERT"
     if action == "UM_TO_SPOT":
@@ -75,18 +80,31 @@ def run_cycle(factory, owner, venue, *, clock, enabled, input_at, restore, quali
             restore(row)
         except (OSError, ValueError, TypeError, ArithmeticError, KeyError):
             status("QUERY_ONLY_ALERT")
-    uncertain_samples = {row["intent"]["sample_id"] for row in unresolved}
-    occupied = [
-        row for row in existing if row["action"] == "ENTRY" and row["state"] not in FINAL
-        and row["intent"]["sample_id"] not in uncertain_samples
-    ]
+    cash_samples = {row["intent"]["sample_id"] for row in unresolved if row["action"] in FLOW}
+    pending_orders = [row for row in unresolved if row["action"] not in FLOW]
+    order_samples = {row["intent"]["sample_id"] for row in pending_orders}
+    blocked_protection = set()
+    if pending_orders:
+        with factory() as db:
+            after_query = ledger(db, owner)
+        blocked_protection = {
+            row["intent"]["sample_id"] for row in pending_orders
+            if after_query[row["key"]]["state"] == "CLAIMED"
+        }
+    occupied = [row for row in existing if row["action"] == "ENTRY" and row["state"] not in FINAL]
     new_risk_blocked = False
     for row in occupied:
+        sample = row["intent"]["sample_id"]
+        # Exchange order effects may have changed the position or its protection.
+        if sample in order_samples:
+            if sample in blocked_protection:
+                status("S2_PROTECTION_RECONCILIATION_BLOCKED")
+            continue
         try:
             facts = restore(row)
             state = service_existing(
                 factory, owner, row, venue, facts, now=clock(), entries_enabled=enabled,
-                qualify=qualify, wallet=wallet, status=status,
+                qualify=qualify, wallet=wallet, status=status, protection_only=sample in cash_samples,
             )
         except (OSError, ValueError, TypeError, ArithmeticError, KeyError):
             state = "QUERY_ONLY_ALERT"
@@ -162,6 +180,7 @@ def report_state(state, health=None):
         "HALT_AND_ALERT": ("FACTS_UNQUALIFIED", "ERROR"),
         "QUERY_ONLY_ALERT": ("RESULT_UNKNOWN", "ERROR"),
         "RECONCILE_BEFORE_NEW_RISK": ("RECONCILIATION_REQUIRED", "WARNING"),
+        "S2_PROTECTION_RECONCILIATION_BLOCKED": ("PROTECTION_RECONCILIATION_BLOCKED", "ERROR"),
         "S2_PROTECTION_RESIZE_ALERT": ("PROTECTION_RESIZE_REQUIRED", "ERROR"),
         "S2_RUNTIME_BLOCKED_RECONCILIATION_REQUIRED": ("RUNTIME_FAILURE", "ERROR"),
         "EMERGENCY_CLOSE_ALERT": ("PROTECTION_FAILURE", "ERROR"),

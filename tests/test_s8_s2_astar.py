@@ -918,7 +918,7 @@ def test_assembled_tick_isolated_owner_services(factory, owner_receipts, case):
         "paused": ["PAUSED"],
         "unqualified_funds": ["QUALIFIED_INPUT_UNAVAILABLE"],
         "claim": ["RECONCILIATION_REQUIRED"],
-        "cancel_open": ["RESULT_UNKNOWN", "RECONCILIATION_REQUIRED"],
+        "cancel_open": ["RESULT_UNKNOWN", "PROTECTION_RECONCILIATION_BLOCKED", "RECONCILIATION_REQUIRED"],
         "cancel_terminal": ["RECONCILIATION_REQUIRED"],
     }[case]
     if recovering:
@@ -929,3 +929,51 @@ def test_assembled_tick_isolated_owner_services(factory, owner_receipts, case):
             assert state[cancel["key"]]["state"] == "CLAIMED"
         elif case == "cancel_terminal":
             assert state[cancel["key"]]["state"] == "ACCEPTED"
+
+
+@pytest.mark.parametrize("pending_action", ["CANCEL_ENTRY", "STOP", "SPOT_TO_UM"])
+def test_partial_short_with_same_sample_unresolved_action(factory, pending_action):
+    from unittest.mock import Mock
+
+    from backend.services.action.s2_scheduler import run_cycle
+
+    order = claim(factory, OWNER, intent(), "ENTRY", now=NOW, recheck=lambda: True)
+    order = observe_result(factory, OWNER, order["key"], client_id=order["client_id"], state="ACCEPTED",
+                           native_ref="44", proof={"client_id": order["client_id"], "native_ref": "44"})
+    pending = claim(
+        factory, OWNER,
+        intent() | {"cancel_of": order, "sequence": 2, "quantity": ".3", "remaining_short": ".3"},
+        pending_action, now=NOW, recheck=lambda: True,
+    )
+    history = []
+
+    def restore(row):
+        history.append(row["action"])
+        if row["state"] == "CLAIMED":
+            raise ConnectionError("fixture result unknown")
+        return {"m6_gap": None, "quantity_step": ".001", "net_release": "100",
+                "position": fact(position=".3", entered=".3", entry_state="PARTIALLY_FILLED", revision=3)}
+
+    def execute_once(factory, owner, payload, action, *, qualify):
+        assert pending_action == "SPOT_TO_UM" and action == "STOP"
+        assert payload["quantity"] == "0.3"
+        assert claim(factory, owner, payload, action, now=NOW, recheck=lambda: qualify(owner, payload, action, NOW))
+        return "QUERY_ONLY_ALERT"
+
+    venue = Mock(execute_once=Mock(side_effect=execute_once))
+    status = Mock(side_effect=lambda state: state)
+    for _ in range(2):
+        assert run_cycle(
+            factory, OWNER, venue, clock=lambda: NOW, enabled=True, restore=restore, status=status,
+            input_at=lambda *_: pytest.fail("unresolved effect must block new entries"),
+            qualify=lambda *_: True,
+        ) == "RECONCILE_BEFORE_NEW_RISK"
+    if pending_action == "SPOT_TO_UM":
+        assert venue.execute_once.call_count == 1
+        assert history == ["SPOT_TO_UM", "ENTRY", "SPOT_TO_UM", "STOP"]
+    else:
+        venue.execute_once.assert_not_called()
+        assert history == [pending_action, pending_action]
+    assert any(call.args == ("S2_PROTECTION_RECONCILIATION_BLOCKED",) for call in status.call_args_list)
+    with factory() as db:
+        assert ledger(db, OWNER)[pending["key"]]["state"] == "CLAIMED"

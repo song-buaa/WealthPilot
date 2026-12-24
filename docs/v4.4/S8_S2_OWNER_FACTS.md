@@ -42,4 +42,4 @@
 
 - 后台仅在现有私域 SQLite 启动分支且 `WEALTHPILOT_S2_SCHEDULER_ENABLED=1` 时尝试注册。宿主必须预绑定 `app.state.s2_private_runtime`，同时提供 `tick(status=...)` 和现有授权接收器 `health(event)`。配置缺项时留 `HOST_BINDING_UNAVAILABLE` 并跳过 S2，M6/Earn 沿原路径。该开关只允许注册恢复周期，新增交易仍由原授权和资金门禁决定。线上尚未提供经核验的宿主绑定或外部收件回执。
 
-- 私域宿主用 [assemble_runtime](../../backend/services/action/s2_host.py) 将原执行适配器、原 Owner 输入、对账事实和既有告警接收器装配为上述对象。独立凭据与出口资格由独立读取器逐次提供，缺证时不触碰原生执行适配器或资金读取器；执行仍复核原授权。恢复已认领但未确认的订单先沿原生 GET 查询，受影响样本本轮不再推进写操作。钱包未决只能走由原 Owner 绑定的查证入口。
+- 私域宿主用 [assemble_runtime](../../backend/services/action/s2_host.py) 将原执行适配器、原 Owner 输入、对账事实和既有告警接收器装配为上述对象。独立凭据与出口资格由独立读取器逐次提供，缺证时不触碰原生执行适配器或资金读取器；执行仍复核原授权。恢复已认领但未确认的订单先沿原生 GET 查询，受影响样本本轮不再推进写操作；仍无法核实时报告 `PROTECTION_RECONCILIATION_BLOCKED`。同样本仅有资金认领未决时，只允许对已证实的存量空头按原门禁加保护或紧急平仓，资金仍只走原 Owner 的查证入口。
