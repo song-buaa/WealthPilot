@@ -61,6 +61,11 @@ def project_entry_book(owner, *, now, authority, native, allocation):
             or (not manual and allocation["m6_pending"] is not False) or native["inflight"] is not False):
         raise ValueError("S2_SHARED_RISK_OR_SETTLEMENT_UNQUALIFIED")
     gap = allocation["m6_gap"]
+    if (manual and gap is None and allocation.get("m6_gap_status") == "NOT_DUE"
+            and not m6_priority(now, "0", allocation["m6_pending"])):
+        # The 4.5 proof has already bound the current M6 reserve and clock.
+        # Unknown current funding is deliberately not encoded as NOT_DUE.
+        gap = "0"
     m6_gap = None if manual and gap is None else number(gap)
     if set(native["wallet_settled"]) != set(SLEEVES) or set(allocation["shared_sleeves"]) != set(SLEEVES):
         raise ValueError("S2_WALLET_SCOPE_MISMATCH")
@@ -96,6 +101,8 @@ def project_entry_book(owner, *, now, authority, native, allocation):
         um_owned=sleeves["um"], m6_reserved=m6, withheld=other, settled_complete=True,
     )
     if manual:
+        if native.get("non_s2_um_excluded") is not True:
+            raise ValueError("S2_NON_STRATEGY_UM_UNQUALIFIED")
         if not _digest(allocation.get("prefund_settlement_sha256")):
             raise ValueError("S2_PREFUND_SETTLEMENT_UNQUALIFIED")
         um_free = number(native.get("um_available"))
@@ -121,6 +128,13 @@ def project_entry_book(owner, *, now, authority, native, allocation):
         book["available_after_reservations"] = str(um_free)
     provenance = {"schema": SCHEMA, "method": METHOD, "native_digest": native_digest,
                   "capital_digest": fingerprint(allocation), "as_of_ms": native["observed_at"]}
+    if manual and not occupied and allocation["m6_pending"] is False:
+        # 4.5 specifies cash free of all S2 reserves. Account-wide free UM,
+        # gifts or another strategy's margin cannot qualify a return.
+        idle = number(allocation.get("s2_idle_returnable_usdt", "0"))
+        if idle > min(um_free, sleeves["um"]):
+            raise ValueError("S2_PREFUND_RETURN_UNQUALIFIED")
+        provenance["m6_idle_returnable"] = str(min(idle, number(cap), MANUAL_PREFUND_CAP))
     return book, provenance
 
 
@@ -141,10 +155,11 @@ def bind_entry_reader(owner, *, clock, authority_read, native_read, allocation_r
                     return [], book | {"owner_evidence": provenance}
                 return None
             if not number(book["principal"]) or not number(book["eligible_cash"]):
-                return None
+                return ([], book | {"owner_evidence": provenance}) if authority.get("funding_mode") == MANUAL_PREFUND else None
             plans = list(signal_read(decision, now))
             done = clock()
-            if not plans or any(not 0 <= done - receipt["observed_at"] <= 2000 for receipt in (native, allocation)):
+            if (not plans and authority.get("funding_mode") != MANUAL_PREFUND
+                    or any(not 0 <= done - receipt["observed_at"] <= 2000 for receipt in (native, allocation))):
                 return None
         except (OSError, ValueError, TypeError, ArithmeticError, KeyError):
             return None

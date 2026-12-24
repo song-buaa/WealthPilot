@@ -20,8 +20,8 @@ def service_existing(factory, owner, plan, venue, facts, *, now, entries_enabled
     intent = plan["intent"]
     manual = intent.get("funding_mode") == MANUAL_PREFUND
     priority = manual and m6_priority(now, gap, facts.get("m6_pending"))
-    if priority and status is not None:
-        status("S2_PREFUND_M6_MANUAL_REVIEW")
+    if manual and (gap is None or facts.get("m6_pending") is not False) and status is not None:
+        status("S2_PREFUND_M6_GAP_UNKNOWN")
     pause = entries_enabled is not True or gap is None or priority
     step = service_tick(
         intent, facts["position"], now=now, paused=pause, m6_gap="0" if manual or gap is None else gap, managed=True,
@@ -140,6 +140,17 @@ def run_cycle(factory, owner, venue, *, clock, enabled, input_at, restore, quali
     if any(plan.decision != decision for plan in plans):
         return status("S2_CLOCK_MISMATCH")
     state, preview = prepare_batch(factory, owner, plans, now=clock(), **book)
+    if book["authority"].get("funding_mode") == MANUAL_PREFUND and state in {"M6_PRIORITY", "PREVIEW_ONLY"}:
+        gap = book["m6_gap"]
+        if gap is None or book["m6_pending"] is not False:
+            status("S2_PREFUND_M6_GAP_UNKNOWN")
+        elif not number(gap):
+            status("S2_PREFUND_M6_PRIORITY_CLEAR")
+        elif state == "M6_PRIORITY" and not occupied and not book["occupied"]:
+            idle = number((book.get("owner_evidence") or {}).get("m6_idle_returnable", "0"))
+            amount = min(number(gap), idle)
+            if amount:
+                status(("S2_PREFUND_M6_MANUAL_REVIEW", format(amount, "f")))
     if state != "PREVIEW_ONLY":
         return status(state)
     for intent in preview:
@@ -199,6 +210,10 @@ def wallet_plan(owner, intent, receipt, *, now, returning=False):
 
 def report_state(state, health=None):
     """Project the stable event to the existing 4.0 consumer without order data."""
+    details = {}
+    if isinstance(state, tuple) and state[0] == "S2_PREFUND_M6_MANUAL_REVIEW":
+        state, amount = state
+        details["returnable_usdt"] = amount
     alerts = {
         "PAUSED_RECOVERY_ONLY": ("PAUSED", "INFO"),
         "HALT_AND_ALERT": ("FACTS_UNQUALIFIED", "ERROR"),
@@ -207,6 +222,7 @@ def report_state(state, health=None):
         "S2_PROTECTION_RECONCILIATION_BLOCKED": ("PROTECTION_RECONCILIATION_BLOCKED", "ERROR"),
         "M6_PRIORITY": ("M6_PRIORITY", "WARNING"),
         "S2_PREFUND_M6_MANUAL_REVIEW": ("PREFUND_M6_MANUAL_REVIEW", "WARNING"),
+        "S2_PREFUND_M6_GAP_UNKNOWN": ("PREFUND_M6_GAP_UNKNOWN", "WARNING"),
         "S2_PREFUND_CLOSE_EVIDENCE_REQUIRED": ("PREFUND_CLOSE_EVIDENCE_REQUIRED", "WARNING"),
         "S2_PREFUND_WALLET_UNQUALIFIED": ("PREFUND_WALLET_UNQUALIFIED", "WARNING"),
         "S2_PROTECTION_RESIZE_ALERT": ("PROTECTION_RESIZE_REQUIRED", "ERROR"),
@@ -221,7 +237,7 @@ def report_state(state, health=None):
         logger.log(getattr(logging, severity), "component=s2_usdm code=%s", code)
         if health is not None:
             try:
-                health({"component": "s2_usdm", "code": code, "severity": severity})
+                health({"component": "s2_usdm", "code": code, "severity": severity, **details})
             except (OSError, ValueError, RuntimeError):
                 logger.error("S2_HEALTH_DELIVERY_FAILED code=%s", code)
     return state
@@ -232,7 +248,22 @@ def register_scheduler(scheduler, tick, *, enabled=False, health=None):
     if enabled is not True:
         return False
 
+    notified = False
+
     def status(state):
+        nonlocal notified
+        if state == "S2_PREFUND_M6_PRIORITY_CLEAR":
+            notified = False
+        elif isinstance(state, tuple) and state[0] == "S2_PREFUND_M6_MANUAL_REVIEW":
+            if notified:
+                return state[0]
+
+            def accepted(event):
+                nonlocal notified
+                health(event)
+                notified = True
+
+            return report_state(state, accepted if health is not None else None)
         return report_state(state, health)
 
     def guarded_tick():

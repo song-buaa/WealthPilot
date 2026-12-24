@@ -690,10 +690,12 @@ def prepare_monthly_policy(portfolio_id, market_signal, snapshot, quote, limits,
     The caller must obtain the complete capital events from the settlement
     owner. This preview does not confer an automatic or human approval.
     """
-    from .m6_monthly import current_target, net_principal
+    from .m6_monthly import current_target, net_principal, prefunded_cash
 
     principal = net_principal(capital_events, as_of=now)
-    target = current_target(market_signal, snapshot, net_external_principal=principal, now=now)
+    prefunded = prefunded_cash(capital_events, as_of=now)
+    target = current_target(market_signal, snapshot, net_external_principal=principal,
+                            now=now, s2_prefunded=prefunded)
     if target["signal"] is None:
         return {"reason": target["reason"], "intent": None}
     if independent_context is not None:
