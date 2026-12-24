@@ -291,7 +291,8 @@ def qualified_spot_budget(policy_session, *, policy_ref, allocated_btc_value_cny
     cash = assets.bucket_weights.get("cash")
     if (cash is None or cash.value is None or not cash.complete or not cash.fresh
             or not cash.identity_verified or not cash.denominator_qualified
-            or cash.value > snapshot.allocation.temporary_cash_max
+            or (cash.value - allocated_cash_cny / denominator if getattr(snapshot,"independent_spot_strategy",None) is not None
+                else cash.value) > snapshot.allocation.temporary_cash_max
             or allocated_cash_cny > cash.value * denominator):
         result.passed = False
         result.warnings.append(RiskWarning("cash", "warning", "临时现金预算未认证或超限", {}))

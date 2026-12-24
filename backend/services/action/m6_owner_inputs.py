@@ -31,8 +31,12 @@ def quote_and_limits(client, *, policy_ref, equity, clock=clock_ms):
     tick, step = number(price["tickSize"],positive=True), number(lot["stepSize"],positive=True)
     account = client.get("/api/v3/account", {"omitZeroBalances":"false"})
     verify_spot_identity(account, client.config.account_id)
-    commission = account["commissionRates"]
-    fee = max(number(commission[key]) for key in ("maker","taker")) + max(number(commission[key]) for key in ("buyer","seller"))
+    rates=client.get("/api/v3/account/commission", {"symbol":"BTCUSDT"})
+    if rates.get("symbol")!="BTCUSDT":
+        raise ValueError("M6_FEE_IDENTITY_INVALID")
+    commission_categories=(rates[name] for name in ("standardCommission","specialCommission","taxCommission"))
+    fee=sum((max(number(category[key]) for key in ("maker","taker"))
+             +max(number(category[key]) for key in ("buyer","seller")) for category in commission_categories),Decimal(0))
     if fee >= 1:
         raise ValueError("M6_FEE_BOUND_INVALID")
     book = client.get("/api/v3/ticker/bookTicker", {"symbol":"BTCUSDT"})
@@ -98,22 +102,35 @@ def _fx_rate(client):
 
 def _build(portfolio_id,account,authority,inventory,service,receipt,events,available,pending):
     from dataclasses import replace
+    from backend.services.investment_policy.parser import PolicyError
     from .m6_monthly import net_principal
+    from .independent_spot_risk import qualified_unknown_context
     balances={row["asset"]:row for row in receipt["balance_inventory"]}
     cash,btc=balances["USDT"],balances["BTC"]
     rate=_fx_rate(service.client)
     principal=net_principal(events,as_of=receipt["observed_at"])
-    with _assembled_policy_assets(portfolio_id,strategic=False) as policy:
-        ref=policy.context["policy_reference"]["bundle_sha256"]
-        quote,limits,mark,ceiling=quote_and_limits(service.client,policy_ref=ref,equity=available)
-        equity=available+inventory["allocated_btc"]*mark
-        limits=replace(limits,max_exposure_usdt=str(equity),max_order_usdt=str(equity))
-        snapshot=Snapshot(account,"M6",receipt["observed_at"],str(inventory["allocated_btc"]),str(available),
-                          btc["free"],cash["free"],pending,True,str(mark),btc["quantity"])
-        proof=AllocationEvidence(account,fingerprint(receipt),snapshot.observed_at,snapshot.allocated_btc,snapshot.cash_total,True)
-        exposure=exposure_from_policy(policy,snapshot,authority,proof,rate,principal)
-    return dict(snapshot=snapshot,quote=quote,limits=limits,capital_events=events,allocation_proof=proof,
-        account_receipt=receipt,exposure=exposure,fx_usdt_cny=str(rate),sell_price_ceiling=str(ceiling),unsettled_credit_cny="0")
+    ref=_policy_digest(portfolio_id)
+    if not ref:
+        raise ValueError("M6_ACTIVE_POLICY_REQUIRED")
+    quote,limits,mark,ceiling=quote_and_limits(service.client,policy_ref=ref,equity=available)
+    equity=available+inventory["allocated_btc"]*mark
+    limits=replace(limits,max_exposure_usdt=str(equity),max_order_usdt=str(equity))
+    snapshot=Snapshot(account,"M6",receipt["observed_at"],str(inventory["allocated_btc"]),str(available),
+                      btc["free"],cash["free"],pending,True,str(mark),btc["quantity"])
+    proof=AllocationEvidence(account,fingerprint(receipt),snapshot.observed_at,snapshot.allocated_btc,snapshot.cash_total,True)
+    args=dict(snapshot=snapshot,quote=quote,limits=limits,capital_events=events,allocation_proof=proof,
+        account_receipt=receipt,fx_usdt_cny=str(rate),sell_price_ceiling=str(ceiling),unsettled_credit_cny="0")
+    try:
+        with _assembled_policy_assets(portfolio_id,strategic=False) as policy:
+            args["exposure"]=exposure_from_policy(policy,snapshot,authority,proof,rate,principal)
+    except (PolicyError,ValueError) as error:
+        if str(error) not in {"POLICY_FULL_INVESTABLE_DENOMINATOR_UNVERIFIED","POLICY_BUCKET_CLASSIFICATION_UNVERIFIED"}:
+            raise
+        risk=qualified_unknown_context(portfolio_id)
+        if risk is None:
+            raise ValueError("M6_INDEPENDENT_POLICY_NOT_ACTIVE") from None
+        args.update(exposure=None,independent_context=risk,strategy_authority=authority)
+    return args
 
 
 def _legacy_preflight(factory,portfolio_id,account,signal,authority,inventory,service,receipt):

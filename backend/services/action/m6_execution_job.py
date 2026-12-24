@@ -19,18 +19,20 @@ logger = logging.getLogger(__name__)
 
 
 def qualified_policy(portfolio_id):
-    """Existing allocation owner, including current full denominator and cash/BTC facts."""
+    """Original full qualification or an explicitly activated independent-scope exception."""
     from backend.services.allocation_service import _assembled_policy_assets
     from backend.services.investment_policy.runtime import assets_qualified
     from backend.services.investment_policy.parser import PolicyError
+    from .independent_spot_risk import active_scope
     try:
         with _assembled_policy_assets(portfolio_id, strategic=False) as policy:
-            if not assets_qualified(policy, complete=True):
-                return False
-            rows = policy.allocation_hierarchy["secondary"]
-            return all(rows.get(key, {}).get("current_ratio") is not None for key in ("btc", "cash"))
-    except PolicyError:
-        return False
+            rows=policy.allocation_hierarchy["secondary"]
+            if assets_qualified(policy,complete=True) and all(rows.get(key,{}).get("current_ratio") is not None for key in ("btc","cash")):
+                return True
+    except PolicyError as error:
+        if str(error) not in {"POLICY_FULL_INVESTABLE_DENOMINATOR_UNVERIFIED","POLICY_BUCKET_CLASSIFICATION_UNVERIFIED"}:
+            return False
+    return active_scope(portfolio_id) is not None
 
 
 def opportunity_now(now):

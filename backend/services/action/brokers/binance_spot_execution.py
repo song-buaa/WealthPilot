@@ -52,6 +52,21 @@ class BinanceSpotExecution(BrokerAdapter):
         uid = normalized_optional_env("BINANCE_UID")
         key = normalized_optional_env("BINANCE_QUANT_API_KEY")
         secret = normalized_optional_env("BINANCE_QUANT_API_SECRET")
+        # Reuse the already-provisioned owner-only quant credential file; never
+        # fall back to the ordinary account-reading key or duplicate secrets in env.
+        if key is None and secret is None:
+            from pathlib import Path
+            import os
+            from app.shared_sqlite import private_file
+            contract = os.environ.get("WEALTHPILOT_SQLITE_CONTRACT")
+            if contract:
+                path = Path(contract).parent / "binance-quant-credentials.json"
+                if path.exists() or path.is_symlink():
+                    credentials = json.loads(private_file(path,0o600).read_bytes())
+                    if (not isinstance(credentials,dict) or set(credentials) != {"BINANCE_QUANT_API_KEY","BINANCE_QUANT_API_SECRET"}
+                            or any(not isinstance(value,str) or not re.fullmatch(r"[A-Za-z0-9]{16,256}",value) for value in credentials.values())):
+                        raise ValueError("BINANCE_QUANT_CONFIG_REQUIRED")
+                    key,secret=credentials["BINANCE_QUANT_API_KEY"],credentials["BINANCE_QUANT_API_SECRET"]
         port = connect_port()
         if not uid or not key or not secret or port is None:
             raise ValueError("BINANCE_QUANT_CONFIG_REQUIRED")

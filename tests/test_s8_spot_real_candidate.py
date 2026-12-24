@@ -785,3 +785,57 @@ def test_m6_automatic_full_policy_review_claim_and_transport(active, monkeypatch
     m6_execution_job.recover(factory,7,'123',adapter_factory=adapter_factory,clock=lambda:NOW)
     with factory() as db:
         assert inventory(db,7,'123')['allocated_btc']>0
+
+
+def test_approved_independent_scope_unknown_portfolio_keeps_existing_risk_blocks(active,monkeypatch):
+    from types import SimpleNamespace
+    from backend.services.action import independent_spot_risk as scope
+    from backend.services.investment_policy.independent_spot import IndependentSpotStrategy
+    from backend.services.investment_policy.contracts import parse_snapshot
+    from backend.services.action.m6_monthly import METHOD
+    policy=policy_fixture()
+    snapshot_policy=parse_snapshot(policy.context['snapshot'])
+    scoped=SimpleNamespace(independent_spot_strategy=IndependentSpotStrategy(),rules=snapshot_policy.rules,allocation=snapshot_policy.allocation)
+    context=policy.context
+    ref=context['policy_reference']['bundle_sha256']
+    monkeypatch.setattr(scope,'active_scope',lambda _: (context,scoped))
+    authorization={'authorization_ref':'approved'}
+    monkeypatch.setattr('backend.services.action.m6_authorization.runtime_reader',lambda *a,**k:authorization)
+    signal,balance,quote,limits=candidate()
+    signal=replace(signal,target_weight='1',version=METHOD)
+    balance=replace(balance,allocated_btc='0',cash_total='50',account_free_usdt='50')
+    limits=replace(limits,policy_ref=ref,max_exposure_usdt='50',max_order_usdt='50')
+    receipt={'account':'123','observed_at':balance.observed_at,'orders_observed_at':NOW-500,
+             'balance_inventory':[{'asset':'BTC','free':balance.account_free_btc,'quantity':balance.total_account_btc},
+                                  {'asset':'USDT','free':'50','quantity':'50'}],'orders':[]}
+    allocation=replace(proof(balance),receipt_sha256=fingerprint(receipt))
+    risk={'policy_reference':context['policy_reference'],'risk_diagnostic':{'status':'UNKNOWN','asset_issues':['POLICY_FULL_INVESTABLE_DENOMINATOR_UNVERIFIED'],'existing_safety_blocks':[],'triggers':[]},
+          'concentration':{'snapshot_id':'current','denominator_cny':None,'btc':{'policy_hits':[],'known_spot_cny':None}}}
+    def run():
+        return scope.prepare_independent(7,signal,balance,quote,limits,NOW,allocation_proof=allocation,account_receipt=receipt,
+                 authority=authorization,risk_context=risk,fx_usdt_cny='7',sell_price_ceiling='1000000')
+    out=run()
+    assert out['intent']['side']=='BUY' and out['intent']['aggregate_policy_risk_status']=='UNKNOWN_INDEPENDENT_SCOPE'
+    risk['concentration']['btc']['policy_hits']=[{'rule_id':'known-btc-warning'}]
+    assert run()['intent'] is None
+    monkeypatch.setattr(scope,'active_scope',lambda _:None)
+    assert run()['reason']=='M6_INDEPENDENT_POLICY_NOT_ACTIVE'
+
+
+def test_quant_credentials_reuse_private_file_without_normal_key(tmp_path,monkeypatch):
+    from backend.services.action.brokers.binance_spot_execution import BinanceSpotExecution
+    contract=tmp_path/'database-contract.json'
+    contract.write_text('{}')
+    creds=tmp_path/'binance-quant-credentials.json'
+    creds.write_text(json.dumps({'BINANCE_QUANT_API_KEY':'a'*16,'BINANCE_QUANT_API_SECRET':'b'*16}))
+    creds.chmod(0o600)
+    monkeypatch.setenv('WEALTHPILOT_SQLITE_CONTRACT',str(contract))
+    monkeypatch.setenv('BINANCE_UID','123')
+    monkeypatch.setenv('BINANCE_HTTPS_CONNECT_PORT','9999')
+    monkeypatch.setenv('ENABLE_BINANCE_QUANT_SPOT_TRADING','true')
+    monkeypatch.delenv('BINANCE_QUANT_API_KEY',raising=False); monkeypatch.delenv('BINANCE_QUANT_API_SECRET',raising=False)
+    broker=BinanceSpotExecution.from_runtime(validate_claim=lambda *a:False,runtime_authorized=True)
+    assert broker._config.api_key=='a'*16
+    creds.chmod(0o644)
+    with pytest.raises(ValueError,match='SHARED_PRIVATE_OWNER_REQUIRED'):
+        BinanceSpotExecution.from_runtime(validate_claim=lambda *a:False,runtime_authorized=True)

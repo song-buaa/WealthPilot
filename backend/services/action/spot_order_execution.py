@@ -552,7 +552,7 @@ def prepare_from_policy(signal, snapshot, quote, limits, now, *, allocation_proo
         projected = assets.bucket_weights["cash"].value + (
             number(intent["quantity"])*ceiling*rate + number(unsettled_credit_cny)
         )/assets.denominator_cny
-        if projected > policy.allocation.temporary_cash_max:
+        if getattr(policy,"independent_spot_strategy",None) is None and projected > policy.allocation.temporary_cash_max:
             return {"reason": "TEMPORARY_CASH_EXIT_REVIEW_REQUIRED", "intent": None}
         # Persist the bound in the approval digest; adapter compares it to
         # current exchangeInfo before submit. Risk exit conflicts go to human review.
@@ -683,7 +683,8 @@ def prepare_from_current_policy(portfolio_id, signal, snapshot, quote, limits, n
 
 def prepare_monthly_policy(portfolio_id, market_signal, snapshot, quote, limits, now, *,
                            capital_events, allocation_proof, account_receipt, exposure,
-                           fx_usdt_cny, sell_price_ceiling=None, unsettled_credit_cny=None):
+                           fx_usdt_cny, sell_price_ceiling=None, unsettled_credit_cny=None,
+                           independent_context=None, strategy_authority=None):
     """R3.4 target + owner-qualified budget through the original execution preview.
 
     The caller must obtain the complete capital events from the settlement
@@ -695,10 +696,16 @@ def prepare_monthly_policy(portfolio_id, market_signal, snapshot, quote, limits,
     target = current_target(market_signal, snapshot, net_external_principal=principal, now=now)
     if target["signal"] is None:
         return {"reason": target["reason"], "intent": None}
-    result = prepare_from_current_policy(portfolio_id, target["signal"], snapshot, quote, limits, now,
-        allocation_proof=allocation_proof, account_receipt=account_receipt, exposure=exposure,
-        fx_usdt_cny=fx_usdt_cny, sell_price_ceiling=sell_price_ceiling,
-        unsettled_credit_cny=unsettled_credit_cny)
+    if independent_context is not None:
+        from .independent_spot_risk import prepare_independent
+        result=prepare_independent(portfolio_id,target["signal"],snapshot,quote,limits,now,
+            allocation_proof=allocation_proof,account_receipt=account_receipt,authority=strategy_authority,
+            risk_context=independent_context,fx_usdt_cny=fx_usdt_cny,sell_price_ceiling=sell_price_ceiling)
+    else:
+        result = prepare_from_current_policy(portfolio_id, target["signal"], snapshot, quote, limits, now,
+            allocation_proof=allocation_proof, account_receipt=account_receipt, exposure=exposure,
+            fx_usdt_cny=fx_usdt_cny, sell_price_ceiling=sell_price_ceiling,
+            unsettled_credit_cny=unsettled_credit_cny)
     if result["intent"] is not None:
         result["intent"]["capital_event_digest"] = fingerprint([asdict(event) for event in capital_events])
         result["intent"]["net_external_principal"] = str(principal)

@@ -118,7 +118,7 @@ def connect_spot_transport(config, method, path, query, headers, timeout=6):
 class BinanceReadonlyClient:
     HOST = "https://api.binance.com"
     PUBLIC = {"/api/v3/time", "/api/v3/ticker/price", "/api/v3/aggTrades", "/api/v3/ticker/24hr", "/api/v3/klines", "/api/v3/ticker/bookTicker", "/api/v3/exchangeInfo"}
-    SIGNED = {"/api/v3/account", "/api/v3/myTrades", "/api/v3/openOrders"} | HISTORY_PARAMS.keys()
+    SIGNED = {"/api/v3/account", "/api/v3/account/commission", "/api/v3/myTrades", "/api/v3/openOrders"} | HISTORY_PARAMS.keys()
 
     def __init__(self, config, *, transport=None, clock=time.time, sleep=time.sleep, timeout=6, attempts=2):
         self.config = config
@@ -171,6 +171,7 @@ class BinanceReadonlyClient:
         params = dict(parameters or {})
         allowed = {
             "/api/v3/time": set(), "/api/v3/account": {"omitZeroBalances"},
+            "/api/v3/account/commission": {"symbol"},
             "/api/v3/myTrades": {"symbol", "fromId", "limit"},
             "/api/v3/openOrders": {"symbol"},
             "/api/v3/ticker/price": {"symbol"}, "/api/v3/aggTrades": {"symbol", "limit"},
@@ -181,7 +182,7 @@ class BinanceReadonlyClient:
         }[path]
         if set(params) - allowed or (path in HISTORY_PARAMS and not _valid_history_parameters(path, params)):
             raise ValueError("BINANCE_PARAMETER_REJECTED")
-        if path == "/api/v3/openOrders" and params.get("symbol") != "BTCUSDT":
+        if path in {"/api/v3/openOrders","/api/v3/account/commission"} and params.get("symbol") != "BTCUSDT":
             raise ValueError("BINANCE_SYMBOL_UNSUPPORTED")
         if "symbol" in params:
             symbol = params["symbol"]
