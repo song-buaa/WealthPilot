@@ -153,8 +153,19 @@ def settle(factory, transfer, *, native_record, opening, closing, rewards=()):
             or native_record.get("status") != ("SUCCESS" if subscribe else "PAID")
             or number(native_record.get("amount")) != number(transfer.amount)):
         raise ValueError("M6_EARN_SETTLEMENT_SCOPE")
+    earn_close = number(closing["earn_total"])
+    unallocated_residual = Decimal(0)
+    if not subscribe and not rewards and native_record.get("destAccount") == "SPOT":
+        amount = number(transfer.amount)
+        expected_earn = number(opening["earn_total"]) - amount
+        # A single native precision unit left in Earn is observed but never
+        # included in either principal or rewards. The Spot leg stays exact.
+        if (expected_earn >= 0 and earn_close - expected_earn == Decimal("0.00000001")
+                and number(closing["spot_free"]) - number(opening["spot_free"]) == amount):
+            unallocated_residual = earn_close - expected_earn
+            earn_close = expected_earn
     result = reconcile_native(
-        opening["spot_free"], opening["earn_total"], closing["spot_free"], closing["earn_total"],
+        opening["spot_free"], opening["earn_total"], closing["spot_free"], earn_close,
         subscriptions=[native_record] if subscribe else [],
         redemptions=[] if subscribe else [native_record],
         rewards=rewards,
@@ -177,7 +188,8 @@ def settle(factory, transfer, *, native_record, opening, closing, rewards=()):
             if accepted["proof"] != proof:
                 raise ValueError("M6_EARN_SETTLEMENT_CONFLICT")
             return accepted
-        settled = accepted | {"state": "SETTLED", "proof": proof, "spot_delta": result["spot_delta"]}
+        settled = accepted | {"state": "SETTLED", "proof": proof, "spot_delta": result["spot_delta"],
+                              "unallocated_earn_residual": str(unallocated_residual)}
         session.add(AuditLog(event_type=EVENT, payload=canonical(settled)))
         session.commit()
         return settled

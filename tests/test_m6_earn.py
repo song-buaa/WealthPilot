@@ -188,3 +188,26 @@ def test_trial_mode_is_not_scheduled_and_exact_round_cannot_relaunch(factory, mo
                native_record=native | {id_field:99,"asset":"USDT","amount":"1"})
     with factory() as session:
         assert trial_state(session,1,"123",ref) == "COMPLETE"
+
+
+def test_one_unit_earn_residual_never_weakens_spot_credit(factory):
+    transfer = Transfer(1,"123","USDT001","redeem","0.01","trial:realistic","a"*64,200)
+    opening={"account":"123","product":"USDT001","observed_at":100,"spot_free":"10","earn_total":"0.01"}
+    closing=opening | {"observed_at":150,"spot_free":"10.01","earn_total":"0.00000001"}
+    record={"redeemId":88,"projectId":"USDT001","asset":"USDT","status":"PAID","destAccount":"SPOT","amount":"0.01"}
+    dispatch_once(factory,transfer,opening=opening,qualify=lambda _:True,
+                  send=lambda *_:{"success":True,"redeemId":88},clock=lambda:110)
+    for bad in ({"spot_free":"10.00999999"},{"earn_total":"0.00000002"}):
+        with pytest.raises(ValueError,match="SETTLEMENT_UNVERIFIED"):
+            settle(factory,transfer,opening=opening,closing=closing|bad,native_record=record)
+    receipt=settle(factory,transfer,opening=opening,closing=closing,native_record=record)
+    assert (receipt["spot_delta"],receipt["unallocated_earn_residual"]) == ("0.01","1E-8")
+
+
+def test_full_idle_requires_explicit_auto_mode_with_no_fixed_reserve_or_expiry():
+    from backend.services.action.m6_earn_runtime import deadline, sweeps_all_idle
+    assert not sweeps_all_idle({"mode":"TRIAL","sweep_all_idle":True})
+    assert not sweeps_all_idle({"mode":"AUTO"})
+    assert sweeps_all_idle({"mode":"AUTO","sweep_all_idle":True})
+    assert deadline({"expires_at_ms":None},100,200)==100
+    assert deadline({"expires_at_ms":50},100,200)==50
