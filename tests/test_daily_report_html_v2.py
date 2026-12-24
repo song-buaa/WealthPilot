@@ -128,3 +128,37 @@ def test_v1_and_v2_archive_exact_bytes_and_version_conflict(workflow, kind):
     assert saved["document"]["html_artifact"] == artifact
     assert saved["fingerprint"] == current["fingerprint"]
     assert workflow.publish_confirmed(*args) == saved
+
+
+def test_incomplete_endpoints_are_reference_subtotals_and_unknown_principal():
+    doc = investment_document(None)
+    report = doc['metrics']['report']
+    d = report['decision_reference']
+    d['accounts'] = [{'source':'TIGER','opening':{'value':'100'},'closing':{'value':'110'}},
+                     {'source':'IBKR','opening':{'value':None},'closing':{'value':'300'},'reason':'缺覆盖本金'}]
+    d['reference_asset_totals'] = {'opening':{'value':'100','covered_sources':1},'closing':{'value':'410','covered_sources':2}}
+    d['decision_portfolio'] = {'covered_gain_subtotal':{'status':'PARTIAL','value':'10','included':[{'source':'TIGER'}]}}
+    d['observed_activity'] = {'CMB_CHAOCHAOBAO':{'entries':[{'transfer_scope':'UNKNOWN','cny_amount':'12','applied_to_closing':True}]}}
+    doc['metrics']['week_to_date'] = {'decision_reference':d}
+    html = render('investment', DAY, doc).decode()
+    assert '期初参考资产（1/6）' in html and '期末参考资产（2/6）' in html
+    assert '共同覆盖参考资产（1/6）' in html and '不可相减认定收益' in html
+    assert '已覆盖账户条件净收益小计' in html and '本周已覆盖账户条件净收益小计' in html
+    assert '资金归属待核' in html and '已反映于账户期末观察' in html
+    assert '组合净收益 = 期末组合估值' not in html and '缺覆盖本金' in html
+
+
+def test_matched_internal_legs_not_repeated_as_unknown_or_external():
+    doc = investment_document(None)
+    d = doc['metrics']['report']['decision_reference']
+    d['decision_portfolio'] = {'conditional_six_source': {'matched_internal_transfers': [
+        {'sources':['HSBC_ONE','TIGER'],'legs':['bank-leg','broker-leg'],'native_amounts':['12','-12'],'currency':'HKD'}],
+        'external_flow_evidence':[{'source':'HSBC_ONE','event_ref':'bank-leg'}, {'source':'CMB_CHAOCHAOBAO','event_ref':'external'}]}}
+    observed = {'event_ref':'unknown','transfer_scope':'UNKNOWN','cny_amount':'12','applied_to_closing':True}
+    d['observed_activity'] = {'HSBC_ONE':{'entries':[{'event_ref':'bank-leg','transfer_scope':'UNKNOWN','cny_amount':'12'}]},
+        'CMB_CHAOCHAOBAO':{'entries':[observed, observed, {'event_ref':'external','transfer_scope':'UNKNOWN','cny_amount':'3'}]}}
+    html = render('investment', DAY, doc).decode()
+    assert html.count('条件匹配内部调拨') == 1
+    assert html.count('资金归属待核') == 1 and html.count('已反映于账户期末观察') == 1
+    assert html.count('条件估算视作外部入金') == 1
+    assert '汇丰银行动账' not in html
