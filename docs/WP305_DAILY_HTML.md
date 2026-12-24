@@ -16,3 +16,10 @@
 ## Round 02 展示合同
 
 固定基准为私有交付仓 1eced0e10b7592dd50128946ff12cc732b854d8e 的两份 PO 定稿。v2 按 8/7 章明确结构消费用于显示的白名单字段；不拼接 Markdown、原因码或原始表格。收益归因仅消费各账户 aligned_attribution.instruments[].covered_contribution 和组合 aligned_attribution.categories、covered_contribution、account_unallocated、account_to_portfolio_translation_difference、portfolio_unallocated_after_translation、portfolio_unexplained_difference。缺失时留待核，禁止回退其他归因。财富资产分类采用原冻结结构化核心分类，银行分量及质量从原冻结提取；空值和历史间断保留。既有 v1 工件和正式归档仍读取原字节，切换自动投递须两份产品独立验收。
+
+## 后端独立生成与只读投递（2026-12-24）
+
+- 在原 Backend 调度器注册 `daily_report_workflow_html`，北京时间周一至周六 00:13/17/21/25/28 对当日已合格冻结输入准备两份固定 V2 HTML 待审稿。周日不运行，原 B-1、周报和人工确认归档入口保持。`report-workflow.json` 中 `auto_daily_html_first_cutoff` 显式启用，缺省关闭；仍受 Portfolio、activation_cutoff 和 enable_writes 约束。
+- 两份报告独立失败隔离。复用原 Source Qualification、ReportWorkflow.preview、固定模板和不可变版本。伴随 Markdown 从同一固定显示结构生成；结构化数据、证据与 HTML 同一指纹。相同内容反复运行复用已保存版本；发现现存不同输入/人工版本时报告冲突，不自动改稿或确认。
+- 可选 `private_html_download` 包含现有 Tailscale Serve HTTPS base 与批准的唯一 owner login，保存在原私有配置，不进入 Git。原 `get_report_workflow_html` 仍返回实际嵌入 HTML 及摘要，可附带 `private_download_url`，使用现有 Web loopback proxy、Tailnet 身份及后端严格指纹绑定只读提供相同原件；无配置、缺失/不匹配身份拒绝，禁止公网或 Funnel。正式和待审版本保持原状态，HTTP 不重渲染。
+- 只有后端独立生成及真实原字节读取验收通过后，原 00:30 日报分支才切为只读获取；周报及用户人工确认后归档合同不变。自动任务完成与附件或经验证私有链接实际送达分别验收。
