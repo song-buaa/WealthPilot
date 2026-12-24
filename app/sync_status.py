@@ -5,7 +5,7 @@ The optional scoped SELECT projection consumes the original Run receipts only.
 The Web API re-exports these names for existing import callers.
 """
 
-SAFE_SYNC_CODES = {"HISTORY_OWNER_UNPROVEN", "HISTORY_ACCOUNT_AMBIGUOUS","SYNC_LEASE_EXPIRED","SYNC_ACCOUNT_UNCONFIGURED","SYNC_SOURCE_FAILED",
+SAFE_SYNC_CODES = {"IBKR_MIDNIGHT_WINDOW_CLOSED", "HISTORY_OWNER_UNPROVEN", "HISTORY_ACCOUNT_AMBIGUOUS","SYNC_LEASE_EXPIRED","SYNC_ACCOUNT_UNCONFIGURED","SYNC_SOURCE_FAILED",
     "EMPTY_SOURCE_REQUIRES_REVIEW","INCOMPLETE_SOURCE","FX_RATE_UNAVAILABLE",
     "DUPLICATE_SNAPSHOT_IDENTITY","MIXED_SNAPSHOT_SCOPE","SYNC_CLAIM_EXPIRED_OR_REPLACED",
     "ACCOUNT_PORTFOLIO_AMBIGUOUS","SYNC_RESERVATION_FAILED",
@@ -42,7 +42,7 @@ def _public_quality(run):
     meta = json.loads(run.context_json or "{}") or {"quality":"partial","issues":["SOURCE_EVIDENCE_UNKNOWN"]}
     result = {key:meta.get(key) for key in ("quality","issues","source","complete","coverage","markets","empty_confirmed","fetched_at",
         "positions_as_of","cash_as_of","price_as_of","currencies","row_count","fx",
-        "queried_at","native_batch_id","account_total_assets_cny","cash_balance_cny","security_count",
+        "queried_at","ibkr_midnight","native_batch_id","account_total_assets_cny","cash_balance_cny","security_count",
         "query_action_at","source_completeness","counter_status","publication_mode","reconciliation",
         "time_evidence","price_time_basis", "account_response_at", "account_update_time", "outside_scope",
         "unsupported_assets", "retry_after_seconds", "price_pair", "price_quote_asset", "history_coverage", "history_reason_code", "usdt_relative_reference", "unvalued_assets", "asset_price_times",

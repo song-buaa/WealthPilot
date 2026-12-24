@@ -111,6 +111,8 @@ class SnowballSyncService:
                 "price_as_of":None, "issues":["BROKER_VALUATION_TIME_UNKNOWN"] if raw_positions else []}
             if account_info.get("native_net_liquidation"):
                 self._source_metadata["native_net_liquidation"] = account_info["native_net_liquidation"]
+            if account_info.get("native_account_observations"):
+                self._source_metadata["native_account_observations"] = account_info["native_account_observations"]
             positions = self.adapter.to_positions(
                 raw_positions,
                 account_info.get("cash_balances", []),
@@ -162,6 +164,38 @@ class SnowballSyncService:
         )
 
         repo = PositionSnapshotRepository(db_session)
+        from services.broker_sync.snowball.midnight import (
+            TRIGGER, ATTEMPT_RESERVE, PUBLICATION_WINDOW, LATE, MAX_RETRIES, RETRY_DELAY_SECONDS,
+        )
+        if triggered_by == TRIGGER:
+            execution = None
+
+            def fetch_boundary():
+                nonlocal execution
+                self._source_metadata = {}
+                run = db_session.get(PositionSnapshotRun, db_session.info.get("sync_run_id"))
+                if run is None:
+                    raise ValueError("SYNC_RUN_BINDING_INVALID")
+                cutoff = datetime.fromisoformat(context(run)["ibkr_midnight"]["boundary_at"])
+                db_session.rollback()
+                if datetime.now(timezone.utc) + ATTEMPT_RESERVE >= cutoff + PUBLICATION_WINDOW:
+                    raise ValueError(LATE)
+                positions = self.fetch_positions()
+                position_observed_at = datetime.now(timezone.utc).isoformat()
+                execution = ExecutionHistory(self._client, self.account_id)
+                execution.fetch(positions)
+                self._source_metadata.update(history_query=execution.receipt,
+                    history_coverage="IBKR_RECENT_OBSERVED_EXECUTIONS_ONLY",
+                    history_reason_code=execution.receipt.get("reason_code"),
+                    position_observed_at=position_observed_at,
+                    principal_coverage="UNVERIFIED_BY_GATEWAY")
+                return positions
+
+            return repo.synchronize("snowball", self.account_id, fetch_boundary, triggered_by=TRIGGER,
+                metadata=lambda: self._source_metadata,
+                after_upsert=lambda session, run_id: execution.publish(session, run_id),
+                retries=MAX_RETRIES, retry_delay=RETRY_DELAY_SECONDS, ibkr_diagnostics=True)
+
         history = flex = confirmation = performance = None
         attempted_confirmation = False
         confirmation_enabled = bool(os.getenv(CONFIRMATION_QUERY_ENV))

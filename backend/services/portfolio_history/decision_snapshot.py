@@ -1,7 +1,7 @@
 """Decision-only observations pinned to the existing daily asset freeze."""
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, timedelta, timezone
 from decimal import Decimal
 import json
 
@@ -19,6 +19,7 @@ class BrokerObservation:
     positions: dict
     observed_at: str
     net_value_certified: bool
+    near_boundary: bool = False
 
 
 def _reference_rate(quotes, currency, cutoff, day):
@@ -53,10 +54,22 @@ def broker_observation(session, pid, source, owner, record, day):
             return None
         run = session.query(PositionSnapshotRun).filter_by(
             id=int(identifier), portfolio_id=pid, account_id=native, status="success").one_or_none()
-        if (run is None or BROKERS.get(run.broker) != source or run.finished_at is None
-                or not utc(day)-timedelta(hours=36) <= run.finished_at < utc(day)):
+        if run is None or BROKERS.get(run.broker) != source or run.finished_at is None:
             return None
         data = json.loads(run.context_json)
+        finished = run.finished_at.replace(tzinfo=timezone.utc) if run.finished_at.tzinfo is None else run.finished_at
+        near_boundary = finished >= cutoff
+        if near_boundary:
+            from services.broker_sync.snowball.midnight import TRIGGER, PUBLICATION_WINDOW
+            marker = data.get("ibkr_midnight") or {}
+            captured = _instant(record["payload"].get("captured_at_utc"))
+            requested = run.started_at.replace(tzinfo=timezone.utc) if run.started_at.tzinfo is None else run.started_at
+            if (source != "IBKR" or run.triggered_by != TRIGGER or marker.get("qualification") != "NEAR_BOUNDARY_OBSERVATION_ONLY"
+                    or marker.get("business_date") != day.isoformat() or _instant(marker.get("boundary_at")) != cutoff
+                    or captured is None or not cutoff <= requested <= finished < min(captured, cutoff + PUBLICATION_WINDOW)):
+                return None
+        elif finished < cutoff-timedelta(hours=36):
+            return None
         if (data.get("complete") is not True or data.get("source") !=
                 ("ibkr_account_download" if source == "IBKR" else "tiger_api")):
             return None
@@ -104,7 +117,8 @@ def broker_observation(session, pid, source, owner, record, day):
             effective = _instant(native_nav.get("effective_at"))
             if (native_nav.get("account_bound") is not True
                     or (native_nav.get("scope"), native_nav.get("source")) != expected
-                    or observed is None or not cutoff-timedelta(hours=36) <= observed < cutoff
+                    or observed is None or not ((requested <= observed <= finished) if near_boundary
+                                                else cutoff-timedelta(hours=36) <= observed < cutoff)
                     or (effective is not None and not cutoff-timedelta(hours=36) <= effective <= observed)
                     or ccy not in quotes):
                 return None
@@ -113,11 +127,13 @@ def broker_observation(session, pid, source, owner, record, day):
         msg = (f"日界冻结绑定 Run {run.id}，观察完成 {run.finished_at:%Y-%m-%d %H:%M:%S} UTC；"
                + ("同次账户净资产（原币折算）" if certified else
                   "证券市值加各币种有符号现金，融资/应计/结算未完全核验；参考估算"))
+        if near_boundary:
+            msg += "；零点后有界采集，观察时点参考，未证明零点有效净值或本金"
         return BrokerObservation(
-            AssetMark(amount, msg, dict(categories), certified,
+            AssetMark(amount, msg, dict(categories), certified and not near_boundary,
                       (record["evidence_sha256"], f"Run {run.id}"),
                       native_balances=cash, fx_rates=fx_rates, instruments=instruments),
-            run.id, cash, positions, run.finished_at.isoformat(), certified)
+            run.id, cash, positions, run.finished_at.isoformat(), certified, near_boundary)
     except INVALID:
         return None
 
@@ -143,12 +159,15 @@ def unchanged_ibkr_row(period, book, first, last, events):
     if (set(days) != {start + i*DAY for i in range((end-start).days+1)}
             or any(r.flow != 0 for r in days.values())):
         return None
+    nearby = first.near_boundary or last.near_boundary
     return Row("IBKR", first.mark.amount, last.mark.amount, (),
-               "同日界账户净资产；签名现金/持仓不变且纽约重叠日结无净本金；条件估算",
+               ("日界附近账户净资产观察" if nearby else "同日界账户净资产")
+               + "；签名现金/持仓不变且纽约重叠日结无净本金；条件估算",
                tuple(sorted({*first.mark.evidence_refs, *last.mark.evidence_refs,
                              *(r.sha for r in days.values())})),
                ("BROKER_NET_LIQUIDATION_BJT_OBSERVATION", "NO_NET_PRINCIPAL_REPORTED_AND_INVENTORY_CASH_UNCHANGED",
-                "UNOBSERVED_OFFSETTING_MOVEMENTS_NOT_CERTIFIED"), principal_reconciled=True)
+                "UNOBSERVED_OFFSETTING_MOVEMENTS_NOT_CERTIFIED", *(
+                    ("NEAR_BOUNDARY_OBSERVATION_NOT_EFFECTIVE_AT_CUTOFF",) if nearby else ())), principal_reconciled=True)
 
 
 
@@ -161,6 +180,7 @@ def ibkr_funded_cash_row(period, first, last, events, rates):
     from .weekly_returns import Row
     if (not first or not last or first.run_id == last.run_id
             or not first.net_value_certified or not last.net_value_certified
+            or first.near_boundary or last.near_boundary
             or first.positions != last.positions or not events):
         return None
     from datetime import datetime, timezone

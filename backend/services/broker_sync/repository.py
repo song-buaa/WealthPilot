@@ -116,6 +116,15 @@ class PositionSnapshotRepository:
                 self.session.rollback()
                 raise ValueError("GUOJIN_MANUAL_AUTHORITY_ACTIVE")
         now = datetime.now(timezone.utc)
+        from services.broker_sync.snowball.midnight import BJT, TRIGGER, GRACE_SECONDS, LATE, boundary_for
+        midnight = {}
+        if triggered_by == TRIGGER:
+            cutoff = boundary_for(now)
+            if broker != "snowball" or sync_source != "api" or now > cutoff + timedelta(seconds=GRACE_SECONDS):
+                self.session.rollback()
+                raise ValueError(LATE)
+            midnight = {"boundary_at": cutoff.isoformat(), "business_date": cutoff.astimezone(BJT).date().isoformat(),
+                        "qualification": "NEAR_BOUNDARY_OBSERVATION_ONLY"}
         if not account_id or account_id in {"pending", "unknown", "__unconfigured__"}:
             if account_request is not None:
                 raise ValueError("ACCOUNT_SYNC_SCOPE_MISMATCH")
@@ -138,6 +147,14 @@ class PositionSnapshotRepository:
                 if (prior.broker, prior.account_id) != (broker, account_id):
                     raise ValueError("ACCOUNT_SYNC_REQUEST_CONFLICT")
                 raise SyncReusable(prior.id)
+        if midnight:
+            previous = self.session.query(PositionSnapshotRun.id).filter_by(
+                portfolio_id=portfolio_id, broker=broker, account_id=account_id,
+                sync_source=sync_source, triggered_by=TRIGGER).filter(
+                PositionSnapshotRun.started_at >= cutoff.replace(tzinfo=None)).first()
+            if previous:
+                self.session.rollback()
+                raise SyncReusable(previous.id)
         active = self.session.query(PositionSnapshotRun).filter_by(portfolio_id=portfolio_id,
             broker=broker, account_id=account_id, sync_source=sync_source, status="running").first()
         if active:
@@ -173,6 +190,7 @@ class PositionSnapshotRepository:
             context_json=json.dumps({"version":1, "token":token,
                 "lease_until":(now+timedelta(seconds=self.LEASE_SECONDS)).isoformat(),
                 "quality":"pending", "issues":[],
+                **({"ibkr_midnight": midnight} if midnight else {}),
                 **({"account_sync_request_id": request_id} if account_request is not None else {})}))
         self.session.add(run)
         self.session.flush()
@@ -237,7 +255,12 @@ class PositionSnapshotRepository:
         if meta["quality"] == "pending":
             meta.update(quality="partial", issues=["SOURCE_EVIDENCE_UNKNOWN"])
         run.context_json = json.dumps(meta, default=str)
-        run.finished_at, run.status = datetime.now(timezone.utc), "success"
+        now = datetime.now(timezone.utc)
+        if midnight := meta.get("ibkr_midnight"):
+            from services.broker_sync.snowball.midnight import LATE, PUBLICATION_WINDOW
+            if now >= datetime.fromisoformat(midnight["boundary_at"]) + PUBLICATION_WINDOW:
+                raise ValueError(LATE)
+        run.finished_at, run.status = now, "success"
         run.position_count, run.total_market_value_cnh = position_count, total_market_value_cnh
         self.session.commit()
         self.session.info.pop("sync_publish_run_id", None)
@@ -356,7 +379,7 @@ class PositionSnapshotRepository:
                     time.sleep(retry_delay)
                     continue
                 # Stable codes only: provider messages can contain credentials/account IDs.
-                code = str(exc) if str(exc) in {"EMPTY_SOURCE_REQUIRES_REVIEW", "INCOMPLETE_SOURCE",
+                code = str(exc) if str(exc) in {"IBKR_MIDNIGHT_WINDOW_CLOSED", "EMPTY_SOURCE_REQUIRES_REVIEW", "INCOMPLETE_SOURCE",
                     "FX_RATE_UNAVAILABLE", "DUPLICATE_SNAPSHOT_IDENTITY", "MIXED_SNAPSHOT_SCOPE",
                     "HISTORY_OWNER_UNPROVEN", "HISTORY_ACCOUNT_AMBIGUOUS",
                     "SYNC_CLAIM_EXPIRED_OR_REPLACED", "ACCOUNT_PORTFOLIO_AMBIGUOUS",
