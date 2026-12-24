@@ -53,4 +53,3 @@ def read_config(folder, portfolio_id):
         return {**data, "activation_cutoff": cutoff}
     except (StoreError, OSError, ValueError, RuntimeError):
         raise ValueError("REPORT_WORKFLOW_CONFIG_INVALID") from None
-
