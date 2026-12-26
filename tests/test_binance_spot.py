@@ -1252,3 +1252,77 @@ def test_earn_known_positive_balance_marks_unqualified_portfolio_gap(context):
         db.commit()
         gaps = unvalued_source_assets(db.connection(), run.portfolio_id)
         assert any(gap['symbol']=='USDT-EARN:CRYPTO' and gap['quantity']=='10' and gap['market_value_cny'] is None for gap in gaps)
+
+
+def test_binance_receipt_inventory_never_publishes_or_double_prices(context, monkeypatch):
+    from backend.services.portfolio_history import estimate_archive
+    from services.broker_sync.models import PositionSnapshotRun
+    from backend.services.broker_sync.binance import earn
+    source = Source()
+    source.balances[0].update(free="0", locked="0")
+    source.balances += [dict(asset=asset, free="0.01", locked="0") for asset in ("LDBTC", "LDUSDT")]
+    source.fills = []
+    requests = []
+    monkeypatch.setattr(earn, "collect", lambda client: {"rate_limited": False})
+    monkeypatch.setattr(estimate_archive, "refresh", lambda db, broker, account, client:
+                        requests.append((broker, account)))
+    with context.sessions() as db:
+        service = BinanceSyncService(CONFIG, client=source.client())
+        rid = service.sync_and_persist(db, triggered_by="cron")
+        metadata = json.loads(db.get(PositionSnapshotRun, rid).context_json)
+        assert metadata["complete"] is False
+        assert {v["asset"] for v in metadata["unvalued_assets"]} == {"LDBTC", "LDUSDT"}
+        assert all(v["market_value"] is None for v in metadata["unvalued_assets"])
+        assert metadata["btc_underlying_reference"]["price"] == "100000"
+        assert "BTC:CRYPTO" not in metadata["asset_price_times"]
+        assert requests == [("BINANCE_SPOT", CONFIG.account_id)]
+        assert [q["symbol"] for path,q in source.calls if path == "/api/v3/aggTrades"] == ["BTCUSDT"]
+
+
+def test_binance_receipt_references_preserve_optional_refresh_guards():
+    from backend.services.broker_sync.binance.sync_service import _wallet_archive_eligible
+    payload = dict(source="binance_spot_account", complete=False, history_query=dict(
+        terminal_page=True, pages_scanned=1, status="completed_empty"),
+        unvalued_assets=[dict(asset="LDUSDT", reason_code="EARN_RECEIPT_REFERENCE_ONLY")])
+    assert _wallet_archive_eligible(payload)
+    for kwargs in ({"terminal_page": False}, {"pages_scanned": 2}, {"status": "failed"}):
+        assert not _wallet_archive_eligible(dict(payload, history_query={**payload["history_query"], **kwargs}))
+    for kwargs in ({"asset": "LDOTHER"}, {"reason_code": "PREVIOUS_BALANCE_MISSING"}):
+        assert not _wallet_archive_eligible(dict(payload, unvalued_assets=[{**payload["unvalued_assets"][0], **kwargs}]))
+
+
+@pytest.mark.parametrize("source_type,limited,btc_owned", [
+    ("manual", False, True), ("cron", True, False), ("analysis", False, False)])
+def test_binance_one_underlying_quote_preserves_backoff_and_cron_scope(
+        context, monkeypatch, source_type, limited, btc_owned):
+    from backend.services.portfolio_history import estimate_archive
+    from services.broker_sync.models import PositionSnapshotRun
+    from backend.services.broker_sync.binance import earn
+    source = Source()
+    source.balances.append(dict(asset="LDBTC", free="0.01", locked="0"))
+    if not btc_owned:
+        source.balances[0].update(free="0", locked="0")
+    original = source.transport
+    def first_limit(path, query, headers):
+        if path == "/api/v3/aggTrades" and limited:
+            source.calls.append((path, dict(parse_qsl(query))))
+            return 429, {"Retry-After":"150"}, b'{"code":-1003}'
+        return original(path, query, headers)
+    source.transport = first_limit
+    earn_read = Mock(side_effect=AssertionError("no extra Earn request"))
+    archive = Mock(side_effect=AssertionError("must not archive"))
+    monkeypatch.setattr(earn, "collect", earn_read)
+    monkeypatch.setattr(estimate_archive, "refresh", archive)
+    with context.sessions() as db:
+        service = BinanceSyncService(CONFIG, client=source.client())
+        rid = service.sync_and_persist(db, triggered_by=source_type)
+        context_json = json.loads(db.get(PositionSnapshotRun, rid).context_json)
+        assert not context_json["complete"]
+        if limited:
+            assert context_json["btc_underlying_reference"] == {"qualification": "UNKNOWN"}
+        if btc_owned:
+            assert "btc_underlying_reference" not in context_json
+            assert "BTC:CRYPTO" in context_json["asset_price_times"]
+        assert [q["symbol"] for path,q in source.calls if path == "/api/v3/aggTrades"] == ["BTCUSDT"]
+        archive.assert_not_called()
+        earn_read.assert_not_called()
