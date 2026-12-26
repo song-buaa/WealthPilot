@@ -204,35 +204,61 @@ def _archive_tiger_current_observation(folder, book, account, provider, day):
     cash bridge checks its fetch time against the specific ending Run.
     """
     from tigeropen.common.consts import SegmentType
-    path = Path(folder) / f"tiger-sec-window-{book.owner_digest}-{day.isoformat()}-{day.isoformat()}.json"
-    if not path.exists():
-        frame = provider.get_fund_details(seg_types=["SEC"], account=account, start=0, limit=100,
-                                          start_date=day.isoformat(), end_date=day.isoformat())
-        rows = frame.astype(object).where(frame.notna(), None).to_dict(orient="records")
-        _check_page(rows, day)
-        if (any(_ledger_day(r["business_date"]) != day for r in rows)
-                or any(str(r[k]) != str(account) for r in rows for k in ("account", "account_id") if k in r)):
+    from .tiger_cash_bridge import _receipt
+    # An empty single-day SDK frame carries no page metadata. Reuse a known
+    # activity day as an anchor in the SAME request so a complete non-empty page
+    # can also establish a quiet subsequent day. Keep prior receipts immutable.
+    first = day
+    yesterday = day - timedelta(days=1)
+    prior = _ledger_path(folder, book.owner_digest, yesterday)
+    legacy = Path(folder) / f"tiger-sec-window-{book.owner_digest}-{day.isoformat()}-{day.isoformat()}.json"
+    if prior.exists() and not legacy.exists():
+        anchor, _ = _receipt(prior, book.owner_digest)
+        if anchor["end"] != yesterday.isoformat():
             raise ValueError("TIGER_CURRENT_LEDGER_SCOPE")
-        payload = dumps(dict(owner=book.owner_digest, start=day.isoformat(), end=day.isoformat(),
-                             rows=rows, fetched_at=datetime.now(timezone.utc).isoformat()))
-        _replace(path, dumps(dict(payload=payload, sha256=sha256(payload.encode()).hexdigest())))
-    else:
-        outer = json.loads(_read(path)); payload = outer["payload"]
-        if sha256(payload.encode()).hexdigest() != outer["sha256"]:
-            raise ValueError("TIGER_CURRENT_LEDGER_HASH")
-        data = json.loads(payload)
-        if data["owner"] != book.owner_digest or data["start"] != day.isoformat() or data["end"] != day.isoformat():
+        _check_page(anchor["rows"], yesterday)
+        if any(str(r[k]) != str(account) for r in anchor["rows"] for k in ("account", "account_id") if k in r):
+            raise ValueError("TIGER_CURRENT_LEDGER_SCOPE")
+        latest = max(_ledger_day(row["business_date"]) for row in anchor["rows"])
+        if latest >= day - timedelta(days=13):
+            first = latest
+    path = Path(folder) / f"tiger-sec-window-{book.owner_digest}-{first.isoformat()}-{day.isoformat()}.json"
+    if path.exists():
+        data, _ = _receipt(path, book.owner_digest)
+        if data["start"] != first.isoformat() or data["end"] != day.isoformat():
             raise ValueError("TIGER_CURRENT_LEDGER_SCOPE")
         rows = data["rows"]
-        _check_page(rows, day)
+    else:
+        frame = provider.get_fund_details(seg_types=["SEC"], account=account, start=0, limit=100,
+                                          start_date=first.isoformat(), end_date=day.isoformat())
+        rows = frame.astype(object).where(frame.notna(), None).to_dict(orient="records")
+    _check_page(rows, day)
+    if (any(not first <= _ledger_day(r["business_date"]) <= day for r in rows)
+            or any(str(r[k]) != str(account) for r in rows for k in ("account", "account_id") if k in r)):
+        raise ValueError("TIGER_CURRENT_LEDGER_SCOPE")
+    if not path.exists():
+        payload = dumps(dict(owner=book.owner_digest, start=first.isoformat(), end=day.isoformat(),
+                             rows=rows, fetched_at=datetime.now(timezone.utc).isoformat()))
+        _replace(path, dumps(dict(payload=payload, sha256=sha256(payload.encode()).hexdigest())))
     # Unlike transfer pairing, account cash reconciliation needs completed
     # funding even before a counterparty bank notification has arrived.
     funding_path = Path(folder) / f"tiger-funding-{book.owner_digest}-{day.isoformat()}.json"
-    if any(r["type"] in {"入金", "出金"} for r in rows) and not funding_path.exists():
+    current_transfer = any(r["type"] in {"入金", "出金"} and _ledger_day(r["business_date"]) == day for r in rows)
+    if current_transfer and not funding_path.exists():
         frame = provider.get_funding_history(seg_type=SegmentType.SEC)
         funding = frame.astype(object).where(frame.notna(), None).to_dict(orient="records")
         payload = dumps(dict(owner=book.owner_digest, day=day.isoformat(), rows=funding))
         _replace(funding_path, dumps(dict(payload=payload, sha256=sha256(payload.encode()).hexdigest())))
+    # Request original executions only if the existing SEC read signals trades.
+    # Limit the window to completed BJT days, retaining late bookings on the
+    # next natural run. Report readers never call the provider.
+    from .daily_state import BJT
+    from .tiger_transactions import archive_fills
+    last_closed = datetime.now(BJT).date() - timedelta(days=1)
+    completed = [r for r in rows if r["type"] == "交易" and r.get("currency") == "USD"]
+    days = {_instant(r["updated_at"], milliseconds=True).astimezone(BJT).date() for r in completed}
+    if last_closed in days:
+        archive_fills(folder, book, account, provider, completed, last_closed)
 
 
 def _sale_rows(rows, digest, owner, start, end):
