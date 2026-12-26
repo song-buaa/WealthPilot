@@ -203,6 +203,8 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 
 消费账单 Gmail 采集 P1 复用现有消费 Source Adapter 和文件 SHA-256，增加[只读本地采集 CLI](../backend/scripts/collect_gmail_statements.py)。操作入口、隔离边界和真实验收见 [P1 报告](CONSUMPTION_GMAIL_COLLECTOR_P1.md)。
 
+iCloud Mail / Wise 证据采集候选由 4.1 维护，[只读 IMAP 入口](../backend/services/consumption/icloud_mail.py) 使用原后端调度和私有归档。显式启用后独立每五分钟轮询，默认关闭。保留 UIDVALIDITY/UID、MIME 原件、附件哈希与邮件时钟；缺少已核验的 Wise 业务身份及完成状态时仅留证。Wise 余额及 4.8 消费待真实模板验证，没有新增 MCP 接口。
+
 消费账单 Gmail 入库 P2 复用原 ImportBatch、Raw、EconomicEvent、退款匹配、分类与 Analytics owner。新增 [沙箱同步 CLI](../backend/scripts/ingest_gmail_statements.py) 与 [P2 验收报告](CONSUMPTION_GMAIL_INGEST_P2.md)，建行仍等待直发验收及摘要差异确认。
 
 4.8 微信零钱候选复用原 Gmail 同步、09:00 调度及四个消费 MCP 工具。个人导出的 XLSX 在认证发件人、账户资料、交易号和汇总校验后按资金来源入库。[隔离验收及集成方案](CONSUMPTION_WECHAT_WALLET_ACCEPTANCE.md)记录真实证据、账户启用和回滚边界。
