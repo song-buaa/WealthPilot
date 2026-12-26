@@ -404,6 +404,16 @@ class BinanceSyncService:
                     self.metadata["usdt_flexible_observation"] = {
                         "qualification": "UNKNOWN", "reason": str(exc), "scope": "USDT_FLEXIBLE_ONLY",
                         "rate_limited": self.market_data_limited, "retry_after_seconds": self.client.retry_after}
+            if (triggered_by == "cron" and not self.market_data_limited and sum(balances.get("LDBTC", ()))
+                    and self.metadata["usdt_flexible_observation"].get("qualification") == "OBSERVATION_ONLY"):
+                from .earn import collect_btc
+                try:
+                    self.metadata["btc_flexible_observation"] = collect_btc(
+                        self.client, self.metadata["usdt_flexible_observation"])
+                except ValueError as exc:
+                    self.market_data_limited = str(exc) == "BINANCE_RATE_LIMITED"
+                    self.metadata["btc_flexible_observation"] = dict(
+                        scope="BTC_FLEXIBLE_ONLY", qualification="UNKNOWN", rate_limited=self.market_data_limited)
             if triggered_by == "cron" and "usdt_flexible_observation" not in self.metadata:
                 self.metadata["usdt_flexible_observation"] = {
                     "qualification": "UNKNOWN", "reason": "BINANCE_EARN_SKIPPED_AFTER_RATE_LIMIT",
