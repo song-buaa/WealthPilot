@@ -193,7 +193,7 @@ def spot_value(session, run):
     return values
 
 
-def _spot_funding_bridge(opening, closing, funding, events, rates):
+def _spot_funding_bridge(opening, closing, funding, events, rates, *, tolerance=D("0.00000001")):
     """Verify the account's inventory and value only receipted Spot deposits."""
     quantities = defaultdict(lambda: ZERO, {k: q for k, (q, _) in opening.items()})
     deposits = {f["source_event_id"]: f for f in funding["facts"]}
@@ -229,7 +229,7 @@ def _spot_funding_bridge(opening, closing, funding, events, rates):
             raise ValueError("SPOT_QUANTITY_UNVERIFIED")
         quantities["BTC:CRYPTO"] += delta
         quantities["USDT:CRYPTO"] += event.native_amount
-    if any(abs(quantities[k] - closing.get(k, (ZERO, ZERO))[0]) > D("0.00000001")
+    if any(abs(quantities[k] - closing.get(k, (ZERO, ZERO))[0]) > tolerance
            for k in quantities.keys() | closing.keys()):
         raise ValueError("SPOT_INVENTORY_BRIDGE_MISMATCH")
     return tuple(sorted(flows))

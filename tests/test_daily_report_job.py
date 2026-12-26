@@ -97,3 +97,101 @@ def test_private_download_owner_and_exact_bytes(tmp_path, monkeypatch):
         assert sha256(response.content).hexdigest() == record["document"]["html_artifact"]["sha256"]
     with TestClient(app, client=("192.0.2.8", 1234)) as client:
         assert client.get(path, headers=headers).status_code == 403
+
+
+def test_late_evidence_retries_then_one_immutable_review_only(tmp_path):
+    root = tmp_path / "archive"
+    root.mkdir(mode=0o700)
+
+    def version(*accounts):
+        value = source("investment", DAY)
+        primary = value["metrics"]["report"]
+        primary["sources"] = [dict(source="TIGER", coverage="PARTIAL")]
+        primary["decision_reference"]["accounts"] = [
+            dict(source=name, conditional_estimate=dict(performance=dict(net_investment_gain=dict(value="2"))))
+            for name in accounts]
+        value["input_digest"] = digest({k:v for k,v in value.items() if k != "input_digest"})
+        return value
+
+    with closing(ReportWorkflow(root, 1)) as service:
+        initial = version("TIGER")
+        for slot in (13, 17, 21):
+            with pytest.raises(ValueError, match="WAITING_FOR_CLOSED_EVIDENCE"):
+                job.draft(service, "investment", DAY, initial, slot=slot)
+            assert service.latest("investment", DAY) is None
+        first, action = job.draft(service, "investment", DAY, initial, slot=25)
+        assert action == "CREATED" and service.natural_parent(DAY) == first
+        assert job.draft(service, "investment", DAY, version("IBKR"), slot=28)[1] == "NO_IMPROVEMENT"
+        improved = version("TIGER","IBKR")
+        second, action = job.draft(service, "investment", DAY, improved, slot=28)
+        assert action == "SUPPLEMENTED" and second["parent"] == first["fingerprint"]
+        assert service.natural_parent(DAY) is None and service.read("investment", DAY, 1) == first
+        assert job.draft(service, "investment", DAY, improved, slot=28)[1] == "REUSED"
+        with pytest.raises(ValueError, match="DAILY_REPORT_EXISTING_VERSION"):
+            job.draft(service, "investment", DAY, version("TIGER","IBKR","BINANCE_SPOT"), slot=28)
+        assert service.latest("investment", DAY, formal_only=True) is None
+
+
+def test_late_preserves_user_draft_and_rejects_quality_loss(tmp_path):
+    root = tmp_path / "archive"
+    root.mkdir(mode=0o700)
+    with closing(ReportWorkflow(root, 1)) as service:
+        initial = source("investment", DAY)
+        job.draft(service, "investment", DAY, initial)
+        assert service.natural_parent(DAY) is None
+        initial["metrics"]["report"]["sources"] = [dict(source="TIGER",principal_coverage="COMPLETE")]
+        initial["input_digest"] = digest({k:v for k,v in initial.items() if k != "input_digest"})
+        with pytest.raises(ValueError, match="DAILY_REPORT_EXISTING_VERSION"):
+            job.draft(service, "investment", DAY, initial, slot=28)
+        earlier = job._coverage(initial["metrics"])
+        report = initial["metrics"]["report"]
+        report["sources"][0]["principal_coverage"] = "PARTIAL"
+        report["trade_activity"]["executions"].append({"event_ref":"extra"})
+        assert not earlier < job._coverage(initial["metrics"])
+
+
+def test_monday_bounded_previous_check_keeps_sunday_weekly(monkeypatch, tmp_path):
+    from datetime import timedelta
+    import app.shared_sqlite as shared
+    import backend.services.daily_wealth.report_input as wealth
+    import backend.services.portfolio_history.report_input as investment
+    root = tmp_path / "private"
+    root.mkdir(mode=0o700)
+    prior = DAY - timedelta(days=2)
+    conf = {"root": str(root), "enable_writes": True, "auto_daily_html_first_cutoff": prior.isoformat()}
+    monkeypatch.setattr(shared, "load_contract", lambda _: {"portfolio_id": 1})
+    monkeypatch.setattr(job, "read_config", lambda *_: conf)
+    monkeypatch.setattr(wealth, "read_report_input", lambda _, pid, day, **kwargs: source("wealth", day))
+    calls = []
+    arrived = set()
+
+    def reader(_, pid, day, **kwargs):
+        calls.append(day)
+        value = source("investment", day)
+        report = value["metrics"]["report"]
+        report["sources"] = [dict(source="IBKR",coverage="PARTIAL")]
+        if day in arrived:
+            report["trade_activity"]["executions"][0]["event_ref"] = "new-trade"
+        value["input_digest"] = digest({k: v for k, v in value.items() if k != "input_digest"})
+        return value
+
+    monkeypatch.setattr(investment, "read_report_inputs", reader)
+
+    def tick(day, minute):
+        return job.run(None,tmp_path/"contract.json",now=datetime(day.year, day.month, day.day,0,minute,tzinfo=job.BJT))
+
+    assert tick(prior,13)["investment"]["error"] == "WAITING_FOR_CLOSED_EVIDENCE"
+    assert tick(prior,25)["investment"]["revision"] == 1
+    assert tick(prior,28)["investment"]["action"] == "REUSED"
+    assert tick(prior+timedelta(days=1),28) == {}
+    assert calls == [prior]*3
+    arrived.add(prior)
+    assert tick(DAY,25)["wealth"]["revision"] == 1
+    assert tick(DAY,28)["investment"]["revision"] == 1
+    assert calls[-2:] == [DAY,prior]
+    assert tick(DAY,28)["wealth"]["action"] == "REUSED"
+    assert calls[-1] == DAY and calls.count(prior) == 4
+    with closing(ReportWorkflow(root, 1)) as service:
+        assert service.latest("investment", prior)["revision"] == 2
+        assert service.latest("investment", prior)["status"] == "REVIEWING"
+        assert service.latest("wealth", prior)["revision"] == 1

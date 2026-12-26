@@ -46,7 +46,7 @@ def _broker_sales(source, key, currency, activity, ledger, fills):
     return [(e["event_ref"], -D(e["quantity"]), D(item["quote_quantity"])) for e, item in sales]
 
 
-def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash_activity=None, bound_fills=()):
+def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash_activity=None, bound_fills=(), flexible=None):
     if (opening is None or closing is None or not row.evidence_refs
             or not set(opening.evidence_refs+closing.evidence_refs).issubset(row.evidence_refs)):
         return {"quality": "UNKNOWN", "reason": "RETURN_ENDPOINT_EVIDENCE_NOT_BOUND"}
@@ -58,6 +58,14 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
     if cash_activity and not set(cash_activity.get("evidence_refs", ())).issubset(row.evidence_refs):
         cash_activity = None
     parts, gaps = [], []
+    # Receipt totals already include reinvested interest. Separate its
+    # valuation from price movements without adding it to the account gain.
+    accrual = {}
+    if (flexible and row.source == "BINANCE_SPOT"
+            and flexible["quantity_bridge"] == "RECONCILED_CONDITIONAL_SCOPE"):
+        if len(flexible["deposit_legs"]) != len(row.flows):
+            return {"quality": "UNKNOWN", "reason": "SPOT_FUNDING_NOT_ALIGNED"}
+        accrual = {k:D(v["realtime_delta"])+D(v["rewards_paid"]) for k,v in flexible["activity"].items()}
     start, end = opening.instruments, closing.instruments
     if start is not None and end is not None:
         activity = [e for e in events if e.kind in ACTIVITY and not e.included_in_event_ref]
@@ -87,8 +95,9 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
                 if units > 0:
                     buys += units*b.price + trade.native_amount
             else:
-                if a.quantity+delta == b.quantity:
-                    gross = (b.native_value-a.native_value+proceeds)*b.fx_rate
+                reward = accrual.get("BTC", ZERO) if key == "BTC:CRYPTO" else ZERO
+                if a.quantity+delta+reward == b.quantity:
+                    gross = (b.native_value-a.native_value+proceeds-reward*b.price)*b.fx_rate
                     fx = a.native_value*(b.fx_rate-a.fx_rate)+proceeds_cny-proceeds*b.fx_rate
                     opening_price_effect=a.quantity*(b.price-a.price)*b.fx_rate
                     execution_quantity_effect=(delta*b.price+proceeds)*b.fx_rate
@@ -105,11 +114,16 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
                         opening_quantity_price_effect=str(opening_price_effect),
                         execution_quantity_effect=str(execution_quantity_effect),
                         market_value_rounding_effect=str(value_rounding), new_buy_price_effect=str(buys*b.fx_rate),
-                        quantity_change=str(delta), signed_execution_proceeds_native=str(proceeds),
-                        covered_contribution=str(gross+fx),
+                        quantity_change=str(delta+reward), signed_execution_proceeds_native=str(proceeds),
+                        covered_contribution=str(gross+fx+reward*b.price*b.fx_rate),
                         proof="BROKER_SALES_AT_CLOSING_FX" if sales else
                               "EXECUTION_QUANTITY_BRIDGE" if trades else "UNCHANGED_INVENTORY",
                         event_refs=[ref for ref, _, _ in sales] or [e.event_ref for e in trades], qualification="CONDITIONAL_PRICE_AND_FX_ONLY"))
+                    if reward:
+                        parts[-1].update(proof="FLEXIBLE_NATIVE_QUANTITY_BRIDGE",
+                                         reward_quantity=str(reward),
+                                         reward_contribution=str(reward*b.price*b.fx_rate),
+                                         qualification="CONDITIONAL_PRICE_FX_AND_NATIVE_REWARDS")
                     continue
             gaps.append(key)
     elif opening.instruments is not None or closing.instruments is not None:
@@ -149,7 +163,17 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
                     if exchanges and all(e.get("fx_pair_ref") for e in exchanges):
                         conversion_effect=sum((D(e["amount"])*closing.fx_rates[e["currency"]]
                                                for e in exchanges),ZERO)
+    if accrual:
+        # Only the opening cash exposure has a pure FX contribution. Execution,
+        # FX and timing differences without separate proof stay in the residual.
+        cash_fx = opening.native_balances["USDT"]*(closing.fx_rates["USDT"]-opening.fx_rates["USDT"])
     categories = defaultdict(lambda: ZERO)
+    if accrual:
+        categories["CASH"] += accrual["USDT"]*closing.fx_rates["USDT"]
+        # Only receipted deposits reach this account's row. Internal subscriptions
+        # and redemptions do not give rise to a CNY flow.
+        cash_fx += sum((D(f["native_amount"])*closing.fx_rates["USDT"] for f in flexible["deposit_legs"]), ZERO)
+        cash_fx -= sum((value for _, value in row.flows), ZERO)
     for item in parts:
         categories[item["category"]] += D(item["covered_contribution"])
     if cash_fx is not None:
@@ -177,6 +201,8 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
             "evidence_refs":list(row.evidence_refs)+proof,"opening_value":str(row.opening),"closing_value":str(row.closing),
             "net_investment_gain":str(gain), "instruments":parts,
             "categories":{k:str(v) for k,v in sorted(categories.items())},
+            **({"flexible_cash_reward_contribution": str(accrual["USDT"]*closing.fx_rates["USDT"])}
+               if accrual else {}),
             "cash_fx_contribution":str(cash_fx) if cash_fx is not None else None,
             "booked_income_and_charges":booked_income,
             "internal_currency_conversion_contribution":str(conversion_effect) if conversion_effect is not None else None,
