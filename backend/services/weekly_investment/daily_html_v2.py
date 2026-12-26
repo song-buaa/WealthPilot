@@ -389,6 +389,11 @@ def investment(document, cutoff):
         quality_note="历史日界估值、资金本金及应计证据尚未完整，不将观察资产变化视为收益。"
         missing_names=[ACCOUNTS.get(key,key) for key,row in ac.items() if row.get("reason")]
         if missing_names:quality_note+="当日期间收益缺证："+ "、".join(missing_names)+"。"
+    spot = ac.get("BINANCE_SPOT", {})
+    if (spot.get("flexible_reference") or {}).get("quantity_bridge") == "RECONCILED_CONDITIONAL_SCOPE":
+        quality_note += (" 币安按现货与同户 BTC、USDT 活期底层余额估算，申赎抵销，奖励已含在余额中。"
+                         "份额与价格取样时间有差异，假设无遗漏净本金；独立合约账户未纳入。")
+        quality_note += " 现货取近界观察，USDT 按美元平价，末段资金记录覆盖有限。"
     proxy = "NEW_YORK_DAILY_NAV_PROXY"
     ibkr_estimate = ac.get("IBKR", {}).get("conditional_estimate") or {}
     ibkr_formal = (src.get("IBKR") or {}).get("performance") or {}

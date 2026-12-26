@@ -1,6 +1,6 @@
 """Generate the two daily V2 HTML drafts from closed, qualified evidence."""
 from contextlib import closing
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from html import escape
 from html.parser import HTMLParser
 import logging
@@ -49,9 +49,70 @@ class ReportText(HTMLParser):
         return "\n".join(line.strip() for line in "".join(self.parts).splitlines() if line.strip()) + "\n"
 
 
-def draft(service, kind, cutoff, source):
+def _coverage(metrics):
+    """Compare business qualifications, never changing presentation, clocks or prices."""
+    covered = set()
+    for window in ("report", "week_to_date", "month_to_date"):
+        data = metrics.get(window) or {}
+        for group in data.get("sources", []):
+            for field in ("coverage", "principal_coverage", "attribution_coverage"):
+                grade = group.get(field)
+                if grade in ("PARTIAL", "COMPLETE"):
+                    covered.add((window, group["source"], field))
+                if grade == "COMPLETE":
+                    covered.add((window, group["source"], field, grade))
+        ref = data.get("decision_reference") or {}
+        for account in ref.get("accounts", []):
+            estimate = account.get("conditional_estimate") or {}
+            for metric in ("net_investment_gain", "modified_dietz"):
+                fact = estimate.get("performance", {}).get(metric) or {}
+                if fact.get("value") is not None:
+                    covered.add((window, account["source"], metric))
+                    if fact.get("status") == "KNOWN":
+                        covered.add((window, account["source"], metric, "KNOWN"))
+            if (account.get("flexible_reference") or {}).get("quantity_bridge") == "RECONCILED_CONDITIONAL_SCOPE":
+                covered.add((window, account["source"], "wallet"))
+        for portfolio, key in ((data.get("portfolio"), "net_investment_gain"),
+                               (ref.get("decision_portfolio"), "conditional_six_source_net_gain")):
+            if ((portfolio or {}).get(key) or {}).get("value") is not None:
+                covered.add((window, "portfolio", key))
+        if any((r.get("conditional_estimate") or {}).get("assumptions")
+               and "BROKER_NET_LIQUIDATION_BJT_OBSERVATION" in r["conditional_estimate"]["assumptions"]
+               for r in ref.get("accounts", [])):
+            covered.add((window, "IBKR", "BOUND_NAV"))
+        activity = data.get("trade_activity") or {}
+        if activity.get("status") == "COMPLETE":
+            covered.add((window, "trades", "complete"))
+        for fill in activity.get("executions", []):
+            if fill.get("event_ref"):
+                covered.add((window, "execution", fill["event_ref"]))
+                for name in ("realized_pnl", "buy_since_fill_pnl"):
+                    if isinstance(fill.get(name), dict) and fill[name].get("amount") is not None:
+                        covered.add((window, fill["event_ref"], name))
+        for item in activity.get("coverage", []):
+            if item.get("status") in ("COMPLETE", "PARTIAL"):
+                covered.add((window, "trade_coverage", item["source"]))
+            if item.get("status") == "COMPLETE":
+                covered.add((window, "trade_complete", item["source"]))
+    return covered
+
+
+def _waiting(metrics):
+    primary = metrics["report"]
+    if not primary.get("sources"):
+        return ((primary.get("portfolio") or {}).get("net_investment_gain") or {}).get("value") is None
+    accounts = (primary.get("decision_reference") or {}).get("accounts", [])
+    return (len(accounts) != 6 or any(not a.get("conditional_estimate") for a in accounts)
+            or (primary.get("trade_activity") or {}).get("status") != "COMPLETE"
+            or not ((primary.get("decision_reference") or {}).get("decision_portfolio") or {}).get(
+                "conditional_six_source"))
+
+
+def draft(service, kind, cutoff, source, *, slot=None):
     qualified = source_qualification(kind, service.portfolio_id, cutoff, source)
     existing = service.latest(kind, cutoff)
+    natural = kind == "investment" and slot is not None
+    parent = None
     if existing is not None:
         # Do not replace a user-edited, reviewed, or already archived revision.
         document = existing["document"]
@@ -59,7 +120,14 @@ def draft(service, kind, cutoff, source):
                 and document.get("evidence") == qualified["required_evidence"]
                 and document.get("metrics") == qualified["required_metrics"]):
             return existing, "REUSED"
-        raise ValueError("DAILY_REPORT_EXISTING_VERSION")
+        if not natural or slot < 28 or not service.natural_parent(cutoff):
+            raise ValueError("DAILY_REPORT_EXISTING_VERSION")
+        if (document.get("template_version") != CURRENT_TEMPLATES[kind]
+                or not _coverage(document["metrics"]) < _coverage(qualified["required_metrics"])):
+            return existing, "NO_IMPROVEMENT"
+        parent = existing["fingerprint"]
+    elif natural and slot < 25 and _waiting(qualified["required_metrics"]):
+        raise ValueError("WAITING_FOR_CLOSED_EVIDENCE")
     document = dict(markdown="待审阅日报", metrics=qualified["required_metrics"],
                     charts=source["document"]["charts"] if kind == "wealth" else [],
                     evidence=qualified["required_evidence"], template_version=CURRENT_TEMPLATES[kind])
@@ -68,7 +136,8 @@ def draft(service, kind, cutoff, source):
     document["markdown"] = companion.markdown()
     # Bind validation to precisely the source used to render this immutable draft.
     service.source_reader_html = lambda requested_kind, day: source if (requested_kind, day) == (kind, cutoff) else None
-    return service.preview(kind, cutoff, document), "CREATED"
+    return service.preview(kind, cutoff, document, expected_parent=parent, natural=natural), (
+        "SUPPLEMENTED" if parent else "CREATED")
 
 
 def run(database, contract, *, now=None):
@@ -99,7 +168,7 @@ def run(database, contract, *, now=None):
             if config != read_config(folder, pid) or load_contract(contract)["portfolio_id"] != pid:
                 raise ValueError("DAILY_REPORT_SCOPE_CHANGED")
             with closing(ReportWorkflow(config["root"], pid, DEFAULT_QUOTA)) as service:
-                record, action = draft(service, kind, cutoff, source)
+                record, action = draft(service, kind, cutoff, source, slot=local.minute)
             result[kind] = {"action": action, "status": record["status"], "revision": record["revision"],
                             "fingerprint": record["fingerprint"], "sha256": record["document"]["html_artifact"]["sha256"]}
             LOG.info("Daily HTML %s %s %s revision=%s sha256=%s at=%s", cutoff, kind, action,
@@ -109,6 +178,21 @@ def run(database, contract, *, now=None):
             reason = str(exc) if re.fullmatch(r"[A-Z][A-Z0-9_]{2,100}", str(exc)) else type(exc).__name__
             result[kind] = {"action": "NOT_READY", "error": reason}
             LOG.warning("Daily HTML %s %s unavailable (%s)", cutoff, kind, reason)
+    # One bounded previous daily window. The regular 22:00 read can supply
+    # yesterday's NY close. Sunday has no daily draft of its own.
+    if local.minute == 28:
+        prior = cutoff - timedelta(days=2 if local.weekday() == 0 else 1)
+        if prior >= date.fromisoformat(config["auto_daily_html_first_cutoff"]):
+            try:
+                with closing(ReportWorkflow(config["root"], pid, DEFAULT_QUOTA)) as service:
+                    if service.natural_parent(prior):
+                        source = read_report_inputs(database, pid, prior, database_contract=contract, html=True)
+                        if config != read_config(folder, pid) or load_contract(contract)["portfolio_id"] != pid:
+                            raise ValueError("DAILY_REPORT_SCOPE_CHANGED")
+                        record, action = draft(service, "investment", prior, source, slot=local.minute)
+                        LOG.info("Daily HTML previous %s %s revision=%s", prior, action, record["revision"])
+            except Exception as exc:
+                LOG.warning("Daily HTML prior evidence check %s unavailable (%s)", prior, type(exc).__name__)
     return result
 
 

@@ -121,7 +121,7 @@ def source_qualification(kind, portfolio_id, cutoff, source):
 
 
 class WorkflowFiles(ReportFiles):
-    NAME_PATTERN = r"(?:draft\.json|confirmation\.json|record\.json|\.pending-[a-f0-9]{32})"
+    NAME_PATTERN = r"(?:draft\.json|natural\.json|confirmation\.json|record\.json|\.pending-[a-f0-9]{32})"
 
 
 class ReportWorkflow(Archive):
@@ -232,7 +232,18 @@ class ReportWorkflow(Archive):
                 return entry
         return None
 
-    def preview(self, kind, cutoff, document, *, expected_parent=None):
+    def natural_parent(self, cutoff):
+        """Only the job's own still-unreviewed first investment draft may be supplemented."""
+        head = self.latest("investment", cutoff)
+        if not head or head["status"] != "REVIEWING" or head["revision"] != 1:
+            return None
+        with self._files("investment", cutoff, 1) as files:
+            if self._read(files, "natural.json") == {"origin": "daily_report_workflow_html",
+                                                    "fingerprint": head["fingerprint"]}:
+                return head
+        return None
+
+    def preview(self, kind, cutoff, document, *, expected_parent=None, natural=False):
         if not isinstance(document, dict) or set(document) != {
                 "markdown", "metrics", "charts", "evidence", "template_version"}:
             raise ReportWorkflowError("INVALID_DOCUMENT")
@@ -253,6 +264,8 @@ class ReportWorkflow(Archive):
         with self.files.locked():
             head = self.latest(kind, cutoff)
             parent = head["fingerprint"] if head else None
+            if natural and (kind != "investment" or (head and not self.natural_parent(cutoff))):
+                raise ReportWorkflowError("NATURAL_PARENT_PROTECTED")
             self._validate_source(kind, cutoff, document)
             if kind == "plan":
                 self._dependencies(kind, cutoff, document)
@@ -270,6 +283,9 @@ class ReportWorkflow(Archive):
             draft["fingerprint"] = digest(draft)
             with self._files(kind, cutoff, revision, create=True) as files:
                 self._write(files, "draft.json", draft)
+                if natural and revision == 1:
+                    self._write(files, "natural.json", {"origin": "daily_report_workflow_html",
+                                                       "fingerprint": draft["fingerprint"]})
             return self.read(kind, cutoff, revision)
 
     def _dependencies(self, kind, cutoff, document):

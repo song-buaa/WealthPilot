@@ -85,7 +85,7 @@ def _valid_earn_parameters(path, params):
     if path == EARN_PREFIX + "personalLeftQuota":
         product = params.get("productId")
         return set(params) == {"productId"} and isinstance(product, str) and bool(re.fullmatch(r"USDT[A-Za-z0-9_-]{1,60}", product))
-    if set(params) != EARN_PARAMS[path] or params["asset"] != "USDT":
+    if set(params) != EARN_PARAMS[path] or params["asset"] not in ("USDT", "BTC"):
         return False
     if any(type(params[k]) is not int for k in ("current", "size")) or not 1 <= params["current"] <= 20 or not 1 <= params["size"] <= 100:
         return False

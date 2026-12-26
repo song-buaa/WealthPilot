@@ -12,16 +12,15 @@ from .period_close import _previous_close
 from .period_estimates import owner_digest
 from .period_inputs import _opaque
 from .sources import number, timestamp
-from .weekly_returns import DAY, INVALID, Row, boundary
+from .weekly_returns import DAY, INVALID, Row, boundary, daily_window, fx, principal
 
 NY = ZoneInfo("America/New_York")
 
 
-
-def _statement(folder, owner, entry):
+def _statement(folder, owner, entry, *, span=False):
     """Only the exact original activity statement behind the same-account daily row."""
     native, _ = owner
-    if entry.flow != 0:
+    if entry.flow < 0 or not span and entry.flow != 0:
         raise ValueError("IBKR_FLOW_REQUIRES_EXPLICIT_BRIDGE")
     body = _read(folder.parent / "data" / "ibkr-flex-private" / (entry.sha + ".xml"))
     if sha256(body).hexdigest() != entry.sha:
@@ -46,7 +45,8 @@ def _statement(folder, owner, entry):
         currency = row.get("currency")
         if (row.tag != "CashReportCurrency" or not currency or currency in currencies
                 or any(D(number(row.get(field))) != 0 for field in (
-                    "deposits", "withdrawals", "accountTransfers", "internalTransfers", "paxosTransfers"))):
+                    "withdrawals", "accountTransfers", "internalTransfers", "paxosTransfers"))
+                or not span and D(number(row.get("deposits"))) != 0):
             raise ValueError("IBKR_PRINCIPAL_OR_SCOPE_UNKNOWN")
         currencies.add(currency)
     if "BASE_SUMMARY" not in currencies or len(currencies) < 2:
@@ -56,20 +56,24 @@ def _statement(folder, owner, entry):
     for line in funds:
         code = line.get("activityCode")
         if line.tag != "StatementOfFundsLine" or not (code in {"SELL", "BUY", "DIV", "FRTAX", "FOREX"}
+                or span and code == "DEP"
                 or (code == "ADJ" and line.get("activityDescription") == "FX Translations P&L"
                     and line.get("levelOfDetail") == "BaseCurrency")):
             raise ValueError("IBKR_UNEXPLAINED_FUNDS")
     return statement
 
 
-def _closed_tail(day, last, latest):
-    """Only an NY holiday at a near-boundary observation with all held venues closed."""
-    if not last.near_boundary or not last.positions or latest != day-DAY:
+def _closed_tail(day, last, latest, *, span=False):
+    """Only an NY holiday or weekend at an observation with all held venues closed."""
+    if (not span and not last.near_boundary) or not last.positions:
+        return False
+    if not 1 <= (day - latest).days <= (3 if span else 1):
         return False
     venues = {"US": "XNYS", "LSE": "XLON"}
     for symbol in last.positions:
         venue = venues.get(symbol.rpartition(":")[2])
-        if not venue or not _previous_close(venue, day+DAY):
+        close = venue and _previous_close(venue, day+DAY)
+        if not close or span and close[0] != latest:
             return False
     return True
 
@@ -163,14 +167,204 @@ def _bridge(period, first, last, events, book, statements, closed_tail):
     return entries
 
 
-def ibkr_activity_row(session, pid, folder, owner, period, first, last, events, *, activity=None):
-    """One-day conditional reference only. A missing session is never a zero-flow fact."""
+def _identity_map(obs):
+    held = {}
+    for symbol, qty in obs.positions.items():
+        lot = obs.mark.instruments[symbol]
+        if (not lot.identity or not lot.identity.isdecimal() or lot.identity in held
+                or lot.quantity != qty or lot.currency != "USD"):
+            raise ValueError("IBKR_POSITION_NOT_BOUND")
+        held[lot.identity] = qty
+    return held
+
+
+def _reconcile_day(statement, row, prior_nav, positions, balances, facts, book, lines, period, names):
+    """Reconcile gross native funding, each execution, and daily inventory, not just total NAV."""
+    day = statement.get("toDate")
+    nav, = statement.findall("ChangeInNAV")
+    if (nav.get("currency") != "USD" or nav.get("fromDate") != day or nav.get("toDate") != day
+            or D(number(nav.get("endingValue"))) != row.nav
+            or D(number(nav.get("depositsWithdrawals"))) != row.flow
+            or prior_nav is not None and D(number(nav.get("startingValue"))) != prior_nav):
+        raise ValueError("IBKR_DAILY_BREAK")
+    funds = [line for line in statement.find("StmtFunds") if line.get("activityCode") == "DEP"]
+    if len(funds) != int(row.flow > 0):
+        raise ValueError("IBKR_GROSS_FUNDING_COUNT")
+    for line in funds:
+        if (line.get("levelOfDetail") != "BaseCurrency" or line.get("currency") != "USD"
+                or D(number(line.get("amount"))) != row.flow):
+            raise ValueError("IBKR_DEPOSIT_CONFLICT")
+    opening = dict(balances)
+    deposits = defaultdict(D)
+    if prior_nav is not None:
+        transactions, = statement.findall("CashTransactions")
+        trades, = statement.findall("Trades")
+        for item in [*transactions, *trades]:
+            stamp = datetime.fromisoformat(timestamp(item.get("dateTime"), "America/New_York"))
+            bjt_day = stamp.astimezone(BJT).date()
+            ccy = item.get("currency")
+            if (not boundary(period.start) <= stamp < boundary(period.end)
+                    or item.get("reportDate") != day or ccy not in balances
+                    or not row.day-DAY <= stamp.astimezone(NY).date() <= row.day or not row.day <= bjt_day <= row.day+DAY):
+                raise ValueError("IBKR_CLOCK_OR_CURRENCY")
+            if item.tag == "Trade":
+                raw_id = item.get("ibExecID")
+                key = _opaque("IBKR", book.account_ref, raw_id)
+                event = facts.pop(key)
+                qty, proceeds = D(number(item.get("quantity"))), D(number(item.get("proceeds")))
+                gross = -qty * D(number(item.get("tradePrice"), positive=True))
+                fee = D(number(item.get("ibCommission")))
+                if (not raw_id or event.event_at != stamp or event.business_date != bjt_day
+                        or item.get("tradeDate") != day or item.get("buySell") != event.direction
+                        or item.get("levelOfDetail") != "EXECUTION" or item.get("transactionType") != "ExchTrade"
+                        or item.get("origTradeID") not in ("", "0", None)
+                        or item.get("ibCommissionCurrency") != event.commission_currency or event.currency != ccy
+                        or event.quantity != abs(qty) or not qty or event.direction != ("BUY" if qty > 0 else "SELL")
+                        or D(number(item.get("multiplier"))) != 1 or D(number(item.get("taxes"))) != 0
+                        or abs(gross) != event.native_amount or abs(gross-proceeds) > D("0.000000001")
+                        or fee > 0 or -fee != event.commission):
+                    raise ValueError("IBKR_TRADE_CONFLICT")
+                if event.kind == "FX_CONVERSION" and item.get("assetCategory") == "CASH":
+                    base, quote = item.get("symbol").split(".")
+                    if (base == quote or quote != ccy or base not in balances
+                            or item.get("ibCommissionCurrency") != ccy or fee or D(number(item.get("netCash")))):
+                        raise ValueError("IBKR_FX_CONFLICT")
+                    legs = [("FX_BASE", base, qty), ("FX_QUOTE", quote, proceeds)]
+                elif event.kind == "EXECUTION" and item.get("assetCategory") == "STK":
+                    conid = item.get("conid")
+                    if (ccy != "USD" or event.commission_currency != ccy or event.taxes != 0
+                            or not conid or conid not in positions or event.instrument_ref != names[conid]
+                            or proceeds != gross or proceeds+fee != D(number(item.get("netCash")))):
+                        raise ValueError("IBKR_NET_CASH_CONFLICT")
+                    positions[conid] += qty
+                    legs = [("SALE_CREDIT" if qty < 0 else "BUY_DEBIT", ccy, proceeds), ("FEE", ccy, fee)]
+                else:
+                    raise ValueError("IBKR_SCOPE")
+            elif item.tag == "CashTransaction" and item.get("levelOfDetail") == "DETAIL":
+                raw_id = item.get("transactionID")
+                if not raw_id:
+                    raise ValueError("IBKR_NO_ID")
+                value = D(number(item.get("amount")))
+                if item.get("type") == "Deposits/Withdrawals":
+                    event = facts.pop(_opaque("IBKR", book.account_ref, raw_id))
+                    if (event.kind != "EXTERNAL_CASH" or event.direction != "IN" or event.currency != ccy
+                            or event.business_date != bjt_day or bjt_day != row.day or event.event_at != stamp
+                            or event.native_amount != value or value <= 0):
+                        raise ValueError("IBKR_FUNDING_CONFLICT")
+                    deposits[ccy] += value
+                    balances[ccy] += value
+                    continue  # Retain the original signed flow once, never as income.
+                kind = {"Dividends": "DIVIDEND", "Withholding Tax": "TAX"}[item.get("type")]
+                if not value or (kind == "DIVIDEND") != (value > 0):
+                    raise ValueError("IBKR_INCOME_CONFLICT")
+                key = _opaque("IBKR", book.account_ref, "cash", raw_id)
+                legs = [(kind, ccy, value)]
+            else:
+                raise ValueError("IBKR_ACTIVITY_UNKNOWN")
+            for kind, currency, amount in legs:
+                balances[currency] += amount
+                lines.append(dict(kind="FX_LEG" if kind.startswith("FX_") else kind,
+                                  fx_pair_ref=key if kind.startswith("FX_") else None,
+                                  event_ref=f"{key}:{kind}", currency=currency,
+                                  amount=str(amount), event_at=stamp.isoformat(), business_date=bjt_day.isoformat()))
+    report = {x.get("currency"): x for x in statement.find("CashReport")}
+    if (D(number(report.pop("BASE_SUMMARY").get("deposits"))) != row.flow or set(report) != balances.keys()
+            or (row.flow > 0) != bool(deposits)):
+        raise ValueError("IBKR_CASH_COVERAGE")
+    for ccy, item in report.items():
+        closing = D(number(item.get("endingCash")))
+        if (item.get("fromDate") != day or item.get("toDate") != day
+                or D(number(item.get("deposits"))) != deposits[ccy]
+                or (prior_nav is not None and (abs(closing-balances[ccy]) > D("0.00000001")
+                    or D(number(item.get("startingCash"))) != opening[ccy]))):
+            raise ValueError("IBKR_DAILY_CASH_BREAK")
+        balances[ccy] = closing
+    inventory = {}
+    group, = statement.findall("OpenPositions")
+    for item in group:
+        key = item.get("conid")
+        if (item.tag != "OpenPosition" or key in inventory or item.get("levelOfDetail") != "SUMMARY"
+                or item.get("assetCategory") != "STK" or item.get("reportDate") != day
+                or item.get("currency") != "USD" or D(number(item.get("multiplier"))) != 1):
+            raise ValueError("IBKR_HOLDING_UNKNOWN")
+        inventory[key] = D(number(item.get("position")))
+    if inventory != positions:
+        raise ValueError("IBKR_HOLDING_BREAK")
+
+
+def _session_tail(session, pid, folder, owner, period, first, last, events, proxy, activity):
+    """A reconciled NY opening proxy and a new BJT observation across a closed-market tail."""
+    from services.broker_sync.snowball.midnight import PUBLICATION_WINDOW
+    _, book = owner
+    window = daily_window(book, period)
+    if (not window or window.period.end >= period.end or not proxy or not proxy.complete
+            or any(window.period.end <= x.day < period.end for x in book.daily)
+            or first.net_value_certified or not last.near_boundary
+            or not first.mark.instruments or not last.mark.instruments
+            or first.mark.evidence_refs == last.mark.evidence_refs):
+        return None
+    opened = datetime.fromisoformat(first.observed_at).replace(tzinfo=timezone.utc)
+    closed = datetime.fromisoformat(last.observed_at).replace(tzinfo=timezone.utc)
+    start, end = boundary(period.start), boundary(period.end)
+    if (not start-timedelta(hours=4) <= opened < start or not end <= closed < end+PUBLICATION_WINDOW
+            or opened.astimezone(NY).date() != start.astimezone(NY).date()
+            or closed.astimezone(NY).date() != end.astimezone(NY).date()
+            or not _closed_tail(opened.astimezone(NY).date(), first, window.opening_date, span=True)
+            or not _closed_tail(closed.astimezone(NY).date(), last, window.closing_date, span=True)):
+        return None
+    days = sorted((x for x in book.daily if window.opening_date <= x.day < period.end), key=lambda x: x.day)
+    if (not days or len({x.day for x in days}) != len(days) or days[-1].day != window.closing_date
+            or proxy.evidence_refs != (days[0].sha,) or proxy.amount != window.opening*first.mark.fx_rates["USD"]
+            or first.cash.keys() != last.cash.keys()):
+        return None
+    facts = {e.source_event_id: e for e in events}
+    if (len(facts) != len(events) or any(not e.source_event_id or e.source_type != "IBKR" or e.quality != "FACT"
+            or e.account_ref != book.account_ref or e.included_in_event_ref or not e.event_at
+            or not opened < e.event_at < closed or not start <= e.event_at < end for e in events)):
+        return None
+    positions, balances, entries = _identity_map(first), dict(first.cash), []
+    names = {lot.identity: name for name, lot in first.mark.instruments.items()}
+    previous = None
+    for row in days:
+        statement = _statement(folder, owner, row, span=True)
+        _reconcile_day(statement, row, previous, positions, balances, facts, book, entries, period, names)
+        if previous is None and any(abs(balances[k]-first.cash[k]) > D(".005") for k in balances):
+            return None
+        previous = row.nav
+    if (facts or positions != _identity_map(last)
+            or names != {lot.identity: name for name, lot in last.mark.instruments.items()}
+            or any(abs(balances[k]-last.cash[k]) > D(".005") for k in balances)
+            or len({i["event_ref"] for i in entries}) != len(entries)):
+        return None
+    flows = principal(book, window.period, window, lambda day: fx(session, pid, {"IBKR": owner}, day), events)
+    refs = tuple(sorted({*first.mark.evidence_refs, *last.mark.evidence_refs, *window.evidence,
+                         *(e.event_ref for e in events)}))
+    flags = ("NY_OPEN_NAV_PROXY_BJT_NEAR_CLOSE", "NEW_YORK_DAILY_NAV_PROXY",
+             "HOLIDAY_TAIL_PRINCIPAL_UNVERIFIED", "UNOBSERVED_OFFSETTING_MOVEMENTS_NOT_CERTIFIED",
+             "NEAR_BOUNDARY_OBSERVATION_NOT_EFFECTIVE_AT_CUTOFF", "NATIVE_CASH_AND_QUANTITY_RECONCILED")
+    if activity is not None:
+        observed = [dict(kind="DEPOSIT", event_ref=e.event_ref, currency=e.currency, amount=str(e.native_amount),
+                         event_at=e.event_at.isoformat(), business_date=e.business_date.isoformat())
+                    for e in events if e.kind == "EXTERNAL_CASH"]
+        activity.update(entries=entries+observed, principal=observed, unresolved=[], evidence_refs=list(refs),
+                        qualification="CASH_CHECK_ONLY_NOT_ADDITIONAL_PNL")
+    return Row("IBKR", proxy.amount, last.mark.amount, flows,
+               "纽约期初日结参考与同户休市持仓现金已核；期末北京日界附近新净值；尾段仅假设无未记本金",
+               refs, flags, principal_reconciled=False)
+
+
+def ibkr_activity_row(session, pid, folder, owner, period, first, last, events, *, activity=None, opening_proxy=None):
+    """Conditional reference only. A missing session is never a zero-flow fact."""
     try:
         account, book = owner
-        if (period.end != period.start+DAY or book.source != "IBKR" or book.portfolio_id != pid
+        if (book.source != "IBKR" or book.portfolio_id != pid
                 or owner_digest(pid, "IBKR", account, book.account_ref) != book.owner_digest
                 or not first or not last or first.run_id == last.run_id
-                or not first.net_value_certified or not last.net_value_certified or not last.near_boundary
+                or not last.net_value_certified or not last.near_boundary):
+            return None
+        if period.end > period.start+DAY:
+            return _session_tail(session, pid, folder, owner, period, first, last, events, opening_proxy, activity)
+        if (period.end != period.start+DAY or not first.net_value_certified
                 or any(e.kind in ("CASH_TRANSFER", "EXTERNAL_CASH", "SECURITY_TRANSFER", "SCOPE_CHANGE")
                        for e in events)):
             return None
@@ -199,5 +393,5 @@ def ibkr_activity_row(session, pid, folder, owner, period, first, last, events, 
                             qualification="CASH_CHECK_ONLY_NOT_ADDITIONAL_PNL")
         return Row("IBKR", first.mark.amount, last.mark.amount, (), label,
                    refs, flags, principal_reconciled=not closed_tail)
-    except INVALID + (ImportError,):
+    except INVALID + (ImportError, IndexError):
         return None

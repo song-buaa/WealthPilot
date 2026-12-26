@@ -39,14 +39,16 @@ def _identity(endpoint, row):
     return (endpoint, str(product or ""), str(identity))
 
 
-def _page(client, endpoint, params):
+def _page(client, endpoint, params, *, asset="USDT"):
+    if asset not in ("USDT", "BTC"):
+        raise ValueError("BINANCE_EARN_SCOPE_INVALID")
     rows, digests = [], []
     identities = set()
     identity_unverified = False
     previous_unidentified = set()
     expected = None
     for current in range(1, 21):
-        result = client.get(EARN_PREFIX + endpoint, {**params, "asset": "USDT", "current": current, "size": 100})
+        result = client.get(EARN_PREFIX + endpoint, {**params, "asset": asset, "current": current, "size": 100})
         if not isinstance(result, dict) or type(result.get("total")) is not int or not isinstance(result.get("rows"), list):
             raise ValueError("BINANCE_EARN_RESPONSE_INVALID")
         if expected is None:
@@ -55,7 +57,7 @@ def _page(client, endpoint, params):
             raise ValueError("BINANCE_EARN_PAGE_CONFLICT")
         unidentified_page = set()
         for row in result["rows"]:
-            if not isinstance(row, dict) or row.get("asset") != "USDT":
+            if not isinstance(row, dict) or row.get("asset") != asset:
                 raise ValueError("BINANCE_EARN_SCOPE_INVALID")
             identity = _identity(endpoint, row)
             if identity is None:
@@ -155,6 +157,26 @@ def collect(client, *, start_ms=None, end_ms=None):
     result["rate_limited"] = any(page.get("reason") == "BINANCE_RATE_LIMITED" for page in result["endpoints"].values())
     result["retry_after_seconds"] = client.retry_after if result["rate_limited"] else None
     return result
+
+
+def collect_btc(client, usdt):
+    """A separate, narrow BTC receipt under the same verified signed USDT cron.
+
+    Do not repeat identity/time GETs, fetch a quota, or mingle Earn projections.
+    """
+    if (usdt.get("qualification") != "OBSERVATION_ONLY" or usdt.get("rate_limited")
+            or usdt.get("scope") != "USDT_FLEXIBLE_ONLY"):
+        raise ValueError("BINANCE_EARN_IDENTITY_UNVERIFIED")
+    endpoints = {}
+    for route in ("list", "position"):
+        endpoints[route] = _page(client, route, {}, asset="BTC")
+    end = client.exchange_time_ms()
+    window = {"startTime": end - 30*86400000 + 1, "endTime": end}
+    for route in ("history/rewardsRecord", "history/subscriptionRecord", "history/redemptionRecord"):
+        params = {**window, "type": "ALL"} if route == "history/rewardsRecord" else window
+        endpoints[route] = _page(client, route, params, asset="BTC")
+    return dict(scope="BTC_FLEXIBLE_ONLY", qualification="OBSERVATION_ONLY",
+                history_window_ms=window, endpoints=endpoints)
 
 
 def read_reference(connection, portfolio_id, account_id, *, start_ms=None, end_ms=None):

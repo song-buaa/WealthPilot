@@ -134,3 +134,76 @@ def test_non_session_tail_never_certifies_principal_or_missing_ordinary_day(monk
     last.cash["USD"]-=D('0.001')
     monkeypatch.setattr(bridge,"_previous_close",lambda *_:None)
     assert row() is None
+
+
+def test_cross_session_deposit_reference_requires_distinct_boundary_and_complete_daily_bridge(monkeypatch):
+    first, last = obs(19, 1, 2), obs(25, 1, 5)
+    first.net_value_certified = first.near_boundary = False
+    first.observed_at = "2026-12-19T14:00:25"
+    first.mark.fx_rates = {"USD": D(6)}
+    last.mark.evidence_refs = ("latest",)
+    last.mark.amount = D(760)
+    for endpoint in (first, last):
+        endpoint.mark.instruments["ABC:US"].quantity = D(1)
+    span = Period(start=date(2026, 12, 20), end=DAY+bridge.DAY)
+    book = N(**vars(OWNER[1]), reviewed=[])
+    book.daily = []
+    statements = {}
+    for day in (18, 21, 22, 23, 24):
+        raw = f"202612{day}"
+        doc = fromstring(activity_xml(raw)).find("FlexStatements/FlexStatement")
+        flow = 3 if day == 21 else 0
+        prior = 100 if day <= 21 else 120
+        nav = 100 if day == 18 else 120
+        book.daily.append(N(day=date(2026,12,day), sha=f"{day:064x}", flow=D(flow), nav=D(nav)))
+        statements[day] = doc
+        doc.append(fromstring(f'<ChangeInNAV currency="USD" fromDate="{raw}" toDate="{raw}" '
+                              f'startingValue="{prior}" endingValue="{nav}" depositsWithdrawals="{flow}"/>'))
+        doc.append(fromstring(f'<OpenPositions><OpenPosition conid="11" position="1" multiplier="1" '
+                              f'assetCategory="STK" currency="USD" reportDate="{raw}" levelOfDetail="SUMMARY"/></OpenPositions>'))
+        for currency in doc.find("CashReport"):
+            currency.attrib.update(deposits=str(flow), startingCash="2" if day <= 21 else "5",
+                                   endingCash="2" if day == 18 else "5", fromDate=raw, toDate=raw)
+    statements[21].find("StmtFunds").append(fromstring(
+        '<StatementOfFundsLine activityCode="DEP" levelOfDetail="BaseCurrency" currency="USD" amount="3"/>'))
+    statements[21].find("CashTransactions").append(fromstring(
+        '<CashTransaction amount="3" transactionID="x" dateTime="20261220;20:30:00" reportDate="20261221" '
+        'currency="USD" type="Deposits/Withdrawals" levelOfDetail="DETAIL"/>'))
+    event = N(source_type="IBKR", quality="FACT", account_ref="acct", kind="EXTERNAL_CASH", direction="IN",
+              event_ref="leg", source_event_id=bridge._opaque("IBKR","acct","x"), currency="USD",
+              event_at=datetime(2026,12,21,1,30,tzinfo=timezone.utc), business_date=date(2026,12,21),
+              native_amount=D(3), cny_amount=D(18), included_in_event_ref=None)
+    proxy = N(amount=D(600), complete=True, evidence_refs=(book.daily[0].sha,))
+    monkeypatch.setattr(bridge, "_statement", lambda _, owner, row, **kw: statements[row.day.day])
+    monkeypatch.setattr(bridge, "fx", lambda *_: (None, None, D(6)))
+    def row(events=(event,), opening=proxy):
+        return bridge.ibkr_activity_row(None,1,None,("native",book),span,first,last,events,opening_proxy=opening)
+    result = row()
+    assert result and result.opening == 600 and result.closing == 760
+    assert result.flows == ((event.business_date,D(18)),)
+    assert "NY_OPEN_NAV_PROXY_BJT_NEAR_CLOSE" in result.assumptions and not result.principal_reconciled
+    assert not row([]) and not row([event,event]) and not row(opening=None)
+    proxy.amount += 1
+    assert not row()
+    proxy.amount -= 1
+    proxy.evidence_refs = ("unrelated",)
+    assert not row()
+    proxy.evidence_refs = (book.daily[0].sha,)
+    event.source_event_id = "different"
+    assert not row()
+    event.source_event_id = bridge._opaque("IBKR","acct","x")
+    last.cash["USD"] += D("0.01")
+    assert not row()
+    last.cash["USD"] -= D("0.01")
+    first.mark.instruments["ABC:US"].identity = "99"
+    assert not row()
+    first.mark.instruments["ABC:US"].identity = "11"
+    last.observed_at = "2026-12-25T15:55:00"
+    assert not row()
+    last.observed_at = "2026-12-25T16:00:02"
+    removed = book.daily.pop(2)
+    assert not row()
+    book.daily.insert(2,removed)
+    assert row()
+    monkeypatch.setattr(bridge, "_previous_close", lambda *_: None)
+    assert not row()

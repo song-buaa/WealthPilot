@@ -17,6 +17,7 @@ from .weekly_assets import marks
 from .decision_portfolio_scenario import external_flow_scenario
 from .decision_flow_plan import conditional_portfolio, verified_route_pairs
 from .decision_attribution import aligned_attribution
+from .flexible_reference import SCOPE as NATIVE_BRIDGE
 from .ibkr_decision_scenario import read_scenarios
 from .decision_snapshot import broker_observation, unchanged_ibkr_row, ibkr_funded_cash_row, tiger_cash_row
 from .decision_snapshot import ibkr_boundary_observation
@@ -189,6 +190,8 @@ def _manual_guojin_row(account, before, after, raw, period):
 
 def _full_portfolio(period, rows, raw):
     # Account-level conditional amounts alone cannot prove portfolio principal.
+    if any(NATIVE_BRIDGE in r.assumptions for r in rows):
+        return None
     coverage = {s.source: s.accounts for s in raw.sources}
     if set(coverage) != set(SOURCES) or set(row.source for row in rows) != set(SOURCES):
         return None
@@ -262,9 +265,10 @@ def _portfolio_reference(accounts, period, rows, raw, *, scenario_rates=None):
     account_sum = sum((Decimal(row['value']) for row in included), Decimal(0)) if all_account_estimates else None
     portfolio_gain = full.net_investment_gain.value if full else None
     scenario = None
-    if full is None and scenario_rates is not None:
+    if full is None and scenario_rates is not None and not any(NATIVE_BRIDGE in row.assumptions for row in rows):
         try:
-            scenario = external_flow_scenario(period, rows, raw, scenario_rates)
+            if not any(NATIVE_BRIDGE in row.assumptions for row in rows):
+                scenario = external_flow_scenario(period, rows, raw, scenario_rates)
         except INVALID:
             pass
     return {"period": period.model_dump(mode="json"), "currency": "CNY",
@@ -374,13 +378,15 @@ def project(session, pid, folder, result):
                 activity = {}
                 try:
                     observed = ibkr_activity_row(session, pid, folder, owners["IBKR"], period,
-                                                 first, last, owned, activity=activity)
+                                                 first, last, owned, activity=activity, opening_proxy=opening.get("IBKR"))
                 except INVALID:
                     observed = None
                 if observed is not None and activity:
                     observed_activity["IBKR"] = activity
             if observed is not None:
-                opening["IBKR"], closing["IBKR"] = first.mark, last.mark
+                if "NY_OPEN_NAV_PROXY_BJT_NEAR_CLOSE" not in observed.assumptions:
+                    opening["IBKR"] = first.mark
+                closing["IBKR"] = last.mark
                 rows = [row for row in rows if row.source != "IBKR"] + [observed]
                 notes.pop("IBKR", None)
         if "TIGER" in snapshots and len(source_accounts["TIGER"]) == 1:
@@ -549,6 +555,20 @@ def project(session, pid, folder, result):
         if spot_scope_incomplete:
             rows = [row for row in rows if row.source != 'BINANCE_SPOT']
             notes['BINANCE_SPOT'] = 'USDT活期理财边界或本金待核，原现货条件结果单列，完整账户收益暂不计算'
+        # Use one economic inventory at both boundaries. The independent
+        # observations below remain available even if principal fails.
+        flexible = None
+        if wallet and spot_scope_incomplete:
+            from .flexible_reference import combined_reference
+            bridge_row, flexible = combined_reference(
+                session, pid, *owners['BINANCE_SPOT'], period, raw.events, rates, folder,
+                (document.get("opening_boundary"), document.get("closing_boundary")))
+            if bridge_row:
+                estimate, opening['BINANCE_SPOT'], closing['BINANCE_SPOT'] = bridge_row
+                rows.append(estimate)
+                notes.pop('BINANCE_SPOT', None)
+            else:
+                notes['BINANCE_SPOT'] = '同户现货与活期底层数量、价格或本金尚未勾稽；不按凭证张数估值'
         ibkr_scenarios = ()
         if 'IBKR' in owners and len(source_accounts['IBKR']) == 1 and not any(r.source == 'IBKR' for r in rows):
             try:
@@ -576,9 +596,12 @@ def project(session, pid, folder, result):
                        "conditional_estimate": conditional, "reason": notes.get(source)}
             if source == 'BINANCE_SPOT' and wallet:
                 account['wallet_reference'] = wallet
-                if conditional is None:
-                    account['reason'] = ('现货出现理财凭证，原币观察单列；缺理财份额与日界价格、申赎本金或利息完整证明。'
-                                         '内部调拨不计外部本金，合约账户归属未核。')
+                if flexible:
+                    account['flexible_reference'] = flexible
+                    if flexible.get('quantity_bridge') == 'RECONCILED_CONDITIONAL_SCOPE':
+                        account["wallet_reference"] = {**wallet, "superseded_scope_only": True}
+                if row is not None and NATIVE_BRIDGE in row.assumptions:
+                    account['scope_limitation'] = 'SPOT_AND_BOUND_FLEXIBLE_ONLY'
             if source == 'BINANCE_SPOT' and earn_reference:
                 account['earn_boundary_reference'] = earn_reference
                 bridge = reconcile_boundary_references(session, pid, owners.get('BINANCE_SPOT'), earn_reference)
@@ -645,7 +668,8 @@ def project(session, pid, folder, result):
             aligned[source] = aligned_attribution(row,opening.get(source),closing.get(source),owned,
                 bank_detail=bank_facts.get(source,{}).get("balance_implied_reference"),
                 bound_fills=tiger_fills if source=="TIGER" else (),
-                cash_activity=observed_activity.get(source) if source in ("TIGER", "IBKR") else None)
+                cash_activity=observed_activity.get(source) if source in ("TIGER", "IBKR") else None,
+                flexible=flexible if NATIVE_BRIDGE in row.assumptions else None)
         prices, missing = [], []
         try:
             r0, r1 = rates(period.start-DAY), rates(period.end-DAY)
@@ -708,9 +732,13 @@ def project(session, pid, folder, result):
         diagnostics=[]
         try:
             pairs, registered=verified_route_pairs(session,folder,owners,period,raw,observed_activity) if len(rows)==len(SOURCES) else ([],set())
-            conditional=conditional_portfolio(period,rows,raw,
-                lambda day,currency: fx(session,pid,owners,day,currency=currency)[2] if currency!="CNY" else Decimal(1),
-                observed_activity,bank_facts,pairs,registered_routes=registered,diagnostics=diagnostics)
+            if any(NATIVE_BRIDGE in row.assumptions for row in rows):
+                diagnostics.append("SPOT_EARN_PRINCIPAL_NOT_CERTIFIED")
+                conditional=None
+            else:
+                conditional=conditional_portfolio(period,rows,raw,
+                    lambda day,currency: fx(session,pid,owners,day,currency=currency)[2] if currency!="CNY" else Decimal(1),
+                    observed_activity,bank_facts,pairs,registered_routes=registered,diagnostics=diagnostics)
         except INVALID:
             conditional=None
             diagnostics.append("CONDITIONAL_EVIDENCE_UNAVAILABLE_OR_CONFLICT")
