@@ -85,13 +85,18 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
                 proceeds_cny = proceeds*b.fx_rate
             for trade in ([] if sales else trades):
                 units = _quantity_delta(trade)
+                # The existing Spot projector may label the BTCUSDT quote USD.
+                # Only the owner-bound, already reconciled native inventory can
+                # support this alias. No synthetic fill-date CNY fact is created.
+                native_pair = bool(accrual and key == "BTC:CRYPTO" and a.currency == "USDT"
+                                   and trade.currency in ("USD", "USDT"))
                 if (trade.kind != "EXECUTION" or trade.quality != "FACT" or units is None
-                        or trade.currency != a.currency or trade.native_amount is None
-                        or trade.cny_amount is None or trade.native_amount*units >= ZERO):
+                        or (trade.currency != a.currency and not native_pair) or trade.native_amount is None
+                        or (trade.cny_amount is None and not native_pair) or trade.native_amount*units >= ZERO):
                     break
                 delta += units
                 proceeds += trade.native_amount
-                proceeds_cny += trade.cny_amount
+                proceeds_cny += trade.native_amount*b.fx_rate if native_pair else trade.cny_amount
                 if units > 0:
                     buys += units*b.price + trade.native_amount
             else:
@@ -119,6 +124,8 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
                         proof="BROKER_SALES_AT_CLOSING_FX" if sales else
                               "EXECUTION_QUANTITY_BRIDGE" if trades else "UNCHANGED_INVENTORY",
                         event_refs=[ref for ref, _, _ in sales] or [e.event_ref for e in trades], qualification="CONDITIONAL_PRICE_AND_FX_ONLY"))
+                    if accrual and trades:
+                        parts[-1]["execution_fx_basis"] = "NATIVE_USDT_LEGS_AT_CLOSING_REFERENCE_FX"
                     if reward:
                         parts[-1].update(proof="FLEXIBLE_NATIVE_QUANTITY_BRIDGE",
                                          reward_quantity=str(reward),

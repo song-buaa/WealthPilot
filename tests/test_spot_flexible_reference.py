@@ -117,3 +117,21 @@ def test_repeated_ambiguous_and_unbound_cash_fail_closed(monkeypatch):
     ref["closing"]["spot"]["BTC"] = "-1"
     ref["closing"]["inventory"]["BTC"] = ".001"
     assert reference(monkeypatch,ref,SPAN) is None
+
+
+def test_native_fill_without_cny_binds_inventory_cash_fee_and_subscription(monkeypatch):
+    ref = packet()
+    first = ref["opening"]
+    first["spot"].update(BTC=".91", USDT="11")
+    first["inventory"] = first["spot"].copy()
+    fill = NS(account_ref="opaque", kind="EXECUTION", event_ref="fill1", quality="FACT",
+              instrument_ref="BTC:CRYPTO", currency="USD", direction="BUY", source_event_id="real1",
+              native_amount=D(-1), cny_amount=None, commission_currency="BTC", commission=D(".01"),
+              quantity_delta=None, quantity=D(".1"), included_in_event_ref=None)
+    row, a, b = reference(monkeypatch, ref, SPAN, events=(fill,))
+    part = aligned_attribution(row, a, b, [fill], flexible=ref)
+    assert D(part["unexplained_difference"]) == 0
+    assert part["instruments"][0]["execution_fx_basis"] == "NATIVE_USDT_LEGS_AT_CLOSING_REFERENCE_FX"
+    assert D(part["instruments"][0]["quantity_change"]) == D(".091")
+    assert fill.cny_amount is None and not row.flows
+    assert reference(monkeypatch, packet(), SPAN, events=(fill,fill)) is None

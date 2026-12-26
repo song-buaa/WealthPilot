@@ -39,6 +39,7 @@ def _funding(folder, book, period, reference):
             or date.fromisoformat(reference["wallet_terminal_date"]) < period.end-DAY):
         raise ValueError("SPOT_UNBOUNDED_WALLET")
     cutoff = min(period.end, date.fromisoformat(reference["wallet_terminal_date"]))
+    reference["limits"] = sorted(set(reference["limits"]) | {"WALLET_ROUTES_NOT_RAW_VERIFIED_FOR_WHOLE_PERIOD"})
     if period.start >= cutoff:
         return {"facts": []}
     if reference["wallet_coverage"] == "PARTIAL_HASH_ONLY_NO_RAW_BYTES":
