@@ -212,6 +212,8 @@ def conditional_portfolio(period, rows, raw, rate, activity, bank_facts, route_p
             leg=legs.get(ref)
             if leg and leg["kind"]=="INTERNAL":
                 return reject("MISSING_INTERNAL_COUNTERLEG")
+            if leg and leg["kind"] == "UNKNOWN" and leg["source"] == "HSBC_ONE":
+                return reject("UNVERIFIED_HSBC_COUNTERLEG")
             if leg and any(other not in used_refs and other!=ref
                            and legs[other]["source"]!=r.source and legs[other]["currency"]==leg["currency"]
                            and (legs[other]["day"]==leg["day"] or legs[other]["native"]+leg["native"]==0)

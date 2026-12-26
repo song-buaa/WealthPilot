@@ -37,6 +37,13 @@ def test_multi_day_native_pair_with_different_account_fx_and_weighted_external_f
     assert conditional_portfolio(p,rows,raw,lambda *_:D(1),{}, {},()) is None
     assert conditional_portfolio(p,rows,raw,lambda *_:D(1),{}, {},pairs+pairs) is None
     assert conditional_portfolio(p,rows,raw,lambda *_:D(1),{}, {},pairs,registered_routes={"missing"}) is None
+    # Even a single unmatched bank payment cannot become known portfolio principal.
+    raw.events=(bank.model_copy(update={"transfer_scope": "UNKNOWN"}),dep)
+    one_leg=[Row("IBKR",D(100),D(101),(),"cash",("a",)) if r.source=="IBKR" else r for r in rows]
+    why=[]
+    assert conditional_portfolio(p,one_leg,raw,lambda *_:D(1),{}, {},(),diagnostics=why) is None
+    assert why==["UNVERIFIED_HSBC_COUNTERLEG"]
+    raw.events=(bank,broker,dep)
     raw.closing_boundary=N(payload=N(sources=accounts,transit=("unvalued",)))
     assert conditional_portfolio(p,rows,raw,lambda *_:D(1),{}, {},pairs) is None
 
@@ -101,3 +108,41 @@ def test_authoritative_cross_currency_requires_explicit_fx_and_reciprocal_identi
     assert D(result["performance"]["net_external_flow"]["value"])==0
     raw.events=(a.model_copy(update={"fx_ref":None}),b)
     assert conditional_portfolio(p,rows,raw,lambda *_:D(1),{}, {}) is None
+
+
+def test_bound_sale_receipts_match_each_booking_once_and_only_bridge_observed_inventory():
+    a=mark(100,2,10,5,refs=("a",))
+    b=mark(140,1,11,6,refs=("b",))
+    row=Row("TIGER",D(100),D(140),(),"test",("a","b"))
+    day=date(2026,1,5)
+    ledger=dict(entries=[dict(kind="SALE_CREDIT", amount=str(v), currency="USD", symbol="ABC",
+        source_business_date=day.isoformat(),event_ref=str(v)) for v in (4,8)],unresolved=[])
+    fills=[(dict(instrument_ref="ABC:US",event_ref=str(v),currency="USD",direction="SELL",
+            quantity=qty,business_date=day.isoformat(),source_ref="receipt"),dict(quote_quantity=str(v)))
+           for v,qty in [(4,"0.25"),(8,"0.75")]]
+    def project():
+        return aligned_attribution(row,a,b,[],cash_activity=ledger,bound_fills=fills)
+    result=project()
+    assert result["instruments"][0]["proof"]=="BROKER_SALES_AT_CLOSING_FX"
+    assert D(result["instruments"][0]["gross_price_contribution"])==18
+    assert result["evidence_refs"].count("receipt")==1
+    assert D(result["unexplained_difference"])==2
+    ledger["entries"][0]["amount"]="5"
+    assert project()["instruments"]==[]
+    ledger["entries"][0]["amount"]="4"
+    assert aligned_attribution(row,a,a,[],cash_activity=ledger,bound_fills=fills)["quality"]=="UNKNOWN"
+    fills.append(fills[0])
+    assert project()["instruments"]==[]
+
+
+def test_unsigned_flex_receipt_requires_bound_opaque_sale_credit():
+    a=mark(100,2,10,5,refs=("a",))
+    b=mark(140,1,11,6,refs=("b",))
+    row=Row("IBKR",D(100),D(140),(),"test",("a","b"))
+    trade=PeriodEvent(event_ref="sell",source_event_id="key",account_ref="a",kind="EXECUTION",
+        direction="SELL",quality="FACT",business_date=date(2026,1,5),instrument_ref="ABC:US",
+        quantity=D(1),currency="USD",native_amount=D(12),cny_amount=None)
+    ledger=dict(entries=[dict(kind="SALE_CREDIT",currency="USD",event_ref="key:SALE_CREDIT",amount="12")],unresolved=[])
+    assert aligned_attribution(row,a,b,[trade],cash_activity=ledger)["instruments"][0]["covered_contribution"]=="38"
+    ledger["entries"][0]["event_ref"]="different:SALE_CREDIT"
+    assert aligned_attribution(row,a,b,[trade],cash_activity=ledger)["instruments"]==[]

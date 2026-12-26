@@ -3,7 +3,7 @@
 Unbridged instruments, cash and net asset differences remain explicitly
 unallocated. No inferred fee, execution, or balancing instrument is created.
 """
-from collections import defaultdict
+from collections import Counter, defaultdict
 from decimal import Decimal as D
 
 from .period_performance import _quantity_delta
@@ -13,7 +13,40 @@ ACTIVITY = {"EXECUTION", "SECURITY_TRANSFER", "SCOPE_CHANGE", "CORPORATE_ACTION"
 INCOME = {"DIVIDEND", "INTEREST", "FINANCING_INTEREST", "FEE", "TAX", "INCOME_TAX"}
 
 
-def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash_activity=None):
+def _broker_sales(source, key, currency, activity, ledger, fills):
+    """Gross sale legs only, at closing FX. Receipts and bookings are not additional P&L."""
+    if not ledger or ledger["unresolved"] or any(e.instrument_ref is None for e in activity):
+        return []
+    credits = [e for e in ledger["entries"] if e["kind"] == "SALE_CREDIT" and e["currency"] == currency]
+    if source == "IBKR":
+        # The activity bridge already checked execution id, gross, fee, quantity
+        # and contract against Flex. Keep the formal unsigned amount untouched.
+        trades = [e for e in activity if e.instrument_ref == key]
+        by_ref = Counter((e["event_ref"], D(e["amount"])) for e in credits)
+        if not trades or len({e.source_event_id for e in trades}) != len(trades):
+            return []
+        if any(e.kind != "EXECUTION" or e.quality != "FACT" or e.direction != "SELL"
+               or e.quantity_delta is not None or e.currency != currency or not e.quantity or e.quantity <= 0
+               or not e.native_amount or e.native_amount <= 0 or not e.source_event_id
+               or by_ref[e.source_event_id+":SALE_CREDIT", e.native_amount] != 1 for e in trades):
+            return []
+        return [(e.event_ref, -e.quantity, e.native_amount) for e in trades]
+    if source != "TIGER" or currency != "USD" or any(e.instrument_ref == key for e in activity):
+        return []
+    # Never synthesize fills from ledger amounts. Require the full multiset of
+    # separately verified same-symbol proceeds and the observed position change.
+    sales = [(e, item) for e, item in fills if e["instrument_ref"] == key]
+    booked = [e for e in credits if (e.get("symbol") or "") + ":US" == key]
+    if (not sales or any(e["direction"] != "SELL" or e["currency"] != currency for e, _ in sales)
+            or len({e["event_ref"] for e, _ in sales}) != len(sales)
+            or len({e["event_ref"] for e in booked}) != len(booked)
+            or Counter((e["business_date"], D(item["quote_quantity"])) for e, item in sales)
+               != Counter((e["source_business_date"], D(e["amount"])) for e in booked)):
+        return []
+    return [(e["event_ref"], -D(e["quantity"]), D(item["quote_quantity"])) for e, item in sales]
+
+
+def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash_activity=None, bound_fills=()):
     if (opening is None or closing is None or not row.evidence_refs
             or not set(opening.evidence_refs+closing.evidence_refs).issubset(row.evidence_refs)):
         return {"quality": "UNKNOWN", "reason": "RETURN_ENDPOINT_EVIDENCE_NOT_BOUND"}
@@ -22,6 +55,8 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
     if row.opening != (opening.amount if corrected is None else D(corrected)) or row.closing != closing.amount:
         return {"quality": "UNKNOWN", "reason": "RETURN_ENDPOINT_VALUES_DIFFER"}
     gain = row.closing-row.opening-sum((amount for _, amount in row.flows),ZERO)
+    if cash_activity and not set(cash_activity.get("evidence_refs", ())).issubset(row.evidence_refs):
+        cash_activity = None
     parts, gaps = [], []
     start, end = opening.instruments, closing.instruments
     if start is not None and end is not None:
@@ -35,7 +70,12 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
                 gaps.append(key)
                 continue
             proceeds, proceeds_cny, delta, buys = ZERO, ZERO, ZERO, ZERO
-            for trade in trades:
+            sales = _broker_sales(row.source, key, b.currency, activity, cash_activity, bound_fills)
+            if sales:
+                delta = sum((qty for _, qty, _ in sales), ZERO)
+                proceeds = sum((value for _, _, value in sales), ZERO)
+                proceeds_cny = proceeds*b.fx_rate
+            for trade in ([] if sales else trades):
                 units = _quantity_delta(trade)
                 if (trade.kind != "EXECUTION" or trade.quality != "FACT" or units is None
                         or trade.currency != a.currency or trade.native_amount is None
@@ -67,8 +107,9 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
                         market_value_rounding_effect=str(value_rounding), new_buy_price_effect=str(buys*b.fx_rate),
                         quantity_change=str(delta), signed_execution_proceeds_native=str(proceeds),
                         covered_contribution=str(gross+fx),
-                        proof="EXECUTION_QUANTITY_BRIDGE" if trades else "UNCHANGED_INVENTORY",
-                        event_refs=[e.event_ref for e in trades], qualification="CONDITIONAL_PRICE_AND_FX_ONLY"))
+                        proof="BROKER_SALES_AT_CLOSING_FX" if sales else
+                              "EXECUTION_QUANTITY_BRIDGE" if trades else "UNCHANGED_INVENTORY",
+                        event_refs=[ref for ref, _, _ in sales] or [e.event_ref for e in trades], qualification="CONDITIONAL_PRICE_AND_FX_ONLY"))
                     continue
             gaps.append(key)
     elif opening.instruments is not None or closing.instruments is not None:
@@ -128,10 +169,12 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
         booked_refs={e["event_ref"] for e in booked_income}
         observed_income.extend(dict(e,qualification="BOOKING_OBSERVATION_NOT_ADDED_TO_RETURN_BRIDGE")
                                for e in cash_activity["entries"] if e["kind"] in INCOME and e["event_ref"] not in booked_refs)
+    used = {ref for part in parts for ref in part["event_refs"]}
+    proof = sorted({e["source_ref"] for e, _ in bound_fills if e["event_ref"] in used})
     explained = sum(categories.values(),ZERO)
     return {"qualification":"SAME_RETURN_ENDPOINT_CONDITIONAL_COMPONENT_BRIDGE", "quality":"PARTIAL",
             "opening_basis":opening.detail,"closing_basis":closing.detail,
-            "evidence_refs":list(row.evidence_refs),"opening_value":str(row.opening),"closing_value":str(row.closing),
+            "evidence_refs":list(row.evidence_refs)+proof,"opening_value":str(row.opening),"closing_value":str(row.closing),
             "net_investment_gain":str(gain), "instruments":parts,
             "categories":{k:str(v) for k,v in sorted(categories.items())},
             "cash_fx_contribution":str(cash_fx) if cash_fx is not None else None,

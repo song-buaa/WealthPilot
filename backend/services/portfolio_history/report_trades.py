@@ -90,7 +90,7 @@ def _flex_quote(folder, native_account, item, cache):
     return next(iter(amounts)) if len(amounts) == 1 else None
 
 
-def _trade(event, item, pnl, flex_quote=None):
+def _trade(event, item, pnl, reported_quote=None):
     when = _instant(event.get('event_at'))
     currency = event.get('currency')
     quantity, price = event.get('quantity'), event.get('price')
@@ -99,7 +99,7 @@ def _trade(event, item, pnl, flex_quote=None):
         gross = number(abs(Decimal(str(quantity)) * Decimal(str(price)) * Decimal(str(multiplier))))
     else:
         gross = None
-    actual_quote = item.get('quote_quantity') if item.get('source_channel') == 'binance_spot' else flex_quote
+    actual_quote = item.get('quote_quantity') if item.get('source_channel') == 'binance_spot' else reported_quote
     return {'event_ref': event['event_ref'], 'source_event_id': event.get('source_event_id'),
             'source': event['source_type'], 'account_ref': event['account_ref'],
             'instrument_ref': event.get('instrument_ref'), 'symbol': event.get('symbol') or item.get('symbol'),
@@ -187,6 +187,7 @@ def project(session, pid, raw, document, start, end, aliases, *, folder=None):
             continue
         if event['quality'] != 'FACT' or event.get('direction') not in {'BUY', 'SELL'}:
             items.pop(event.get('source_event_id'), None)
+            seen.add((event['source_type'], event['account_ref'], event.get('source_event_id')))
             uncertain.append({'source': event['source_type'], 'event_ref': event['event_ref'], 'reason': 'EXECUTION_TIME_OR_FACT_UNPROVEN'})
             continue
         identity = (event['source_type'], event['account_ref'], event.get('source_event_id') or event['event_ref'])
@@ -202,6 +203,7 @@ def project(session, pid, raw, document, start, end, aliases, *, folder=None):
     # Retain that fact separately when the period calculation has no eligible roster.
     for key, item in items.items():
         source, account = mapping[item['account_ref']]
+        seen.add((source, account, key))
         when = _instant(item.get('executed_at')) if item.get('time_precision') == 'instant' else None
         if not when or not left <= when < right or item.get('side') not in {'BUY', 'SELL'}:
             uncertain.append({'source': source, 'reason': 'PERIOD_EXECUTION_IDENTITY_OR_TIME_UNPROVEN'})
@@ -213,6 +215,15 @@ def project(session, pid, raw, document, start, end, aliases, *, folder=None):
         trade = _trade(event, item, pnl.get((item['account_ref'], item['external_id'])),
                        _flex_quote(folder, native_accounts.get(item['account_ref']), item, cache))
         trade['basis'] = 'BOUND_HISTORY_FACT_INDEPENDENT_OF_PERIOD_ROSTER'
+        trades.append(trade)
+    from .tiger_transactions import read_executions
+    for event, item in read_executions(folder, pid, aliases, start, end):
+        identity = ('TIGER', event['account_ref'], event['source_event_id'])
+        if identity in seen:
+            continue  # A formal event already owns the broker execution.
+        seen.add(identity)
+        trade = _trade(event, item, None, item['quote_quantity'])
+        trade['basis'] = 'BOUND_BROKER_TRANSACTIONS_PARTIAL'
         trades.append(trade)
     for row in history['uncertain_events']:
         if row['kind'] == 'EXECUTION' and row['account_ref'] in mapping:
@@ -251,6 +262,8 @@ def project(session, pid, raw, document, start, end, aliases, *, folder=None):
         count = sum(r['source'] == name for r in trades)
         complete = (bool(refs) and source.identity_coverage == 'COMPLETE' and not history.get('next_offset')
                     and not any(r['source'] == name for r in uncertain)
+                    and not any(r['source'] == name and r.get('basis') == 'BOUND_BROKER_TRANSACTIONS_PARTIAL'
+                                for r in trades)
                     and not {'HISTORY_OWNER_UNPROVEN', 'HISTORY_QUERY_LIMIT', 'HISTORY_SCHEMA_NOT_AVAILABLE'} & set(history['issues'])
                     and observed_refs == refs and all(_covers(intervals[ref], left, right) for ref in refs))
         if complete:

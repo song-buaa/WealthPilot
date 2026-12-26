@@ -85,6 +85,24 @@ def trade_events(rows):
     return events
 
 
+# Non-tradable balance references. No ownership/1:1 conversion is inferred.
+_EARN_RECEIPTS = frozenset({"LDBTC", "LDUSDT"})
+
+
+def _wallet_archive_eligible(meta):
+    """Missing receipt quotes must not starve the existing limited funding archive."""
+    if meta.get("complete") is True:
+        return True
+    history = meta.get("history_query") or {}
+    unknown = meta.get("unvalued_assets") or []
+    return (meta.get("source") == "binance_spot_account"
+            and history.get("terminal_page") is True and history.get("pages_scanned") == 1
+            and history.get("status") in {"completed_empty", "completed_with_events"}
+            and bool(unknown) and all(row.get("asset") in _EARN_RECEIPTS
+                                     and row.get("reason_code") == "EARN_RECEIPT_REFERENCE_ONLY"
+                                     for row in unknown))
+
+
 class BinanceSyncService:
     def __init__(self, config=None, *, client=None):
         self.config = config or configuration()
@@ -225,6 +243,23 @@ class BinanceSyncService:
                 result.append(cash.model_copy(update={"available_quantity": free, "raw_data": raw}))
                 continue
             if asset not in {"BTC", "USDT"} and not total:
+                continue
+            if asset in _EARN_RECEIPTS:
+                # Never treat a wallet receipt as another independently traded
+                # asset. Reuse one approved underlying market read in place of
+                # a non-existent LD pair, without publishing a priced position.
+                self._unvalued(asset, free, locked, "EARN_RECEIPT_REFERENCE_ONLY")
+                if asset == "LDBTC" and not sum(balances["BTC"]) and not self.market_data_limited and extra_quotes < 8:
+                    extra_quotes += 1
+                    try:
+                        price, trade = self._price("BTC")
+                        self.metadata["btc_underlying_reference"] = {
+                            "pair": "BTCUSDT", "price": str(price), "price_as_of": instant(trade["T"]).isoformat(),
+                            "qualification": "UNDERLYING_ONLY_NOT_RECEIPT_VALUE"}
+                        self.metadata["asset_price_times"].pop("BTC:CRYPTO", None)
+                    except ValueError as exc:
+                        self.market_data_limited = str(exc) == "BINANCE_RATE_LIMITED"
+                        self.metadata["btc_underlying_reference"] = {"qualification": "UNKNOWN"}
                 continue
             if not valid_asset_code(asset):
                 self._unvalued(asset, free, locked, "NO_ASCII_QUOTE_IDENTIFIER")
@@ -412,7 +447,7 @@ class BinanceSyncService:
 
         run_id = PositionSnapshotRepository(db).synchronize("binance", self.account_id, fetch,
             triggered_by=triggered_by, metadata=metadata, reconcile=reconcile, retries=0, observed_rows_only=True)
-        if triggered_by == "cron" and self.metadata.get("complete") and not self.market_data_limited:
+        if triggered_by == "cron" and not self.market_data_limited and _wallet_archive_eligible(self.metadata):
             from backend.services.portfolio_history.estimate_archive import refresh
             refresh(db, "BINANCE_SPOT", self.account_id, self.client)
         return run_id

@@ -1,7 +1,7 @@
 """Decision-only observations pinned to the existing daily asset freeze."""
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import json
 
@@ -43,7 +43,6 @@ def broker_observation(session, pid, source, owner, record, day):
     if source not in ("IBKR", "TIGER") or not record:
         return None
     native, book = owner
-    cutoff = boundary(day)
     try:
         group, = [g for g in record["payload"]["sources"] if g["source"] == source]
         account, = group["accounts"]
@@ -56,13 +55,55 @@ def broker_observation(session, pid, source, owner, record, day):
             id=int(identifier), portfolio_id=pid, account_id=native, status="success").one_or_none()
         if run is None or BROKERS.get(run.broker) != source or run.finished_at is None:
             return None
+        return _observe(session, source, run, day, record["evidence_sha256"],
+                        _instant(record["payload"].get("captured_at_utc")))
+    except INVALID:
+        return None
+
+
+def ibkr_boundary_observation(session, pid, owner, day, *, asof=None):
+    """Separate decision evidence when U1 had already been retained before midnight.
+
+    Never rewrite a frozen observation or treat a post-cutoff download as an
+    effective midnight valuation. Ambiguous publications fail closed.
+    """
+    from services.broker_sync.snowball.midnight import PUBLICATION_WINDOW, TRIGGER
+    from .period_estimates import owner_digest
+    from hashlib import sha256
+
+    try:
+        native, book = owner
+        if (book.source != "IBKR" or book.portfolio_id != pid or
+                book.owner_digest != owner_digest(pid, "IBKR", native, book.account_ref)):
+            return None
+        limit = utc(day)
+        seen = asof or datetime.now(timezone.utc)
+        if seen.tzinfo is None or seen < boundary(day):
+            return None
+        runs = session.query(PositionSnapshotRun).filter_by(
+            portfolio_id=pid, broker="snowball", account_id=native, sync_source="api",
+            status="success", triggered_by=TRIGGER).filter(
+                PositionSnapshotRun.started_at >= limit, PositionSnapshotRun.started_at < limit+PUBLICATION_WINDOW
+            ).limit(2).all()
+        if len(runs) != 1 or runs[0].finished_at is None:
+            return None
+        run, = runs
+        proof = sha256(run.context_json.encode()).hexdigest()
+        row = _observe(session, "IBKR", run, day, proof, seen, retained=False)
+        return row if row and row.near_boundary and row.net_value_certified else None
+    except INVALID:
+        return None
+
+
+def _observe(session, source, run, day, proof, captured, *, retained=True):
+    cutoff = boundary(day)
+    try:
         data = json.loads(run.context_json)
         finished = run.finished_at.replace(tzinfo=timezone.utc) if run.finished_at.tzinfo is None else run.finished_at
         near_boundary = finished >= cutoff
         if near_boundary:
             from services.broker_sync.snowball.midnight import TRIGGER, PUBLICATION_WINDOW
             marker = data.get("ibkr_midnight") or {}
-            captured = _instant(record["payload"].get("captured_at_utc"))
             requested = run.started_at.replace(tzinfo=timezone.utc) if run.started_at.tzinfo is None else run.started_at
             if (source != "IBKR" or run.triggered_by != TRIGGER or marker.get("qualification") != "NEAR_BOUNDARY_OBSERVATION_ONLY"
                     or marker.get("business_date") != day.isoformat() or _instant(marker.get("boundary_at")) != cutoff
@@ -124,14 +165,15 @@ def broker_observation(session, pid, source, owner, record, day):
                 return None
             amount = _number(native_nav["amount"])*_reference_rate(quotes, ccy, cutoff, day)
             certified = True
-        msg = (f"日界冻结绑定 Run {run.id}，观察完成 {run.finished_at:%Y-%m-%d %H:%M:%S} UTC；"
+        anchor = "日界冻结绑定" if retained else "日界外独立同户观察（未改冻结）"
+        msg = (f"{anchor} Run {run.id}，观察完成 {run.finished_at:%Y-%m-%d %H:%M:%S} UTC；"
                + ("同次账户净资产（原币折算）" if certified else
                   "证券市值加各币种有符号现金，融资/应计/结算未完全核验；参考估算"))
         if near_boundary:
             msg += "；零点后有界采集，观察时点参考，未证明零点有效净值或本金"
         return BrokerObservation(
             AssetMark(amount, msg, dict(categories), certified and not near_boundary,
-                      (record["evidence_sha256"], f"Run {run.id}"),
+                      (proof, f"Run {run.id}"),
                       native_balances=cash, fx_rates=fx_rates, instruments=instruments),
             run.id, cash, positions, run.finished_at.isoformat(), certified, near_boundary)
     except INVALID:

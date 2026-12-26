@@ -277,3 +277,27 @@ def test_hsbc_replay_conflict_blocks_even_generic_formal_candidate(monkeypatch):
     bank=next(a for a in out['accounts'] if a['source']=='HSBC_ONE')
     assert bank['conditional_estimate'] is None
     assert 'HSBC_NOTICE_IDENTITY_CONFLICT' in bank['bank_funding_reference']['reasons']
+
+
+def test_independent_midnight_observation_preserves_retained_identity_and_scope(monkeypatch):
+    owner = ("native", N(account_ref="ref"))
+    account = dict(account_ref="ref", source_coverage="COMPLETE")
+    group = dict(source="IBKR", accounts=[account])
+    record = {"payload": {"sources":[group]}}
+    original = N(near_boundary=False)
+    newer = N(near_boundary=True, net_value_certified=True)
+    monkeypatch.setattr(ref, "ibkr_boundary_observation", lambda *args: newer)
+    def select(retained=original):
+        return ref._ibkr_endpoint(None, 1, owner, record, date(2026, 1, 3), retained)
+    assert select() is newer
+    assert select(None) is None
+    assert select(newer) is newer
+    newer.net_value_certified=False
+    assert select() is original
+    newer.net_value_certified=True
+    account["source_coverage"]="PARTIAL"
+    assert select() is original
+    account.update(source_coverage="COMPLETE",account_ref="different")
+    assert select() is original
+    group["accounts"]=[dict(account_ref="ref",source_coverage="COMPLETE")]*2
+    assert select() is original
