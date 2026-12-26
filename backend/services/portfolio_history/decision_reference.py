@@ -19,6 +19,8 @@ from .decision_flow_plan import conditional_portfolio, verified_route_pairs
 from .decision_attribution import aligned_attribution
 from .ibkr_decision_scenario import read_scenarios
 from .decision_snapshot import broker_observation, unchanged_ibkr_row, ibkr_funded_cash_row, tiger_cash_row
+from .decision_snapshot import ibkr_boundary_observation
+from .ibkr_activity_bridge import ibkr_activity_row
 from .tiger_cash_bridge import read_tiger_cash_bridge
 from .bank_decision_facts import bank_decision_facts
 from .bank_balance_estimate import BANK_CONFLICTS, bank_balance_estimate, hsbc_notice_replay
@@ -282,6 +284,37 @@ def _portfolio_reference(accounts, period, rows, raw, *, scenario_rates=None):
             "reason": "RECONCILED_SAME_PERIOD_EXTERNAL_PRINCIPAL" if full else "SIX_SOURCE_PRINCIPAL_AND_COMPARABLE_CNY_RETURN_NOT_PROVEN"}
 
 
+def _ibkr_endpoint(session, pid, owner, record, day, retained):
+    """Check the dedicated observation even if an earlier analysis won the B-1 selection.
+
+    Keep the frozen document immutable. Only the decision layer may use the
+    independently attested run, and it must still name the same account scope.
+    """
+    if not record or retained is None or getattr(retained, "near_boundary", False):
+        return retained
+    try:
+        group, = [g for g in record["payload"]["sources"] if g["source"] == "IBKR"]
+        account, = group["accounts"]
+        if account["account_ref"] != owner[1].account_ref or account["source_coverage"] != "COMPLETE":
+            return retained
+        candidate = ibkr_boundary_observation(session, pid, owner, day)
+    except INVALID:
+        return retained
+    if not candidate or not candidate.near_boundary or not candidate.net_value_certified:
+        return retained
+    return candidate
+
+
+def _unresolved_principal(events):
+    # Disclose independently observed legs even when a missing account prevents
+    # the six-source matcher from running. Never infer a route from a balance.
+    return [dict(source=e.source_type, event_ref=e.event_ref, business_date=e.business_date.isoformat()
+                 if e.business_date else None, currency=e.currency, scope="UNKNOWN",
+                 qualification="ACCOUNT_PRINCIPAL_ONLY_COUNTERPARTY_UNPROVEN")
+            for e in events if e.kind in ("CASH_TRANSFER", "EXTERNAL_CASH", "SECURITY_TRANSFER")
+            and not e.included_in_event_ref and e.quality == "FACT" and e.transfer_scope == "UNKNOWN"]
+
+
 def project(session, pid, folder, result):
     period = result.effective_period
     if period is None:
@@ -300,13 +333,22 @@ def project(session, pid, folder, result):
         opening = marks(session, pid, folder, owners, period.start, rates)
         closing = marks(session, pid, folder, owners, period.end, rates)
         snapshots = {}
+        persisted_observations = {}
         observed_activity = {}
+        tiger_fills = ()
         for source in ("IBKR", "TIGER"):
             if source in owners:
                 first = broker_observation(session, pid, source, owners[source],
                                            document.get("opening_boundary"), period.start)
                 last = broker_observation(session, pid, source, owners[source],
                                           document.get("closing_boundary"), period.end)
+                persisted_observations[source] = (first, last)
+                if (source == "IBKR" and len(source_accounts[source]) == 1
+                        and not any(w.period == period for w in getattr(owners[source][1], "reviewed", ()))):
+                    first = _ibkr_endpoint(session, pid, owners[source], document.get("opening_boundary"),
+                                           period.start, first)
+                    last = _ibkr_endpoint(session, pid, owners[source], document.get("closing_boundary"),
+                                          period.end, last)
                 snapshots[source] = (first, last)
                 if not any(w.period == period for w in getattr(owners[source][1], "reviewed", ())):
                     if first and first.net_value_certified:
@@ -315,7 +357,8 @@ def project(session, pid, folder, result):
                         closing[source] = last.mark
         partial_rows = {}
         rows, notes = account_rows(session, pid, period, owners, raw.events, rates, partial_rows=partial_rows, folder=folder)
-        if "IBKR" in snapshots and len(source_accounts["IBKR"]) == 1:
+        if ("IBKR" in snapshots and len(source_accounts["IBKR"]) == 1
+                and not any(w.period == period for w in getattr(owners["IBKR"][1], "reviewed", ()))):
             _, book = owners["IBKR"]
             first, last = snapshots["IBKR"]
             owned = [event for event in raw.events if event.account_ref == book.account_ref]
@@ -326,7 +369,18 @@ def project(session, pid, folder, result):
                         lambda day, currency: fx(session, pid, owners, day, currency=currency))
                 except INVALID:
                     pass
+            if (observed is None and first and last and (getattr(first, "near_boundary", False) or getattr(last, "near_boundary", False))
+                    and period.start < period.end):
+                activity = {}
+                try:
+                    observed = ibkr_activity_row(session, pid, folder, owners["IBKR"], period,
+                                                 first, last, owned, activity=activity)
+                except INVALID:
+                    observed = None
+                if observed is not None and activity:
+                    observed_activity["IBKR"] = activity
             if observed is not None:
+                opening["IBKR"], closing["IBKR"] = first.mark, last.mark
                 rows = [row for row in rows if row.source != "IBKR"] + [observed]
                 notes.pop("IBKR", None)
         if "TIGER" in snapshots and len(source_accounts["TIGER"]) == 1:
@@ -354,6 +408,10 @@ def project(session, pid, folder, result):
                     if observed is not None:
                         rows = [row for row in rows if row.source != "TIGER"] + [observed]
                         opening["TIGER"], closing["TIGER"] = first.mark, last.mark
+                        from .tiger_transactions import read_executions
+                        tiger_fills = [(e, item) for e, item in read_executions(
+                            folder, pid, _account_aliases(session, pid), period.start, period.end)
+                            if e["account_ref"] == book.account_ref and first_at < datetime.fromisoformat(e["event_at"]) <= last_at]
                         notes.pop("TIGER", None)
                 except INVALID:
                     pass
@@ -473,7 +531,12 @@ def project(session, pid, folder, result):
         from backend.services.broker_sync.binance.earn import read_boundary_reference, reconcile_boundary_references, period_scope_issue
         from .weekly_returns import boundary
         earn_reference = {}
+        wallet = None
         if 'BINANCE_SPOT' in owners:
+            from .spot_evidence import wallet_reference
+            if len(source_accounts['BINANCE_SPOT']) == 1 and owners["BINANCE_SPOT"][1].account_ref == source_accounts["BINANCE_SPOT"][0]:
+                wallet = wallet_reference(session, pid, *owners['BINANCE_SPOT'], period,
+                    boundaries=(document.get("opening_boundary"), document.get("closing_boundary")))
             for label, day in (("opening", period.start), ("closing", period.end)):
                 value = read_boundary_reference(session, pid, owners['BINANCE_SPOT'],
                     document.get(label + '_boundary'), boundary(day))
@@ -511,6 +574,11 @@ def project(session, pid, folder, result):
                        "reference_account_ref": owners[source][1].account_ref if source in owners else None,
                        "opening": _mark(before), "closing": _mark(after),
                        "conditional_estimate": conditional, "reason": notes.get(source)}
+            if source == 'BINANCE_SPOT' and wallet:
+                account['wallet_reference'] = wallet
+                if conditional is None:
+                    account['reason'] = ('现货出现理财凭证，原币观察单列；缺理财份额与日界价格、申赎本金或利息完整证明。'
+                                         '内部调拨不计外部本金，合约账户归属未核。')
             if source == 'BINANCE_SPOT' and earn_reference:
                 account['earn_boundary_reference'] = earn_reference
                 bridge = reconcile_boundary_references(session, pid, owners.get('BINANCE_SPOT'), earn_reference)
@@ -537,6 +605,12 @@ def project(session, pid, folder, result):
                     "qualification": "FROZEN_ACCOUNT_OBSERVATIONS_NOT_A_PRINCIPAL_PROOF",
                     "same_observation": bool(first and last and first.run_id == last.run_id),
                 }
+                frozen_first, frozen_last = persisted_observations[source]
+                if (first, last) != (frozen_first, frozen_last):
+                    account["daily_snapshot_reference"].update(
+                        qualification="BOUND_MIDNIGHT_OBSERVATION_NOT_A_FROZEN_RESTATEMENT",
+                        retained_opening=_mark(frozen_first.mark if frozen_first else None),
+                        retained_closing=_mark(frozen_last.mark if frozen_last else None))
             if source in (*BANK_ITEMS, "BINANCE_SPOT"):
                 account["not_applicable"] = ["SECURITIES_MARGIN_FINANCING", "SECURITIES_SETTLEMENT"]
             if source in BANK_ITEMS:
@@ -570,7 +644,8 @@ def project(session, pid, folder, result):
             owned = [e for e in raw.events if e.account_ref == source_accounts[source][0]]
             aligned[source] = aligned_attribution(row,opening.get(source),closing.get(source),owned,
                 bank_detail=bank_facts.get(source,{}).get("balance_implied_reference"),
-                cash_activity=observed_activity.get("TIGER") if source=="TIGER" else None)
+                bound_fills=tiger_fills if source=="TIGER" else (),
+                cash_activity=observed_activity.get(source) if source in ("TIGER", "IBKR") else None)
         prices, missing = [], []
         try:
             r0, r1 = rates(period.start-DAY), rates(period.end-DAY)
@@ -665,6 +740,10 @@ def project(session, pid, folder, result):
             portfolio["conditional_six_source_net_gain"] = {"status":"UNKNOWN","value":None}
             portfolio["conditional_six_source_modified_dietz"] = {"status":"UNKNOWN","value":None}
             portfolio["conditional_six_source_reasons"] = diagnostics
+            pending = _unresolved_principal(raw.events)
+            if pending:
+                portfolio["unresolved_principal_legs"] = pending
+                diagnostics.append("UNVERIFIED_TRANSFER_SCOPE_OR_MISSING_COUNTERLEG")
         # Additive bridge across covered account components, not a fictitious
         # complete net attribution. Portfolio translation difference is separate.
         covered = defaultdict(Decimal)

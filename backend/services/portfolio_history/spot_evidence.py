@@ -166,8 +166,8 @@ def _transfers(meta, start, end):
 
 def wallet_reference(session, pid, native, book, period, *, boundaries=None):
     """Separate the bounded approved pocket from unverified claims/other owners."""
-    if (book.source != "BINANCE_SPOT" or book.portfolio_id != pid
-            or book.owner_digest != owner_digest(pid, book.source, native, book.account_ref)):
+    if (getattr(book, "source", None) != "BINANCE_SPOT" or getattr(book, "portfolio_id", None) != pid
+            or getattr(book, "owner_digest", None) != owner_digest(pid, book.source, native, book.account_ref)):
         return None
     if boundaries is None:
         from .period_inputs import _boundary_rows, _connection
