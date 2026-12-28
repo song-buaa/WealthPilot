@@ -182,7 +182,7 @@ def _inspect(obs, asset, *, since, through):
 
 
 def _bridge(observation, asset, first, last):
-    total, accrued, events, at = _inspect(observation, asset, since=first, through=last-1)
+    total, accrued, events, at = _inspect(observation, asset, since=first, through=max(first,last-1))
     # Historical inference is allowed only on an exactly reconstructed empty base.
     running = rewards = bonus = Decimal(0)
     for _, leg, amount in events:
@@ -317,7 +317,7 @@ def _evidence(session, pid, native, book, period, folder, boundaries):
     supplements = {}
     for asset in _archive_assets(folder, book):
         saved, marks, fingerprint, _ = _load(folder, book, native, start, asset)
-        if saved and saved["history_window_ms"]["endTime"] >= _ms(end)-1:
+        if saved and saved["history_window_ms"]["endTime"] >= _ms(start)-1:
             quotes.update({(asset, day): mark for day, mark in marks.items()})
             supplements[asset] = (saved, fingerprint)
     points = [_position(session, pid, native, book, document, day, quotes)
@@ -330,7 +330,17 @@ def _evidence(session, pid, native, book, period, folder, boundaries):
             for code, qty in inventory.items() if qty and code.startswith("LD")}
     if not held:
         return None
+    _require(None not in held)
     assets = sorted(set(_ASSETS) | held)
+    # Never publish a qualified subtotal as the owner's full account when
+    # one candidate is unsupported. Preserve the established products' status.
+    missing = [a for a in assets if not obs.get(a.lower()+"_flexible_observation")
+               and a not in supplements and not (a == "BTC" and archived)]
+    if missing:
+        return dict(qualification="PARTIAL", principal_qualified=False, account_gain=None,
+                    limits=["FLEXIBLE_BOUND_PRODUCT_OR_HISTORY_MISSING"],
+                    products={a: ("IDENTITY_OR_CLOCK_UNVERIFIED" if a in missing else "EVIDENCE_OBSERVED")
+                              for a in assets})
     packets = {}
     if archived:
         packets["BTC"] = (archived, digest)
@@ -339,7 +349,7 @@ def _evidence(session, pid, native, book, period, folder, boundaries):
     legs = {}
     for asset, (packet, _) in packets.items():
         cut = min(upper, packet["history_window_ms"]["endTime"]+1)
-        events, at = _bridge(packet, asset, lower, cut)
+        events, at = _bridge(packet, asset, lower, max(lower+1,cut))
         legs[asset] = events, at
         if asset == "BTC":
             first_subscription = min(t for t, k, _ in events if k == "subscribed")
@@ -366,6 +376,8 @@ def _evidence(session, pid, native, book, period, folder, boundaries):
             if direct and direct.get("endpoints", {}).get("position", {}).get("rows") is not None:
                 last = direct["history_window_ms"]["endTime"]
                 _require(0 < cutoff-last <= 10800000)
+                _require(not direct.get("rate_limited") and direct["scope"] == asset+"_FLEXIBLE_ONLY"
+                         and direct["qualification"] == "OBSERVATION_ONLY")
                 if not direct["endpoints"]["position"]["rows"]:
                     _require(not inventory.get("LD"+asset) and direct["endpoints"]["position"]["status"] == "OBSERVED_EMPTY")
                     total, stamp = Decimal(0), _utc(last)
@@ -389,6 +401,8 @@ def _evidence(session, pid, native, book, period, folder, boundaries):
             else:
                 raise ValueError("BINANCE_FLEXIBLE_POSITION_HISTORY_NOT_COVERED")
             _require((total > 0) == bool(inventory.get("LD"+asset)))
+            if total > 0 and "prices_usdt" in point:
+                _require(asset in point["prices_usdt"])
             point["earn"][asset] = str(total)
             point["earn_clock"][asset] = stamp
         point["inventory"] = {a: str(inventory.get(a, 0)+_decimal(point["earn"][a])) for a in assets}
@@ -399,7 +413,11 @@ def _evidence(session, pid, native, book, period, folder, boundaries):
     result["activity"] = {}
     for asset in assets:
         key = asset.lower()+"_flexible_observation"
-        observation = obs.get(key) or packets[asset][0]
+        observation = obs.get(key)
+        if not observation:
+            if asset not in packets:
+                raise ValueError("BINANCE_FLEXIBLE_POSITION_HISTORY_NOT_COVERED")
+            observation = packets[asset][0]
         end_ms = min(upper, observation["history_window_ms"]["endTime"]+1)
         _, accrued, events, _ = _inspect(observation, asset, since=_ms(begin), through=end_ms-1)
         _require(upper-end_ms <= 3*3600000)
@@ -428,6 +446,8 @@ def read_evidence(session, pid, native, book, period, *, folder, boundaries=None
     """Return conditional native evidence only; never synthesize a principal event."""
     try:
         return _evidence(session, pid, native, book, period, folder, boundaries)
-    except _INVALID:
+    except _INVALID as exc:
+        reason = str(exc) if str(exc) in {"BINANCE_FLEXIBLE_POSITION_HISTORY_NOT_COVERED"} else (
+            "ENDPOINT_CLOCK_OWNER_PRODUCT_OR_LEDGER_UNVERIFIED")
         return dict(qualification="PARTIAL", principal_qualified=False, account_gain=None,
-                    limits=["ENDPOINT_CLOCK_OWNER_PRODUCT_OR_LEDGER_UNVERIFIED"])
+                    limits=[reason])

@@ -44,9 +44,16 @@ def receipt_assets(account):
     rows = account.get("balances")
     for row in rows if isinstance(rows, list) else ():
         asset = receipt_candidate(row.get("asset")) if isinstance(row, dict) else None
-        if asset and _decimal(row["free"]) + _decimal(row["locked"]):
+        if not asset:
+            continue
+        try:
+            held = _decimal(row["free"]) + _decimal(row["locked"])
+        except (KeyError, ValueError):
+            # Leave the original account validator in charge of malformed rows.
+            return frozenset()
+        if held:
             if asset in found:
-                raise ValueError("BINANCE_EARN_SCOPE_INVALID")
+                return frozenset()
             found.add(asset)
     return frozenset(found)
 
@@ -75,7 +82,7 @@ def _page(client, endpoint, params, *, asset="USDT"):
             if identity is None:
                 identity_unverified = True
                 fingerprint = json.dumps(row, sort_keys=True, separators=(",", ":"))
-                if fingerprint in previous_unidentified:
+                if fingerprint in previous_unidentified or (asset not in ("BTC", "USDT") and fingerprint in unidentified_page):
                     raise ValueError("BINANCE_EARN_PAGE_CONFLICT")
                 unidentified_page.add(fingerprint)
             elif identity in identities:
@@ -182,6 +189,12 @@ def collect_product(client, usdt, asset):
     endpoints = {}
     for route in ("list", "position"):
         endpoints[route] = _page(client, route, {}, asset=asset)
+    if asset not in ("BTC", "USDT"):
+        listed = endpoints["list"]["rows"]
+        owned = endpoints["position"]["rows"]
+        if (len(listed) != 1 or len(owned) != 1 or not owned[0].get("productId")
+                or listed[0].get("productId") != owned[0]["productId"]):
+            raise ValueError("BINANCE_EARN_PRODUCT_UNBOUND")
     end = client.exchange_time_ms()
     window = {"startTime": end - 30*86400000 + 1, "endTime": end}
     for route in ("history/rewardsRecord", "history/subscriptionRecord", "history/redemptionRecord"):
