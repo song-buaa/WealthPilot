@@ -184,3 +184,90 @@ def test_existing_wallet_archive_resumes_for_held_and_verified_flexible_product(
     assert _wallet_archive_eligible(meta)
     meta["xy7_flexible_observation"]["endpoints"]["list"]["rows"][0]["productId"]="drift"
     assert not _wallet_archive_eligible(meta)
+
+
+def test_native_credit_get_needs_same_session_holding_signed_and_separate_successful_spot_leg():
+    from backend.services.broker_sync.binance.client import HELD_CREDIT_PATH
+    from backend.services.broker_sync.binance.earn import collect_product
+    import urllib.parse
+
+    config = inventory()
+    observation = product("XY7")
+    row = observation["endpoints"]["history/subscriptionRecord"]["rows"][0]
+    row.update(productId="separate", time=NOW-80000)
+    requests = []
+    def provider(path, query, headers):
+        requests.append(path)
+        if path == "/api/v3/account":
+            result = config
+        elif path == HELD_CREDIT_PATH:
+            values = urllib.parse.parse_qs(query)
+            assert values["asset"] == ["XY7"] and values["startTime"] == [str(NOW-80000)]
+            assert values["limit"] == ["500"] and "signature" in values
+            result = {"total":0, "rows":[]}
+        else:
+            page = observation["endpoints"][path[len(EARN_PREFIX):]]
+            result = dict(total=len(page["rows"]), rows=page["rows"])
+        return 200,{},json.dumps(result).encode()
+    api = BinanceReadonlyClient(CFG, clock=lambda: NOW/1000, transport=provider)
+    api.offset_ms = 0
+    args = dict(asset="XY7", startTime=NOW-80000, endTime=NOW, limit=500)
+    for stage in (0,1,2):
+        if stage == 1:
+            api.get("/api/v3/account")
+        if stage == 2:
+            _page(api, "position", {}, asset="XY7")
+        with pytest.raises(ValueError):
+            api.get(HELD_CREDIT_PATH,args)
+    witness = dict(scope="USDT_FLEXIBLE_ONLY", qualification="OBSERVATION_ONLY")
+    packet = collect_product(api, witness, "XY7")
+    assert packet["spot_credits"]["status"] == "TERMINAL"
+    assert requests.count(HELD_CREDIT_PATH) == 1
+    with pytest.raises(ValueError):
+        api.get(HELD_CREDIT_PATH,args)
+    for bad in (dict(asset="USDC"),dict(endTime=NOW+1),dict(startTime=NOW-80001),
+                dict(current=1),dict(limit=1)):
+        with pytest.raises(ValueError):
+            api.get(HELD_CREDIT_PATH,{**args,**bad})
+    assert requests.count(HELD_CREDIT_PATH) == 1
+
+
+def held_activity():
+    from backend.services.broker_sync.binance.earn import credit_observation
+    from backend.services.broker_sync.binance.flexible_evidence import _utc
+    observed = product("XY7")
+    observed["endpoints"]["history/subscriptionRecord"]["rows"][0]["type"] = "AUTO"
+    cutoff = NOW-80000
+    leg = dict(time=_utc(cutoff), quantity="1000", principal="UNKNOWN")
+    sample = dict(divTime=NOW-61000, enInfo="Savings Trial Fund", amount="12", asset="XY7",
+                  tranId=1, id=13, direction=1)
+    observed["spot_credits"] = credit_observation(dict(total=1,rows=[sample]),
+        dict(asset="XY7",startTime=cutoff,endTime=NOW))
+    observed["spot_credits"]["observed_at"] = _utc(NOW+1000)
+    result = dict(evidence_refs=[], limits=[], activity={"XY7":{}}, other_product_legs={"XY7":[leg]})
+    return observed, result, sample
+
+
+def test_native_inbound_credit_is_exposed_once_with_its_true_clock_and_auto_is_internal():
+    from backend.services.broker_sync.binance.flexible_evidence import _spot_credits
+    packet, result, row = held_activity()
+    _spot_credits(result,packet,"XY7",NOW-70000,NOW)
+    activity = result["activity"]["XY7"]
+    assert activity["spot_dividends_paid"] == "12" and len(activity["spot_dividend_legs"]) == 1
+    item, = activity["spot_dividend_legs"]
+    assert not item["principal"] and not item["additional_inventory"] and item["time"] < item["auto_subscribed_at"]
+
+
+@pytest.mark.parametrize("change", [dict(direction=0),dict(enInfo="Other"),dict(divTime=NOW+1),
+                                    dict(asset="ABC"),dict(amount="13"),dict(tranId="")])
+def test_native_credits_refuse_wrong_scope_or_unpaired_event_even_with_a_valid_page_digest(change):
+    from backend.services.broker_sync.binance.earn import credit_observation
+    from backend.services.broker_sync.binance.flexible_evidence import _spot_credits
+    packet, result, row = held_activity()
+    raw = dict(total=1,rows=[dict(row,**change)])
+    from backend.services.broker_sync.binance.flexible_evidence import _utc
+    with pytest.raises(ValueError):
+        packet["spot_credits"] = credit_observation(raw,dict(asset="XY7",startTime=NOW-80000,endTime=NOW))
+        packet["spot_credits"]["observed_at"] = _utc(NOW+1000)
+        _spot_credits(result,packet,"XY7",NOW-70000,NOW)
+    assert not result["activity"]["XY7"]
