@@ -126,6 +126,7 @@ def _spot_credits(result, observation, asset, lower, upper):
     start = ref["history_window_ms"]["startTime"]
     paid = result.get("other_product_legs", {}).get(asset)
     _require(paid and any(_instant(v["time"]).timestamp()*1000 <= start for v in paid)
+             and through <= observation["history_window_ms"]["endTime"]
              and 0 < start <= through < start+7*86400000
              and type(receipt["total"]) is int and receipt["total"] == len(receipt["rows"]) < 500
              and lower <= upper and through+1 >= upper-10800000
@@ -167,6 +168,41 @@ def _spot_credits(result, observation, asset, lower, upper):
         result["limits"].append("SPOT_DISTRIBUTION_ONLY_OTHER_PRODUCT_OWNERSHIP_UNPROVEN")
 
 
+def _closed_left_window(folder, book, asset, first, signed, original_sha):
+    """A separate terminal empty interval may extend history, never overwrite it."""
+    prefix = "binance-flexible-coverage-"+book.owner_digest+"-"+asset+"-"
+    filename = Path(folder)/(prefix+first.isoformat()+".json")
+    if not filename.is_file():
+        return None
+    wrapper = json.loads(_read(filename))
+    body = wrapper["payload"]
+    digest = sha256(body.encode()).hexdigest()
+    data = json.loads(body)
+    _require(wrapper["sha256"] == digest and data["scope"] == "OWNER_BOUND_EARN_WINDOW_EXTENSION_V1"
+             and data["owner"] == book.owner_digest and data["portfolio_id"] == book.portfolio_id
+             and data["account_ref"] == book.account_ref and data["asset"] == asset)
+    gap = _raw(data,"linked")
+    _require(gap["same_owner"] is True and gap["asset"] == asset
+             and gap["scope"] == "BOUND_MISSING_TERMINAL_DAY_ONLY"
+             and gap["source_sha256"] == original_sha)
+    interval = gap["history_window_ms"]
+    lead = signed["history_window_ms"]
+    server, paid, entered, exited = gap["receipts"]
+    _require(interval["startTime"] == _ms(first)
+             and interval["endTime"]+1 == _ms(first+timedelta(days=1)) == lead["startTime"]
+             and _check_body(server, "/api/v3/time")["serverTime"] > interval["endTime"])
+    for route, proof in zip(("history/rewardsRecord", "history/subscriptionRecord", "history/redemptionRecord"),
+                            (paid,entered,exited), strict=True):
+        raw = _check_body(proof, EARN_PREFIX+route)
+        stored = gap["endpoints"][route]
+        _require(type(raw["total"]) is int and raw["total"] == 0 and raw["rows"] == []
+                 and stored["status"] == "OBSERVED_EMPTY" and stored["rows"] == [] and stored["total"] == 0
+                 and stored["page_sha256"] == [sha256(json.dumps(
+                     raw, sort_keys=True, separators=(",", ":")).encode()).hexdigest()]
+                 and _instant(proof["observed_at"]).timestamp()*1000 > interval["endTime"])
+    return digest
+
+
 def _archive_assets(folder, book):
     prefix = "binance-flexible-product-"+book.owner_digest+"-"
     for path in Path(folder).glob(prefix+"*-????-??-??.json"):
@@ -181,7 +217,8 @@ def _load(folder, book, native, first, asset="BTC"):
     for path in sorted(Path(folder).glob(prefix+"-*.json"), reverse=True):
         if date.fromisoformat(path.stem[-10:]) < first:
             continue
-        wrapper = json.loads(_read(path))
+        whole = _read(path)
+        wrapper = json.loads(whole)
         digest = sha256(wrapper["payload"].encode()).hexdigest()
         data = json.loads(wrapper["payload"])
         _require(wrapper["sha256"] == digest and data["scope"] == "SPOT_FLEXIBLE_NATIVE_REFERENCE_V1"
@@ -190,8 +227,13 @@ def _load(folder, book, native, first, asset="BTC"):
         _require(data["asset"] == asset)
         earn, candles = _sealed(data, native, asset)
         window = earn["history_window_ms"]
-        if window["startTime"] <= _ms(first) and window["endTime"] >= _ms(first)-1:
-            earn["sealed_source_sha256"] = sha256(_read(path)).hexdigest()
+        earn["sealed_source_sha256"] = sha256(whole).hexdigest()
+        if window["startTime"] == _ms(first+timedelta(days=1)):
+            suffix = _closed_left_window(folder,book,asset,first,earn,earn["sealed_source_sha256"])
+            if suffix:
+                earn["verified_prior_empty"] = dict(start_ms=_ms(first), digest=suffix)
+        if (earn.get("verified_prior_empty") or
+                window["startTime"] <= _ms(first) <= window["endTime"]+1):
             return earn, candles, digest, data.get("wallet_attestation")
     return None, {}, None, None
 
@@ -201,7 +243,9 @@ def _inspect(obs, asset, *, since, through):
     window = obs["history_window_ms"]
     _require(obs["scope"] == asset+"_FLEXIBLE_ONLY" and not obs.get("rate_limited")
              and obs.get("qualification") == "OBSERVATION_ONLY"
-             and 0 < window["startTime"] <= since <= through <= window["endTime"] < window["startTime"]+30*86400000)
+             and 0 < window["startTime"] <= window["endTime"] < window["startTime"]+30*86400000
+             and (window["startTime"] <= since or obs.get("verified_prior_empty", {}).get("start_ms") == since)
+             and since <= through <= window["endTime"])
     pages = obs["endpoints"]
     position, = pages["position"]["rows"]
     product = position["productId"]
@@ -462,6 +506,10 @@ def _evidence(session, pid, native, book, period, folder, boundaries):
                   evidence_refs=[v[1] for v in packets.values()], limits=[
                       "RECEIPTS_EXCLUDED_NOT_UNIT_EXCHANGE", "ASYNCHRONOUS_RUN_OBSERVATIONS",
                       "REALTIME_REWARDS_NOT_ADDED_TO_TOTAL", "OUTSIDE_SPOT_FLEXIBLE_NOT_COVERED"])
+    for packet, _ in packets.values():
+        if "verified_prior_empty" in packet:
+            result["evidence_refs"].append(packet["verified_prior_empty"]["digest"])
+            result["limits"].append("OWNER_BOUND_ADJACENT_TERMINAL_EMPTY_HISTORY_JOIN")
     if unresolved:
         result["unclocked_realtime_upper_native"] = unresolved
         result["limits"].append("UNDATED_CURRENT_ACCRUAL_EXCLUDED_FROM_HISTORICAL_RECONSTRUCTION")

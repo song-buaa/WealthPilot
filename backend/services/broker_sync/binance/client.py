@@ -174,6 +174,7 @@ class BinanceReadonlyClient:
         self.retry_after = None
         self.held_flexible_candidates = frozenset()
         self.verified_flexible_underlyings = set()
+        self._listed_flexible_ids = {}
         self._held_positions = {}
         self._linked_payouts = {}
 
@@ -218,16 +219,21 @@ class BinanceReadonlyClient:
         """A second signed Spot-linked subscription proves scope for a native credit read."""
         asset = params["asset"]
         primary = self._held_positions.get(asset)
-        if not primary or not isinstance(data, dict):
+        if (not primary or self._listed_flexible_ids.get(asset) != primary
+                or not isinstance(data, dict) or params.get("current") != 1):
+            return
+        self._linked_payouts.pop(asset, None)
+        if type(data.get("total")) is not int or not isinstance(data.get("rows"), list):
             return
         from .earn import successful_other_subscription
-        if (type(data.get("total")) is not int or not isinstance(data.get("rows"), list)
-                or not 0 < len(data["rows"]) <= data["total"]
-                or params["endTime"] > self.exchange_time_ms()):
+        if (not 0 < len(data["rows"]) == data["total"] <= params["size"]
+                or not 0 <= self.exchange_time_ms()-params["endTime"] <= 300000):
             return
         for row in data["rows"]:
             if (successful_other_subscription(row, asset, primary)
                     and params["startTime"] <= row["time"] <= params["endTime"]):
+                if row["time"] <= params["endTime"]-7*86400000:
+                    continue
                 since = min(row["time"], self._linked_payouts.get(asset, (row["time"],))[0])
                 self._linked_payouts[asset] = (since, params["endTime"])
 
@@ -240,7 +246,8 @@ class BinanceReadonlyClient:
                 or params["asset"] not in self._linked_payouts):
             raise ValueError("BINANCE_PARAMETER_REJECTED")
         start, end = self._linked_payouts[params["asset"]]
-        if params["endTime"] != end or params["startTime"] != max(start,end-7*86400000+1):
+        if (params["endTime"] != end or params["startTime"] != start
+                or not 0 <= self.exchange_time_ms()-end <= 300000):
             raise ValueError("BINANCE_PARAMETER_REJECTED")
         del self._linked_payouts[params["asset"]]
 
@@ -248,6 +255,7 @@ class BinanceReadonlyClient:
         if path == "/api/v3/account":
             self.held_flexible_candidates = frozenset()
             self.verified_flexible_underlyings.clear()
+            self._listed_flexible_ids.clear()
             self._held_positions.clear()
             self._linked_payouts.clear()
         if path not in self.PUBLIC | self.SIGNED or (path == "/sapi/v1/asset/transfer" and not parameters):
@@ -361,13 +369,25 @@ class BinanceReadonlyClient:
                 verify_spot_identity(data, self.config.account_id)
                 from .earn import receipt_assets
                 self.held_flexible_candidates = receipt_assets(data)
-            if path == EARN_PREFIX+"position" and params["asset"] in self.held_flexible_candidates:
-                if (isinstance(data, dict) and data.get("total") == 1 and params["current"] == 1
+            if path in {EARN_PREFIX+"position", EARN_PREFIX+"list"} and params["asset"] in self.held_flexible_candidates:
+                asset = params["asset"]
+                self._linked_payouts.pop(asset, None)
+                self._held_positions.pop(asset, None)
+                if path.endswith("/list"):
+                    self._listed_flexible_ids.pop(asset, None)
+                if (isinstance(data, dict) and type(data.get("total")) is int
+                        and data["total"] == 1 and params["current"] == 1
                         and isinstance(data.get("rows"), list) and len(data["rows"]) == 1
-                        and isinstance(data["rows"][0], dict) and data["rows"][0].get("asset") == params["asset"]
-                        and data["rows"][0].get("productId")):
-                    self.verified_flexible_underlyings.add(params["asset"])
-                    self._held_positions[params["asset"]] = data["rows"][0]["productId"]
+                        and isinstance(data["rows"][0], dict) and data["rows"][0].get("asset") == asset
+                        and isinstance(data["rows"][0].get("productId"), str) and data["rows"][0]["productId"]):
+                    row = data["rows"][0]
+                    if path.endswith("/list") and row.get("canRedeem") is True:
+                        self._listed_flexible_ids[asset] = row["productId"]
+                    elif path.endswith("/position"):
+                        self.verified_flexible_underlyings.add(asset)
+                        from .earn import can_trace_payout
+                        if can_trace_payout(row):
+                            self._held_positions[asset] = row["productId"]
             if path == EARN_PREFIX+"history/subscriptionRecord":
                 self._bind_held_payout(params, data)
             return data

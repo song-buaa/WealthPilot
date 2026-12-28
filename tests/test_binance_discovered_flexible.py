@@ -271,3 +271,96 @@ def test_native_credits_refuse_wrong_scope_or_unpaired_event_even_with_a_valid_p
         packet["spot_credits"]["observed_at"] = _utc(NOW+1000)
         _spot_credits(result,packet,"XY7",NOW-70000,NOW)
     assert not result["activity"]["XY7"]
+
+
+def test_empty_day_needs_signed_owner_contiguous_end_and_terminal_certificate(tmp_path):
+    from datetime import date, timedelta
+    from hashlib import sha256
+    from base64 import b64encode
+    from backend.services.broker_sync.binance.flexible_evidence import _closed_left_window, _ms
+    import copy
+    first = date(2027, 1, 9)
+    stamp = _ms(first+timedelta(days=1))
+    stamp_iso = datetime.fromtimestamp(stamp/1000, timezone.utc).isoformat()
+    endpoints, raw = {}, []
+
+    def proof(path, value):
+        body = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+        digest = sha256(body).hexdigest()
+        raw.append(dict(path=path,status=200,body_b64=b64encode(body).decode(),
+                        sha256=digest,observed_at=stamp_iso))
+        return digest
+
+    proof("/api/v3/time", {"serverTime":stamp+2000})
+    for route in ("history/rewardsRecord", "history/subscriptionRecord", "history/redemptionRecord"):
+        fingerprint = proof(EARN_PREFIX+route,{"rows":[],"total":0})
+        endpoints[route] = dict(status="OBSERVED_EMPTY",total=0,rows=[],page_sha256=[fingerprint])
+    book = SimpleNamespace(owner_digest="a"*64,portfolio_id=42,account_ref="opaque")
+    anchor = {"history_window_ms":{"startTime":stamp}}
+    data = dict(scope="BOUND_MISSING_TERMINAL_DAY_ONLY", same_owner=True, asset="XX",
+                owner=book.owner_digest, source_sha256="b"*64, receipts=raw, endpoints=endpoints,
+                history_window_ms={"startTime":stamp-86400000,"endTime":stamp-1})
+    path = tmp_path/("binance-flexible-coverage-"+book.owner_digest+"-XX-"+first.isoformat()+".json")
+
+    def store(value):
+        payload = json.dumps(value).encode()
+        packet = dict(scope="OWNER_BOUND_EARN_WINDOW_EXTENSION_V1",asset="XX",owner=book.owner_digest,
+                      account_ref=book.account_ref,portfolio_id=book.portfolio_id,
+                      linked=dict(envelope_b64=b64encode(payload).decode(),sha256=sha256(payload).hexdigest()))
+        body = json.dumps(packet)
+        path.write_text(json.dumps(dict(payload=body,sha256=sha256(body.encode()).hexdigest())))
+        path.chmod(0o600)
+
+    def read(digest="b"*64):
+        return _closed_left_window(tmp_path,book,"XX",first,anchor,digest)
+
+    assert read() is None
+    store(data)
+    assert read()
+    with pytest.raises(ValueError):
+        read("c"*64)
+    for broken in ("clock","terminal","bytes","owner"):
+        update = copy.deepcopy(data)
+        if broken == "clock":
+            update["history_window_ms"]["endTime"] -= 1
+        if broken == "terminal":
+            update["endpoints"]["history/rewardsRecord"]["total"] = 1
+        if broken == "bytes":
+            update["receipts"][2]["sha256"] = "0"*64
+        if broken == "owner":
+            update["owner"] = "someone-else"
+        store(update)
+        with pytest.raises(ValueError):
+            read()
+
+
+def test_linked_payout_read_is_not_a_recurring_blanket_authority():
+    from backend.services.broker_sync.binance.client import HELD_CREDIT_PATH
+
+    current = [NOW]
+    anchor = inventory()
+    data = product("XY7")
+    row = data["endpoints"]["history/subscriptionRecord"]["rows"][0]
+    row.update(productId="other",time=NOW-10)
+    def signed(path, query, headers):
+        if path == "/api/v3/account":
+            return 200,{},json.dumps(anchor).encode()
+        assert path != HELD_CREDIT_PATH
+        rows = data["endpoints"][path[len(EARN_PREFIX):]]["rows"]
+        return 200,{},json.dumps(dict(total=len(rows),rows=rows)).encode()
+    reader = BinanceReadonlyClient(CFG,clock=lambda:current[0]/1000,transport=signed)
+    reader.offset_ms = 0
+    def fetch(route):
+        _page(reader,route,{"startTime":current[0]-30*86400000+1,
+              "endTime":current[0]} if route.startswith("history/") else {},asset="XY7")
+    reader.get("/api/v3/account")
+    fetch("position")
+    fetch("history/subscriptionRecord")
+    assert not reader._linked_payouts
+    fetch("list")
+    fetch("position")
+    fetch("history/subscriptionRecord")
+    assert reader._linked_payouts
+    current[0] += 7*86400000
+    fetch("history/subscriptionRecord")
+    assert not reader._linked_payouts

@@ -39,6 +39,14 @@ def _identity(endpoint, row):
     return (endpoint, str(product or ""), str(identity))
 
 
+def can_trace_payout(row):
+    try:
+        return (row.get("canRedeem") is True and _decimal(row["totalAmount"]) > 0
+                and _decimal(row["collateralAmount"]) == 0)
+    except (KeyError, ValueError):
+        return False
+
+
 def successful_other_subscription(row, asset, primary):
     """Only a signed, successful, same-asset Spot subscription to a DIFFERENT product."""
     if not (isinstance(row, dict) and row.get("asset") == asset and row.get("status") == "SUCCESS"
