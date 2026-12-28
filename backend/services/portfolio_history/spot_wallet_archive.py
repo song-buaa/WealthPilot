@@ -1,5 +1,5 @@
 """Bound private Spot movement observations, independent of formal PeriodInputs."""
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import base64
 from hashlib import sha256
 import json
@@ -131,7 +131,6 @@ def _publish(path, book, start, end, pages, receipts, fetched_at, snapshot=None)
 
 def import_observed_wallet(folder, book, native_account, bundle):
     """Explicit approved evidence-only ingestion; no database or provider calls."""
-    from datetime import date
     if (book.source != "BINANCE_SPOT" or book.owner_digest != owner_digest(book.portfolio_id, book.source, native_account, book.account_ref)
             or bundle["owner_uid_sha256"] != sha256(native_account.encode()).hexdigest()):
         raise ValueError("SPOT_WALLET_OWNER_MISMATCH")
@@ -197,6 +196,30 @@ def read_wallet_window(folder, book, start, end):
                     scope="SPOT_ALLOWED_ROUTES_ONLY", coverage="REFERENCE_PARTIAL",
                     snapshot_sha256=(data.get("snapshot") or {}).get("sha256"))
     return None
+
+
+def read_reference_window(folder, book, start, end):
+    """Accept a previously covered page set followed by a strictly adjacent empty tail.
+
+    Only the conditional inventory reader uses this. Avoid combining overlapping
+    pages, replaying deposits, or broadening the original route set.
+    """
+    complete = read_wallet_window(folder, book, start, end)
+    if complete or not folder or end <= start + timedelta(days=1):
+        return complete
+    suffix = read_wallet_window(folder, book, end-timedelta(days=1), end)
+    if not suffix or not suffix.get("start") or any(suffix["rows"].values()):
+        return None
+    split = date.fromisoformat(suffix["start"])
+    if not start < split < end:
+        return None
+    prefix = read_wallet_window(folder, book, start, split)
+    if not prefix or prefix["end"] != suffix["start"]:
+        return None
+    refs = [prefix["evidence_sha256"], suffix["evidence_sha256"]]
+    return dict(start=prefix["start"], end=suffix["end"], rows=prefix["rows"],
+                evidence_sha256=sha256(dumps(refs).encode()).hexdigest(), segment_refs=refs,
+                scope="SPOT_ALLOWED_ROUTES_ONLY", coverage="REFERENCE_PARTIAL")
 
 
 def spot_account_funding(window, start, end):

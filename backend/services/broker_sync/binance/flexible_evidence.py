@@ -294,18 +294,19 @@ def _position(session, pid, native, book, doc, day, candles):
 
 
 def _wallet(result, partial, folder, book, begin, end):
-    from backend.services.portfolio_history.spot_wallet_archive import read_wallet_window
+    from backend.services.portfolio_history.spot_wallet_archive import read_reference_window
 
-    complete = read_wallet_window(folder, book, begin, end)
+    complete = read_reference_window(folder, book, begin, end)
     if complete and complete.get("end", "") >= end.isoformat():
         result["wallet_coverage"] = "ALLOWED_ROUTES_COMPLETE_WINDOW_ONLY"
         result["wallet_terminal_date"] = end.isoformat()
         result["evidence_refs"].append(complete["evidence_sha256"])
+        result["evidence_refs"].extend(complete.get("segment_refs", ()))
         return
     # The existing evening cron covers through the preceding midnight. It does
     # not certify the following day, even if its previous pages were empty.
     prior = end - timedelta(days=1)
-    window = read_wallet_window(folder, book, min(begin, prior-timedelta(days=1)), prior)
+    window = read_reference_window(folder, book, min(begin, prior-timedelta(days=1)), prior)
     result["wallet_coverage"] = "NO_VERIFIED_ROUTE_WINDOW"
     if window:
         result["wallet_coverage"] = "PRIOR_CLOSED_WINDOW_ONLY"
