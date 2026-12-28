@@ -456,6 +456,10 @@ def project(session, pid, folder, result):
                 if candidate is not None:
                     rows.append(candidate)
                     notes.pop(source, None)
+        if ("IBKR" in snapshots and period.end-period.start == DAY
+                and all(getattr(x, "near_boundary", False) for x in snapshots["IBKR"])
+                and not any(r.source == "IBKR" for r in rows)):
+            notes["IBKR"] = "已获两端近界观察；纽约活动结单、现金或持仓未完整勾稽，本金待核"
         bank_facts = {}
         for source in BANK_ITEMS:
             if len(source_accounts[source]) != 1:
@@ -554,7 +558,7 @@ def project(session, pid, folder, result):
         spot_only = next((row for row in rows if row.source == 'BINANCE_SPOT'), None) if spot_scope_incomplete else None
         if spot_scope_incomplete:
             rows = [row for row in rows if row.source != 'BINANCE_SPOT']
-            notes['BINANCE_SPOT'] = 'USDT活期理财边界或本金待核，原现货条件结果单列，完整账户收益暂不计算'
+            notes['BINANCE_SPOT'] = '同户活期产品边界或本金待核，原现货条件结果单列，完整账户收益暂不计算'
         # Use one economic inventory at both boundaries. The independent
         # observations below remain available even if principal fails.
         flexible = None
@@ -568,7 +572,15 @@ def project(session, pid, folder, result):
                 rows.append(estimate)
                 notes.pop('BINANCE_SPOT', None)
             else:
-                notes['BINANCE_SPOT'] = '同户现货与活期底层数量、价格或本金尚未勾稽；不按凭证张数估值'
+                gaps = set((flexible or {}).get("limits", ()))
+                if "FLEXIBLE_BOUND_PRODUCT_OR_HISTORY_MISSING" in gaps:
+                    notes['BINANCE_SPOT'] = '持有的底层产品身份或两端历史覆盖待核；停用整户估算'
+                elif "BINANCE_FLEXIBLE_POSITION_HISTORY_NOT_COVERED" in gaps:
+                    notes['BINANCE_SPOT'] = '本窗口活期活动记录未覆盖至两端，保留已核观察'
+                elif (flexible or {}).get("bridge_issue"):
+                    notes['BINANCE_SPOT'] = '活期原币数量、钱包本金或奖励入账未对齐，未按余额差补流'
+                else:
+                    notes['BINANCE_SPOT'] = '同户现货与活期底层数量、价格或本金尚未勾稽；不按凭证张数估值'
         ibkr_scenarios = ()
         if 'IBKR' in owners and len(source_accounts['IBKR']) == 1 and not any(r.source == 'IBKR' for r in rows):
             try:

@@ -221,6 +221,24 @@ def wealth(document, cutoff):
     return [overview,asset,liability,pension_html,history,milestones,evaluation,coverage]
 
 
+def _coverage_note(subtotal, accounts):
+    # A native bank approximation is not a comparable account return.
+    included = subtotal.get("included") or []
+    approximated = [ACCOUNTS.get(r["source"],"账户待核") for r in included
+                    if r.get("qualification") == "PO_APPROVED_ZERO_RETURN_APPROXIMATION"]
+    if not approximated:
+        return ""
+    with_rate = {
+        r["source"] for r in accounts
+        if number((r.get("conditional_estimate") or {}).get("performance", {}).get(
+            "modified_dietz", {}).get("value")) is not None
+    }
+    count = sum(r["source"] in with_rate and r.get("qualification") == "CONDITIONAL_ESTIMATE"
+                for r in included)
+    return (f"具备人民币条件收益及收益率 {count}/{len(ACCOUNTS)}，"
+             + "、".join(approximated) + "按零收益近似，仅列入金额小计。")
+
+
 def investment(document, cutoff):
     data=document["metrics"];r=data.get("report",{});d=r.get("decision_reference",{});dp=d.get("decision_portfolio",{})
     est=dp.get("conditional_six_source") or {}; formal=r.get("portfolio") or {}; use_formal=number(formal.get("net_investment_gain")) is not None
@@ -246,6 +264,8 @@ def investment(document, cutoff):
         else:
             overview=''
         overview+='<p class="note">六账户组合：净收益、净入金、Modified Dietz 收益率均待核。</p>' if all(number(p.get(k)) is None for k in ("net_investment_gain","net_external_flow","modified_dietz")) else '<p class="note">'+e("组合净收益 "+money(gain,signed=True)+"；净入金 "+money(p.get("net_external_flow"),signed=True)+"；Modified Dietz "+pct(p.get("modified_dietz"))+"。")+'</p>'
+        if has_subtotal and (note := _coverage_note(subtotal, ac.values())):
+            overview += '<p class="note">'+note+'</p>'
         if comparable:
             totals=[sum((number(ac[key][side]["value"]) for key in comparable),Decimal(0)) for side in ("opening","closing")]
             overview+='<div class="summary-grid">'+''.join(f'<div class="kpi"><span>{e(label)}同范围参考资产</span><strong>{e(money(value))}</strong></div>' for label,value in zip(("期初","期末"),totals))+'<div class="kpi"><span>期末全部已覆盖参考资产（'+str(len(endpoint_sources["closing"]))+'/'+str(len(ACCOUNTS))+'）</span><strong>'+e(money(refs.get("closing")))+'</strong></div></div>'
@@ -360,6 +380,9 @@ def investment(document, cutoff):
         else:
             card='<strong class="neutral">待核</strong><span class="sub">组合收益及收益率缺证</span>'
         other+=f'<div class="kpi"><span>{name} {e(label)}</span>{card}</div>'
+        scope_note = _coverage_note(covered, (window.get("decision_reference") or {}).get("accounts", []))
+        if value is None and scope_note:
+            missing_rows.append((name,scope_note))
         if value is None:
             groups={}
             for row in covered.get("excluded",[]):
@@ -391,9 +414,24 @@ def investment(document, cutoff):
         if missing_names:quality_note+="当日期间收益缺证："+ "、".join(missing_names)+"。"
     spot = ac.get("BINANCE_SPOT", {})
     if (spot.get("flexible_reference") or {}).get("quantity_bridge") == "RECONCILED_CONDITIONAL_SCOPE":
-        quality_note += (" 币安按现货与同户 BTC、USDT 活期底层余额估算，申赎抵销，奖励已含在余额中。"
+        quality_note += (" 币安按现货与同户已核活期底层余额估算，申赎抵销，奖励已含在余额中。"
                          "份额与价格取样时间有差异，假设无遗漏净本金；独立合约账户未纳入。")
-        quality_note += " 现货取近界观察，USDT 按美元平价，末段资金记录覆盖有限。"
+        flexible = spot["flexible_reference"]
+        quality_note += " USDT 采用美元平价参考，其他底层资产使用独立交易对报价。"
+        if flexible.get("wallet_coverage") == "ALLOWED_ROUTES_COMPLETE_WINDOW_ONLY":
+            quality_note += " 已核可查钱包路径，无法排除其他路径的对冲划转。"
+        else:
+            quality_note += " 末段钱包路径覆盖有限。"
+        if flexible.get("other_product_legs"):
+            quality_note += " 其他产品申购实扣及权益待证，假设无遗漏净本金。"
+        if any(row.get("spot_dividend_legs") for row in flexible.get("activity", {}).values()):
+            quality_note += " 活动已到账奖励计一次，自动申购不再计收益。"
+        if flexible.get("unclocked_realtime_upper_native"):
+            quality_note += " 未核归属时点的后续累计奖励未倒填。"
+    broker_basis = (ac.get("IBKR", {}).get("conditional_estimate") or {}).get("assumptions") or []
+    if "PRIOR_FLEX_INVENTORY_AND_CASH_ANCHOR" in broker_basis:
+        quality_note += (" IBKR 取北京日界附近两次独立净值观察，以休市前纽约日结勾稽现金和持仓。"
+                         "行情时钟待核，假设无未记本金。")
     proxy = "NEW_YORK_DAILY_NAV_PROXY"
     ibkr_estimate = ac.get("IBKR", {}).get("conditional_estimate") or {}
     ibkr_formal = (src.get("IBKR") or {}).get("performance") or {}

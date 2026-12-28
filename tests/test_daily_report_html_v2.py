@@ -199,3 +199,12 @@ def test_ibkr_discloses_only_the_valuation_proxy_used(account_proxy, portfolio_p
     assert html.count(notice) == int(expected)
     assert (notice in html.split("<section>")[-1]) is expected
     assert html.count("<section>") == 7
+
+
+def test_cumulative_cash_approximation_is_not_a_rate_or_a_zero_combination():
+    from backend.services.weekly_investment.daily_html_v2 import _coverage_note
+    included = [{"source":"IBKR","qualification":"CONDITIONAL_ESTIMATE"},
+                {"source":"CMB_CHAOCHAOBAO","qualification":"PO_APPROVED_ZERO_RETURN_APPROXIMATION"}]
+    metrics = dict(conditional_estimate={"performance":{"modified_dietz":{"value":"0.00"}}})
+    note = _coverage_note({"included":included},[dict(source="IBKR", **metrics)])
+    assert "1/6" in note and "金额" in note

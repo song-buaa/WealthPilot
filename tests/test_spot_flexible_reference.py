@@ -135,3 +135,86 @@ def test_native_fill_without_cny_binds_inventory_cash_fee_and_subscription(monke
     assert D(part["instruments"][0]["quantity_change"]) == D(".091")
     assert fill.cny_amount is None and not row.flows
     assert reference(monkeypatch, packet(), SPAN, events=(fill,fill)) is None
+
+
+def _add_underlying(ref, asset):
+    # The third asset has its own non-parity quote, native accrual and Spot bonus.
+    ref["assets"] = sorted([*ref["activity"], asset])
+    ref["activity"][asset] = dict(subscribed="0", redeemed="0", rewards_paid=".03",
+                                realtime_delta=".01", cumulative_movement=".04", bonus_paid=".02")
+    for side, earn, spot, quote in (("opening", "10", "1", ".97"), ("closing", "10.04", "1.02", ".98")):
+        point = ref[side]
+        point["earn"][asset], point["spot"][asset] = earn, spot
+        point["inventory"][asset] = str(D(earn) + D(spot))
+        point["prices_usdt"] = {asset: quote, "BTC": point["btc_price_usdt"]}
+        point["price_clocks"] = dict.fromkeys(point["prices_usdt"], point["price_as_of"])
+        point["price_bases"] = {k:k+"USDT" for k in point["prices_usdt"]}
+
+
+@pytest.mark.parametrize("asset", ["USDC", "FOO"])
+def test_underlying_selection_and_nonparity_mark_are_product_independent(monkeypatch, asset):
+    original, *_ = reference(monkeypatch, packet(), SPAN)
+    ref = packet()
+    _add_underlying(ref, asset)
+    row, a, b = reference(monkeypatch, ref, SPAN)
+    assert row.opening-original.opening == D(11)*D(".97")*7
+    assert row.closing-original.closing == D("11.06")*D(".98")*7
+    assert row.flows == () and not row.principal_reconciled
+    split = aligned_attribution(row, a, b, [], flexible=ref)
+    paid = next(i for i in split["instruments"] if i["instrument_ref"] == asset+":CRYPTO")
+    assert D(paid["reward_contribution"]) == D(".06")*D(".98")*7
+    assert D(split["unexplained_difference"]) == 0
+
+
+@pytest.mark.parametrize("fault", ["price", "time", "activity", "funding", "scope", "duplicate_bonus"])
+def test_unverified_dynamic_underlying_never_drops_out_of_scope(monkeypatch, fault):
+    ref = packet()
+    _add_underlying(ref, "FOO")
+    point = ref["closing"]
+    if fault == "price":
+        del point["prices_usdt"]["FOO"]
+    if fault == "time":
+        del point["price_clocks"]["FOO"]
+    if fault == "activity":
+        del ref["activity"]["FOO"]
+    if fault == "funding":
+        point["inventory"]["FOO"], point["spot"]["FOO"] = "12.06", "2.02"
+    if fault == "scope":
+        ref["assets"].remove("FOO")
+    if fault == "duplicate_bonus":
+        ref["activity"]["FOO"]["bonus_paid"] = ".04"
+    assert reference(monkeypatch, ref, SPAN) is None
+
+
+def test_credit_is_received_once_and_auto_enrollment_is_not_another_return(monkeypatch):
+    ref = packet()
+    _add_underlying(ref, "FOO")
+    leg = dict(asset="FOO", reference="b"*64, quantity=".02", destination="SPOT",
+               principal=False, additional_inventory=False)
+    ref["activity"]["FOO"].update(spot_dividends_paid=".02", spot_dividend_legs=[leg], bonus_paid="0")
+    ref["other_product_legs"] = {"FOO":[dict(direction="OUT", principal="UNKNOWN")]}
+    row, first, last = reference(monkeypatch, ref, SPAN)
+    assert not row.principal_reconciled and not row.flows and not _full_portfolio(SPAN, [row], object())
+    assert D(aligned_attribution(row, first, last, [], flexible=ref)["unexplained_difference"]) == 0
+    ref["activity"]["FOO"]["spot_dividend_legs"].append(leg.copy())
+    assert reference(monkeypatch, ref, SPAN) is None
+
+
+def test_zero_start_requires_native_proof_and_does_not_invent_a_price(monkeypatch):
+    ref = packet()
+    _add_underlying(ref, "FOO")
+    for field in ("spot","earn","inventory"):
+        ref["opening"][field]["FOO"]="0.00000000"
+    for field in ("prices_usdt","price_bases","price_clocks"):
+        del ref["opening"][field]["FOO"]
+    ref["closing"]["earn"]["FOO"]=".06"
+    ref["closing"]["inventory"]["FOO"]=".06"
+    ref["closing"]["spot"]["FOO"]="0"
+    ref["activity"]["FOO"]["subscribed"]=".02"
+    row, a, b = reference(monkeypatch, ref, SPAN)
+    split = aligned_attribution(row,a,b,[],flexible=ref)
+    asset=next(r for r in split["instruments"] if r["instrument_ref"]=="FOO:CRYPTO")
+    assert asset["opening_price"] is None and D(asset["reward_contribution"]) == D(".06")*D(".98")*7
+    assert D(split["unexplained_difference"]) == 0
+    del ref["opening"]["inventory"]["FOO"]
+    assert "FOO:CRYPTO" in aligned_attribution(row,a,b,[],flexible=ref)["uncovered_instruments"]
