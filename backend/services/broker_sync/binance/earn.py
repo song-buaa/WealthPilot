@@ -7,7 +7,7 @@ from threading import Lock
 
 _QUOTE_LOCK = Lock()
 
-from .client import EARN_PREFIX, verify_spot_identity
+from .client import EARN_PREFIX, receipt_candidate, verify_spot_identity
 
 
 def _decimal(value):
@@ -39,8 +39,20 @@ def _identity(endpoint, row):
     return (endpoint, str(product or ""), str(identity))
 
 
+def receipt_assets(account):
+    found = set()
+    rows = account.get("balances")
+    for row in rows if isinstance(rows, list) else ():
+        asset = receipt_candidate(row.get("asset")) if isinstance(row, dict) else None
+        if asset and _decimal(row["free"]) + _decimal(row["locked"]):
+            if asset in found:
+                raise ValueError("BINANCE_EARN_SCOPE_INVALID")
+            found.add(asset)
+    return frozenset(found)
+
+
 def _page(client, endpoint, params, *, asset="USDT"):
-    if asset not in ("USDT", "BTC"):
+    if asset not in ("USDT", "BTC") and asset not in getattr(client, "held_flexible_candidates", ()):
         raise ValueError("BINANCE_EARN_SCOPE_INVALID")
     rows, digests = [], []
     identities = set()
@@ -159,8 +171,8 @@ def collect(client, *, start_ms=None, end_ms=None):
     return result
 
 
-def collect_btc(client, usdt):
-    """A separate, narrow BTC receipt under the same verified signed USDT cron.
+def collect_product(client, usdt, asset):
+    """Separate native receipt under the existing owner-bound cron.
 
     Do not repeat identity/time GETs, fetch a quota, or mingle Earn projections.
     """
@@ -169,14 +181,18 @@ def collect_btc(client, usdt):
         raise ValueError("BINANCE_EARN_IDENTITY_UNVERIFIED")
     endpoints = {}
     for route in ("list", "position"):
-        endpoints[route] = _page(client, route, {}, asset="BTC")
+        endpoints[route] = _page(client, route, {}, asset=asset)
     end = client.exchange_time_ms()
     window = {"startTime": end - 30*86400000 + 1, "endTime": end}
     for route in ("history/rewardsRecord", "history/subscriptionRecord", "history/redemptionRecord"):
         params = {**window, "type": "ALL"} if route == "history/rewardsRecord" else window
-        endpoints[route] = _page(client, route, params, asset="BTC")
-    return dict(scope="BTC_FLEXIBLE_ONLY", qualification="OBSERVATION_ONLY",
+        endpoints[route] = _page(client, route, params, asset=asset)
+    return dict(scope=asset+"_FLEXIBLE_ONLY", qualification="OBSERVATION_ONLY",
                 history_window_ms=window, endpoints=endpoints)
+
+
+def collect_btc(client, usdt):
+    return collect_product(client, usdt, "BTC")
 
 
 def read_reference(connection, portfolio_id, account_id, *, start_ms=None, end_ms=None):

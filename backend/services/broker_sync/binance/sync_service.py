@@ -7,7 +7,7 @@ import re
 
 from app.sync_status import SAFE_SYNC_CODES
 from . import valid_asset_code
-from .client import BinanceReadonlyClient, configuration, verify_spot_identity
+from .client import BinanceReadonlyClient, configuration, receipt_candidate, verify_spot_identity
 from backend.services.broker_sync.schema import Position, cash_position
 from backend.services.instruments.classification import (
     AssetClassificationEvidence, classify_instrument, broker_position_classification_fields,
@@ -89,6 +89,21 @@ def trade_events(rows):
 _EARN_RECEIPTS = frozenset({"LDBTC", "LDUSDT"})
 
 
+def _bound_product(meta, asset):
+    if not asset:
+        return False
+    obs = meta.get(asset.lower()+"_flexible_observation") or {}
+    ids = []
+    for endpoint in ("list", "position"):
+        page = obs.get("endpoints", {}).get(endpoint, {})
+        rows = page.get("rows") or []
+        if (page.get("status") != "OBSERVED" or len(rows) != 1 or page["rows"][0].get("asset") != asset
+                or not rows[0].get("productId")):
+            return False
+        ids.append(rows[0]["productId"])
+    return ids[0] == ids[1]
+
+
 def _wallet_archive_eligible(meta):
     """Missing receipt quotes must not starve the existing limited funding archive."""
     if meta.get("complete") is True:
@@ -98,7 +113,8 @@ def _wallet_archive_eligible(meta):
     return (meta.get("source") == "binance_spot_account"
             and history.get("terminal_page") is True and history.get("pages_scanned") == 1
             and history.get("status") in {"completed_empty", "completed_with_events"}
-            and bool(unknown) and all(row.get("asset") in _EARN_RECEIPTS
+            and bool(unknown) and all((row.get("asset") in _EARN_RECEIPTS or
+                                         _bound_product(meta, receipt_candidate(row.get("asset"))))
                                      and row.get("reason_code") == "EARN_RECEIPT_REFERENCE_ONLY"
                                      for row in unknown))
 
@@ -244,22 +260,26 @@ class BinanceSyncService:
                 continue
             if asset not in {"BTC", "USDT"} and not total:
                 continue
-            if asset in _EARN_RECEIPTS:
+            underlying = receipt_candidate(asset)
+            if underlying:
                 # Never treat a wallet receipt as another independently traded
                 # asset. Reuse one approved underlying market read in place of
                 # a non-existent LD pair, without publishing a priced position.
                 self._unvalued(asset, free, locked, "EARN_RECEIPT_REFERENCE_ONLY")
-                if asset == "LDBTC" and not sum(balances["BTC"]) and not self.market_data_limited and extra_quotes < 8:
+                if (underlying == "BTC" and not sum(balances.get(underlying, ()))
+                        and not self.market_data_limited and extra_quotes < 8):
                     extra_quotes += 1
                     try:
-                        price, trade = self._price("BTC")
-                        self.metadata["btc_underlying_reference"] = {
-                            "pair": "BTCUSDT", "price": str(price), "price_as_of": instant(trade["T"]).isoformat(),
+                        price, trade = self._price(underlying)
+                        reference = {
+                            "pair": underlying+"USDT", "price": str(price),
+                            "price_as_of": instant(trade["T"]).isoformat(),
                             "qualification": "UNDERLYING_ONLY_NOT_RECEIPT_VALUE"}
-                        self.metadata["asset_price_times"].pop("BTC:CRYPTO", None)
+                        self.metadata["asset_price_times"].pop(underlying+":CRYPTO", None)
                     except ValueError as exc:
                         self.market_data_limited = str(exc) == "BINANCE_RATE_LIMITED"
-                        self.metadata["btc_underlying_reference"] = {"qualification": "UNKNOWN"}
+                        reference = {"qualification": "UNKNOWN"}
+                    self.metadata["btc_underlying_reference"] = reference
                 continue
             if not valid_asset_code(asset):
                 self._unvalued(asset, free, locked, "NO_ASCII_QUOTE_IDENTIFIER")
@@ -315,12 +335,58 @@ class BinanceSyncService:
                 self.unpriced_btc = position
             else:
                 result.append(position)
+        self.extra_quotes_remaining = 8 - extra_quotes
         times = self.metadata["asset_price_times"].values()
         if times:
             self.metadata.update(price_as_of=min(t["price_as_of"] for t in times), price_time_basis="last_trade")
         if "BTC:CRYPTO" in self.metadata["asset_price_times"]:
             self.metadata.update(price_pair="BTCUSDT", price_quote_asset="USDT")
         return result
+
+    def _collect_held_products(self, balances):
+        """Bound work to held receipt candidates. A gap must never become an empty page."""
+        from .earn import collect_product
+
+        anchor = self.metadata["usdt_flexible_observation"]
+        if anchor.get("qualification") != "OBSERVATION_ONLY":
+            return
+        candidates = sorted({a for code, qty in balances.items()
+                             if sum(qty) and (a := receipt_candidate(code)) and a != "USDT"})
+        for index, asset in enumerate(candidates):
+            key = asset.lower()+"_flexible_observation"
+            if self.market_data_limited or index >= 8:
+                self.metadata[key] = dict(scope=asset+"_FLEXIBLE_ONLY", qualification="UNKNOWN",
+                    rate_limited=self.market_data_limited,
+                    reason="BINANCE_RATE_LIMITED" if self.market_data_limited else "BINANCE_EARN_ASSET_BUDGET")
+                continue
+            try:
+                self.metadata[key] = collect_product(self.client, anchor, asset)
+                if (asset != "BTC" and _bound_product(self.metadata, asset)
+                        and not sum(balances.get(asset, ()))):
+                    self._underlying_quote(asset)
+            except ValueError as exc:
+                self.market_data_limited = str(exc) == "BINANCE_RATE_LIMITED"
+                reason = str(exc) if str(exc).startswith("BINANCE_") else "BINANCE_EARN_RESPONSE_INVALID"
+                self.metadata[key] = dict(scope=asset+"_FLEXIBLE_ONLY", qualification="UNKNOWN",
+                    reason=reason, rate_limited=self.market_data_limited,
+                    retry_after_seconds=self.client.retry_after)
+
+    def _underlying_quote(self, asset):
+        quotes = self.metadata.setdefault("flexible_underlying_references", {})
+        if self.extra_quotes_remaining <= 0:
+            quotes[asset] = {"qualification": "UNKNOWN", "reason": "QUOTE_BUDGET_EXHAUSTED"}
+            return
+        self.extra_quotes_remaining -= 1
+        try:
+            price, proof = self._price(asset)
+            self.metadata["asset_price_times"].pop(asset+":CRYPTO")
+            quotes[asset] = {"pair": asset+"USDT", "price": str(price),
+                             "price_as_of": instant(proof["T"]).isoformat(),
+                             "qualification": "UNDERLYING_ONLY_NOT_RECEIPT_VALUE"}
+        except ValueError as exc:
+            self.market_data_limited = str(exc) == "BINANCE_RATE_LIMITED"
+            quotes[asset] = {"qualification": "UNKNOWN",
+                             "reason": getattr(exc, "predicate", "QUOTE_UNAVAILABLE")}
 
     def _history(self, start_id, *, receipt=None):
         seen = {}
@@ -404,16 +470,8 @@ class BinanceSyncService:
                     self.metadata["usdt_flexible_observation"] = {
                         "qualification": "UNKNOWN", "reason": str(exc), "scope": "USDT_FLEXIBLE_ONLY",
                         "rate_limited": self.market_data_limited, "retry_after_seconds": self.client.retry_after}
-            if (triggered_by == "cron" and not self.market_data_limited and sum(balances.get("LDBTC", ()))
-                    and self.metadata["usdt_flexible_observation"].get("qualification") == "OBSERVATION_ONLY"):
-                from .earn import collect_btc
-                try:
-                    self.metadata["btc_flexible_observation"] = collect_btc(
-                        self.client, self.metadata["usdt_flexible_observation"])
-                except ValueError as exc:
-                    self.market_data_limited = str(exc) == "BINANCE_RATE_LIMITED"
-                    self.metadata["btc_flexible_observation"] = dict(
-                        scope="BTC_FLEXIBLE_ONLY", qualification="UNKNOWN", rate_limited=self.market_data_limited)
+            if triggered_by == "cron" and not self.market_data_limited:
+                self._collect_held_products(balances)
             if triggered_by == "cron" and "usdt_flexible_observation" not in self.metadata:
                 self.metadata["usdt_flexible_observation"] = {
                     "qualification": "UNKNOWN", "reason": "BINANCE_EARN_SKIPPED_AFTER_RATE_LIMIT",

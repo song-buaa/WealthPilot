@@ -81,11 +81,20 @@ EARN_PARAMS = {
 }
 
 
-def _valid_earn_parameters(path, params):
+def receipt_candidate(code):
+    """Route hint only. Never infer a product, amount or value from this name."""
+    if (valid_asset_code(code) and code.startswith("LD") and len(code) > 2
+            and not code[2:].startswith("LD")):
+        return code[2:]
+    return None
+
+
+def _valid_earn_parameters(path, params, held=()):
     if path == EARN_PREFIX + "personalLeftQuota":
         product = params.get("productId")
         return set(params) == {"productId"} and isinstance(product, str) and bool(re.fullmatch(r"USDT[A-Za-z0-9_-]{1,60}", product))
-    if set(params) != EARN_PARAMS[path] or params["asset"] not in ("USDT", "BTC"):
+    if set(params) != EARN_PARAMS[path] or (params["asset"] not in ("USDT", "BTC")
+                                           and params["asset"] not in held):
         return False
     if any(type(params[k]) is not int for k in ("current", "size")) or not 1 <= params["current"] <= 20 or not 1 <= params["size"] <= 100:
         return False
@@ -162,6 +171,8 @@ class BinanceReadonlyClient:
         self.timeout, self.attempts = timeout, attempts
         self.offset_ms = None
         self.retry_after = None
+        self.held_flexible_candidates = frozenset()
+        self.verified_flexible_underlyings = set()
 
     @classmethod
     def public_market_data(cls, *, timeout=2):
@@ -217,7 +228,7 @@ class BinanceReadonlyClient:
             **EARN_PARAMS,
         }[path]
         if (set(params) - allowed or (path in HISTORY_PARAMS and not _valid_history_parameters(path, params))
-                or (path in EARN_PARAMS and not _valid_earn_parameters(path, params))):
+                or (path in EARN_PARAMS and not _valid_earn_parameters(path, params, self.held_flexible_candidates))):
             raise ValueError("BINANCE_PARAMETER_REJECTED")
         if path in {"/api/v3/openOrders","/api/v3/account/commission"} and params.get("symbol") != "BTCUSDT":
             raise ValueError("BINANCE_SYMBOL_UNSUPPORTED")
@@ -225,7 +236,9 @@ class BinanceReadonlyClient:
             symbol = params["symbol"]
             allowed_symbol = isinstance(symbol, str) and (
                 (symbol.endswith("USDT") and valid_asset_code(symbol[:-4])) if path == "/api/v3/aggTrades"
-                else symbol in {"BTCUSDT", "USDCUSDT"})
+                else symbol in {"BTCUSDT", "USDCUSDT"} or
+                (path == "/api/v3/klines" and symbol.endswith("USDT")
+                 and symbol[:-4] in self.verified_flexible_underlyings))
             if not allowed_symbol or path == "/api/v3/myTrades" and symbol != "BTCUSDT":
                 raise ValueError("BINANCE_SYMBOL_UNSUPPORTED")
         if path in {"/api/v3/ticker/24hr", "/api/v3/ticker/bookTicker", "/api/v3/exchangeInfo"} and params.get("symbol") != "BTCUSDT":
@@ -233,8 +246,17 @@ class BinanceReadonlyClient:
         monthly = (path == "/api/v3/klines" and params.get("interval") == "1M"
                    and set(params) == {"symbol", "interval", "limit", "endTime"}
                    and params.get("limit") == 10 and type(params.get("limit")) is int)
+        flexible_close = (path == "/api/v3/klines" and isinstance(params.get("symbol"), str)
+                          and params["symbol"].endswith("USDT")
+                          and params["symbol"][:-4] in self.verified_flexible_underlyings
+                          and set(params) == allowed and params["interval"] == "1m" and params["limit"] == 1
+                          and type(params["endTime"]) is int and type(params["startTime"]) is int
+                          and params["endTime"] == params["startTime"]+59999
+                          and (params["endTime"]+1+28800000) % 86400000 == 0
+                          and params["endTime"] < self.exchange_time_ms())
         if path == "/api/v3/klines" and (
-            params.get("symbol") != "BTCUSDT" or (params.get("interval") != "1m" and not monthly)
+            (params.get("symbol") != "BTCUSDT" and not flexible_close)
+            or (params.get("interval") != "1m" and not monthly)
             or type(params.get("limit")) is not int or not 1 <= params["limit"] <= 500
             or any(type(params[k]) is not int or params[k] <= 0 for k in ("startTime", "endTime") if k in params)
         ):
@@ -292,5 +314,19 @@ class BinanceReadonlyClient:
             wrapped_snapshot = path == "/sapi/v1/accountSnapshot" and code == 200
             if status != 200 or (code is not None and not wrapped_snapshot):
                 raise ValueError("BINANCE_SOURCE_UNAVAILABLE")
+            if path == "/api/v3/account":
+                # The GET capability for an additional native asset is bound to
+                # THIS signed account response, never a caller-supplied symbol.
+                self.held_flexible_candidates = frozenset()
+                self.verified_flexible_underlyings.clear()
+                verify_spot_identity(data, self.config.account_id)
+                from .earn import receipt_assets
+                self.held_flexible_candidates = receipt_assets(data)
+            if path == EARN_PREFIX+"position" and params["asset"] in self.held_flexible_candidates:
+                if (isinstance(data, dict) and data.get("total") == 1 and params["current"] == 1
+                        and isinstance(data.get("rows"), list) and len(data["rows"]) == 1
+                        and isinstance(data["rows"][0], dict) and data["rows"][0].get("asset") == params["asset"]
+                        and data["rows"][0].get("productId")):
+                    self.verified_flexible_underlyings.add(params["asset"])
             return data
         raise ValueError("BINANCE_SOURCE_UNAVAILABLE")
