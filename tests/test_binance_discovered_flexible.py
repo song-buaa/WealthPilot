@@ -118,3 +118,69 @@ def test_cron_product_errors_are_isolated_and_rate_limits_stop_remaining_request
     assert service.metadata["xy7_flexible_observation"] == product("XY7")
     for asset in ("xy8","xy9"):
         assert service.metadata[asset+"_flexible_observation"]["rate_limited"] is True
+
+
+def test_an_account_subscription_for_another_product_is_not_the_underlying_or_zero_funding():
+    obs = product("XY7")
+    page = obs["endpoints"]["history/subscriptionRecord"]
+    first = page["rows"][0]
+    other = dict(first, productId="separate-native-product", purchaseId=3,
+                 amount="900", time=NOW-70000)
+    page["rows"].append(other)
+    page["total"] += 1
+    events, _ = _bridge(obs, "XY7", NOW-80000, NOW)
+    values = _legs(events, 0, NOW)
+    assert values["other_product_debit"] == 900 and values["subscribed"] == 12
+    other.update(sourceAccount="FUNDING")
+    with pytest.raises(ValueError):
+        _bridge(obs, "XY7", NOW-80000, NOW)
+
+
+def test_bounded_accrual_after_last_event_is_never_an_earlier_clock():
+    obs = product("XY7")
+    obs["endpoints"]["position"]["rows"][0].update(totalAmount="11.16",
+        cumulativeRealTimeRewards=".16", cumulativeTotalRewards=".19")
+    with pytest.raises(ValueError):
+        _bridge(obs, "XY7", NOW-70000, NOW)
+    events, _, remainder = _bridge(obs, "XY7", NOW-70000, NOW, with_residual=True)
+    assert remainder == Decimal(".01") and _legs(events, 0, NOW)["rewards_paid"] == Decimal(".15")
+    obs["endpoints"]["history/rewardsRecord"]["rows"][0]["rewards"] = ".17"
+    with pytest.raises(ValueError):
+        _bridge(obs, "XY7", NOW-70000, NOW, with_residual=True)
+
+
+def test_market_permission_cannot_be_inherited_without_a_bound_position_or_for_a_different_day():
+    seen = []
+    def source(path, query, headers):
+        seen.append(path)
+        if path == "/api/v3/account":
+            return 200, {}, json.dumps(inventory()).encode()
+        if path == EARN_PREFIX+"position":
+            return 200, {}, json.dumps(dict(total=1,rows=[dict(asset="XY7",productId="code")])).encode()
+        return 200, {}, b"[]"
+    client = BinanceReadonlyClient(CFG, clock=lambda: NOW/1000, transport=source)
+    client.offset_ms = 0
+    client.get("/api/v3/account")
+    end = (NOW+28800000)//86400000*86400000-28800000-1
+    quote = dict(symbol="XY7USDT", interval="1m", limit=1, startTime=end-59999,endTime=end)
+    with pytest.raises(ValueError):
+        client.get("/api/v3/klines",quote)
+    _page(client, "position", {}, asset="XY7")
+    assert client.get("/api/v3/klines",quote)==[]
+    for change in (dict(interval="1M"), dict(limit=2),dict(startTime=end-120000),
+                   dict(symbol="USDCUSDT"),dict(startTime=end-59998,endTime=end+1)):
+        with pytest.raises(ValueError):
+            client.get("/api/v3/klines",{**quote, **change})
+    assert len(seen)==3
+
+
+def test_existing_wallet_archive_resumes_for_held_and_verified_flexible_product():
+    from backend.services.broker_sync.binance.sync_service import _wallet_archive_eligible
+    meta = dict(source="binance_spot_account",complete=False,
+                history_query=dict(terminal_page=True,pages_scanned=1,status="completed_empty"),
+                unvalued_assets=[dict(asset="LDXY7",reason_code="EARN_RECEIPT_REFERENCE_ONLY")])
+    assert not _wallet_archive_eligible(meta)
+    meta["xy7_flexible_observation"] = product("XY7")
+    assert _wallet_archive_eligible(meta)
+    meta["xy7_flexible_observation"]["endpoints"]["list"]["rows"][0]["productId"]="drift"
+    assert not _wallet_archive_eligible(meta)
