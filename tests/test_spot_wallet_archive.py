@@ -47,3 +47,29 @@ def test_partial_pages_and_nonempty_unqualified_routes_fail():
         archive._rows([[{}]*1000], False)
     window = dict(start='2026-12-01', end='2026-12-22', rows={'deposit': [], 'withdraw': [{}]})
     assert archive.spot_account_funding(window, date(2026,12,1), date(2026,12,22)) is None
+
+
+def test_reference_can_bind_an_exact_empty_extension_only(tmp_path, monkeypatch):
+    from datetime import timedelta
+    first = date(2026,5,1)
+    pivot, end = first+timedelta(days=2), first+timedelta(days=4)
+    pages = {name: [] for name, _, _ in archive._routes()}
+    old = dict(start=first.isoformat(), end=pivot.isoformat(), evidence_sha256="a"*64, rows=pages)
+    new = dict(start=pivot.isoformat(), end=end.isoformat(), evidence_sha256="b"*64, rows=pages.copy())
+    def select(folder, owner, start, stop):
+        return next((w for w in (new,old) if w['start'] <= start.isoformat() < stop.isoformat() <= w['end']),None)
+    monkeypatch.setattr(archive, 'read_wallet_window', select)
+    def joined():
+        return archive.read_reference_window(tmp_path, object(), first, end)
+    combined = joined()
+    assert combined["segment_refs"] == ["a"*64, "b"*64]
+    assert archive.spot_account_funding(combined, first, end)["portfolio_transfer_scope"] == "UNKNOWN"
+    new['evidence_sha256'] = "c"*64
+    assert joined()["evidence_sha256"] != combined["evidence_sha256"]
+    for key in pages:
+        new["rows"][key]=[{"unknown": True}]
+        assert joined() is None
+        new["rows"][key]=[]
+    for offset in (1, -1):
+        old["end"] = (pivot + timedelta(days=offset)).isoformat()
+        assert joined() is None

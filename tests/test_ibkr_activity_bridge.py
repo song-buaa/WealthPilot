@@ -207,3 +207,138 @@ def test_cross_session_deposit_reference_requires_distinct_boundary_and_complete
     assert row()
     monkeypatch.setattr(bridge, "_previous_close", lambda *_: None)
     assert not row()
+
+
+def _holiday_anchor(day, amount=2):
+    raw = day.strftime("%Y%m%d")
+    statement = fromstring(activity_xml(raw)).find("FlexStatements/FlexStatement")
+    statement.append(fromstring(f'<ChangeInNAV currency="USD" fromDate="{raw}" toDate="{raw}" '
+                               'startingValue="100" endingValue="100" depositsWithdrawals="0"/>'))
+    statement.append(fromstring('<OpenPositions><OpenPosition conid="11" position="1" multiplier="1" '
+                               f'assetCategory="STK" currency="USD" reportDate="{raw}" levelOfDetail="SUMMARY"/></OpenPositions>'))
+    for cash in statement.find("CashReport"):
+        cash.attrib.update(endingCash=str(amount), startingCash=str(amount), fromDate=raw, toDate=raw)
+    return statement
+
+
+def test_consecutive_closures_bind_cash_and_inventory_but_use_two_independent_observations(monkeypatch):
+    first, last = obs(26, 1, 2), obs(27, 1, 2)
+    first.mark.instruments["ABC:US"].quantity = last.mark.instruments["ABC:US"].quantity = D(1)
+    last.mark.amount = D(103)
+    period = Period(start=DAY+2*bridge.DAY, end=DAY+3*bridge.DAY)
+    entry = N(day=DAY, nav=D(100), sha="d"*64, flow=D(0))
+    book = N(**{**vars(OWNER[1]), "daily": [entry]})
+    docs = {DAY: _holiday_anchor(DAY)}
+    monkeypatch.setattr(bridge, "_statement", lambda _, owner, x: docs[x.day])
+
+    def estimate(events=()):
+        return bridge.ibkr_activity_row(None, 1, None, ("native", book), period, first, last, events)
+    row = estimate()
+    assert row and row.opening == 100 and row.closing == 103 and not row.flows
+    assert not row.principal_reconciled and entry.sha in row.evidence_refs
+    assert "PRIOR_FLEX_INVENTORY_AND_CASH_ANCHOR" in row.assumptions
+    assert not estimate([N(kind="EXTERNAL_CASH")])
+    docs[DAY].find("OpenPositions")[0].set("position", "2")
+    assert not estimate()
+    docs[DAY] = _holiday_anchor(DAY, 3)
+    assert not estimate()
+    docs[DAY] = _holiday_anchor(DAY)
+    last.cash["USD"] += D(".0001")
+    assert not estimate()
+    last.cash = dict(first.cash)
+    first.observed_at = "2026-12-26T16:07:00"
+    assert not estimate()
+    first.observed_at = "2026-12-26T16:00:01"
+    first.near_boundary = False
+    assert not estimate()
+    first.near_boundary = True
+    entry.day = DAY-bridge.DAY
+    docs[entry.day] = _holiday_anchor(entry.day)
+    assert estimate()  # no statement printed on the holiday
+    entry.day -= bridge.DAY  # active Thursday is missing
+    docs[entry.day] = _holiday_anchor(entry.day)
+    assert not estimate()
+    entry.day = DAY
+    book.daily.append(entry)
+    assert not estimate()
+    book.daily.clear()
+    assert not estimate()
+
+
+def test_reopening_uses_late_bound_statement_and_refuses_uncovered_listing(monkeypatch):
+    first, last = obs(27, 1, 2), obs(28, 1, 2)
+    first.mark.instruments["ABC:US"].quantity = last.mark.instruments["ABC:US"].quantity = D(1)
+    period = Period(start=DAY+3*bridge.DAY, end=DAY+4*bridge.DAY)
+    prior = N(day=DAY, nav=D(100), sha="c"*64, flow=D(0))
+    book = N(**{**vars(OWNER[1]), "daily": [prior]})
+    docs = {DAY: _holiday_anchor(DAY)}
+    monkeypatch.setattr(bridge, "_statement", lambda _, owner, x: docs[x.day])
+    def estimate():
+        return bridge.ibkr_activity_row(None, 1, None, ("native", book), period, first, last, [])
+    assert not estimate()  # London closed, US open
+    nxt = N(day=period.start, nav=D(100), sha="e"*64, flow=D(0))
+    book.daily.append(nxt)
+    docs[nxt.day] = _holiday_anchor(nxt.day)
+    result = estimate()
+    assert result and not result.principal_reconciled and nxt.sha in result.evidence_refs
+    # Ordinary fills on the reopening day require both the actual late
+    # statement and the same event leg, down to native proceeds and fee.
+    docs[nxt.day].find("Trades").append(fromstring(
+        '<Trade ibExecID="x" dateTime="20261228;10:30:00" reportDate="20261228" conid="11" buySell="BUY" '
+        'levelOfDetail="EXECUTION" assetCategory="STK" transactionType="ExchTrade" multiplier="1" currency="USD" '
+        'ibCommissionCurrency="USD" quantity="1" proceeds="-8" tradePrice="8" ibCommission="-1" taxes="0" netCash="-9"/>'))
+    last.mark.instruments["ABC:US"].quantity = last.positions["ABC:US"] = D(2)
+    last.cash["USD"] = D(-7)
+    event = N(source_type="IBKR", quality="FACT", account_ref="acct", kind="EXECUTION", direction="BUY",
+              event_ref="leg", source_event_id=bridge._opaque("IBKR","acct","x"), currency="USD",
+              event_at=datetime(2026,12,28,15,30,tzinfo=timezone.utc), business_date=period.start,
+              quantity=D(1), native_amount=D(8), instrument_ref="ABC:US", included_in_event_ref=None,
+              commission_currency="USD", commission=D(1), taxes=D(0))
+    def traded():
+        return bridge.ibkr_activity_row(None, 1, None, ("native", book), period, first, last, [event])
+    assert not estimate() and traded()
+    last.cash["USD"] += D(1)
+    assert not traded()
+    last.cash["USD"] -= D(1)
+    first.mark.instruments["ABC:US"].identity = "1"
+    assert not traded()
+    first.mark.instruments["ABC:US"].identity = "11"
+    monkeypatch.setattr(bridge, "_previous_close", lambda *_: None)
+    assert not traded()
+
+
+def test_anchor_only_accommodates_native_statement_subcent_precision(monkeypatch):
+    first = obs(26, 1, 2)
+    first.mark.instruments["ABC:US"].quantity = D(1)
+    book = N(**{**vars(OWNER[1]), "daily": [N(day=DAY, nav=D(100), sha="b"*64, flow=D(0))]})
+    report = _holiday_anchor(DAY)
+    monkeypatch.setattr(bridge, "_statement", lambda *_: report)
+    def bound():
+        return bridge._last_statement_before_gap(None, ("native", book), first, DAY+bridge.DAY, DAY+2*bridge.DAY, {})
+    usd = report.find("CashReport")[0]
+    usd.set("endingCash", "1.998476333")
+    assert bound()
+    first.cash["USD"] = D("2.0001")
+    assert not bound()
+    first.cash["USD"] = D(2)
+    usd.set("endingCash", "2.005")
+    assert not bound()
+    usd.set("endingCash", "2")
+    hkd = fromstring(activity_xml("20261225")).find(".//CashReportCurrency")
+    hkd.attrib.update(currency="HKD", endingCash="7.00001289", fromDate="20261225", toDate="20261225")
+    report.find("CashReport").append(hkd)
+    first.cash["HKD"] = D(7)
+    assert bound()
+    first.cash["CNH"] = first.cash.pop("HKD")
+    hkd.set("currency", "CNH")
+    assert not bound()
+    hkd.set("endingCash", "7")
+    assert bound()
+    first.mark.instruments["DEF:LSE"] = first.mark.instruments.pop("ABC:US")
+    first.positions["DEF:LSE"] = first.positions.pop("ABC:US")
+    seen = set()
+    def calendar(kind, _):
+        seen.add(kind)
+        return (DAY-bridge.DAY, None) if kind == "XLON" else None
+    monkeypatch.setattr(bridge, "_previous_close", calendar)
+    assert not bound() and seen == {"XLON", "XSWX"}

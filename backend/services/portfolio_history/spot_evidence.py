@@ -98,7 +98,7 @@ def _reference(session, pid, native, book, document, day):
     earn = _earn(int(token), meta, cutoff)
     result = dict(run_id=int(token), observed_at=when.isoformat(),
                   spot_usdt=str(balances["USDT"]), spot_btc=str(balances["BTC"]),
-                  unpriced_receipts={a: str(balances[a]) for a in ("LDBTC", "LDUSDT") if balances.get(a)},
+                  unpriced_receipts={a: str(balances[a]) for a in sorted(balances) if a.startswith("LD") and balances[a]},
                   earn_observation=earn, spot_usdt_plus_earn_reference=None,
                   btc_execution_query=(meta.get("history_query") or {}).get("status"))
     activity_meta = meta

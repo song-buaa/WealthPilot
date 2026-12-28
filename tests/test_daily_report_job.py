@@ -195,3 +195,25 @@ def test_monday_bounded_previous_check_keeps_sunday_weekly(monkeypatch, tmp_path
         assert service.latest("investment", prior)["revision"] == 2
         assert service.latest("investment", prior)["status"] == "REVIEWING"
         assert service.latest("wealth", prior)["revision"] == 1
+
+
+def test_early_slot_requires_six_distinct_bound_estimates_and_no_eligibility_loss():
+    from backend.services.portfolio_history.daily_state import SOURCES
+    accounts = [dict(source=name, opening={"value":"1"}, closing={"value":"2"},
+                     conditional_estimate=dict(source_coverage="BOUND_ACCOUNT",
+                         performance={key:{"status":"ESTIMATED","value":"0"}
+                                      for key in ("net_investment_gain","modified_dietz")}))
+                for name in SOURCES]
+    data = dict(report=dict(sources=[dict(source=s) for s in SOURCES], trade_activity=dict(status="COMPLETE"),
+                decision_reference=dict(accounts=accounts, decision_portfolio=dict(conditional_six_source={"quality":"PARTIAL"}))))
+    assert not job._waiting(data)
+    earlier = job._coverage(data)
+    accounts[-1]["source"] = accounts[0]["source"]
+    assert job._waiting(data)
+    accounts[-1]["source"] = SOURCES[-1]
+    accounts[-1]["closing"]["value"] = None
+    data["report"]["trade_activity"]["executions"] = [dict(event_ref="real-activity")]
+    assert job._waiting(data) and not earlier < job._coverage(data)
+    accounts[-1]["closing"]["value"] = "1"
+    accounts[-1]["conditional_estimate"]["performance"]["modified_dietz"]["value"] = None
+    assert job._waiting(data) and not earlier < job._coverage(data)

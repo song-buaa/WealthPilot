@@ -7,7 +7,7 @@ from threading import Lock
 
 _QUOTE_LOCK = Lock()
 
-from .client import EARN_PREFIX, verify_spot_identity
+from .client import EARN_PREFIX, receipt_candidate, verify_spot_identity
 
 
 def _decimal(value):
@@ -39,8 +39,50 @@ def _identity(endpoint, row):
     return (endpoint, str(product or ""), str(identity))
 
 
+def can_trace_payout(row):
+    try:
+        return (row.get("canRedeem") is True and _decimal(row["totalAmount"]) > 0
+                and _decimal(row["collateralAmount"]) == 0)
+    except (KeyError, ValueError):
+        return False
+
+
+def successful_other_subscription(row, asset, primary):
+    """Only a signed, successful, same-asset Spot subscription to a DIFFERENT product."""
+    if not (isinstance(row, dict) and row.get("asset") == asset and row.get("status") == "SUCCESS"
+            and row.get("sourceAccount") == "SPOT" and type(row.get("time")) is int
+            and _identity("history/subscriptionRecord", row) and isinstance(row.get("productId"), str)
+            and row["productId"] and row["productId"] != primary):
+        return False
+    try:
+        amount = _decimal(row["amount"])
+        return (amount > 0 and _decimal(row.get("amtFromSpot", amount)) == amount
+                and _decimal(row.get("amtFromFunding", "0")) == 0)
+    except (ValueError, KeyError):
+        return False
+
+
+def receipt_assets(account):
+    found = set()
+    rows = account.get("balances")
+    for row in rows if isinstance(rows, list) else ():
+        asset = receipt_candidate(row.get("asset")) if isinstance(row, dict) else None
+        if not asset:
+            continue
+        try:
+            held = _decimal(row["free"]) + _decimal(row["locked"])
+        except (KeyError, ValueError):
+            # Leave the original account validator in charge of malformed rows.
+            return frozenset()
+        if held:
+            if asset in found:
+                return frozenset()
+            found.add(asset)
+    return frozenset(found)
+
+
 def _page(client, endpoint, params, *, asset="USDT"):
-    if asset not in ("USDT", "BTC"):
+    if asset not in ("USDT", "BTC") and asset not in getattr(client, "held_flexible_candidates", ()):
         raise ValueError("BINANCE_EARN_SCOPE_INVALID")
     rows, digests = [], []
     identities = set()
@@ -63,7 +105,7 @@ def _page(client, endpoint, params, *, asset="USDT"):
             if identity is None:
                 identity_unverified = True
                 fingerprint = json.dumps(row, sort_keys=True, separators=(",", ":"))
-                if fingerprint in previous_unidentified:
+                if fingerprint in previous_unidentified or (asset not in ("BTC", "USDT") and fingerprint in unidentified_page):
                     raise ValueError("BINANCE_EARN_PAGE_CONFLICT")
                 unidentified_page.add(fingerprint)
             elif identity in identities:
@@ -159,8 +201,8 @@ def collect(client, *, start_ms=None, end_ms=None):
     return result
 
 
-def collect_btc(client, usdt):
-    """A separate, narrow BTC receipt under the same verified signed USDT cron.
+def collect_product(client, usdt, asset):
+    """Separate native receipt under the existing owner-bound cron.
 
     Do not repeat identity/time GETs, fetch a quota, or mingle Earn projections.
     """
@@ -169,14 +211,48 @@ def collect_btc(client, usdt):
         raise ValueError("BINANCE_EARN_IDENTITY_UNVERIFIED")
     endpoints = {}
     for route in ("list", "position"):
-        endpoints[route] = _page(client, route, {}, asset="BTC")
+        endpoints[route] = _page(client, route, {}, asset=asset)
+    if asset not in ("BTC", "USDT"):
+        listed = endpoints["list"]["rows"]
+        owned = endpoints["position"]["rows"]
+        if (len(listed) != 1 or len(owned) != 1 or not owned[0].get("productId")
+                or listed[0].get("productId") != owned[0]["productId"]):
+            raise ValueError("BINANCE_EARN_PRODUCT_UNBOUND")
     end = client.exchange_time_ms()
     window = {"startTime": end - 30*86400000 + 1, "endTime": end}
     for route in ("history/rewardsRecord", "history/subscriptionRecord", "history/redemptionRecord"):
         params = {**window, "type": "ALL"} if route == "history/rewardsRecord" else window
-        endpoints[route] = _page(client, route, params, asset="BTC")
-    return dict(scope="BTC_FLEXIBLE_ONLY", qualification="OBSERVATION_ONLY",
-                history_window_ms=window, endpoints=endpoints)
+        endpoints[route] = _page(client, route, params, asset=asset)
+    receipt = dict(scope=asset+"_FLEXIBLE_ONLY", qualification="OBSERVATION_ONLY",
+                   history_window_ms=window, endpoints=endpoints)
+    if isinstance(getattr(client, "_linked_payouts", None), dict) and asset in client._linked_payouts:
+        from .client import HELD_CREDIT_PATH
+        start, end = client._linked_payouts[asset]
+        since = max(start, end - 7*86400000+1)
+        params = dict(asset=asset, startTime=since, endTime=end, limit=500)
+        try:
+            data = client.get(HELD_CREDIT_PATH, params)
+            receipt["spot_credits"] = credit_observation(data, params)
+        except ValueError as exc:
+            limited = str(exc) == "BINANCE_RATE_LIMITED"
+            receipt["spot_credits"] = dict(status="UNKNOWN", reason=str(exc), rate_limited=limited)
+            if limited:
+                receipt["rate_limited"] = True
+    return receipt
+
+
+def credit_observation(data, params):
+    if (not isinstance(data, dict) or not isinstance(data.get("rows"), list)
+            or type(data.get("total")) is not int or not 0 <= data["total"] == len(data["rows"]) < 500
+            or any(not isinstance(r,dict) or r.get("asset") != params["asset"] for r in data["rows"])):
+        raise ValueError("BINANCE_EARN_CREDIT_PAGE_UNVERIFIED")
+    return dict(status="TERMINAL", history_window_ms={k: params[k] for k in ("startTime","endTime")},
+                page_sha256=hashlib.sha256(json.dumps(data,sort_keys=True,separators=(",",":")).encode()).hexdigest(),
+                observed_at=datetime.now(timezone.utc).isoformat(), data=data)
+
+
+def collect_btc(client, usdt):
+    return collect_product(client, usdt, "BTC")
 
 
 def read_reference(connection, portfolio_id, account_id, *, start_ms=None, end_ms=None):

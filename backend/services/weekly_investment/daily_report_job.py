@@ -64,6 +64,17 @@ def _coverage(metrics):
         ref = data.get("decision_reference") or {}
         for account in ref.get("accounts", []):
             estimate = account.get("conditional_estimate") or {}
+            # A native zero approximation may enter a subtotal without
+            # supplying a comparable rate. Track end marks and eligibility
+            # separately so late evidence cannot overwrite a stronger draft.
+            for side in ("opening", "closing"):
+                mark = account.get(side) or {}
+                if mark.get("value") is not None:
+                    covered.add((window, account["source"], side))
+                    if mark.get("status") == "KNOWN":
+                        covered.add((window, account["source"], side, "KNOWN"))
+            if estimate.get("source_coverage") == "BOUND_ACCOUNT":
+                covered.add((window, account["source"], "bound"))
             for metric in ("net_investment_gain", "modified_dietz"):
                 fact = estimate.get("performance", {}).get(metric) or {}
                 if fact.get("value") is not None:
@@ -97,12 +108,27 @@ def _coverage(metrics):
     return covered
 
 
+def _account_ready(account):
+    estimate = account.get("conditional_estimate") or {}
+    performance = estimate.get("performance") or {}
+    if estimate.get("source_coverage") != "BOUND_ACCOUNT":
+        return False
+    for metric in ("net_investment_gain", "modified_dietz"):
+        value = performance.get(metric) or {}
+        if value.get("status") not in {"ESTIMATED", "KNOWN"} or value.get("value") is None:
+            return False
+    return all((account.get(side) or {}).get("value") is not None for side in ("opening", "closing"))
+
+
 def _waiting(metrics):
     primary = metrics["report"]
     if not primary.get("sources"):
         return ((primary.get("portfolio") or {}).get("net_investment_gain") or {}).get("value") is None
     accounts = (primary.get("decision_reference") or {}).get("accounts", [])
-    return (len(accounts) != 6 or any(not a.get("conditional_estimate") for a in accounts)
+    # A shell estimate or repeated owner never releases the early slot.
+    from ..portfolio_history.daily_state import SOURCES
+    return (len(accounts) != len(SOURCES) or {a["source"] for a in accounts} != set(SOURCES)
+            or any(not _account_ready(a) for a in accounts)
             or (primary.get("trade_activity") or {}).get("status") != "COMPLETE"
             or not ((primary.get("decision_reference") or {}).get("decision_portfolio") or {}).get(
                 "conditional_six_source"))

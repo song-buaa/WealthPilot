@@ -65,13 +65,36 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
             and flexible["quantity_bridge"] == "RECONCILED_CONDITIONAL_SCOPE"):
         if len(flexible["deposit_legs"]) != len(row.flows):
             return {"quality": "UNKNOWN", "reason": "SPOT_FUNDING_NOT_ALIGNED"}
-        accrual = {k:D(v["realtime_delta"])+D(v["rewards_paid"]) for k,v in flexible["activity"].items()}
+        accrual = {
+            asset: sum((D(legs.get(key, "0")) for key in (
+                "realtime_delta", "rewards_paid", "bonus_paid", "spot_dividends_paid")), ZERO)
+            for asset, legs in flexible["activity"].items()
+        }
     start, end = opening.instruments, closing.instruments
     if start is not None and end is not None:
         activity = [e for e in events if e.kind in ACTIVITY and not e.included_in_event_ref]
         for key in sorted(start.keys() | end.keys()):
             a, b = start.get(key), end.get(key)
             trades = [e for e in activity if e.instrument_ref == key]
+            # A new underlying need not have a quote at an explicitly
+            # empty opening. Recognize only a proved native credit, not a
+            # synthetic purchase, mark or contribution from changing prices.
+            coin = key.removesuffix(":CRYPTO")
+            if (a is None and b is not None and coin in accrual and key.endswith(":CRYPTO")
+                    and D(flexible.get("opening", {}).get("inventory", {}).get(coin, "-1")) == ZERO
+                    and accrual[coin] == b.quantity > ZERO and b.native_value == b.price*b.quantity
+                    and not trades and all(e.instrument_ref is not None for e in activity)):
+                value = str(b.native_value*b.fx_rate)
+                parts.append(dict(instrument_ref=key, category=b.category, currency=b.currency,
+                    opening_quantity="0", closing_quantity=str(b.quantity), opening_price=None,
+                    closing_price=str(b.price), opening_fx=None, closing_fx=str(b.fx_rate),
+                    opening_price_basis="VERIFIED_EMPTY_NATIVE_INVENTORY", closing_price_basis=b.price_basis,
+                    opening_fx_basis="NO_OPENING_BALANCE", closing_fx_basis=b.fx_basis,
+                    opening_value="0", closing_value=value, gross_price_contribution="0",
+                    fx_contribution="0", quantity_change=str(b.quantity), event_refs=[],
+                    reward_quantity=str(b.quantity), reward_contribution=value, covered_contribution=value,
+                    proof="FLEXIBLE_NATIVE_QUANTITY_BRIDGE", qualification="CONDITIONAL_NATIVE_REWARDS_ONLY"))
+                continue
             # A missing side is never automatically a new purchase or full sale.
             if (a is None or b is None or a.currency != b.currency or a.identity != b.identity
                     or a.category != b.category or any(e.instrument_ref is None for e in activity)):
@@ -100,7 +123,7 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
                 if units > 0:
                     buys += units*b.price + trade.native_amount
             else:
-                reward = accrual.get("BTC", ZERO) if key == "BTC:CRYPTO" else ZERO
+                reward = accrual.get(key.removesuffix(":CRYPTO"), ZERO) if key.endswith(":CRYPTO") else ZERO
                 if a.quantity+delta+reward == b.quantity:
                     gross = (b.native_value-a.native_value+proceeds-reward*b.price)*b.fx_rate
                     fx = a.native_value*(b.fx_rate-a.fx_rate)+proceeds_cny-proceeds*b.fx_rate
