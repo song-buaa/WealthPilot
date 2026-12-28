@@ -82,7 +82,7 @@ def _sealed(bundle, native, asset="BTC"):
         _require(len(line) == 12 and type(line[6]) is int and line[6] == line[0]+59999
                  and _decimal(line[2]) >= _decimal(line[4]) >= _decimal(line[3]) > 0
                  and _decimal(line[5]) > 0 and type(line[8]) is int and line[8] > 0
-                 and _instant(receipt["observed_at"]).timestamp()*1000 > line[6])
+                 and _instant(receipt.get("observed_at") or receipt.get("received_at")).timestamp()*1000 > line[6])
         day = (datetime.fromtimestamp((line[6]+1)/1000, timezone.utc) + timedelta(hours=8)).date()
         _require(day not in candles and _ms(day) == line[6]+1 and quotes["quotes"][day.isoformat()] == line)
         candles[day] = line
@@ -132,7 +132,7 @@ def _inspect(obs, asset, *, since, through):
              and _decimal(position["collateralAmount"]) == 0)
     if "list" in pages:
         listing, = pages["list"]["rows"]
-        _require(listing.get("canRedeem") is True)
+        _require(listing.get("canRedeem") is True and listing.get("status", "PURCHASING") == "PURCHASING")
     else:
         # Legacy BTC/USDT fixtures predate the product-list receipt. New
         # products must always prove a unique catalog-to-position binding.
@@ -145,7 +145,10 @@ def _inspect(obs, asset, *, since, through):
                  and type(page["total"]) is int and page["total"] == len(page["rows"])
                  and 0 < len(page["page_sha256"]) <= 20
                  and len(set(page["page_sha256"])) == len(page["page_sha256"])
-                 and all(row["asset"] == asset and row["productId"] == product for row in page["rows"]))
+                 and all(row["asset"] == asset and (row["productId"] == product
+                         or (route == "history/subscriptionRecord" and "list" in pages
+                             and isinstance(row["productId"], str) and row["productId"]))
+                         for row in page["rows"]))
     observed = _instant(pages["position"]["observed_at"])
     _require(abs(observed.timestamp()*1000-window["endTime"]) <= 60000)
     total = _decimal(position["totalAmount"])
@@ -168,6 +171,12 @@ def _inspect(obs, asset, *, since, through):
             if name == "subscriptionRecord":
                 _require(_decimal(row.get("amtFromSpot", amount)) == amount
                          and _decimal(row.get("amtFromFunding", "0")) == 0)
+            if row["productId"] != product:
+                # Account-level subscriptions may also contain a different
+                # product of the same coin. This is an unresolved Spot debit,
+                # never a movement of the sole verified Flexible position.
+                events.append((row["time"], "other_product_debit", amount))
+                continue
             events.append((row["time"], "subscribed" if name == "subscriptionRecord" else "redeemed", amount))
     clocks = set()
     for row in pages["history/rewardsRecord"]["rows"]:
@@ -181,11 +190,13 @@ def _inspect(obs, asset, *, since, through):
     return total, earned, sorted(events), observed.isoformat()
 
 
-def _bridge(observation, asset, first, last):
+def _bridge(observation, asset, first, last, *, with_residual=False):
     total, accrued, events, at = _inspect(observation, asset, since=first, through=max(first,last-1))
     # Historical inference is allowed only on an exactly reconstructed empty base.
     running = rewards = bonus = Decimal(0)
     for _, leg, amount in events:
+        if leg == "other_product_debit":
+            continue
         if leg == "bonus_paid":
             bonus += amount
             continue
@@ -193,9 +204,18 @@ def _bridge(observation, asset, first, last):
         _require(running >= 0)
         if leg == "rewards_paid":
             rewards += amount
-    _require(running == total and rewards == accrued and bonus == _decimal(
+    # Rewards since the last distributed row have no individual event time.
+    # Only a bounded residual of the actual cumulative counter is admissible
+    # for the conditional projection; never replay it at an earlier cutoff.
+    residual = accrued - rewards
+    if residual:
+        latest = max((stamp for stamp, kind, _ in events if kind == "rewards_paid"), default=None)
+        _require(with_residual and latest is not None and
+                 0 < observation["history_window_ms"]["endTime"]-latest <= 86400000
+                 and Decimal(0) < residual <= rewards)
+    _require(running+residual == total and bonus == _decimal(
         observation["endpoints"]["position"]["rows"][0]["cumulativeBonusRewards"]))
-    return events, at
+    return (events, at, residual) if with_residual else (events, at)
 
 
 def _legs(events, lower, upper):
@@ -346,10 +366,12 @@ def _evidence(session, pid, native, book, period, folder, boundaries):
         packets["BTC"] = (archived, digest)
     packets.update({a: supplements[a] for a in held if a in supplements})
     begin = start
-    legs = {}
+    legs, unresolved = {}, {}
     for asset, (packet, _) in packets.items():
         cut = min(upper, packet["history_window_ms"]["endTime"]+1)
-        events, at = _bridge(packet, asset, lower, max(lower+1,cut))
+        events, at, unsettled = _bridge(packet, asset, lower, max(lower+1, cut), with_residual=True)
+        if unsettled:
+            unresolved[asset] = str(unsettled)
         legs[asset] = events, at
         if asset == "BTC":
             first_subscription = min(t for t, k, _ in events if k == "subscribed")
@@ -362,6 +384,14 @@ def _evidence(session, pid, native, book, period, folder, boundaries):
                   evidence_refs=[v[1] for v in packets.values()], limits=[
                       "RECEIPTS_EXCLUDED_NOT_UNIT_EXCHANGE", "ASYNCHRONOUS_RUN_OBSERVATIONS",
                       "REALTIME_REWARDS_NOT_ADDED_TO_TOTAL", "OUTSIDE_SPOT_FLEXIBLE_NOT_COVERED"])
+    if unresolved:
+        result["unclocked_realtime_upper_native"] = unresolved
+        result["limits"].append("UNDATED_CURRENT_ACCRUAL_EXCLUDED_FROM_HISTORICAL_RECONSTRUCTION")
+        result["unclocked_bounds"] = {
+            a: dict(native_min="0", native_max=amount, basis="CUMULATIVE_REALTIME_LESS_CLOCKED_CREDITS",
+                    from_clock=_utc(max(ms for ms, kind, _ in legs[a][0] if kind == "rewards_paid")),
+                    through=legs[a][1], principal=False, included_at_earlier_boundaries=False)
+            for a, amount in unresolved.items()}
     _wallet(result, partial, folder, book, begin, end)
     for (point, meta, inventory), cutoff in zip(points, (lower, upper), strict=True):
         point.setdefault("spot", {})
@@ -394,8 +424,12 @@ def _evidence(session, pid, native, book, period, folder, boundaries):
                 # Require complete, clocked subscription history and a zero
                 # principal + reward base, not merely a missing Spot row.
                 later = obs[asset.lower()+"_flexible_observation"]
-                events, stamp = _bridge(later, asset, lower, later["history_window_ms"]["endTime"]+1)
-                _require(all(t >= cutoff for t, _, _ in events))
+                last = later["history_window_ms"]["endTime"]
+                position, credit, events, _ = _inspect(later, asset, since=lower, through=last)
+                cash = _legs(events, lower, last+1)
+                _require(all(t >= cutoff for t, _, _ in events)
+                         and cash["subscribed"] - cash["redeemed"] + credit == position
+                         and cash["rewards_paid"] <= credit)
                 total = Decimal(0)
                 stamp = "INFERRED_ZERO_FROM_PRINCIPAL_AND_REWARDS"
             else:
@@ -422,6 +456,12 @@ def _evidence(session, pid, native, book, period, folder, boundaries):
         _, accrued, events, _ = _inspect(observation, asset, since=_ms(begin), through=end_ms-1)
         _require(upper-end_ms <= 3*3600000)
         current = _legs(events, _ms(begin), end_ms)
+        if any(kind == "other_product_debit" for _, kind, _ in events):
+            result["limits"].append("OTHER_PRODUCT_EXCLUDED_SPOT_LEG_REQUIRES_SEPARATE_BRIDGE")
+            result.setdefault("other_product_legs", {})[asset] = [
+                dict(time=_utc(stamp), direction="OUT", source="SPOT", quantity=str(money),
+                     product_scope="OUTSIDE_BOUND_FLEXIBLE", principal="UNKNOWN")
+                for stamp, kind, money in events if kind == "other_product_debit"]
         previous = Decimal(0)
         prior_obs = points[0][1].get(key)
         if prior_obs and prior_obs.get("endpoints", {}).get("position", {}).get("rows"):
