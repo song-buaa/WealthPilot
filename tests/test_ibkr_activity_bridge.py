@@ -286,3 +286,40 @@ def test_reopening_uses_late_bound_statement_and_refuses_uncovered_listing(monke
     first.mark.instruments["ABC:US"].identity = "11"
     monkeypatch.setattr(bridge, "_previous_close", lambda *_: None)
     assert not estimate()
+
+
+def test_anchor_only_accommodates_native_statement_subcent_precision(monkeypatch):
+    first = obs(26, 1, 2)
+    first.mark.instruments["ABC:US"].quantity = D(1)
+    book = N(**{**vars(OWNER[1]), "daily": [N(day=DAY, nav=D(100), sha="b"*64, flow=D(0))]})
+    report = _holiday_anchor(DAY)
+    monkeypatch.setattr(bridge, "_statement", lambda *_: report)
+    def bound():
+        return bridge._last_statement_before_gap(None, ("native", book), first, DAY+bridge.DAY, DAY+2*bridge.DAY, {})
+    usd = report.find("CashReport")[0]
+    usd.set("endingCash", "1.998476333")
+    assert bound()
+    first.cash["USD"] = D("2.0001")
+    assert not bound()
+    first.cash["USD"] = D(2)
+    usd.set("endingCash", "2.005")
+    assert not bound()
+    usd.set("endingCash", "2")
+    hkd = fromstring(activity_xml("20261225")).find(".//CashReportCurrency")
+    hkd.attrib.update(currency="HKD", endingCash="7.00001289", fromDate="20261225", toDate="20261225")
+    report.find("CashReport").append(hkd)
+    first.cash["HKD"] = D(7)
+    assert bound()
+    first.cash["CNH"] = first.cash.pop("HKD")
+    hkd.set("currency", "CNH")
+    assert not bound()
+    hkd.set("endingCash", "7")
+    assert bound()
+    first.mark.instruments["DEF:LSE"] = first.mark.instruments.pop("ABC:US")
+    first.positions["DEF:LSE"] = first.positions.pop("ABC:US")
+    seen = set()
+    def calendar(kind, _):
+        seen.add(kind)
+        return (DAY-bridge.DAY, None) if kind == "XLON" else None
+    monkeypatch.setattr(bridge, "_previous_close", calendar)
+    assert not bound() and seen == {"XLON", "XSWX"}

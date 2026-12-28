@@ -69,12 +69,17 @@ def _closed_tail(day, last, latest, *, span=False):
         return False
     if day <= latest:
         return False
-    venues = {"US": "XNYS", "LSE": "XLON"}
+    # The USD London lines can carry an EBS primary listing in Flex. During
+    # a missing label both calendars must close; never infer from US alone.
+    venues = {"US": ("XNYS",), "LSE": ("XLON", "XSWX")}
     for symbol in last.positions:
-        venue = venues.get(symbol.rpartition(":")[2])
-        close = venue and _previous_close(venue, day+DAY)
-        if not close or (close[0] != latest if span else close[0] > latest):
+        markets = venues.get(symbol.rpartition(":")[2])
+        if not markets:
             return False
+        for market in markets:
+            close = _previous_close(market, day+DAY)
+            if not close or close[0] > latest or (span and market != "XSWX" and close[0] != latest):
+                return False
     return True
 
 
@@ -101,8 +106,16 @@ def _last_statement_before_gap(folder, owner, first, start, end, rows):
     # movements in this BJT window or mistake its broker NAV for the BJT mark.
     balances = dict(first.cash)
     _reconcile_day(statement, anchor, None, identities, balances, {}, book, [], None, {})
-    if any(abs(value - first.cash[ccy]) > D(".00000001") for ccy, value in balances.items()):
-        return None
+    for ccy, value in balances.items():
+        signed = first.cash[ccy]
+        # Only cent-displayed USD/HKD CashBalance can hide a finer AF remainder.
+        # No FX netting. A half-cent tie, another currency, or more precise
+        # native observation requires a separate reconciliation.
+        if value == signed:
+            continue
+        if (ccy not in {"USD", "HKD"} or signed != signed.quantize(D(".01"))
+                or abs(value - signed) >= D(".005")):
+            return None
     return anchor, statement
 
 
