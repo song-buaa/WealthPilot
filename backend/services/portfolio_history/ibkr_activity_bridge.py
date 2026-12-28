@@ -12,7 +12,7 @@ from .period_close import _previous_close
 from .period_estimates import owner_digest
 from .period_inputs import _opaque
 from .sources import number, timestamp
-from .weekly_returns import DAY, INVALID, Row, boundary, daily_window, fx, principal
+from .weekly_returns import DAY, INVALID, Row, boundary, daily_window, fx, principal, utc
 
 NY = ZoneInfo("America/New_York")
 
@@ -67,15 +67,43 @@ def _closed_tail(day, last, latest, *, span=False):
     """Only an NY holiday or weekend at an observation with all held venues closed."""
     if (not span and not last.near_boundary) or not last.positions:
         return False
-    if not 1 <= (day - latest).days <= (3 if span else 1):
+    if day <= latest:
         return False
     venues = {"US": "XNYS", "LSE": "XLON"}
     for symbol in last.positions:
         venue = venues.get(symbol.rpartition(":")[2])
         close = venue and _previous_close(venue, day+DAY)
-        if not close or span and close[0] != latest:
+        if not close or (close[0] != latest if span else close[0] > latest):
             return False
     return True
+
+
+def _last_statement_before_gap(folder, owner, first, start, end, rows):
+    """Fill no business day. Bind the *prior* published close to the opening observation.
+
+    A weekend can itself have a Flex statement, and publication can stop on an
+    earlier holiday. Never require a NY label for each calendar day. Conversely
+    one missed open venue, an unbound inventory or a cash discrepancy is fatal.
+    """
+    _, book = owner
+    anchor = max((row for row in book.daily if row.day < start), key=lambda r: r.day, default=None)
+    if (not anchor or not first.near_boundary or not first.cash
+            or sum(row.day == anchor.day for row in book.daily) != 1):
+        return None
+    identities = _identity_map(first)
+    if len(identities) != len(first.mark.instruments):
+        return None
+    for day in (start, end):
+        if day not in rows and not _closed_tail(day, first, anchor.day):
+            return None
+    statement = _statement(folder, owner, anchor)
+    # The anchor is an endpoint check only. Never count any of its prior
+    # movements in this BJT window or mistake its broker NAV for the BJT mark.
+    balances = dict(first.cash)
+    _reconcile_day(statement, anchor, None, identities, balances, {}, book, [], None, {})
+    if any(abs(value - first.cash[ccy]) > D(".00000001") for ccy, value in balances.items()):
+        return None
+    return anchor, statement
 
 
 def _bridge(period, first, last, events, book, statements, closed_tail):
@@ -371,19 +399,38 @@ def ibkr_activity_row(session, pid, folder, owner, period, first, last, events, 
         start = datetime.fromisoformat(first.observed_at).replace(tzinfo=timezone.utc).astimezone(NY).date()
         end = datetime.fromisoformat(last.observed_at).replace(tzinfo=timezone.utc).astimezone(NY).date()
         rows = {x.day: x for x in book.daily if start <= x.day <= end}
-        if not rows or end-start != DAY or start not in rows or len(rows) != sum(start <= x.day <= end for x in book.daily):
+        if end-start != DAY or len(rows) != sum(start <= x.day <= end for x in book.daily):
             return None
         closed_tail = end not in rows
-        if closed_tail and not _closed_tail(end, last, max(rows)):
-            return None
-        reports = [_statement(folder, owner, rows[day]) for day in sorted(rows)]
+        anchor = None
+        if start not in rows:
+            if not (utc(period.start) <= datetime.fromisoformat(first.observed_at)
+                    and start == boundary(period.start).astimezone(NY).date()
+                    and end == boundary(period.end).astimezone(NY).date()):
+                return None
+            prior = _last_statement_before_gap(folder, owner, first, start, end, rows)
+            if prior is None or _identity_map(first) != _identity_map(last):
+                return None
+            anchor, statement = prior
+            reports = [statement]
+        else:
+            if closed_tail and not _closed_tail(end, last, start):
+                return None
+            reports = []
+        reports.extend(_statement(folder, owner, rows[day]) for day in sorted(rows))
+        if anchor:
+            rows[anchor.day] = anchor
         lines = _bridge(period, first, last, events, book, reports, closed_tail)
         if lines is None:
             return None
         flags = ("BROKER_NET_LIQUIDATION_BJT_OBSERVATION", "NEAR_BOUNDARY_OBSERVATION_NOT_EFFECTIVE_AT_CUTOFF",
                  "ORIGINAL_FLEX_ACTIVITY_AND_NATIVE_CASH_QUANTITY_BRIDGE", "UNOBSERVED_OFFSETTING_MOVEMENTS_NOT_CERTIFIED")
         label = "北京日界附近原生净值观察；纽约原始账单、成交和原币现金持仓勾稽"
-        if closed_tail:
+        if anchor:
+            label += f"；纽约{anchor.day}日结锚定期初原币现金和持仓，休市缺报段仅假设无未记本金；估值行情时钟未核"
+            flags += ("PRIOR_FLEX_INVENTORY_AND_CASH_ANCHOR", "HOLIDAY_TAIL_PRINCIPAL_UNVERIFIED",
+                      "MARKET_CLOCK_UNVERIFIED")
+        elif closed_tail:
             label += "；末日休市日结未到，现金和数量相同，仅假设无未记本金"
             flags += ("HOLIDAY_TAIL_PRINCIPAL_UNVERIFIED",)
         refs = tuple(sorted({*first.mark.evidence_refs, *last.mark.evidence_refs,
@@ -392,6 +439,6 @@ def ibkr_activity_row(session, pid, folder, owner, period, first, last, events, 
             activity.update(entries=lines, principal=[], unresolved=[], evidence_refs=list(refs),
                             qualification="CASH_CHECK_ONLY_NOT_ADDITIONAL_PNL")
         return Row("IBKR", first.mark.amount, last.mark.amount, (), label,
-                   refs, flags, principal_reconciled=not closed_tail)
+                   refs, flags, principal_reconciled=not closed_tail and anchor is None)
     except INVALID + (ImportError, IndexError):
         return None

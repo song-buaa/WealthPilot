@@ -207,3 +207,82 @@ def test_cross_session_deposit_reference_requires_distinct_boundary_and_complete
     assert row()
     monkeypatch.setattr(bridge, "_previous_close", lambda *_: None)
     assert not row()
+
+
+def _holiday_anchor(day, amount=2):
+    raw = day.strftime("%Y%m%d")
+    statement = fromstring(activity_xml(raw)).find("FlexStatements/FlexStatement")
+    statement.append(fromstring(f'<ChangeInNAV currency="USD" fromDate="{raw}" toDate="{raw}" '
+                               'startingValue="100" endingValue="100" depositsWithdrawals="0"/>'))
+    statement.append(fromstring('<OpenPositions><OpenPosition conid="11" position="1" multiplier="1" '
+                               f'assetCategory="STK" currency="USD" reportDate="{raw}" levelOfDetail="SUMMARY"/></OpenPositions>'))
+    for cash in statement.find("CashReport"):
+        cash.attrib.update(endingCash=str(amount), startingCash=str(amount), fromDate=raw, toDate=raw)
+    return statement
+
+
+def test_consecutive_closures_bind_cash_and_inventory_but_use_two_independent_observations(monkeypatch):
+    first, last = obs(26, 1, 2), obs(27, 1, 2)
+    first.mark.instruments["ABC:US"].quantity = last.mark.instruments["ABC:US"].quantity = D(1)
+    last.mark.amount = D(103)
+    period = Period(start=DAY+2*bridge.DAY, end=DAY+3*bridge.DAY)
+    entry = N(day=DAY, nav=D(100), sha="d"*64, flow=D(0))
+    book = N(**{**vars(OWNER[1]), "daily": [entry]})
+    docs = {DAY: _holiday_anchor(DAY)}
+    monkeypatch.setattr(bridge, "_statement", lambda _, owner, x: docs[x.day])
+
+    def estimate(events=()):
+        return bridge.ibkr_activity_row(None, 1, None, ("native", book), period, first, last, events)
+    row = estimate()
+    assert row and row.opening == 100 and row.closing == 103 and not row.flows
+    assert not row.principal_reconciled and entry.sha in row.evidence_refs
+    assert "PRIOR_FLEX_INVENTORY_AND_CASH_ANCHOR" in row.assumptions
+    assert not estimate([N(kind="EXTERNAL_CASH")])
+    docs[DAY].find("OpenPositions")[0].set("position", "2")
+    assert not estimate()
+    docs[DAY] = _holiday_anchor(DAY, 3)
+    assert not estimate()
+    docs[DAY] = _holiday_anchor(DAY)
+    last.cash["USD"] += D(".0001")
+    assert not estimate()
+    last.cash = dict(first.cash)
+    first.observed_at = "2026-12-26T16:07:00"
+    assert not estimate()
+    first.observed_at = "2026-12-26T16:00:01"
+    first.near_boundary = False
+    assert not estimate()
+    first.near_boundary = True
+    entry.day = DAY-bridge.DAY
+    docs[entry.day] = _holiday_anchor(entry.day)
+    assert estimate()  # no statement printed on the holiday
+    entry.day -= bridge.DAY  # active Thursday is missing
+    docs[entry.day] = _holiday_anchor(entry.day)
+    assert not estimate()
+    entry.day = DAY
+    book.daily.append(entry)
+    assert not estimate()
+    book.daily.clear()
+    assert not estimate()
+
+
+def test_reopening_uses_late_bound_statement_and_refuses_uncovered_listing(monkeypatch):
+    first, last = obs(27, 1, 2), obs(28, 1, 2)
+    first.mark.instruments["ABC:US"].quantity = last.mark.instruments["ABC:US"].quantity = D(1)
+    period = Period(start=DAY+3*bridge.DAY, end=DAY+4*bridge.DAY)
+    prior = N(day=DAY, nav=D(100), sha="c"*64, flow=D(0))
+    book = N(**{**vars(OWNER[1]), "daily": [prior]})
+    docs = {DAY: _holiday_anchor(DAY)}
+    monkeypatch.setattr(bridge, "_statement", lambda _, owner, x: docs[x.day])
+    def estimate():
+        return bridge.ibkr_activity_row(None, 1, None, ("native", book), period, first, last, [])
+    assert not estimate()  # London closed, US open
+    nxt = N(day=period.start, nav=D(100), sha="e"*64, flow=D(0))
+    book.daily.append(nxt)
+    docs[nxt.day] = _holiday_anchor(nxt.day)
+    result = estimate()
+    assert result and not result.principal_reconciled and nxt.sha in result.evidence_refs
+    first.mark.instruments["ABC:US"].identity = "1"
+    assert not estimate()
+    first.mark.instruments["ABC:US"].identity = "11"
+    monkeypatch.setattr(bridge, "_previous_close", lambda *_: None)
+    assert not estimate()
