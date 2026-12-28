@@ -281,11 +281,30 @@ def test_reopening_uses_late_bound_statement_and_refuses_uncovered_listing(monke
     docs[nxt.day] = _holiday_anchor(nxt.day)
     result = estimate()
     assert result and not result.principal_reconciled and nxt.sha in result.evidence_refs
+    # Ordinary fills on the reopening day require both the actual late
+    # statement and the same event leg, down to native proceeds and fee.
+    docs[nxt.day].find("Trades").append(fromstring(
+        '<Trade ibExecID="x" dateTime="20261228;10:30:00" reportDate="20261228" conid="11" buySell="BUY" '
+        'levelOfDetail="EXECUTION" assetCategory="STK" transactionType="ExchTrade" multiplier="1" currency="USD" '
+        'ibCommissionCurrency="USD" quantity="1" proceeds="-8" tradePrice="8" ibCommission="-1" taxes="0" netCash="-9"/>'))
+    last.mark.instruments["ABC:US"].quantity = last.positions["ABC:US"] = D(2)
+    last.cash["USD"] = D(-7)
+    event = N(source_type="IBKR", quality="FACT", account_ref="acct", kind="EXECUTION", direction="BUY",
+              event_ref="leg", source_event_id=bridge._opaque("IBKR","acct","x"), currency="USD",
+              event_at=datetime(2026,12,28,15,30,tzinfo=timezone.utc), business_date=period.start,
+              quantity=D(1), native_amount=D(8), instrument_ref="ABC:US", included_in_event_ref=None,
+              commission_currency="USD", commission=D(1), taxes=D(0))
+    def traded():
+        return bridge.ibkr_activity_row(None, 1, None, ("native", book), period, first, last, [event])
+    assert not estimate() and traded()
+    last.cash["USD"] += D(1)
+    assert not traded()
+    last.cash["USD"] -= D(1)
     first.mark.instruments["ABC:US"].identity = "1"
-    assert not estimate()
+    assert not traded()
     first.mark.instruments["ABC:US"].identity = "11"
     monkeypatch.setattr(bridge, "_previous_close", lambda *_: None)
-    assert not estimate()
+    assert not traded()
 
 
 def test_anchor_only_accommodates_native_statement_subcent_precision(monkeypatch):

@@ -422,7 +422,7 @@ def ibkr_activity_row(session, pid, folder, owner, period, first, last, events, 
                     and end == boundary(period.end).astimezone(NY).date()):
                 return None
             prior = _last_statement_before_gap(folder, owner, first, start, end, rows)
-            if prior is None or _identity_map(first) != _identity_map(last):
+            if prior is None or _identity_map(first).keys() != _identity_map(last).keys():
                 return None
             anchor, statement = prior
             reports = [statement]
