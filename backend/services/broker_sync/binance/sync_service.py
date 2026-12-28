@@ -361,6 +361,9 @@ class BinanceSyncService:
                 continue
             try:
                 self.metadata[key] = collect_product(self.client, anchor, asset)
+                if self.metadata[key].get("rate_limited"):
+                    self.market_data_limited = True
+                    continue
                 if (asset != "BTC" and _bound_product(self.metadata, asset)
                         and not sum(balances.get(asset, ()))):
                     self._underlying_quote(asset)

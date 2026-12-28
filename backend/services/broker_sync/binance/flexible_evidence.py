@@ -8,7 +8,7 @@ from pathlib import Path
 
 from sqlalchemy import text
 
-from .client import EARN_PREFIX, receipt_candidate, verify_spot_identity
+from .client import EARN_PREFIX, HELD_CREDIT_PATH, receipt_candidate, verify_spot_identity
 from .earn import _decimal, _identity, receipt_assets
 from backend.services.portfolio_history.broker_reference import _read
 from backend.services.portfolio_history.daily_state import _instant, boundary
@@ -91,6 +91,82 @@ def _sealed(bundle, native, asset="BTC"):
     return earn, candles
 
 
+def _held_credit(folder, book, asset, opening_digest, start, end):
+    prefix = "binance-linked-income-"+book.owner_digest+"-"+asset+"-"
+    for path in sorted(Path(folder).glob(prefix+"????-??-??.json"), reverse=True):
+        if date.fromisoformat(path.stem[-10:]) < end:
+            continue
+        wrapper = json.loads(_read(path))
+        digest = sha256(wrapper["payload"].encode()).hexdigest()
+        data = json.loads(wrapper["payload"])
+        _require(wrapper["sha256"] == digest and data["scope"] == "SIGNED_HELD_NATIVE_CREDITS_V1"
+                 and data["owner"] == book.owner_digest and data["account_ref"] == book.account_ref
+                 and data["portfolio_id"] == book.portfolio_id and data["asset"] == asset)
+        linkage = _raw(data, "linked")
+        if linkage["source_sha256"] != opening_digest:
+            continue
+        market, body = linkage["receipts"]
+        window = linkage["history_window_ms"]
+        _require(linkage["same_owner"] is True and linkage["asset"] == asset
+                 and _check_body(market, "/api/v3/time")["serverTime"] > window["endTime"])
+        ledger = _check_body(body, HELD_CREDIT_PATH)
+        _require(linkage["endpoints"]["assetDividend"] == ledger)
+        return dict(status="TERMINAL", history_window_ms=window, data=ledger,
+                    page_sha256=body["sha256"], observed_at=body["observed_at"], archive=digest)
+    return None
+
+
+def _spot_credits(result, observation, asset, lower, upper):
+    """A timed native credit on Spot; a later subscription is an internal leg."""
+    ref = observation.get("spot_credits")
+    if not ref or ref.get("status") != "TERMINAL":
+        return
+    receipt = ref["data"]
+    through = ref["history_window_ms"]["endTime"]
+    start = ref["history_window_ms"]["startTime"]
+    paid = result.get("other_product_legs", {}).get(asset)
+    _require(paid and any(_instant(v["time"]).timestamp()*1000 <= start for v in paid)
+             and 0 < start <= through < start+7*86400000
+             and type(receipt["total"]) is int and receipt["total"] == len(receipt["rows"]) < 500
+             and lower <= upper and through+1 >= upper-10800000
+             and _instant(ref["observed_at"]).timestamp()*1000 >= through)
+    if not ref.get("archive"):
+        _require(ref["page_sha256"] == sha256(json.dumps(
+            receipt, sort_keys=True,separators=(",", ":")).encode()).hexdigest())
+    actual = observation["endpoints"]
+    position, = actual["position"]["rows"]
+    subscribed = actual["history/subscriptionRecord"]["rows"]
+    earned = actual["history/rewardsRecord"]["rows"]
+    ids, timestamps, claims = set(), set(), []
+    for row in receipt["rows"]:
+        stamp = row["divTime"]
+        ident = row["tranId"]
+        amount = _decimal(row["amount"])
+        _require(row["asset"] == asset and type(stamp) is int and start <= stamp <= through
+                 and type(ident) is int and ident and ident not in ids and row["direction"] == 1
+                 and type(row["direction"]) is int and amount > 0
+                 and row["enInfo"] == "Savings Trial Fund" and stamp not in timestamps
+                 and not any(v["time"] == stamp and _decimal(v["rewards"]) == amount for v in earned))
+        ids.add(ident)
+        timestamps.add(stamp)
+        if not lower <= stamp < upper:
+            continue
+        match, = [v for v in subscribed if v["productId"] == position["productId"]
+                  and v.get("type") == "AUTO" and v["sourceAccount"] == "SPOT"
+                  and v["status"] == "SUCCESS" and 0 < v["time"]-stamp < 86400000
+                  and _decimal(v["amount"]) == amount]
+        claims.append(dict(time=_utc(stamp), auto_subscribed_at=_utc(match["time"]),
+                           reference=sha256((ref["page_sha256"]+":"+str(ident)).encode()).hexdigest(),
+                           kind="OTHER_EARN_ACTIVITY_CREDIT", destination="SPOT", asset=asset,
+                           quantity=str(amount), principal=False, additional_inventory=False))
+    _require(len(set(c["auto_subscribed_at"] for c in claims)) == len(claims))
+    value = sum((_decimal(c["quantity"]) for c in claims), Decimal(0))
+    if claims:
+        result["activity"][asset].update(spot_dividends_paid=str(value), spot_dividend_legs=claims)
+        result["evidence_refs"].append(ref.get("archive") or ref["page_sha256"])
+        result["limits"].append("SPOT_DISTRIBUTION_ONLY_OTHER_PRODUCT_OWNERSHIP_UNPROVEN")
+
+
 def _archive_assets(folder, book):
     prefix = "binance-flexible-product-"+book.owner_digest+"-"
     for path in Path(folder).glob(prefix+"*-????-??-??.json"):
@@ -115,6 +191,7 @@ def _load(folder, book, native, first, asset="BTC"):
         earn, candles = _sealed(data, native, asset)
         window = earn["history_window_ms"]
         if window["startTime"] <= _ms(first) and window["endTime"] >= _ms(first)-1:
+            earn["sealed_source_sha256"] = sha256(_read(path)).hexdigest()
             return earn, candles, digest, data.get("wallet_attestation")
     return None, {}, None, None
 
@@ -479,6 +556,11 @@ def _evidence(session, pid, native, book, period, folder, boundaries):
             **{k: str(v) for k, v in current.items()},
             realtime_delta=str(delta-current["rewards_paid"]), cumulative_movement=str(delta),
             observed_through=_utc(end_ms-1))
+        if result.get("other_product_legs", {}).get(asset):
+            if not observation.get("spot_credits") and asset in packets:
+                observation["spot_credits"] = _held_credit(folder, book, asset,
+                    packets[asset][0]["sealed_source_sha256"], start, end)
+            _spot_credits(result, observation, asset, lower, upper)
     result["limits"] = sorted(set(result["limits"]))
     return result
 
