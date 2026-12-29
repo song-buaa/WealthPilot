@@ -9,7 +9,7 @@ import json
 
 from sqlalchemy import text
 
-from .m6_earn import journal
+from .s2_principal_only import cash_pending
 from .models import AuditLog
 from .s2_astar import HOUR, MANUAL_PREFUND, MANUAL_PREFUND_CAP, POOL, METHOD
 from .spot_sizing import canonical, fingerprint, floor_units, number
@@ -80,7 +80,7 @@ def claim(factory, owner, intent, action, *, now, recheck):
                                   and old["action"]==action for old in prior.values()):
             raise ValueError("S2_SETTLED_FLOW_ALREADY_CONSUMED")
         if action in FLOW or action == "ENTRY":
-            if journal(session,*owner)[3] or cash_blocked(session,*owner):
+            if cash_pending(session, owner, manual=mode == MANUAL_PREFUND) or cash_blocked(session,*owner):
                 raise ValueError("S2_FUNDS_RECONCILIATION_REQUIRED")
         if action=="ENTRY":
             committed=sum((number(r["intent"]["reserve"],positive=True) for r in prior.values()

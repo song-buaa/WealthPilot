@@ -235,11 +235,14 @@ def report_state(state, health=None):
     if state in alerts:
         code, severity = alerts[state]
         logger.log(getattr(logging, severity), "component=s2_usdm code=%s", code)
-        if health is not None:
-            try:
-                health({"component": "s2_usdm", "code": code, "severity": severity, **details})
-            except (OSError, ValueError, RuntimeError):
-                logger.error("S2_HEALTH_DELIVERY_FAILED code=%s", code)
+        if health is None:
+            # Local observation only. Host registration still requires an explicit receiver.
+            from .s2_health_receipt import local_health
+            health = local_health
+        try:
+            health({"component": "s2_usdm", "code": code, "severity": severity, **details})
+        except (OSError, ValueError, RuntimeError):
+            logger.error("S2_HEALTH_DELIVERY_FAILED code=%s", code)
     return state
 
 

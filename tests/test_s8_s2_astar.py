@@ -1415,3 +1415,230 @@ def test_s2_prefund_accepts_native_isolation_but_excludes_same_symbol(prefund_re
         return project_entry_book(OWNER, now=NOW, authority=auth, native=native, allocation=allocation)[0]
     assert read("XAUUSDT")["venue"]["ETH"]["gate"] == "QUALIFIED"
     assert read("ETHUSDT")["venue"]["ETH"]["gate"] == "NON_STRATEGY_POSITION"
+
+
+@pytest.fixture
+def native_batch(prefund_receipts):
+    """Synthetic local GET receipts only. No key, network or runtime."""
+    from base64 import b64encode
+    import json
+    from backend.services.action.s2_native_reader import _ROUTES
+    from backend.services.action.spot_sizing import fingerprint
+
+    auth, native, allocation = prefund_receipts
+    bodies = dict(
+        spot=dict(uid=OWNER[1], accountType="SPOT", canTrade=True,
+                  balances=[dict(asset="USDT", free="200", locked="0")]),
+        orders=[], earn=dict(total=1, rows=[dict(asset="USDT", totalAmount="900",
+                                                collateralAmount="0", canRedeem=True)]),
+        um=dict(assets=[dict(asset="USDT", walletBalance="140", availableBalance="110",
+                             initialMargin="0")], positions=[], totalInitialMargin="0"),
+        um_orders=[], algo=[],
+        rights=dict(enableReading=True, enableWithdrawals=False, enableFutures=True,
+                    enableUniversalTransfer=False, enableInternalTransfer=False),
+        mode=dict(canTrade=True, dualSidePosition=True, multiAssetsMargin=False),
+        venue=dict(symbols=native["symbols"]), config=native["configurations"],
+    )
+    coverage = {key: native[key] for key in (
+        "schema", "issuer", "owner", "method", "policy_ref", "authority_ref", "observed_at",
+        "complete", "credential_source", "credential_source_verified", "connect_reachable",
+        "region_product_eligible", "orders_complete", "position_complete", "history_complete", "inflight")}
+    coverage.update(batch_id="d"*64, history_digest="e"*64, settled_at=NOW, settled_complete=True)
+
+    def capture():
+        receipts = {}
+        for name, payload in bodies.items():
+            raw = json.dumps(payload).encode()
+            receipts[name] = dict(owner=OWNER, batch_id=coverage["batch_id"], start=NOW, end=NOW,
+                                  status=200, method="GET", unfiltered=True, path=_ROUTES[name],
+                                  sha256=sha256(raw).hexdigest(), body_b64=b64encode(raw).decode())
+        return dict(coverage=coverage | {"receipts_digest": fingerprint(receipts)}, receipts=receipts)
+    return auth, allocation, bodies, coverage, capture
+
+
+def test_native_snapshot_to_existing_owner_gate(native_batch):
+    from unittest.mock import Mock
+    from backend.services.action.s2_native_reader import bind_native_reader
+    from backend.services.action.s2_owner_inputs import project_entry_book
+    from backend.services.action.spot_sizing import fingerprint
+
+    auth, allocation, bodies, _, capture = native_batch
+    source = Mock(return_value=capture())
+    read = bind_native_reader(OWNER, clock=lambda: NOW, read_once=source)
+    native = read(OWNER, auth)
+    source.assert_called_once_with()
+    assert native["wallet_settled"] == {"spot": "200", "earn": "900", "um": "140"}
+    assert native["um_available"] == "110"
+    assert "uid" not in native and "body_b64" not in str(native)
+    allocation.update(native_digest=fingerprint(native))
+    book, evidence = project_entry_book(OWNER, now=NOW, authority=auth, native=native, allocation=allocation)
+    assert book["venue"]["ETH"]["gate"] == "QUALIFIED"
+    assert evidence["native_digest"] == fingerprint(native)
+    bodies["um"]["assets"][0]["availableBalance"] = "100"
+    with pytest.raises(ValueError, match="CROSS_OWNER"):
+        project_entry_book(OWNER, now=NOW, authority=auth, native=bind_native_reader(
+            OWNER, clock=lambda: NOW, read_once=capture)(OWNER, auth), allocation=allocation)
+
+
+@pytest.mark.parametrize("case", [
+    "uid", "wrong_scope", "old", "future", "policy", "approval", "history", "pending", "unsettled",
+    "cross_batch", "wrong_leg", "page", "order", "algo", "spot_order", "position", "missing",
+    "transfer", "withdraw", "available", "locked", "foreign", "sha", "post", "filtered", "rollback",
+    "malformed", "timeout", "duplicate", "negative", "mode", "region", "partial", "empty",
+])
+def test_native_reader_rejects_incomplete_or_mixed_inputs(native_batch, case):
+    from backend.services.action.s2_native_reader import bind_native_reader
+    from backend.services.action.spot_sizing import fingerprint
+
+    auth, _, bodies, proof, capture = native_batch
+    if case == "uid": bodies["spot"]["uid"] = "wrong"
+    if case == "wrong_scope": proof["owner"] = [8, OWNER[1]]
+    if case == "old": proof["observed_at"] -= 2001
+    if case == "future": proof["observed_at"] += 1
+    if case == "policy": proof["policy_ref"] = "c"*64
+    if case == "approval": proof["authority_ref"] = "c"*64
+    if case == "history": proof["history_complete"] = False
+    if case == "pending": proof["inflight"] = True
+    if case == "unsettled": proof["settled_complete"] = False
+    if case == "page": bodies["earn"]["total"] = 2
+    if case == "order": bodies["um_orders"].append({})
+    if case == "algo": bodies["algo"].append({})
+    if case == "spot_order": bodies["orders"].append({})
+    if case == "position": bodies["um"]["positions"].append(dict(positionAmt="-1", isolatedWallet="0"))
+    if case == "transfer": bodies["rights"]["enableUniversalTransfer"] = True
+    if case == "withdraw": bodies["rights"]["enableWithdrawals"] = True
+    if case == "available": bodies["um"]["assets"][0]["availableBalance"] = "141"
+    if case == "locked": bodies["spot"]["balances"][0]["locked"] = "1"
+    if case == "foreign": bodies["earn"]["rows"][0]["asset"] = "BTC"
+    if case == "duplicate": bodies["um"]["assets"] *= 2
+    if case == "negative": bodies["spot"]["balances"][0]["free"] = "-1"
+    if case == "mode": bodies["mode"]["multiAssetsMargin"] = True
+    if case == "region": proof.pop("region_product_eligible")
+    if case == "partial": proof["position_complete"] = False
+    if case == "empty": bodies["config"] = []
+    batch = capture()
+    rows = batch["receipts"]
+    if case == "missing": del rows["algo"]
+    if case == "cross_batch": rows["earn"]["batch_id"] = "0"*64
+    if case == "wrong_leg": rows["um"]["owner"] = [8, OWNER[1]]
+    if case == "post": rows["spot"]["method"] = "POST"
+    if case == "filtered": rows["orders"]["unfiltered"] = False
+    if case == "sha": rows["earn"]["sha256"] = "0"*64
+    if case == "malformed": rows["um"]["body_b64"] = "!"
+    if case == "timeout": rows["um"]["end"] += 1
+    batch["coverage"]["receipts_digest"] = fingerprint(rows)
+    times = iter([NOW, NOW, NOW-1 if case == "rollback" else NOW])
+    read = bind_native_reader(OWNER, clock=lambda: next(times), read_once=lambda: batch)
+    with pytest.raises(ValueError, match="S2_NATIVE_UNVERIFIED"):
+        read(OWNER, auth)
+
+
+def test_native_reader_binds_before_read_and_checks_after(native_batch):
+    from unittest.mock import Mock
+    from backend.services.action.s2_native_reader import bind_native_reader
+
+    auth, _, _, _, capture = native_batch
+    read = Mock(return_value=capture())
+    native_read = bind_native_reader(OWNER, clock=lambda: NOW, read_once=read)
+    for owner, approval in (([OWNER[0]+1, OWNER[1]], auth), (OWNER, auth | {"enabled": False}),
+                            (OWNER, auth | {"funding_mode": None}), (OWNER, auth | {"expires_at": NOW})):
+        with pytest.raises(ValueError, match="S2_NATIVE_UNVERIFIED"):
+            native_read(owner, approval)
+    read.assert_not_called()
+
+    for finish in (NOW+2001, NOW+60_000):
+        times = iter([NOW, NOW, finish])
+        with pytest.raises(ValueError, match="S2_NATIVE_UNVERIFIED"):
+            bind_native_reader(OWNER, clock=lambda: next(times), read_once=read)(OWNER, auth)
+    batch = capture()
+    batch["receipts"]["config"]["start"] -= 1
+    with pytest.raises(ValueError, match="S2_NATIVE_UNVERIFIED"):
+        bind_native_reader(OWNER, clock=lambda: NOW, read_once=lambda: batch)(OWNER, auth)
+    with pytest.raises(ValueError, match="S2_NATIVE_UNVERIFIED"):
+        bind_native_reader(OWNER, clock=lambda: NOW, read_once=Mock(side_effect=TimeoutError))(OWNER, auth)
+
+
+@pytest.mark.parametrize("fault", ["ok", "wrong_uid", "blocked", "stale", "unknown", "error",
+                                   "partial", "stale_digest", "mismatch_owner", "wrong_history", "pending_ledger"])
+def test_native_read_once_composes_exact_get_batch(native_batch, monkeypatch, fault):
+    import json
+    from backend.services.action import s2_native_source as src
+    from backend.services.action.s2_native_reader import _ROUTES, bind_native_reader
+    from backend.services.action.spot_sizing import fingerprint
+    from backend.services.broker_sync.binance.client import Configuration, BinanceReadonlyClient
+
+    auth, _, payload, proof, _ = native_batch
+    config = Configuration(OWNER[1], "dummy", "unused", 1234)
+    calls = []
+    moment = [NOW]
+
+    def fake(config, method, path, query, headers, **kwargs):
+        assert method == "GET" and path in _ROUTES.values()
+        assert ("signature=" in query) == (path != _ROUTES["venue"])
+        assert ("X-MBX-APIKEY" in headers) == (path != _ROUTES["venue"])
+        assert "symbol=" not in query and "symbolList=" not in query
+        calls.append(path)
+        name, = [k for k, route in _ROUTES.items() if route == path]
+        if name == "earn":
+            assert "asset=USDT" in query and "current=1" in query and "size=100" in query
+        if fault == "error" and name == "um":
+            return 403, {}, b"private venue error"
+        return 200, {}, json.dumps(payload[name]).encode()
+
+    monkeypatch.setattr(src, "connect_spot_transport", fake)
+    monkeypatch.setattr(src, "connect_usdm_transport", fake)
+    visited = []
+
+    def original(path, parameters):
+        visited.append(path)
+        if path == "/api/v3/account":
+            return payload["spot"] | {"uid": "other" if fault == "wrong_uid" else OWNER[1]}
+        if fault == "partial":
+            return {"total": 1, "rows": []}
+        return {"rows": [], "total": 0} if path == "/sapi/v1/asset/transfer" else []
+
+    client = BinanceReadonlyClient(config, attempts=1)
+    monkeypatch.setattr(client, "get", original)
+    proof.update(manual_redemptions=[], um_exclusive=True)
+    if fault == "blocked": proof["settled_complete"] = False
+    if fault == "unknown": proof.pop("region_product_eligible")
+    if fault == "mismatch_owner": proof["owner"] = [OWNER[0]+1, OWNER[1]]
+    if fault == "wrong_history": client.config = Configuration("other", "dummy", "unused", 1234)
+
+    def independent(scope, native, history):
+        assert scope == OWNER and history["end"] == NOW and history["start"] == T
+        if fault == "stale": moment[0] += 2001
+        return dict(schema=proof["schema"], issuer="4.5", method=proof["method"], complete=True,
+                    policy_ref=auth["policy_ref"], authority_ref=auth["authorization_ref"], observed_at=NOW,
+                    owner=scope, native_at=NOW, risk_passed=True, m6_pending=fault=="pending_ledger",
+                    receipts_digest=native["receipts_digest"],
+                    history_digest=fingerprint(history) if fault != "stale_digest" else "f"*64)
+
+    from backend.services.action.s2_coverage import OwnerCoverage
+
+    def synthetic(self, scope, cut):
+        assert scope == OWNER and cut == NOW
+        if fault in {"blocked", "unknown", "mismatch_owner"}:
+            raise ValueError("fixture: coverage failed")
+        return lambda *_: proof
+
+    monkeypatch.setattr(OwnerCoverage, "__call__", synthetic)
+
+    def source():
+        return src.bind_read_once(OWNER, clock=lambda:moment[0], authority_read=lambda *_: auth,
+            opening_at=T, history_client=client, coverage_read=OwnerCoverage(None, OWNER),
+            risk_read=independent, quant_read=lambda:config)()
+
+    if fault != "ok":
+        with pytest.raises(ValueError):
+            source()
+        if fault in {"blocked","unknown","mismatch_owner","wrong_history"}:
+            assert calls == visited == []
+        return
+    batch = source()
+    assert sorted(calls) == sorted(_ROUTES.values())
+    assert set(batch["history"]["pages"]) and len(visited) == 1+len(batch["history"]["pages"])
+    result = bind_native_reader(OWNER, clock=lambda:NOW, read_once=lambda:batch)(OWNER, auth)
+    assert result["history_digest"] == fingerprint(batch["history"])
+    assert result["receipts_digest"] == batch["risk"]["receipts_digest"]
+    assert "signature=" not in str(batch) and "dummy" not in str(batch)

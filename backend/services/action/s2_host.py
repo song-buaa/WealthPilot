@@ -73,7 +73,7 @@ def bind_quant_runtime(app, factory, owner, *, clock, enabled=False, **owner_ser
     return True
 
 
-def bind_observation(app, portfolio_id):
+def bind_observation(app, portfolio_id, *, factory=None):
     """Bind real read-only inputs without a journal, scheduler tick or credential loader."""
     import os
     from . import s2_observation as obs
@@ -97,11 +97,28 @@ def bind_observation(app, portfolio_id):
             raise ValueError("S2_MANUAL_PREFUND_REQUIRED")
         return doc
 
+    if factory is not None:
+        from .s2_native_protection import bind_position_reader
+        # Lazy: no configuration or GET until the trusted ledger has an owned open entry.
+        fallback = bind_position_reader(factory, clock=obs.milliseconds)
+
     def inspect_hour():
         at = obs.milliseconds()
         decision = at // obs.HOUR * obs.HOUR
         verdict = obs.inspect_hour()
         owner = [portfolio_id, os.environ.get("BINANCE_UID", "").strip()]
+        position = None
+        if factory is not None:
+            from .s2_closed_review import existing_risk
+            from sqlalchemy.exc import SQLAlchemyError
+            position = getattr(app.state, "s2_position_snapshot_read", fallback)
+            try:
+                risk = existing_risk(factory, owner, position, obs.milliseconds)
+            except (OSError, ValueError, TypeError, LookupError, ArithmeticError, AttributeError,
+                    SQLAlchemyError, RuntimeError):
+                risk = "S2_PROTECTION_RECONCILIATION_BLOCKED"
+            if risk is not None:
+                report_state(risk)
         if verdict == "SOURCE_UNKNOWN":
             return report_state("S2_SOURCE_OR_LEDGER_UNAVAILABLE")
         try:
@@ -116,6 +133,30 @@ def bind_observation(app, portfolio_id):
         obs.LOG.info("component=s2_observe decision=%d code=READER_BOUND candidates=%d authority=%s execution=OFF",
                      decision, len(plans), mandate)
         # An observation-only host has intentionally no execution tick.
+        if factory is not None and risk is None:
+            from .s2_closed_review import review, compose_source
+
+            def snapshot():
+                # Lazy host services, only reachable after the mandate and pending-claim checks.
+                from .s2_allocation import flat_current
+                from .s2_coverage import OwnerCoverage
+                from backend.services.broker_sync.binance.client import BinanceReadonlyClient, configuration
+
+                coverage = OwnerCoverage(factory, owner.copy(), region_read=region)
+                history = BinanceReadonlyClient(configuration(), attempts=1, timeout=2)
+                return compose_source(factory, owner, app.state.s2_observation_readers,
+                                      clock=obs.milliseconds, history_client=history,
+                                      coverage_read=coverage, current=flat_current)()
+
+            from .s2_readiness import region_original, preflight
+            region = region_original
+            gates = preflight(factory, owner, obs.milliseconds())
+            obs.LOG.info("component=s2_observe decision=%d local=%s execution=OFF", decision, gates)
+            code = review(factory, owner, app.state.s2_observation_readers,
+                          clock=obs.milliseconds, decision=decision,
+                          read_once=snapshot if gates == "LOCAL_ONLY" and mandate == "CASE_READ_ONLY" else None,
+                          position_read=position)
+            obs.LOG.info("component=s2_observe decision=%d code=%s execution=OFF", decision, code)
         return mandate
 
     app.state.s2_observation_readers = SimpleNamespace(

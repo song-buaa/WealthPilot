@@ -75,7 +75,7 @@ def prepare_batch(factory, owner, plans, *, now, authority, venue, occupied, pri
                   eligible_cash, m6_gap, m6_pending, risk_passed, reconciled, paused, owner_evidence=None,
                   available_after_reservations=None):
     """Evaluate the whole same-clock set once, without a platform write."""
-    from .m6_earn import journal
+    from .s2_principal_only import cash_pending
     from .s2_execution import cash_blocked, ledger
     if (not authority or authority["method"]!=METHOD or authority["account"]!=owner[1]
             or authority["portfolio_id"]!=owner[0] or authority["enabled"] is not True
@@ -98,7 +98,7 @@ def prepare_batch(factory, owner, plans, *, now, authority, venue, occupied, pri
     if not manual and limit is not None and number(principal) > number(limit, positive=True):
         return "APPROVED_CAP_EXCEEDED", []
     with factory() as db:
-        if journal(db,*owner)[3] or cash_blocked(db,*owner):
+        if cash_pending(db, owner, manual=manual) or cash_blocked(db,*owner):
             return "RECONCILE_FIRST", []
         existing=ledger(db,owner)
         active={row["intent"]["asset"] for row in existing.values()
