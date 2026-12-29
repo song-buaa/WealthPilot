@@ -30,6 +30,14 @@ def case(factory, prefund_receipts):
                   history_complete=True, other_activity=False)
     redemption = dict(common, operation="REDEEM", native_ref="11", product="USDT001",
                       journal_excluded=True, opening_at=T+1, closing_at=T+2, before=a, after=b)
+    redemption["native"] = dict(
+        owner=OWNER, history_complete=True, rewards_complete=True, subscriptions=[], rewards=[],
+        redemptions=[dict(redeemId=11, status="PAID", amount="30", destAccount="SPOT",
+                          asset="USDT", projectId="USDT001", time=T+2)],
+        opening=dict(account=OWNER[1], product="USDT001", observed_at=T+1, spot_free="1",
+                     earn_total="200.1", cumulativeRealtimeRewards="0.1"),
+        closing=dict(account=OWNER[1], product="USDT001", observed_at=T+2, spot_free="31",
+                     earn_total="170.1", cumulativeRealtimeRewards="0.1"))
     move = dict(common, operation="SPOT_TO_UM", native_ref="12", opening_at=T+3, closing_at=T+5,
                 before=b, after=c, funding_mode="MANUAL_PREFUND", attribution="S2_ONLY",
                 native_receipt_sha256="a"*64, allocation_receipt_sha256="b"*64)
@@ -100,3 +108,72 @@ def test_unsettled_subscription_blocks_even_with_matching_wallet(case, factory):
         session.add(AuditLog(event_type=m6_earn.EVENT, payload=canonical(dict(sub, state="ACCEPTED"))))
         session.commit()
     assert entry() is None
+
+
+@pytest.mark.parametrize("change", [
+    lambda n: n.update(owner=[7, "other"]),
+    lambda n: n.update(history_complete=False),
+    lambda n: n.update(rewards_complete=False),
+    lambda n: n.update(subscriptions=[{}]),
+    lambda n: n["redemptions"].clear(),
+    lambda n: n["redemptions"].append(dict(n["redemptions"][0])),
+    lambda n: n["redemptions"][0].update(redeemId=12),
+    lambda n: n["redemptions"][0].update(status="PENDING"),
+    lambda n: n["redemptions"][0].update(destAccount="FUNDING"),
+    lambda n: n["redemptions"][0].update(time=T+3),
+    lambda n: n["redemptions"][0].update(amount="31"),
+    lambda n: n["redemptions"][0].update(projectId="USDT999"),
+    lambda n: n["closing"].update(account="456"),
+    lambda n: n["opening"].update(observed_at=T),
+    lambda n: n["closing"].update(spot_free="30"),
+    lambda n: n["closing"].update(earn_total="171.1"),
+    lambda n: n["closing"].update(earn_total="170.2", cumulativeRealtimeRewards="0.2"),
+])
+def test_native_redemption_must_be_unique_paid_and_balanced(case, change):
+    facts, _, _, _, entry = case
+    change(facts["manual_redemptions"][0]["native"])
+    assert entry() is None
+
+
+def test_independent_realtime_reward_excluded_once(case):
+    facts, _, _, read, entry = case
+    source = facts["manual_redemptions"][0]["native"]
+    source["opening"].update(earn_total="200.08", cumulativeRealtimeRewards="0.08")
+    assert entry() is None
+    reward = dict(productId="USDT001", asset="USDT", type="REALTIME", rewards="0.02",
+                  time=T+2, rewardId="r1")
+    source["rewards"] = [reward]
+    assert read()["shared_settled"] == "200"
+    source["rewards"] = [dict(reward, rewards="0.01")]*2
+    assert entry() is None
+    source["rewards"] = [dict(reward, rewardId=None)]
+    assert entry() is None
+
+
+def test_existing_journal_claim_rejected_despite_exclusion_flag(case, factory):
+    _, _, _, read, _ = case
+    with factory() as session:
+        record = dict(owner=OWNER, key="r", state="SETTLED", broker_id="11", spot_delta="30",
+                      transfer=dict(operation="redeem", amount="30", product="USDT001"))
+        session.add(AuditLog(event_type=m6_earn.EVENT, payload=canonical(record)))
+        session.commit()
+    with pytest.raises(ValueError, match="S2_REDEMPTION_CONFLICT"):
+        read()
+
+
+def test_replay_before_transfer_no_journal_or_cash_grant(case, factory):
+    from backend.services.action.s2_allocation import verify_manual_redemption
+
+    facts, proofs, _, _, entry = case
+    proofs.clear()
+    facts["prefund_rows"].clear()
+    proof = facts["manual_redemptions"][0]
+    expected = dict(operation="REDEEM", native_ref="11", amount="30",
+                    receipt_sha256=fingerprint(proof), closing_at=T+2)
+    for _ in range(2):
+        assert verify_manual_redemption(factory, OWNER, proof, clock=lambda: T+2) == expected
+    with pytest.raises(ValueError, match="S2_REDEMPTION_CONFLICT"):
+        verify_manual_redemption(factory, OWNER, proof, clock=lambda: T+1)
+    assert entry() is None
+    with factory() as session:
+        assert session.query(AuditLog).count() == 2
