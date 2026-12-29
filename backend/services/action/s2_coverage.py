@@ -4,17 +4,57 @@ API key rights and the venue's geographic product decision are different
 evidence. This module does not invent a region, approval format or default.
 """
 from copy import deepcopy
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import os
+import re
 from pathlib import Path
 
 from . import m6_capital, s2_allocation
 from .m6_monthly import PREFUND_ROUTES, prefunded_cash
-from .s2_astar import METHOD
+from .s2_astar import METHOD, MANUAL_PREFUND, MANUAL_PREFUND_SOURCE, ORDER_OPERATIONS
 from .s2_native_reader import _check_body, _require, _ROUTES, _wallets
 from .s2_owner_inputs import FUNDING_WINDOW_MS, SCHEMA, _require_authority
 from .spot_sizing import fingerprint, number
+
+
+def _spot_contract(factory, owner, auth, opening, view, spot, rights):
+    """Check account continuity only. Groups grant neither key rights nor product eligibility."""
+    from backend.services.broker_sync.binance.client import verify_spot_identity
+
+    verify_spot_identity(spot, owner[1])
+    groups = spot["permissions"]
+    _require(spot["canTrade"] is True and isinstance(groups, list) and len(groups) == 1)
+    if groups == ["SPOT"]:
+        _require("enableSpotAndMarginTrading" not in rights or rights["enableSpotAndMarginTrading"] is True)
+        return
+
+    # Only the sealed manual opening can anchor a group-only response. Never
+    # learn a new group from the current batch or a subsequent account sync.
+    from backend.services.broker_sync.models import PositionSnapshotRun as Run
+    from .s2_principal_only import _PIN
+
+    _require(view.evidence == _PIN and auth.get("funding_mode") == MANUAL_PREFUND
+             and auth.get("source") == MANUAL_PREFUND_SOURCE
+             and auth.get("operations") == list(ORDER_OPERATIONS)
+             and rights.get("enableSpotAndMarginTrading") is True
+             and isinstance(groups[0], str) and re.fullmatch(r"TRD_GRP_[0-9]{3}", groups[0]))
+    at = opening["event"]["effective_at"]
+    _require(type(at) is int and at > 0)
+    cutoff = datetime.fromtimestamp(at / 1000, timezone.utc).replace(tzinfo=None)
+    with factory() as session, session.no_autoflush:
+        raw = (session.query(Run.context_json)
+               .filter_by(portfolio_id=owner[0], account_id=owner[1], broker="binance",
+                          sync_source="api", status="success")
+               .filter(Run.finished_at < cutoff)
+               .order_by(Run.finished_at.desc(), Run.id.desc()).limit(1).scalar())
+    _require(isinstance(raw, str))
+    meta = json.loads(raw, object_pairs_hook=s2_allocation._unique_fields)
+    _require(isinstance(meta, dict) and meta.get("source") == "binance_spot_account"
+             and meta.get("source_completeness") == "SPOT_RESPONSE_ONLY"
+             and meta.get("permission_semantics") == "ACCOUNT_TRADING_GROUPS_NOT_API_KEY_SCOPES"
+             and meta.get("account_permission_groups") == groups)
 
 
 def _private_legs(owner):
@@ -135,8 +175,7 @@ def _start(factory, bound, region_read, scope, cut):
                      and type(r["start"]) is int and type(r["end"]) is int
                      and cut <= r["start"] <= r["end"] <= cut+FUNDING_WINDOW_MS for r in receipts.values()))
         data = {name: _check_body(receipts[name], path) for name, path in _ROUTES.items()}
-        from backend.services.broker_sync.binance.client import verify_spot_identity
-        verify_spot_identity(data["spot"], bound[1])
+        _spot_contract(factory, bound, auth, opening, view, data["spot"], data["rights"])
         _require(all(data[k] == [] for k in ("orders", "um_orders", "algo")))
         _require(data["mode"]["canTrade"] is True and data["rights"]["enableFutures"] is True)
         _require(isinstance(data["um"]["positions"], list)
@@ -144,9 +183,7 @@ def _start(factory, bound, region_read, scope, cut):
                  and not number(data["um"]["totalMaintMargin"]))
         # _project verifies all position quantities, isolated margins and
         # every native leg before risk consumption. Validate full scope here.
-        _require(data["spot"]["canTrade"] is True and isinstance(data["spot"]["permissions"], list)
-                 and "SPOT" in data["spot"]["permissions"]
-                 and all(number(p["positionAmt"]) == 0 for p in data["um"]["positions"]))
+        _require(all(number(p["positionAmt"]) == 0 for p in data["um"]["positions"]))
         # The public symbol list alone says nothing about this key or account.
         # Require the documented permission on the live batch, not just an alias.
         _require(data["rights"]["permitsUniversalTransfer"] is False
