@@ -172,3 +172,89 @@ def test_host_checks_claims_with_case_absent_and_entries_off(bound, factory, mon
     assert not hasattr(readers, "s2_private_runtime")
     with factory() as db:
         assert db.query(AuditLog).count() == 3
+
+
+@pytest.mark.parametrize("fault", ["ok", "foreign", "stale", "hidden", "alien", "wrong_uid", "unknown"])
+def test_real_protection_reader_only_queries_scoped_legs_in_off(factory, bound, fault):
+    import json
+    from backend.services.action.s2_native_protection import bind_position_reader, ACCOUNT, REGULAR, CONDITIONAL
+    from backend.services.action.brokers.binance_s2_execution import ORDER
+
+    line, _ = exposure()
+    plan = line["intent"]
+    plan.update(quantity=plan["qty"], remaining_short="0")
+    inspect, records, inputs, *_ = bound
+    ref = int(line["native_ref"])
+    if fault == "unknown":
+        line["state"] = "CLAIMED"
+    with factory() as db:
+        db.add(AuditLog(event_type=s2_execution.EVENT,payload=canonical(line)))
+        db.commit()
+    symbol = plan["asset"]+"USDT"
+    position = dict(symbol=symbol, positionSide="SHORT", positionAmt="-"+plan["qty"], isolatedWallet="1")
+    ticket = dict(symbol=symbol, positionSide="SHORT", side="SELL", orderId=ref, status="FILLED",
+                  clientOrderId=line["client_id"], origQty=plan["qty"], price=plan["entry"],
+                  type="LIMIT", timeInForce="GTC", executedQty=plan["qty"])
+    fill = dict(symbol=symbol, positionSide="SHORT", side="SELL", orderId=ref, id=1, qty=plan["qty"],
+                time=NOW, commissionAsset="USDT", commission="0.01")
+    pages = {ORDER:ticket, "/fapi/v1/userTrades":[fill], ACCOUNT:dict(positions=[position]),
+             REGULAR:[], CONDITIONAL:[]}
+    if fault == "foreign":position["symbol"]="BTCUSDT"
+    if fault == "hidden": pages[REGULAR].append(ticket)
+    if fault == "alien":ticket["clientOrderId"]="not-mine"
+    calls=[]
+    def get(config, method, route, *args, **kwargs):
+        assert method=="GET" and route in pages
+        calls.append(route)
+        return 200, {}, canonical(pages[route]).encode()
+    config=SimpleNamespace(account_id="unknown" if fault=="wrong_uid" else OWNER[1], api_secret="offline",
+                           api_key="fixture",https_connect_port=1234)
+    def clock():
+        return NOW + (2001 if fault=="stale" and calls else 0)
+    read=bind_position_reader(factory,clock=clock,config_read=lambda:config,transport=get)
+    if fault=="ok":
+        snap = read(OWNER, line["key"])
+        from backend.services.action.s2_protection_read import read_position
+        assert read_position(OWNER, line, [line], snap, NOW) == "EMERGENCY_CLOSE_ALERT"
+        calls.clear()
+    assert inspect(position_read=read) == ("EMERGENCY_CLOSE_ALERT" if fault=="ok" else
+            "QUERY_ONLY_ALERT" if fault=="unknown" else "S2_PROTECTION_RECONCILIATION_BLOCKED")
+    assert len(records)==1
+    if fault in ("unknown","wrong_uid"):
+        assert not calls
+    if fault=="ok":
+        assert sorted(calls)==sorted(pages)
+    inputs.authority_read.assert_not_called()
+    with factory() as db:
+        assert db.query(AuditLog).count()==3
+
+
+@pytest.mark.parametrize("issue", ["ok", "missing", "wrong", "expired", "package", "tamper", "empty", "reading", "token"])
+def test_region_original_must_be_verified_and_exactly_scoped(tmp_path, monkeypatch, issue):
+    from hashlib import sha256
+    from backend.services.action.s2_astar import METHOD
+    from backend.services.action.s2_readiness import region_original
+    original = tmp_path/"s2-product-original.bin"
+    meta = tmp_path/"s2-product-scope.json"
+    monkeypatch.setenv("WEALTHPILOT_SQLITE_CONTRACT",str(tmp_path/"contract"))
+    original.write_bytes(b"" if issue=="empty" else b"synthetic offline product determination")
+    original.chmod(0o600)
+    details = dict(owner=OWNER, schema="wp.s2.verified-scope.v1", method=METHOD,
+                   venue="BINANCE",product="USDT_PERPETUAL",disposition="ELIGIBLE",source="VENUE_ORIGINAL",
+                   original_sha256=sha256(original.read_bytes()).hexdigest(), verified_at=T,expires_at=NOW+1,
+                   review_ref="isolated")
+    if issue=="expired":details.update(expires_at=NOW)
+    if issue=="package":details.update(product="SPOT")
+    if issue=="wrong":details.update(owner=[7,"other"])
+    if issue=="reading":details.update(disposition="UNKNOWN")
+    meta.write_text(canonical(details))
+    meta.chmod(0o600)
+    monkeypatch.setenv("WEALTHPILOT_S2_VERIFIED_SCOPE_SHA256",sha256(meta.read_bytes()).hexdigest())
+    if issue=="token":meta.write_text(canonical(details)+" ")
+    if issue=="tamper":original.write_bytes(b"changed")
+    if issue=="missing":monkeypatch.delenv("WEALTHPILOT_S2_VERIFIED_SCOPE_SHA256")
+    if issue=="ok":
+        assert region_original(OWNER,NOW)==original.read_bytes()
+    else:
+        with pytest.raises(ValueError):
+            region_original(OWNER,NOW)

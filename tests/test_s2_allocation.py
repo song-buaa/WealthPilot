@@ -408,7 +408,7 @@ def test_flat_native_cannot_clear_an_unresolved_local_claim(dynamic_case, factor
 
 
 @pytest.mark.parametrize("case", ["ordinary", "pinned"], indirect=True)
-def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_batch, factory, monkeypatch):
+def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_batch, factory, monkeypatch, caplog):
     from backend.services.action import s2_native_source as src
     from backend.services.action.s2_allocation import bind_dynamic_readers, bind_risk_read
     from backend.services.broker_sync.binance.client import Configuration, BinanceReadonlyClient
@@ -464,6 +464,34 @@ def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_
     assert flat_book["risk_passed"] and flat_book["eligible_cash"] == "30"
     assert flat_book["m6_gap"] == "0" and flat_book["principal"] == "200"
     assert sorted(calls) == sorted(src._ROUTES)
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from backend.services.action import s2_host, s2_observation as obs, s2_runtime, s2_readiness
+    from backend.services.action.brokers import binance_spot_execution as quant
+    from backend.services.broker_sync.binance import client as clients
+    host = SimpleNamespace(state=SimpleNamespace())
+    monkeypatch.setenv("BINANCE_UID", OWNER[1])
+    monkeypatch.setattr(s2_runtime, "read_authority", lambda *_: auth)
+    monkeypatch.setattr(obs, "milliseconds", clock)
+    monkeypatch.setattr(obs, "read_current_hour", lambda *_: [])
+    monkeypatch.setattr(obs, "inspect_hour", lambda: "NO_SETUP")
+    monkeypatch.setattr(quant, "quant_configuration", lambda: config)
+    monkeypatch.setattr(clients, "configuration", lambda: config)
+    monkeypatch.setattr(clients, "BinanceReadonlyClient", Mock(return_value=client))
+    monkeypatch.setattr(s2_host, "assemble_runtime", Mock(side_effect=AssertionError("no writer")))
+    monkeypatch.delenv("WEALTHPILOT_S2_VERIFIED_SCOPE_SHA256", raising=False)
+    hourly = s2_host.bind_observation(host, OWNER[0], factory=factory)
+    calls.clear()
+    assert "REGION_UNKNOWN" in s2_readiness.preflight(factory, OWNER, NOW)
+    assert hourly()=="CASE_READ_ONLY" and not calls
+    monkeypatch.setattr(s2_readiness, "region_original", lambda *_: b"independently verified fixture")
+    assert s2_readiness.preflight(factory, OWNER, NOW)=="LOCAL_ONLY"
+    import logging
+    with caplog.at_level(logging.INFO):
+        assert hourly()=="CASE_READ_ONLY"
+    assert "code=READ_ONLY_BOOK execution=OFF" in caplog.text
+    assert sorted(calls) == sorted(src._ROUTES)
+    assert not hasattr(host.state, "s2_private_runtime")
     bodies["um"]["assets"][0]["availableBalance"] = "29"
     assert inspect(T, NOW) is None
     bodies["um"]["assets"][0]["availableBalance"] = "30"
