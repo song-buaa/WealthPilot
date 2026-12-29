@@ -6,12 +6,12 @@ from hashlib import sha256
 from pathlib import Path
 
 from . import s2_allocation, s2_execution
-from .s2_astar import METHOD
+from .s2_astar import MANUAL_PREFUND, METHOD
 from sqlalchemy.exc import SQLAlchemyError
 
 
 def region_original(owner, observed):
-    """Read a previously independently verified venue original in the private host.
+    """Read a pinned private review, including the binding to the original evidence.
 
     The release owner pins the exact unmodified original AND its verified
     applicability, not a local flag, account-configuration response or country guess.
@@ -29,6 +29,14 @@ def region_original(owner, observed):
     if (not raw.strip() or not hmac.compare_digest(sha256(meta).hexdigest(), commitment)):
         raise ValueError("S2_REGION_CONFLICT")
     doc = json.loads(meta, object_pairs_hook=s2_allocation._unique_fields)
+    if not isinstance(doc, dict):
+        raise ValueError("S2_REGION_SCOPE_MISMATCH")
+    if doc["schema"] == "wp.s2.verified-scope.v2":
+        try:
+            _check_joint_review(doc, raw, owner, observed)
+        except (AttributeError, LookupError, TypeError, ArithmeticError, ValueError, SQLAlchemyError) as exc:
+            raise ValueError("S2_JOINT_REVIEW_INVALID") from exc
+        return raw
     if (doc["owner"] != owner or type(doc["owner"][0]) is not int
             or doc["schema"] != "wp.s2.verified-scope.v1" or doc["method"] != METHOD
             or doc["venue"] != "BINANCE" or doc["product"] != "USDT_PERPETUAL"
@@ -39,6 +47,63 @@ def region_original(owner, observed):
             or not isinstance(doc["review_ref"], str) or not doc["review_ref"].strip()):
         raise ValueError("S2_REGION_SCOPE_MISMATCH")
     return raw
+
+
+def _check_joint_review(doc, raw, owner, observed):
+    """One release-reviewed personal confirmation AND the matching authenticated GETs.
+
+    The host commitment covers the independent review, including the PO statement.
+    This is not a jurisdiction determination by the account API. Live technical
+    permissions still have to pass on the entry batch; a denial blocks.
+    """
+    from backend.services.broker_sync.binance.client import verify_spot_identity
+    from .s2_native_reader import _check_body, _require, _ROUTES
+    from .s2_runtime import contract_grid, read_authority
+    from .spot_sizing import fingerprint
+    from .s2_owner_inputs import _digest, _require_authority
+
+    auth = read_authority(*owner, observed)
+    _require_authority(owner, auth, observed)
+    _require(auth.get("funding_mode") == MANUAL_PREFUND and type(owner[1]) is str and owner[1])
+    _require(type(observed) is int and type(owner[0]) is int
+             and doc["owner"] == owner and type(doc["owner"][0]) is int
+             and doc["method"] == METHOD and doc["venue"] == "BINANCE"
+             and doc["product"] == "USDT_PERPETUAL" and doc["source"] == "OWNER_AND_NATIVE_GET"
+             and doc["disposition"] == "OWNER_CONFIRMED"
+             and _digest(doc["review_ref"]) and doc["review_ref"] not in {doc["owner_statement_sha256"], doc["original_sha256"]}
+             and doc["authorization_ref"] == auth["authorization_ref"]
+             and doc["original_sha256"] == sha256(raw).hexdigest())
+    start = doc["captured_at"]
+    _require(all(type(doc[k]) is int for k in ("captured_at", "verified_at", "expires_at"))
+             and auth["approved_at"] <= start <= doc["verified_at"] <= observed
+             < doc["expires_at"] <= auth["expires_at"])
+    _require(_digest(doc["owner_statement_sha256"])
+             and auth["approval_ref"] == "pm-po-sha256:" + doc["owner_statement_sha256"])
+    packet = json.loads(raw, object_pairs_hook=s2_allocation._unique_fields)
+    _require(isinstance(packet, dict) and set(packet) == {"spot", "rights", "mode", "config", "venue"})
+    batch = fingerprint([owner, start, auth["policy_ref"], auth["authorization_ref"]])
+    for key, row in packet.items():
+        _require(isinstance(row, dict) and row["batch_id"] == batch
+                 and row["owner"] == owner and type(row["owner"][0]) is int
+                 and row["method"] == "GET" and row["unfiltered"] is True
+                 and type(row["start"]) is int and type(row["end"]) is int
+                 and start <= row["start"] <= row["end"] <= min(start+10_000, doc["verified_at"]))
+    data = {k: _check_body(row, _ROUTES[k]) for k, row in packet.items()}
+    verify_spot_identity(data["spot"], owner[1])
+    _require(data["spot"]["canTrade"] is True and data["rights"]["enableSpotAndMarginTrading"] is True)
+    key, mode = data["rights"], data["mode"]
+    _require("enableUniversalTransfer" not in key or key["enableUniversalTransfer"] is False)
+    _require(not any(mode.get(k) is True for k in ("restricted", "isRestricted", "tradingDisabled")))
+    _require(key["enableFutures"] is True and key["enableReading"] is True
+             and key["enableWithdrawals"] is False and key["enableInternalTransfer"] is False
+             and key["permitsUniversalTransfer"] is False and mode["canTrade"] is True
+             and mode["dualSidePosition"] is True and mode["multiAssetsMargin"] is False)
+    grid = contract_grid(data["venue"]["symbols"], data["config"], identity=True,
+                         hedge=mode["dualSidePosition"], multi_asset=mode["multiAssetsMargin"],
+                         futures=key["enableFutures"], transfer=key["permitsUniversalTransfer"],
+                         authorization=auth["authorization_ref"], at=max(row["end"] for row in packet.values()),
+                         observed_at=start, transfer_required=False)
+    _require(grid and all(row["gate"] == "QUALIFIED" for row in grid.values()))
 
 
 def preflight(factory, owner, now):

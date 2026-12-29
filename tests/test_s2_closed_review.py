@@ -271,6 +271,76 @@ def test_region_original_must_be_verified_and_exactly_scoped(tmp_path, monkeypat
             region_original(OWNER,NOW)
 
 
+
+@pytest.mark.parametrize("fault", ["ok", "owner_missing", "po_changed", "unreviewed", "denied", "uid",
+                                   "future", "stale", "contract", "leverage", "other_case", "revoked",
+                                   "transfer", "wrong_route", "incomplete", "duplicated", "usdm_only", "restricted", "missing_applicability", "key_only"])
+def test_owner_and_bound_gets_need_both_sources(tmp_path, monkeypatch, fault):
+    from base64 import b64encode
+    from hashlib import sha256
+    from backend.services.action import s2_runtime, s2_readiness
+    from backend.services.action.s2_astar import MANUAL_PREFUND, METHOD, POOL
+    from backend.services.action.s2_native_reader import _ROUTES
+    from backend.services.action.spot_sizing import fingerprint
+    from tests.test_s8_s2_astar import eth_contract
+
+    statement = "b"*64
+    auth = dict(account=OWNER[1], portfolio_id=OWNER[0], funding_mode=MANUAL_PREFUND,
+                method=METHOD, policy_ref="a"*64, approval_ref="pm-po-sha256:"+statement,
+                approved_at=T-1, expires_at=NOW+9999, enabled=True)
+    auth["authorization_ref"] = fingerprint(auth)
+    monkeypatch.setattr(s2_runtime, "read_authority", lambda *_: None if fault=="revoked" else auth)
+    batch = fingerprint([OWNER,T,auth["policy_ref"],auth["authorization_ref"]])
+    spot = dict(uid=int(OWNER[1]), accountType="SPOT", canTrade=True)
+    mode = dict(canTrade=True, dualSidePosition=True, multiAssetsMargin=False)
+    rights = dict(enableReading=True,enableFutures=True,enableWithdrawals=False,enableSpotAndMarginTrading=True,
+                  enableInternalTransfer=False,permitsUniversalTransfer=False)
+    venue = dict(symbols=[eth_contract() | dict(symbol=a+"USDT",baseAsset=a) for a in sorted(POOL)])
+    configs = [dict(symbol=a+"USDT",marginType="ISOLATED",leverage=1) for a in sorted(POOL)]
+    if fault=="restricted":mode.update(isRestricted=True)
+    if fault=="denied":mode.update(canTrade=False)
+    if fault=="transfer":rights.update(enableInternalTransfer=True)
+    if fault=="uid":spot.update(uid=888)
+    if fault=="contract":venue["symbols"][0]["status"]="BREAK"
+    if fault=="leverage":configs[0].update(leverage=2)
+    if fault=="duplicated":configs.append(configs[0])
+    packet = {}
+    for k, obj in dict(spot=spot,rights=rights,mode=mode,venue=venue,config=configs).items():
+        body = canonical(obj).encode()
+        packet[k] = dict(batch_id=batch, owner=OWNER, start=T, end=T+1, method="GET",
+                         path=_ROUTES[k], unfiltered=True, status=200,
+                         body_b64=b64encode(body).decode(), sha256=sha256(body).hexdigest())
+    if fault=="future":packet["mode"]["end"]=NOW+1
+    if fault=="wrong_route":packet["rights"]["path"]=_ROUTES["mode"]
+    if fault=="incomplete":packet.pop("venue")
+    if fault=="usdm_only":packet={"mode":packet["mode"]}
+    raw = canonical(packet).encode()
+    scope = dict(owner=OWNER,schema="wp.s2.verified-scope.v2",method=METHOD,venue="BINANCE",
+                 product="USDT_PERPETUAL",disposition="OWNER_CONFIRMED",source="OWNER_AND_NATIVE_GET",
+                 original_sha256=sha256(raw).hexdigest(),captured_at=T,verified_at=T+100,
+                 expires_at=NOW+5000,review_ref="a"*64,authorization_ref=auth["authorization_ref"],
+                 owner_statement_sha256=statement)
+    if fault=="owner_missing":scope.update(disposition="UNKNOWN")
+    if fault=="missing_applicability":scope.update(review_ref="")
+    if fault=="key_only":scope.update(source="VENUE_ORIGINAL")
+    if fault=="po_changed":scope.update(owner_statement_sha256="c"*64)
+    if fault=="other_case":scope.update(authorization_ref="d"*64)
+    if fault=="stale":scope.update(expires_at=NOW)
+    meta=canonical(scope).encode()
+    for name,blob in [("s2-product-original.bin",raw),("s2-product-scope.json",meta)]:
+        path=tmp_path/name
+        path.write_bytes(blob)
+        path.chmod(0o600)
+    monkeypatch.setenv("WEALTHPILOT_SQLITE_CONTRACT",str(tmp_path/"contract"))
+    if fault!="unreviewed":
+        monkeypatch.setenv("WEALTHPILOT_S2_VERIFIED_SCOPE_SHA256",sha256(meta).hexdigest())
+    if fault=="ok":
+        assert s2_readiness.region_original(OWNER,NOW)==raw
+    else:
+        with pytest.raises(ValueError):
+            s2_readiness.region_original(OWNER,NOW)
+
+
 def test_release_unavailable_does_not_construct_runtime(factory,monkeypatch):
     from backend.services.action import s2_manual_host as host, s2_host
     app = SimpleNamespace(state=SimpleNamespace())
