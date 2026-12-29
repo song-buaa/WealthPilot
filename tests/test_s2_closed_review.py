@@ -320,7 +320,28 @@ def test_scoped_final_gate_and_paused_recovery_before_mandate(factory,bound,prob
     release.funding_receipt.assert_not_called()
 
 
-def test_original_private_tick_stays_paused_and_never_calls_venue_in_rehearsal(factory, monkeypatch, caplog):
+def scoped_artifacts(batch, path, monkeypatch):
+    from backend.services.action import s2_readiness
+    from backend.services.action.s2_astar import METHOD
+    from hashlib import sha256
+    import json
+    file_data=json.loads(path.read_bytes())
+    file_data.update(manual_redemptions=batch["history"]["manual_redemptions"])
+    path.write_text(canonical(file_data))
+    original=path.with_name("s2-product-original.bin")
+    meta=path.with_name("s2-product-scope.json")
+    original.write_bytes(b"isolated fixture")
+    original.chmod(0o600)
+    meta.write_text(canonical(dict(owner=OWNER, schema="wp.s2.verified-scope.v1", method=METHOD,
+                   venue="BINANCE",product="USDT_PERPETUAL",disposition="ELIGIBLE",source="VENUE_ORIGINAL",
+                   original_sha256=sha256(original.read_bytes()).hexdigest(), verified_at=T,expires_at=NOW+1,
+                   review_ref="isolated")))
+    meta.chmod(0o600)
+    monkeypatch.setenv("WEALTHPILOT_S2_VERIFIED_SCOPE_SHA256",sha256(meta.read_bytes()).hexdigest())
+    assert s2_readiness.region_original(OWNER,NOW) == original.read_bytes()
+
+
+def test_original_private_tick_stays_paused_and_never_calls_venue_in_rehearsal(factory, monkeypatch, caplog, dynamic_case):
     from backend.services.action import s2_manual_host as startup, s2_scheduler
     from backend.services.action.brokers import binance_spot_execution, binance_s2_execution
     from backend.services.action import s2_observation as obs
@@ -337,14 +358,64 @@ def test_original_private_tick_stays_paused_and_never_calls_venue_in_rehearsal(f
     app = SimpleNamespace(state=SimpleNamespace())
     release=SimpleNamespace(approved=Mock(return_value=False),connected=Mock(return_value=True),
         funding_receipt=fail,contract_step=fail,entry_gate=fail,owner_guard=fail)
+    # A foreign object in app.state is inert even when the scheduler branch is selected.
     app.state.s2_private_release = release
     assert not startup.install_private_host(app, factory, OWNER[0])
-    release.approved.assert_not_called()
     assert not startup.install_private_host(app, factory, OWNER[0], enabled=True)
-    release.approved.assert_called_once_with(OWNER, METHOD, NOW)
     assert not hasattr(app.state,"s2_private_runtime")
-    release.approved.return_value=True
+    release.approved.assert_not_called()
+    from backend.services.action import s2_runtime
+    # Keep the real local factory and independent startup gates. No caller
+    # can turn the injected application's affirmative flag into eligibility.
+    assert not hasattr(app.state,"s2_private_runtime")
+    from backend.services.action import s2_closed_review, s2_readiness
+    from backend.services.broker_sync.binance import client
+    batch, _, calls, _, approved, _, path = dynamic_case
+    # Existing isolated 4.1+4.5 receipts; exercise binding with no live transport.
+    monkeypatch.setattr(s2_runtime,"read_authority",lambda *_:approved.copy())
+    monkeypatch.setattr(client, "configuration", lambda:Configuration(OWNER[1],"isolated","unused",1234))
+    scoped_artifacts(batch, path, monkeypatch)
+    capture = Mock(return_value=batch)
+    with monkeypatch.context() as missing:
+        missing.setattr(s2_runtime,"read_authority",lambda *_:None)
+        missing.setattr(client,"configuration",fail)
+        assert not startup.install_private_host(app, factory, OWNER[0], enabled=True)
+        assert not hasattr(app.state, "s2_private_runtime")
+    # A live wiring error (constructor, type, opening or matching UID) cannot
+    # hide behind the offline adapter. Block the first native GET explicitly.
+    from backend.services.action import s2_native_source
+    with monkeypatch.context() as get_only:
+        get_only.setattr(client.BinanceReadonlyClient, "get", Mock(side_effect=ValueError("isolated history")))
+        untouched = Mock(side_effect=AssertionError("no live read"))
+        get_only.setattr(s2_native_source,"_capture",untouched)
+        assert not startup.install_private_host(app, factory, OWNER[0])
+        untouched.assert_not_called()
+        get_only.setattr(s2_native_source, "_capture",
+            Mock(side_effect=ValueError("offline stop before first native read")))
+        assert not startup.install_private_host(app, factory, OWNER[0], enabled=True)
+        assert sorted(c.args[1] for c in s2_native_source._capture.call_args_list)==sorted(s2_native_source._ROUTES)
+        assert not hasattr(app.state,"s2_private_runtime")
+    def offline_source(*args, **kwargs):
+        assert args[0] is factory and args[1] == OWNER
+        assert isinstance(kwargs["coverage_read"], startup_coverage)
+        assert kwargs["current"] is current
+        return capture
+    from backend.services.action.s2_coverage import OwnerCoverage as startup_coverage
+    from backend.services.action.s2_allocation import flat_current as current
+    monkeypatch.setattr(s2_closed_review,"compose_source",offline_source)
+    assert s2_readiness.preflight(factory,OWNER,NOW) == "LOCAL_ONLY"
+    from copy import deepcopy
+    invalid = deepcopy(batch)
+    invalid["risk"]["m6_pending"] = True
+    capture.return_value = invalid
+    assert not startup.install_private_host(app, factory, OWNER[0], enabled=True)
+    assert not hasattr(app.state,"s2_private_runtime")
+    capture.assert_called_once_with()
+    capture.reset_mock()
+    capture.return_value = batch
     assert startup.install_private_host(app, factory, OWNER[0], enabled=True)
+    capture.assert_called_once_with()
+    monkeypatch.setattr(obs,"milliseconds",lambda: NOW+1)
     scheduler=Mock()
     assert s2_scheduler.register_host_scheduler(scheduler,app.state.s2_private_runtime)
     callback=scheduler.add_job.call_args.args[0]
@@ -352,4 +423,105 @@ def test_original_private_tick_stays_paused_and_never_calls_venue_in_rehearsal(f
     assert not startup.install_private_host(app, factory, OWNER[0], enabled=True)
     fail.assert_not_called()
     with factory() as db:
-        assert db.query(AuditLog).count()==0
+        assert not s2_execution.ledger(db,OWNER)
+
+
+def test_scope_before_and_after_claim_with_real_local_guard(factory, dynamic_case, monkeypatch):
+    from backend.services.action.s2_private_evidence import ManualEvidence
+    from backend.services.action.s2_manual_host import private_services
+    from backend.services.action.s2_astar import METHOD, MANUAL_PREFUND
+    from backend.services.action.s2_runtime import service_tick
+    from backend.services.action.spot_sizing import fingerprint
+    _, _, _, _, auth, *_ = dynamic_case
+    stamp = [NOW]
+    original, native = exposure()
+    intent = original["intent"]
+    intent.update(funding_mode=MANUAL_PREFUND, liquid_cap="30", authority=auth["authorization_ref"],
+                  funds_digest="2"*64, wallet_digest="3"*64)
+    native["journal_digest"] = fingerprint([original])
+    with factory() as db:
+        db.add(AuditLog(event_type=s2_execution.EVENT, payload=canonical(original)))
+        db.commit()
+    readers=SimpleNamespace(authority_read=lambda *_:auth.copy(), signal_read=Mock(side_effect=AssertionError))
+    read = Mock(return_value=native)
+    clock = lambda: stamp[0]
+    scoped_artifacts(dynamic_case[0],dynamic_case[-1],monkeypatch)
+    release=ManualEvidence(factory,OWNER,clock=clock,readers=readers,snapshot=Mock(side_effect=AssertionError),
+                           positions=read)
+    monkeypatch.setattr(release, "contract_step", lambda *_:dict(owner=OWNER,asset=intent["asset"],method=METHOD,
+                                        observed_at=NOW, complete=True, step="0.001"))
+    services=private_services(factory,OWNER,readers,clock=clock,batch_read=release.batch,position_read=read,release=release)
+    facts=services["position_read"](OWNER,original,NOW)
+    step=service_tick(intent,facts["position"],now=NOW,paused=True,m6_gap="0",managed=True,
+                      step=facts["quantity_step"],net_release="0")
+    assert step["operation"] == "EXIT"
+    payload = intent | dict(quantity=step["params"]["quantity"], sequence=step["sequence"],
+                            remaining_short=facts["position"]["position"])
+    check=services["qualify"]
+    assert not check(OWNER,payload | {"quantity":"999"},"EXIT",NOW)
+    key=fingerprint([OWNER,METHOD,intent["sample_id"],"EXIT",payload["sequence"]])
+    reservation=dict(owner=OWNER,key=key,action="EXIT",intent=payload,client_id="s2-"+key[:29],
+                     state="CLAIMED",claimed_at=NOW)
+    assert check(OWNER,payload,"EXIT",NOW)
+    with factory() as db:
+        db.add(AuditLog(event_type=s2_execution.EVENT,payload=canonical(reservation)))
+        db.commit()
+    # No command, signed request or transport. The very next validation only.
+    assert check(OWNER,payload,"EXIT",NOW)
+    assert not check(OWNER,payload,"EXIT",NOW)
+    assert not check(OWNER,payload,"EXIT",NOW)
+    assert not check(OWNER,payload,"ENTRY",NOW)
+    readers.signal_read.assert_not_called()
+
+
+def test_local_manual_readers_share_the_original_cut_only(factory, dynamic_case, monkeypatch):
+    from backend.services.action.s2_private_evidence import ManualEvidence
+    from backend.services.action.s2_manual_host import private_services
+    from backend.services.action.s2_runtime import prepare_batch
+    from backend.services.action.s2_scheduler import wallet_plan
+    from backend.services.action.spot_sizing import fingerprint
+    from tests.test_s8_s2_astar import plan
+    batch, _, _, _, auth, _, path = dynamic_case
+    scoped_artifacts(batch,path,monkeypatch)
+    readers=SimpleNamespace(authority_read=lambda *_:auth.copy(),signal_read=lambda *_:[plan(stop="104")])
+    stamp=[NOW]
+    clock=lambda:stamp[0]
+    read=Mock(side_effect=AssertionError("no positions"))
+    release=ManualEvidence(factory,OWNER,clock=clock,readers=readers,snapshot=lambda:batch,positions=read)
+    services=private_services(factory,OWNER,readers,clock=clock,batch_read=release.batch,position_read=read,release=release)
+    from backend.services.action.s2_owner_inputs import bind_entry_reader
+    collect=bind_entry_reader(OWNER,clock=clock,authority_read=readers.authority_read,signal_read=readers.signal_read,
+                             native_read=services["native_read"],allocation_read=services["allocation_read"])
+    plans, book = collect(T,NOW)
+    state, preview = prepare_batch(factory,OWNER,plans,now=NOW,**book)
+    assert state == "PREVIEW_ONLY"
+    intent, = preview
+    assert intent["reason"]=="PLANNED"
+    received=services["wallet"].observe(OWNER,intent)
+    assert wallet_plan(OWNER,intent,received,now=NOW)==("FUNDS_READY","0")
+    assert services["entries_enabled"](OWNER,NOW)
+    assert intent["ready"] <= NOW < intent["expiry"]
+    assert intent["authority"]==auth["authorization_ref"]
+    assert "liquid_cap" in intent
+    complete=intent | dict(quantity=intent["qty"],remaining_short="0",wallet_digest=fingerprint(received))
+    proof=release.owner_guard(OWNER,fingerprint(complete),"ENTRY",NOW)
+    assert proof["funds_digest"]==intent["funds_digest"]
+    assert proof["wallet_digest"]==fingerprint(received)
+    assert proof["m6_pending"] is False and proof["m6_gap"]=="0"
+    assert not services["qualify"](OWNER,intent,"ENTRY",NOW)
+    assert services["qualify"](OWNER,complete,"ENTRY",NOW)
+    from backend.services.action.s2_scheduler import run_cycle
+    class OfflineBoundary:
+        def execute_once(self, factory, scope, payload, action, *, qualify):
+            assert payload == complete and action == "ENTRY"
+            assert qualify(scope,payload,action,NOW)
+            return "OFFLINE_EVIDENCE_ONLY"
+    assert run_cycle(factory,OWNER,OfflineBoundary(),clock=clock,enabled=True,input_at=collect,
+                     restore=Mock(side_effect=AssertionError),qualify=services["qualify"],
+                     status=lambda state:state,wallet=services["wallet"])=="OFFLINE_EVIDENCE_ONLY"
+    for changed in ({"quantity":"10000"},{"reserve":"0"},{"wallet_digest":"x"},{"asset":"BTC"}):
+        assert not services["qualify"](OWNER,complete|changed,"ENTRY",NOW)
+    stamp[0] += 2001
+    assert not services["qualify"](OWNER,complete,"ENTRY",stamp[0])
+    with factory() as db:
+        assert not s2_execution.ledger(db,OWNER)

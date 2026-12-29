@@ -166,10 +166,10 @@ def run_cycle(factory, owner, venue, *, clock, enabled, input_at, restore, quali
                 payload = intent | {"wallet_digest": fingerprint(received)}
                 return status(wallet.execute_once(owner, payload, action, amount))
             return status(action)
-        if qualify(owner, intent, "ENTRY", clock()) is not True:
-            return status("S2_FUNDING_OR_EXECUTION_UNQUALIFIED")
         intent.update(quantity=intent["qty"], remaining_short="0",
                       wallet_digest=fingerprint(received))
+        if qualify(owner, intent, "ENTRY", clock()) is not True:
+            return status("S2_FUNDING_OR_EXECUTION_UNQUALIFIED")
         return status(venue.execute_once(factory, owner, intent, "ENTRY", qualify=qualify))
     return status("NO_QUALIFIED_ENTRY")
 

@@ -113,38 +113,21 @@ def private_services(factory, owner, readers, *, clock, batch_read, position_rea
                 **bind_dynamic_readers(factory, bound, clock=clock, read_once=batch_read))
 
 
-def install_manual(app, factory, owner, readers, *, clock, batch_read, position_read, release=None, enabled=False):
-    """No credentials unless both the private release and original runtime are explicitly approved."""
-    from .s2_host import bind_quant_runtime
-
-    if enabled is not True or release is None:
-        return False
-    services = private_services(factory, owner, readers, clock=clock, batch_read=batch_read,
-                                position_read=position_read, release=release)
-    now = clock()
-    if (release.approved(owner.copy(), METHOD, now) is not True or not services["connection_ready"](owner, now)
-            or type(now) is not int):
-        return False
-    return bind_quant_runtime(app, factory, owner.copy(), enabled=enabled, **services)
-
-
 def install_private_host(app, factory, portfolio_id, *, enabled=False):
-    """Called before the original registry. Missing release services are never auto-created."""
+    """Called before the original registry. Only original Owner readers are composed."""
     import os
     from . import s2_observation as obs
-    from .s2_health_receipt import local_health
     from .s2_scheduler import report_state
+    from sqlalchemy.exc import SQLAlchemyError
 
     if enabled is not True:
         return False
     if getattr(app.state, "s2_private_runtime", None) is not None:
         return False
-    release = getattr(app.state, "s2_private_release", None)
-    if release is None:
-        return False
     owner = [portfolio_id, os.environ.get("BINANCE_UID", "").strip()]
     try:
-        from .s2_host import bind_observation
+        from .s2_host import bind_observation, bind_quant_runtime
+        from .s2_private_evidence import ManualEvidence
         from .s2_native_protection import bind_position_reader
         from .s2_closed_review import compose_source
         from .s2_readiness import region_original
@@ -153,15 +136,27 @@ def install_private_host(app, factory, portfolio_id, *, enabled=False):
 
         def read_once():
             from backend.services.broker_sync.binance.client import BinanceReadonlyClient, configuration
-            return compose_source(factory, owner, app.state.s2_observation_readers, clock=obs.milliseconds,
+            return compose_source(factory, owner, trusted, clock=obs.milliseconds,
                                   history_client=BinanceReadonlyClient(configuration(), attempts=1, timeout=2),
                                   coverage_read=OwnerCoverage(factory,owner,region_read=region_original),
                                   current=flat_current)()
 
         bind_observation(app, portfolio_id, factory=factory)
-        return install_manual(app, factory, owner, app.state.s2_observation_readers, clock=obs.milliseconds,
-                              batch_read=read_once, position_read=bind_position_reader(factory, clock=obs.milliseconds),
-                              release=release, enabled=enabled)
-    except (AttributeError, LookupError, TypeError, OSError, ValueError, RuntimeError, ArithmeticError):
+        trusted = app.state.s2_observation_readers
+        exposure = bind_position_reader(factory, clock=obs.milliseconds)
+        release = ManualEvidence(factory, owner.copy(), clock=obs.milliseconds,
+                                 readers=trusted,
+                                 snapshot=read_once, positions=exposure)
+        services = private_services(factory, owner, trusted, clock=obs.milliseconds,
+                                    batch_read=release.batch, position_read=exposure, release=release)
+        now = obs.milliseconds()
+        if (not release.approved(owner.copy(), METHOD, now)
+                or not services["connection_ready"](owner, now)):
+            raise ValueError("S2_STARTUP_OWNER_UNQUALIFIED")
+        # No mutable app.state release object, no independent writer switch.
+        # Discard this snapshot before any later scheduled natural decision.
+        release.check_startup()
+        return bind_quant_runtime(app, factory, owner.copy(), enabled=enabled, **services)
+    except (AttributeError, LookupError, TypeError, OSError, ValueError, RuntimeError, ArithmeticError, SQLAlchemyError):
         report_state("S2_HOST_BINDING_UNAVAILABLE", local_health)
         return False
