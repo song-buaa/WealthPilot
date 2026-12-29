@@ -41,11 +41,13 @@ def bind_read_once(owner, *, clock, authority_read, opening_at, history_client,
     """Supply read_once() to 4.5 bind_dynamic_readers, disabled until explicitly bound.
 
     opening_at is the ledger opening event time. history_client is the existing
-    same-UID read-only Spot client. coverage_read(owner, cut) supplies independent
-    eligibility, settlement, UM attribution and manual redemption proofs.
+    same-UID read-only Spot client. coverage_read(owner, cut) returns a verifier
+    that consumes this exact GET batch and its terminal history pages.
     risk_read(owner, native, history) must bind the exact resulting digests.
     Neither proof is inferred from balances. Clock is UTC epoch milliseconds.
     """
+    from .s2_coverage import OwnerCoverage
+    _require(type(coverage_read) is OwnerCoverage)
     if quant_read is None:
         from .brokers.binance_spot_execution import quant_configuration
         quant_read = quant_configuration
@@ -64,21 +66,14 @@ def bind_read_once(owner, *, clock, authority_read, opening_at, history_client,
                      and auth["operations"] == list(ORDER_OPERATIONS)
                      and 0 < cut - opening_at <= MAX_CHUNK_MS)
             config = quant_read()
-            _require(config.account_id == scope[1] and config.https_connect_port
+            _require(config.account_id == scope[1] == history_client.config.account_id
+                     and config.https_connect_port
                      and config.https_connect_port == history_client.config.https_connect_port)
             batch_id = fingerprint([scope, cut, auth["policy_ref"], auth["authorization_ref"]])
-            proof = deepcopy(coverage_read(scope.copy(), cut))
-            _bind(proof, "4.1", scope, clock(), auth["policy_ref"], auth["authorization_ref"])
-            _require(proof["owner"] == scope and proof["observed_at"] == cut
-                     and proof["policy_ref"] == auth["policy_ref"]
-                     and proof["authority_ref"] == auth["authorization_ref"]
-                     and proof["um_exclusive"] is True and proof["settled_complete"] is True
-                     and proof["inflight"] is False and proof["region_product_eligible"] is True)
-            _require(proof["settled_at"] == cut and proof["history_complete"] is True
-                     and proof["orders_complete"] is True and proof["position_complete"] is True
-                     and proof["credential_source"] == "BINANCE_QUANT"
-                     and proof["credential_source_verified"] is True and proof["connect_reachable"] is True
-                     and isinstance(proof["manual_redemptions"], list))
+            # No caller-supplied flag bundle. Local checks run before the GETs;
+            # settlement and eligibility are derived after the same batch closes.
+            finish = coverage_read(scope.copy(), cut)
+            _require(callable(finish))
 
             def history():
                 verify_spot_identity(history_client.get("/api/v3/account", {"omitZeroBalances":"true"}), scope[1])
@@ -88,8 +83,13 @@ def bind_read_once(owner, *, clock, authority_read, opening_at, history_client,
                 pages = pool.submit(history)
                 jobs = {key: pool.submit(_capture, config, key, clock, cut, scope, batch_id) for key in _ROUTES}
                 receipts = {key: job.result() for key, job in jobs.items()}
-                source = dict(owner=scope, start=opening_at, end=cut, pages=pages.result(),
-                              complete=True, um_exclusive=True, manual_redemptions=proof.pop("manual_redemptions"))
+                source = dict(owner=scope, start=opening_at, end=cut, pages=pages.result())
+            proof = deepcopy(finish(deepcopy(auth), deepcopy(receipts), deepcopy(source)))
+            _bind(proof, "4.1", scope, clock(), auth["policy_ref"], auth["authorization_ref"])
+            _require(proof["observed_at"] == cut and proof["um_exclusive"] is True
+                     and isinstance(proof["manual_redemptions"], list))
+            source.update(complete=True, um_exclusive=proof["um_exclusive"],
+                          manual_redemptions=proof.pop("manual_redemptions"))
             proof.update(batch_id=batch_id, receipts_digest=fingerprint(receipts), history_digest=fingerprint(source))
             batch = dict(coverage=proof, history=source, receipts=receipts)
             native = _project(scope.copy(), auth, batch, clock())
@@ -100,7 +100,7 @@ def bind_read_once(owner, *, clock, authority_read, opening_at, history_client,
                      and risk["history_digest"] == proof["history_digest"]
                      and risk["receipts_digest"] == proof["receipts_digest"])
             _require_authority(scope, auth, clock())
-            _require(auth == authority_read(scope.copy(), clock()))
+            _require(auth == authority_read(scope.copy(), clock()) and config == quant_read())
             _require(0 <= clock() - cut <= 2000)
             return batch | {"risk": risk}
         except (LookupError, TypeError, ArithmeticError, AttributeError, OSError, ValueError, RuntimeError):

@@ -78,8 +78,12 @@ def _project(owner, authority, batch, now):
         data[name] = _check_body(row, route)
     verify_spot_identity(data["spot"], owner[1])
     rights, mode = data["rights"], data["mode"]
+    # The official key-restrictions GET spells this permitsUniversalTransfer.
+    # Accept the previous normalized name, never conflicting values.
+    transfers = [rights[k] for k in ("permitsUniversalTransfer", "enableUniversalTransfer") if k in rights]
+    _require(transfers and all(value is False for value in transfers))
     _require(rights["enableReading"] is True and rights["enableWithdrawals"] is False
-             and rights["enableFutures"] is True and rights["enableUniversalTransfer"] is False
+             and rights["enableFutures"] is True
              and rights["enableInternalTransfer"] is False and mode["canTrade"] is True
              and mode["dualSidePosition"] is True and mode["multiAssetsMargin"] is False)
     # Flat-book entry only. Never guess attribution of an order or another

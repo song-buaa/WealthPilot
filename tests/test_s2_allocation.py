@@ -418,7 +418,17 @@ def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_
     config = Configuration(OWNER[1], "offline", "unused", 1234)
     client = BinanceReadonlyClient(config, attempts=1)
     history = batch["history"]
-    coverage.update(manual_redemptions=history["manual_redemptions"], um_exclusive=True)
+    from backend.services.action.s2_coverage import bind_coverage_read
+    import json
+
+    doc = json.loads(path.read_bytes())
+    doc["manual_redemptions"] = history["manual_redemptions"]
+    path.write_text(canonical(doc))
+    bodies["um"].update(totalWalletBalance="30", totalOpenOrderInitialMargin="0", totalMaintMargin="0")
+    bodies["rights"]["permitsUniversalTransfer"] = False
+    bodies["spot"]["permissions"] = ["SPOT"]
+    # Synthetic host supplies an independently verified offline original.
+    coverage_read = bind_coverage_read(factory, OWNER, region_read=lambda *_: b"offline fixture")
     verdict = {k: batch["risk"][k] for k in (
         "schema", "issuer", "owner", "method", "policy_ref", "authority_ref", "complete",
         "observed_at", "risk_passed", "m6_pending", "m6_reserved", "withheld")}
@@ -445,7 +455,7 @@ def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_
 
     flat = bind_risk_read(factory, OWNER, clock=clock, current=flat_current)
     capture = src.bind_read_once(OWNER, clock=clock, authority_read=lambda *_: auth,
-                                 opening_at=T, history_client=client, coverage_read=lambda *_: coverage,
+                                 opening_at=T, history_client=client, coverage_read=coverage_read,
                                  risk_read=flat, quant_read=lambda: config)
     inspect = bind_entry_reader(OWNER, clock=clock, authority_read=lambda *_: auth,
                                 signal_read=lambda *_: [],
@@ -463,7 +473,7 @@ def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_
     calls.clear()
     risk = bind_risk_read(factory, OWNER, clock=clock, current=lambda *_: verdict)
     once = src.bind_read_once(OWNER, clock=clock, authority_read=lambda *_: auth,
-                              opening_at=T, history_client=client, coverage_read=lambda *_: coverage,
+                              opening_at=T, history_client=client, coverage_read=coverage_read,
                               risk_read=risk, quant_read=lambda: config)
     readers = bind_dynamic_readers(factory, OWNER, clock=clock, read_once=once)
     entry = bind_entry_reader(OWNER, clock=clock, authority_read=lambda *_: auth,
@@ -473,6 +483,59 @@ def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_
     assert sorted(calls) == sorted(src._ROUTES)
     assert plans == ["signal"] and book["eligible_cash"] == "30" and book["m6_gap"] == "0"
     assert book["principal"] == "200"
+    # The UM starting inventory is independently observed. Never subtract
+    # the requested amount from a later balance to fabricate a baseline.
+    from copy import deepcopy
+    saved = deepcopy(doc)
+    leg, = doc["proofs"]
+    leg["before"]["um"], leg["after"]["um"] = "1.25", "31.25"
+    for redemption in doc["manual_redemptions"]:
+        redemption["before"]["um"] = redemption["after"]["um"] = "1.25"
+    path.write_text(canonical(doc))
+    observed = bodies["um"]["assets"][0]
+    observed.update(walletBalance="31.25", availableBalance="31.25")
+    bodies["um"]["totalWalletBalance"] = "31.25"
+    native = readers["native_read"](OWNER, auth)
+    assert native["um_available"] == native["wallet_settled"]["um"] == "31.25"
+    facts = readers["allocation_read"](OWNER, auth, native)
+    assert facts["shared_sleeves"]["um"] == "30" and facts["shared_settled"] == "200"
+    assert entry(T, NOW)[1]["eligible_cash"] == "30"
+    assert entry(T, NOW)[1]["available_after_reservations"] == "30"
+    for balance, available in (("31.26", "31.26"), ("31.25", "31.24"), ("30", "30")):
+        observed.update(walletBalance=balance, availableBalance=available)
+        bodies["um"]["totalWalletBalance"] = balance
+        assert entry(T, NOW) is None
+    observed.update(walletBalance="31.25", availableBalance="31.25")
+    bodies["um"]["totalWalletBalance"] = "31.25"
+    bodies["um"]["positions"].append({"positionAmt": "0", "isolatedWallet": "1"})
+    assert entry(T, NOW) is None
+    bodies["um"]["positions"].clear()
+    path.write_text(canonical(saved))
+    observed.update(walletBalance="30", availableBalance="30")
+    bodies["um"]["totalWalletBalance"] = "30"
+    assert entry(T, NOW)[1] == book
+    # Existing native legs, not a projected flag or a residual, decide.
+    for obj, field, value in [
+        (bodies["rights"], "permitsUniversalTransfer", True),
+        (bodies["rights"], "enableWithdrawals", True),
+        (bodies["rights"], "enableFutures", False),
+        (bodies["mode"], "canTrade", False),
+        (bodies["um"], "totalWalletBalance", "31"),
+        (bodies["earn"]["rows"][0], "totalAmount", "170.10000001"),
+        (history["pages"]["MAIN_UMFUTURE"][0]["rows"][0], "amount", "29"),
+        (history["pages"]["MAIN_UMFUTURE"][0]["rows"][0], "status", "PENDING"),
+        (history["pages"]["MAIN_UMFUTURE"][0]["rows"][0], "tranId", "998"),
+    ]:
+        old = obj[field]
+        obj[field] = value
+        assert entry(T, NOW) is None
+        obj[field] = old
+    for original_evidence in (None, True, "a"*64, {"region_product_eligible": True}, b""):
+        calls.clear()
+        coverage_read.region_read = lambda *_: original_evidence
+        assert entry(T, NOW) is None and not calls
+    coverage_read.region_read = lambda *_: b"offline fixture"
+    assert entry(T, NOW)[1] == book
     pin = path.with_name("s2-single-principal.json")
     if sub["transfer"]["amount"] == "170":
         native = readers["native_read"](OWNER, auth)
@@ -487,7 +550,7 @@ def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_
 
     inputs = SimpleNamespace(signal_read=lambda *_: [], authority_read=lambda *_: auth)
     snapshot = compose_source(factory, OWNER, inputs, clock=clock, history_client=client,
-                              coverage_read=lambda *_: coverage, current=lambda *_: verdict,
+                              coverage_read=coverage_read, current=lambda *_: verdict,
                               quant_read=lambda: config)
     calls.clear()
     assert review(factory, OWNER, inputs, decision=T, clock=clock, read_once=snapshot) == "READ_ONLY_BOOK"

@@ -1614,9 +1614,19 @@ def test_native_read_once_composes_exact_get_batch(native_batch, monkeypatch, fa
                     receipts_digest=native["receipts_digest"],
                     history_digest=fingerprint(history) if fault != "stale_digest" else "f"*64)
 
+    from backend.services.action.s2_coverage import OwnerCoverage
+
+    def synthetic(self, scope, cut):
+        assert scope == OWNER and cut == NOW
+        if fault in {"blocked", "unknown", "mismatch_owner"}:
+            raise ValueError("fixture: coverage failed")
+        return lambda *_: proof
+
+    monkeypatch.setattr(OwnerCoverage, "__call__", synthetic)
+
     def source():
         return src.bind_read_once(OWNER, clock=lambda:moment[0], authority_read=lambda *_: auth,
-            opening_at=T, history_client=client, coverage_read=lambda *_: proof,
+            opening_at=T, history_client=client, coverage_read=OwnerCoverage(None, OWNER),
             risk_read=independent, quant_read=lambda:config)()
 
     if fault != "ok":
