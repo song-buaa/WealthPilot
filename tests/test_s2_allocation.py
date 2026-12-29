@@ -362,6 +362,40 @@ def test_foreign_wallet_is_not_shared_even_if_flat(dynamic_case, native_batch):
     assert entry() is None
 
 
+def test_first_funding_excludes_observed_um_opening(dynamic_case, native_batch):
+    import json
+
+    batch, entry, _, readers, auth, _, path = dynamic_case
+    _, _, bodies, coverage, capture = native_batch
+    doc = json.loads(path.read_bytes())
+    move, = doc["proofs"]
+    move["before"]["um"], move["after"]["um"] = "1.25", "31.25"
+    path.write_text(canonical(doc))
+    redemption, = batch["history"]["manual_redemptions"]
+    redemption["before"]["um"] = redemption["after"]["um"] = "1.25"
+    coverage["history_digest"] = batch["risk"]["history_digest"] = fingerprint(batch["history"])
+
+    def observe(balance, free):
+        bodies["um"]["assets"][0].update(walletBalance=balance, availableBalance=free)
+        batch.update(capture())
+        batch["risk"]["receipts_digest"] = batch["coverage"]["receipts_digest"]
+        return entry()
+
+    _, book = observe("31.25", "31.25")
+    assert book["principal"] == "200" and book["eligible_cash"] == "30"
+    assert book["available_after_reservations"] == "30"
+    native = readers["native_read"](OWNER, auth)
+    allocation = readers["allocation_read"](OWNER, auth, native)
+    assert allocation["shared_settled"] == "200" and allocation["shared_sleeves"]["um"] == "30"
+    batch["risk"]["m6_reserved"] = "175"
+    assert entry()[1]["eligible_cash"] == "25"
+    assert observe("31.26", "31.26") is None
+    assert observe("31.25", "31.24") is None
+    assert observe("30", "30") is None
+    bodies["um"]["positions"] = [dict(positionAmt="0", isolatedWallet="1")]
+    assert observe("31.25", "31.25") is None
+
+
 def test_flat_native_cannot_clear_an_unresolved_local_claim(dynamic_case, factory):
     from backend.services.action import s2_execution
 

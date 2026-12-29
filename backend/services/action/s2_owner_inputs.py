@@ -119,6 +119,8 @@ def project_entry_book(owner, *, now, authority, native, allocation):
         um_free = number(native.get("um_available"))
         if um_free > number(native["wallet_settled"]["um"]):
             raise ValueError("S2_PREFUND_SETTLEMENT_UNQUALIFIED")
+        # Native free can include the unrelated pre-transfer wallet balance.
+        um_free = min(um_free, sleeves["um"])
         eligible = min(eligible, sleeves["um"], MANUAL_PREFUND_CAP)
         if not um_free:
             eligible = number(0)

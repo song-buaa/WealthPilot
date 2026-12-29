@@ -265,16 +265,21 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
             if "m6_target_digest" in risk and (risk["m6_events_digest"] != fingerprint([asdict(e) for e in events])
                     or number(risk["m6_cash"]) != spot + earn):
                 raise ValueError("S2_M6_TARGET_NOT_RECONCILED")
-            # Flat first funding only. A gift or other strategy's UM cannot
-            # be assigned by subtracting a guessed amount from native free.
+            # _flows already verified the same-owner, native-ID transfer and
+            # both wallet legs. Never derive the opening balance from the end.
             owned = prefunded_cash(events, as_of=at)
             first = min(proofs, key=lambda p: p["opening_at"])
-            if (number(first["before"]["um"]) or number(wallet["um"]) != owned
-                    or number(native["um_available"]) != owned):
+            excluded = number(first["before"]["um"])
+            if excluded and (len(proofs) != 1 or first["operation"] != "SPOT_TO_UM"
+                             or owned != number(first["amount"], positive=True)
+                             or native["non_s2_um_positions"] != []):
+                raise ValueError("S2_UNATTRIBUTED_UM")
+            if (number(wallet["um"]) != excluded + owned
+                    or number(native["um_available"]) != excluded + owned):
                 raise ValueError("S2_UNATTRIBUTED_UM")
             facts["s2_um_owned"] = str(owned)
         um = number(facts["s2_um_owned"])
-        if um > prefunded_cash(events, as_of=at) or number(native["um_available"]) > um:
+        if um > prefunded_cash(events, as_of=at) or (_batch is None and number(native["um_available"]) > um):
             raise ValueError("S2_UNATTRIBUTED_UM")
         if ((facts["m6_gap"] is None and facts["m6_gap_status"] != "NOT_DUE")
                 or (facts["m6_gap"] is not None and facts["m6_gap_status"] != "KNOWN")):
