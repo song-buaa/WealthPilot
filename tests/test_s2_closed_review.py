@@ -504,7 +504,7 @@ def test_original_private_tick_stays_paused_and_never_calls_venue_in_rehearsal(f
         assert not s2_execution.ledger(db,OWNER)
 
 
-@pytest.mark.parametrize("case_state", ["active","expired","changed","missing","revoked","invalid_time"])
+@pytest.mark.parametrize("case_state", ["active","expired","changed","missing","revoked","invalid_time","initial"])
 def test_scope_before_and_after_claim_with_real_local_guard(factory, dynamic_case, monkeypatch, case_state):
     from backend.services.action.s2_private_evidence import ManualEvidence
     from backend.services.action.s2_manual_host import private_services
@@ -523,6 +523,8 @@ def test_scope_before_and_after_claim_with_real_local_guard(factory, dynamic_cas
     intent = original["intent"]
     intent.update(funding_mode=MANUAL_PREFUND, liquid_cap="30", authority=auth["authorization_ref"],
                   funds_digest="2"*64, wallet_digest="3"*64)
+    if case_state=="initial":
+        native["protect_state"]="PENDING"
     native["journal_digest"] = fingerprint([original])
     with factory() as db:
         db.add(AuditLog(event_type=s2_execution.EVENT, payload=canonical(original)))
@@ -545,34 +547,35 @@ def test_scope_before_and_after_claim_with_real_local_guard(factory, dynamic_cas
     facts=services["position_read"](OWNER,original,after)
     step=service_tick(intent,facts["position"],now=NOW,paused=True,m6_gap="0",managed=True,
                       step=facts["quantity_step"],net_release="0")
-    assert step["operation"] == "EXIT"
+    operation = "STOP" if case_state=="initial" else "EXIT"
+    assert step["operation"] == operation
     payload = intent | dict(quantity=step["params"]["quantity"], sequence=step["sequence"],
                             remaining_short=facts["position"]["position"])
     check=services["qualify"]
     assert release.has_own_risk(NOW)
     assert not services["entries_enabled"](OWNER,after)
-    if case_state not in {"active","expired"}:
-        assert not check(OWNER,payload,"EXIT",after)
+    if case_state not in {"active","expired","initial"}:
+        assert not check(OWNER,payload,operation,after)
         return
-    assert not check(OWNER,payload | {"quantity":"999"},"EXIT",after)
-    key=fingerprint([OWNER,METHOD,intent["sample_id"],"EXIT",payload["sequence"]])
-    reservation=dict(owner=OWNER,key=key,action="EXIT",intent=payload,client_id="s2-"+key[:29],
+    assert not check(OWNER,payload | {"quantity":"999"},operation,after)
+    key=fingerprint([OWNER,METHOD,intent["sample_id"],operation,payload["sequence"]])
+    reservation=dict(owner=OWNER,key=key,action=operation,intent=payload,client_id="s2-"+key[:29],
                      state="CLAIMED",claimed_at=after)
-    assert check(OWNER,payload,"EXIT",after)
+    assert check(OWNER,payload,operation,after)
     with factory() as db:
         db.add(AuditLog(event_type=s2_execution.EVENT,payload=canonical(reservation)))
         db.commit()
     # No command, signed request or transport. The very next validation only.
-    assert check(OWNER,payload,"EXIT",after)
-    assert not check(OWNER,payload,"EXIT",after)
-    assert not check(OWNER,payload,"EXIT",after)
+    assert check(OWNER,payload,operation,after)
+    assert not check(OWNER,payload,operation,after)
+    assert not check(OWNER,payload,operation,after)
     assert not check(OWNER,payload,"ENTRY",after)
     # A new process cannot treat an old pending reservation as this call's own.
     restarted = ManualEvidence(factory, OWNER, clock=clock, readers=readers,
                                snapshot=Mock(side_effect=AssertionError), positions=read)
     assert restarted.has_own_risk(after)
     with pytest.raises(ValueError,match="QUERY_ONLY"):
-        restarted.owner_guard(OWNER, fingerprint(payload),"EXIT",after)
+        restarted.owner_guard(OWNER, fingerprint(payload),operation,after)
     readers.signal_read.assert_not_called()
 
 
