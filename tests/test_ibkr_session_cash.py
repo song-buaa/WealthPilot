@@ -97,3 +97,27 @@ def test_accrual_release_must_match_every_checkpoint_and_cannot_create_new_retur
     mark(4, last.observed_at, 20, 19)
     with pytest.raises(ValueError):
         read()
+
+
+def test_late_tail_qualification_requires_clocks_and_refuses_cutoff_conflict():
+    xml = Element("FlexStatement", toDate="20250305")
+    fills = SubElement(xml, "Trades")
+    cash = SubElement(xml, "CashTransactions")
+    close = N(observed_at="2025-03-05T16:00:02")
+    entry = SubElement(fills, "Trade", reportDate="20250305", dateTime="20250305;11:20:00")
+    SubElement(cash, "CashTransaction", reportDate="20250305", dateTime="20250305;20:20:00")
+    assert overlap.verify_released_tail(xml, WINDOW, close) is None
+    for time in ("20250305", "20250305;11:00:00", "20250305;11:00:01", "20250305;11:00:02",
+                 "20250305;10:59:58", "20250306;19:00:00"):
+        entry.set("dateTime", time)
+        with pytest.raises(ValueError):
+            overlap.verify_released_tail(xml, WINDOW, close)
+    entry.set("dateTime", "20250305;11:01:00")
+    entry.set("reportDate", "20250304")
+    with pytest.raises(ValueError):
+        overlap.verify_released_tail(xml, WINDOW, close)
+    fills.clear()
+    assert overlap.verify_released_tail(xml, WINDOW, close) is None
+    xml.remove(cash)
+    with pytest.raises(ValueError):
+        overlap.verify_released_tail(xml, WINDOW, close)

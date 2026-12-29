@@ -423,7 +423,8 @@ def ibkr_activity_row(session, pid, folder, owner, period, first, last, events, 
             return None
         closed_tail = end not in rows
         if not events and ((closed_tail and not _closed_tail(end, last, start))
-                           or (not closed_tail and rows[end].flow > 0)):
+                           or (not closed_tail and
+                               (rows[end].flow > 0 or start in rows and rows[start].flow > 0))):
             return _pending_activity(session, pid, folder, owner, period, first, last, rows, start, end,
                                      activity, all_events, tiger_book, rates)
         anchor = None
@@ -533,8 +534,7 @@ def _pending_activity(session, pid, folder, owner, period, first, last, rows, st
     from .ibkr_session_cash import session_cash, check_bookings
     native, book = owner
     confirmation = rows.get(end)
-    if (confirmation and confirmation.flow <= 0
-            or not confirmation and any(x.day >= end for x in book.daily)):
+    if not confirmation and any(x.day >= end for x in book.daily):
         return None
     observations = _pending_cash_runs(session, pid, native, period, first, last)
     if not observations:
@@ -569,7 +569,15 @@ def _pending_activity(session, pid, folder, owner, period, first, last, rows, st
              "NY_ACTIVITY_PENDING", "GATEWAY_VISIBLE_EXECUTIONS_ONLY",
              "UNOBSERVED_OFFSETTING_MOVEMENTS_NOT_CERTIFIED")
     label = "北京日界附近同户净值、日内及两端原币现金、证券数量及可见成交核对；纽约完整账单待核"
-    if not changed and confirmation:
+    if confirmation and confirmation.flow == 0:
+        from .ibkr_session_cash import verify_released_tail
+        verify_released_tail(_statement(folder, owner, confirmation), period, last)
+        if changed or not support:
+            return None
+        proofs.add(confirmation.sha)
+        flags = tuple(x for x in flags if x != "NY_ACTIVITY_PENDING") + ("LATE_FLEX_OVERLAP_CONFIRMED",)
+        label = label.removesuffix("；纽约完整账单待核") + "；迟到纽约尾段按实际时钟复核，截点后流水未前移"
+    elif not changed and confirmation:
         return None
     if not changed and all_events is not None:
         from .tiger_hsbc import _notices
@@ -607,7 +615,8 @@ def _pending_activity(session, pid, folder, owner, period, first, last, rows, st
         activity.update(entries=credits+[dict(kind="DEPOSIT", **{k: item[k] for k in
             ("event_ref", "currency", "amount", "business_date", "event_at")}) for item in principal_legs],
                         principal=principal_legs, unresolved=[], evidence_refs=list(refs),
-                        qualification="FLEX_DATE_ONLY_COUNTERCHECK" if confirmation else
-                        "VISIBLE_EXECUTIONS_AND_CASH_ONLY_PENDING_FLEX")
+                        qualification=("FLEX_NATIVE_OVERLAP_COUNTERCHECK" if confirmation and not changed else
+                                       "FLEX_DATE_ONLY_COUNTERCHECK" if confirmation else
+                                       "VISIBLE_EXECUTIONS_AND_CASH_ONLY_PENDING_FLEX"))
     return Row("IBKR", first.mark.amount, last.mark.amount, flows, label, refs, flags,
                principal_reconciled=False, midpoint_flow_indices=(0,) if flows else ())

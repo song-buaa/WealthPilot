@@ -183,3 +183,22 @@ def recheck_deposit(statement, row, first, last, owner, leg):
         raise ValueError("IBKR_LATE_DEPOSIT_NOT_OBSERVED")
     _reconcile_day(statement, row, None, _identity_map(last), dict(opening), {}, owner[1], [], None, {},
                    confirmed_opening_deposits=dict(funding))
+
+
+def verify_released_tail(statement, period, last):
+    """Recheck a formerly pending NY session after publication.
+
+    The NY close can contain later executions. Examine their actual clocks
+    without moving any such trades, marks or flows to the earlier BJT day.
+    Unclocked, contradictory, or in-window activities invalidate the fallback.
+    """
+    cutoff = datetime.fromisoformat(last.observed_at).replace(tzinfo=timezone.utc)
+    if cutoff < boundary(period.end):
+        raise ValueError("IBKR_INVALID_BJT_WINDOW")
+    for section, detail in (("Trades", "Trade"), ("CashTransactions", "CashTransaction")):
+        group, = statement.findall(section)
+        for item in group:
+            stamp = datetime.fromisoformat(timestamp(item.get("dateTime"), "America/New_York"))
+            if (item.tag != detail or stamp <= cutoff or item.get("reportDate") != statement.get("toDate")
+                    or stamp.astimezone(BJT).date() != period.end):
+                raise ValueError("IBKR_LATE_WINDOW_CONFLICT")
