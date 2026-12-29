@@ -146,7 +146,7 @@ def install_private_host(app, factory, portfolio_id, *, enabled=False):
 
         bind_observation(app, portfolio_id, factory=factory)
         trusted = app.state.s2_observation_readers
-        exposure = bind_position_reader(factory, clock=obs.milliseconds)
+        exposure = bind_position_reader(factory, clock=obs.milliseconds, servicing=True)
         release = ManualEvidence(factory, owner.copy(), clock=obs.milliseconds,
                                  readers=trusted,
                                  snapshot=read_once, positions=exposure)
