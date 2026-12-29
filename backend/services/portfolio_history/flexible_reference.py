@@ -1,7 +1,8 @@
 """Bound Spot and Flexible inventory. A decision reference, never a wallet coverage certificate."""
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal as D
 
+from .daily_state import BJT, _instant, boundary
 from .weekly_assets import AssetMark, ComponentMark
 from .weekly_returns import DAY, INVALID, Row, _spot_funding_bridge
 from .spot_wallet_archive import read_reference_window as read_wallet_window, spot_account_funding
@@ -47,12 +48,79 @@ def _mark(endpoint, refs):
                      fx_rates={"USDT": fx}, instruments=instruments)
 
 
+def _scope_funding(window, start, end, ref):
+    """Identify only proved native moves between this Spot scope and its own USD-M.
+
+    Never export these internal legs as deposits, external principal or income.
+    Require both clocks and original routes, not an inferred balance residual.
+    """
+    rows = dict(window["rows"])
+    transfers = []
+    seen = set()
+    for route, sign in (("MAIN_UMFUTURE", -1), ("UMFUTURE_MAIN", 1)):
+        for record in rows.pop(route, ()):
+            clock = record["timestamp"]
+            ident = record["tranId"]
+            quantity = D(record["amount"])
+            if (window.get("scope") != "SPOT_ALLOWED_ROUTES_ONLY" or type(clock) is not int or clock <= 0
+                    or type(ident) is not int or ident <= 0 or ident in seen
+                    or record["type"] != route or record["status"] != "CONFIRMED" or record["asset"] != "USDT"
+                    or not isinstance(record["amount"], str) or not quantity.is_finite()
+                    or not ZERO < quantity < D("1e12") or not -8 <= quantity.as_tuple().exponent <= 0):
+                raise ValueError("SPOT_SCOPE_TRANSFER_CONFLICT")
+            seen.add(ident)
+            if not (int(boundary(date.fromisoformat(window["start"])).timestamp())*1000 <= clock
+                    < int(boundary(date.fromisoformat(window["end"])).timestamp())*1000):
+                raise ValueError("SPOT_SCOPE_TRANSFER_OUTSIDE_PROOF")
+            at = datetime.fromtimestamp(clock/1000, timezone.utc)
+            day = at.astimezone(BJT).date()
+            if not start <= day < end:
+                continue
+            if not _instant(ref["opening"]["observed_at"]) < at <= _instant(ref["closing"]["observed_at"]):
+                raise ValueError("SPOT_SCOPE_TRANSFER_OUTSIDE_OBSERVATION")
+            transfers.append(dict(date=day.isoformat(), time=at.isoformat(), route=route,
+                                  native_amount=str(sign*quantity), currency="USDT",
+                                  principal_scope="INTERNAL_WALLET_NOT_EXTERNAL_PRINCIPAL"))
+    funding = spot_account_funding(dict(window, rows=rows), start, end)
+    if funding is None:
+        raise ValueError("SPOT_WALLET_CONFLICT")
+    if transfers:
+        funding["wallet_legs"] = transfers
+    return funding
+
+
+def _terminal_segment(folder, book, period):
+    # A one-day page set may be adjacent to yesterday's rolling file. Never
+    # concatenate overlaps, carry deposits forward or merge other route types.
+    if not folder or period.start >= period.end-DAY:
+        return None
+    from .spot_wallet_archive import read_wallet_window as read_span
+    suffix = read_span(folder, book, period.end-DAY, period.end)
+    if (not suffix or suffix["end"] != period.end.isoformat()
+            or any(items for key, items in suffix["rows"].items()
+                   if key not in ("MAIN_UMFUTURE", "UMFUTURE_MAIN"))):
+        return None
+    split = date.fromisoformat(suffix["start"])
+    if not period.start < split < period.end:
+        return None
+    prefix = read_wallet_window(folder, book, period.start, split)
+    if not prefix or prefix["end"] != suffix["start"]:
+        return None
+    return prefix, suffix, split
+
+
 def _funding(folder, book, period, reference):
     window = read_wallet_window(folder, book, period.start, period.end)
     if window:
-        funding = spot_account_funding(window, period.start, period.end)
-        if funding is None:
-            raise ValueError("SPOT_WALLET_CONFLICT")
+        return _scope_funding(window, period.start, period.end, reference)
+    segments = _terminal_segment(folder, book, period)
+    if segments:
+        head, tail, split = segments
+        funding = _scope_funding(head, period.start, split, reference)
+        latest = _scope_funding(tail, split, period.end, reference)
+        if latest["evidence_sha256"] not in reference["evidence_refs"]:
+            reference["evidence_refs"].append(latest["evidence_sha256"])
+        funding.setdefault("wallet_legs", []).extend(latest.get("wallet_legs", ()))
         return funding
     # An older, verified wallet page can prove *positive* deposits up to its
     # terminal date. Never extend the dates of its empty pages to the tail.
@@ -78,9 +146,7 @@ def _funding(folder, book, period, reference):
         window = read_wallet_window(folder, book, period.start, stop)
         if window is None:
             continue
-        funding = spot_account_funding(window, period.start, stop)
-        if funding is None:
-            raise ValueError("SPOT_WALLET_CONFLICT")
+        funding = _scope_funding(window, period.start, stop, reference)
         reference["deposit_window_end"] = stop.isoformat()
         return funding
     raise ValueError("SPOT_NO_PRIOR_WALLET")
@@ -156,10 +222,22 @@ def combined_reference(session, pid, native, book, period, events, rates, folder
             ref["limits"] = sorted(set(ref["limits"]) | {
                 "DISTINCT_PRODUCT_RIGHTS_AND_SETTLEMENT_UNVERIFIED",
                 "CONDITIONAL_ON_NO_UNOBSERVED_NET_FUNDING_FROM_OTHER_PRODUCTS"})
-        flows = _spot_funding_bridge(initial, final, funding, owned, rates, tolerance=ZERO)
+        legs = funding.get("wallet_legs", ())
+        scope_flows = []
+        if legs:
+            # Reconcile the narrow subaccount on original quantities. Its UM
+            # counterleg is outside the mark and can never qualify portfolio cash.
+            amount, label = initial["USDT:CRYPTO"]
+            adjustment = sum((D(leg["native_amount"]) for leg in legs), ZERO)
+            initial["USDT:CRYPTO"] = amount + adjustment, label
+            for leg in legs:
+                day = date.fromisoformat(leg["date"])
+                scope_flows.append((day, D(leg["native_amount"]) * rates(day)[2]))
+        observed = _spot_funding_bridge(initial, final, funding, owned, rates, tolerance=ZERO)
+        flows = tuple(sorted((*observed, *scope_flows)))
         for reviewed in getattr(book, "reviewed", ()):
             known = sorted((f.day, f.amount) for f in reviewed.flows if period.start <= f.day < period.end)
-            overlapping = [(day, value) for day, value in flows if reviewed.period.start <= day < reviewed.period.end]
+            overlapping = [(day, value) for day, value in observed if reviewed.period.start <= day < reviewed.period.end]
             if len(known) != len(overlapping) or any(
                     d != day or abs(amt-value) > D("0.005")
                     for (d, amt), (day, value) in zip(known, overlapping)):
@@ -167,16 +245,19 @@ def combined_reference(session, pid, native, book, period, events, rates, folder
         refs = tuple(ref["evidence_refs"]) + tuple(f"Run {ref[key]['run_id']}" for key in ("opening", "closing"))
         if not ref["evidence_refs"] and not funding.get("evidence_sha256"):
             raise ValueError("SPOT_MISSING_PROVENANCE")
-        if funding.get("evidence_sha256"):
+        if funding.get("evidence_sha256") and funding["evidence_sha256"] not in refs:
             refs += (funding["evidence_sha256"],)
         before, after = (_mark(ref[k], refs) for k in ("opening", "closing"))
         ref["quantity_bridge"] = "RECONCILED_CONDITIONAL_SCOPE"
-        ref["observed_deposits"] = len(flows)
+        ref["observed_deposits"] = len(observed)
         ref["limits"] = sorted(set(ref["limits"]) | {"QUANTITY_CLOSURE_DOES_NOT_CERTIFY_ALL_TRANSFERS",
                                                     "SUBSCRIPTION_AND_REDEMPTION_NETTED_IN_KIND"})
         ref["deposit_legs"] = [dict(date=f["business_date"], native_amount=f["native_amount"],
                                     currency="USDT", principal_scope="ACCOUNT_ONLY_ORIGIN_UNKNOWN")
                                for f in funding["facts"]]
+        if legs:
+            ref["internal_wallet_legs"] = legs
+            ref["limits"].append("INTERNAL_WALLET_MOVES_NOT_PORTFOLIO_PRINCIPAL")
         ref["account_gain"] = str(after.amount-before.amount-sum((value for _,value in flows), ZERO))
         ref["currency"] = "CNY"
         ref["funding_evidence"] = "VERIFIED_ALLOWED_ROUTES" if funding.get("evidence_sha256") else "QUANTITY_REFERENCE"
@@ -185,6 +266,8 @@ def combined_reference(session, pid, native, book, period, events, rates, folder
             caveat = "另有独立产品申购，实扣和权益未证；仅估现货及已核活期，假设其他产品无遗漏净本金。"
         if any(a.get("spot_dividends_paid") for a in ref["activity"].values()):
             caveat += "已证活动派付计一次，再申购不另计收益。"
+        if legs:
+            caveat += "现货与同户合约钱包已证划转仅调整本范围，不是组合出入金；合约权益及损益未覆盖。"
         row = Row(SOURCE, before.amount, after.amount, flows,
                   "同户现货与活期按底层份额估值，内部申赎抵销，奖励仅随余额计一次；"
                   "凭证不另计，假设无遗漏净本金；不含独立合约账户。" + caveat,
