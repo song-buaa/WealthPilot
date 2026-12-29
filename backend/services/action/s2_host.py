@@ -73,7 +73,7 @@ def bind_quant_runtime(app, factory, owner, *, clock, enabled=False, **owner_ser
     return True
 
 
-def bind_observation(app, portfolio_id):
+def bind_observation(app, portfolio_id, *, factory=None):
     """Bind real read-only inputs without a journal, scheduler tick or credential loader."""
     import os
     from . import s2_observation as obs
@@ -116,6 +116,20 @@ def bind_observation(app, portfolio_id):
         obs.LOG.info("component=s2_observe decision=%d code=READER_BOUND candidates=%d authority=%s execution=OFF",
                      decision, len(plans), mandate)
         # An observation-only host has intentionally no execution tick.
+        if factory is not None:
+            from .s2_closed_review import review, compose_source
+
+            def snapshot():
+                src = app.state.s2_readonly_sources
+                return compose_source(factory, owner, app.state.s2_observation_readers,
+                                      clock=obs.milliseconds, history_client=src.history_client,
+                                      coverage_read=src.coverage_read, current=src.current)()
+
+            code = review(factory, owner, app.state.s2_observation_readers,
+                          clock=obs.milliseconds, decision=decision,
+                          read_once=snapshot if getattr(app.state, "s2_readonly_sources", None) is not None else None,
+                          position_read=getattr(app.state, "s2_position_snapshot_read", None))
+            obs.LOG.info("component=s2_observe decision=%d code=%s execution=OFF", decision, code)
         return mandate
 
     app.state.s2_observation_readers = SimpleNamespace(

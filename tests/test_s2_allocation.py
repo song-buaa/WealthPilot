@@ -428,6 +428,21 @@ def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_
         bodies["spot"]["balances"][0]["free"] = "1.01"
         assert entry(T, NOW) is None
         bodies["spot"]["balances"][0]["free"] = "1"
+    from types import SimpleNamespace
+    from backend.services.action.s2_closed_review import compose_source, review
+
+    inputs = SimpleNamespace(signal_read=lambda *_: [], authority_read=lambda *_: auth)
+    snapshot = compose_source(factory, OWNER, inputs, clock=clock, history_client=client,
+                              coverage_read=lambda *_: coverage, current=lambda *_: verdict,
+                              quant_read=lambda: config)
+    calls.clear()
+    assert review(factory, OWNER, inputs, decision=T, clock=clock, read_once=snapshot) == "READ_ONLY_BOOK"
+    assert sorted(calls) == sorted(src._ROUTES)
+    calls.clear()
+    inputs.authority_read = lambda *_: None
+    assert review(factory, OWNER, inputs, decision=T, clock=clock, read_once=snapshot) == "INPUT_UNKNOWN"
+    assert not calls
+    inputs.authority_read = lambda *_: auth
     verdict.update(m6_gap="2", m6_gap_status="KNOWN")
     assert entry(T, NOW)[0] == []
     verdict.update(m6_gap=None, m6_gap_status="UNKNOWN")
