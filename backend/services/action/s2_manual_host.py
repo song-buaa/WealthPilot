@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from .s2_astar import METHOD, MANUAL_PREFUND, MANUAL_PREFUND_CAP
 from .s2_execution import ledger
 from .s2_health_receipt import local_health
-from .s2_owner_inputs import _require_authority
+from .s2_owner_inputs import FUNDING_WINDOW_MS, _require_authority
 from .s2_protection_read import project_position
 from .s2_runtime import m6_priority
 from .spot_sizing import fingerprint, number
@@ -96,7 +96,8 @@ def private_services(factory, owner, readers, *, clock, batch_read, position_rea
                     or proof["exclusive"] is not True or proof["unknown"] is not False
                     or proof["authority"] != intent["authority"] or proof["passed"] is not True
                     or type(proof["observed_at"]) is not int or not at <= end
-                    or not 0 <= end-proof["observed_at"] <= 2000 or not connected(scope, end)):
+                    or not 0 <= end - proof["observed_at"] <= (FUNDING_WINDOW_MS if action == "ENTRY" else 2000)
+                    or not connected(scope, end)):
                 return False
             if action == "ENTRY":
                 return (can_enter(scope,end) and end < min(intent["ready"]+60_000,intent["expiry"])
@@ -139,7 +140,7 @@ def install_private_host(app, factory, portfolio_id, *, enabled=False):
         def read_once():
             from backend.services.broker_sync.binance.client import BinanceReadonlyClient, configuration
             return compose_source(factory, owner, trusted, clock=obs.milliseconds,
-                                  history_client=BinanceReadonlyClient(configuration(), attempts=1, timeout=2),
+                                  history_client=BinanceReadonlyClient(configuration(), attempts=1, timeout=FUNDING_WINDOW_MS / 1000),
                                   coverage_read=OwnerCoverage(factory,owner,region_read=region_original),
                                   current=flat_current)()
 

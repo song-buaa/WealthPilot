@@ -58,10 +58,10 @@ def test_no_partial_history_or_late_page(why):
         calls.append(path)
         if path == "/api/v3/account":
             if why == "deadline":
-                now[0] += 2000
+                now[0] += 10_000
             return dict(uid=8 if why == "identity" else 7, accountType="SPOT", canTrade=True)
         if why == "late":
-            now[0] += 2001
+            now[0] += 10_001
         if why == "rate_limit":
             raise ValueError("BINANCE_RATE_LIMITED")
         if why == "partial" and params.get("type") == "MAIN_UMFUTURE":
@@ -77,3 +77,27 @@ def test_no_partial_history_or_late_page(why):
         assert calls == ["/api/v3/account"]
     elif why == "rate_limit":
         assert calls[0] == "/api/v3/account" and 1 <= len(calls) - 1 <= 6
+
+
+@pytest.mark.parametrize("age", [2_001, 5_726, 9_999, 10_000, 10_001])
+def test_read_only_capture_uses_one_deadline(monkeypatch, age):
+    from backend.services.action import s2_native_source as src
+
+    calls = []
+
+    def transport(config, method, path, query, headers, *, timeout):
+        assert method == "GET" and "recvWindow=9500" in query
+        calls.append(timeout)
+        return 200, {}, b"{}"
+
+    monkeypatch.setattr(src, "connect_spot_transport", transport)
+    config = SimpleNamespace(api_secret="synthetic", api_key="synthetic")
+    stamps = iter([1_500, 1_000 + age])
+    def read():
+        return src._capture(config, "spot", lambda: next(stamps), 1_000, [7,"7"], "offline")
+    if age > 10_000:
+        with pytest.raises(ValueError):
+            read()
+    else:
+        assert read()["end"] == 1_000 + age
+    assert calls == [9.5]

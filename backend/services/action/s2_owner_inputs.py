@@ -4,6 +4,9 @@ from .s2_astar import MANUAL_PREFUND, MANUAL_PREFUND_CAP, MANUAL_PREFUND_SOURCE,
 from .s2_runtime import contract_grid, m6_priority
 from .spot_sizing import fingerprint, number
 
+# One shared cutoff for settlement, allocation and ENTRY. Never renew it on readback.
+FUNDING_WINDOW_MS = 10_000
+
 SCHEMA = "wp.s2.owner-input.v1"
 SLEEVES = ("spot", "earn", "um")
 
@@ -16,7 +19,7 @@ def _bind(proof, source, owner, now, policy_ref, authority_ref):
     if (proof["schema"] != SCHEMA or proof["issuer"] != source or proof["owner"] != owner
             or proof["method"] != METHOD or proof["policy_ref"] != policy_ref
             or proof["authority_ref"] != authority_ref or proof["complete"] is not True
-            or type(proof["observed_at"]) is not int or not 0 <= now - proof["observed_at"] <= 2000):
+            or type(proof["observed_at"]) is not int or not 0 <= now - proof["observed_at"] <= FUNDING_WINDOW_MS):
         raise ValueError("S2_OWNER_EVIDENCE_UNQUALIFIED")
 
 
@@ -174,7 +177,7 @@ def bind_entry_reader(owner, *, clock, authority_read, native_read, allocation_r
             plans = list(signal_read(decision, now))
             done = clock()
             if (not plans and authority.get("funding_mode") != MANUAL_PREFUND
-                    or any(not 0 <= done - receipt["observed_at"] <= 2000 for receipt in (native, allocation))):
+                    or any(not 0 <= done - receipt["observed_at"] <= FUNDING_WINDOW_MS for receipt in (native, allocation))):
                 return None
         except (OSError, ValueError, TypeError, ArithmeticError, KeyError):
             return None

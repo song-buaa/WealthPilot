@@ -4,7 +4,7 @@
 
 ## 4.1 同户原生快照 `native`
 
-共同封套用于两方数据。字段 `schema`、`issuer`（`4.1` 或 `4.5`）、`owner`（私域中原 `[portfolio_id, account]`）、`method`、`policy_ref`、`authority_ref`、`complete`、`observed_at`（UTC 毫秒）。账户、方法与已签独立授权必须完全一致。两份资金观察各自有最长 2 秒时效。
+共同封套用于两方数据。字段 `schema`、`issuer`（`4.1` 或 `4.5`）、`owner`（私域中原 `[portfolio_id, account]`）、`method`、`policy_ref`、`authority_ref`、`complete`、`observed_at`（UTC 毫秒）。账户、方法与已签独立授权必须完全一致。两份资金观察从原生资金采集起共用一个 10 秒窗口。资金历史、余额、分配、钱包和 ENTRY 复核沿用原始截点。10,000 毫秒仍可核验，超出即拒绝，后续读取不能续期。授权和信号到期独立生效，持仓保护、撤单、退出及恢复仍按原 2 秒检查。
 
 |字段|含义|
 |---|---|
@@ -34,7 +34,7 @@
 
 ## 调度、钱包和 4.0 复核
 
-- 钱包 `observe(owner,intent)` 仍使用两秒内同所有者、授权、机会的真实已清 USDT 快照。字段 `owner/authority/sample_id/asset/observed/settled/m6_gap/m6_pending/inflight`，以及 `owned_free_um/owned_free_spot/owned_earn/redeem_quota/transfer_cap/authority_expires`，回流另需 `flat_reconciled`。必须按原资金授权、关联原生唯一标识并回读账实。不因余额静态相同而解除待清状态。
+- 钱包 `observe(owner,intent)` 仍使用同一 10 秒窗口内同所有者、授权、机会的真实已清 USDT 快照。字段 `owner/authority/sample_id/asset/observed/settled/m6_gap/m6_pending/inflight`，以及 `owned_free_um/owned_free_spot/owned_earn/redeem_quota/transfer_cap/authority_expires`，回流另需 `flat_reconciled`。必须按原资金授权、关联原生唯一标识并回读账实。不因余额静态相同而解除待清状态。
 - 4.0 复跑原隔离停止/保护/结果未知用例，新增 `S2_SOURCE_OR_LEDGER_UNAVAILABLE`。状态输出 `component/code/severity`，无账户、委托、金额或凭据。授权的现有告警渠道绑定和收件验收待 PM，隔离测试使用记录器。
 - 当前 4.5 正式期初与 M6 占用缺证时，输出缺证并保持关闭。无账户配置、资金动作、测试订单或生产部署授权在此接口签发。
 

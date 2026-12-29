@@ -42,6 +42,14 @@ def event_listener(engine, seen):
         event.remove(engine, "before_cursor_execute", check)
 
 
+@pytest.mark.parametrize("age", [2_001, 5_726, 10_000])
+def test_same_funding_cut_survives_history_delay(bound, age):
+    inspect, events, readers, *_ = bound
+    assert inspect(clock=lambda: NOW + age) == "READ_ONLY_BOOK"
+    assert not events
+    readers.signal_read.assert_called_once_with(T, NOW + age)
+
+
 def test_real_native_and_ledger_contracts_same_cut_off(bound):
     inspect, events, readers, path, batch, _ = bound
     assert inspect() == "READ_ONLY_BOOK"
@@ -64,7 +72,7 @@ def test_partial_is_never_liquidity(bound, why):
     change={}
     if why=="missing":change.update(read_once=None)
     if why=="late":change.update(clock=lambda:T+240000)
-    if why=="old":change.update(clock=lambda:NOW+2001)
+    if why=="old":change.update(clock=lambda:NOW+10_001)
     if why=="case":readers.authority_read.return_value=None
     if why=="read_fail":change.update(read_once=Mock(side_effect=OSError("sensitive")))
     if why=="signal":readers.signal_read.side_effect=ValueError("S2_STREAM")
@@ -320,7 +328,7 @@ def test_scoped_final_gate_and_paused_recovery_before_mandate(factory,bound,prob
     release.funding_receipt.assert_not_called()
 
 
-def scoped_artifacts(batch, path, monkeypatch):
+def scoped_artifacts(batch, path, monkeypatch, *, valid_ms=5000):
     from backend.services.action import s2_readiness
     from backend.services.action.s2_astar import METHOD
     from hashlib import sha256
@@ -334,7 +342,7 @@ def scoped_artifacts(batch, path, monkeypatch):
     original.chmod(0o600)
     meta.write_text(canonical(dict(owner=OWNER, schema="wp.s2.verified-scope.v1", method=METHOD,
                    venue="BINANCE",product="USDT_PERPETUAL",disposition="ELIGIBLE",source="VENUE_ORIGINAL",
-                   original_sha256=sha256(original.read_bytes()).hexdigest(), verified_at=T,expires_at=NOW+5000,
+                   original_sha256=sha256(original.read_bytes()).hexdigest(), verified_at=T,expires_at=NOW+valid_ms,
                    review_ref="isolated")))
     meta.chmod(0o600)
     monkeypatch.setenv("WEALTHPILOT_S2_VERIFIED_SCOPE_SHA256",sha256(meta.read_bytes()).hexdigest())
@@ -506,7 +514,7 @@ def test_local_manual_readers_share_the_original_cut_only(factory, dynamic_case,
     from backend.services.action.spot_sizing import fingerprint
     from tests.test_s8_s2_astar import plan
     batch, _, _, _, auth, _, path = dynamic_case
-    scoped_artifacts(batch,path,monkeypatch)
+    scoped_artifacts(batch,path,monkeypatch,valid_ms=20_000)
     readers=SimpleNamespace(authority_read=lambda *_:auth.copy(),signal_read=lambda *_:[plan(stop="104")])
     stamp=[NOW]
     clock=lambda:stamp[0]
@@ -545,7 +553,20 @@ def test_local_manual_readers_share_the_original_cut_only(factory, dynamic_case,
                      status=lambda state:state,wallet=services["wallet"])=="OFFLINE_EVIDENCE_ONLY"
     for changed in ({"quantity":"10000"},{"reserve":"0"},{"wallet_digest":"x"},{"asset":"BTC"}):
         assert not services["qualify"](OWNER,complete|changed,"ENTRY",NOW)
-    stamp[0] += 2001
+    # A still-fresh balance cannot extend a shorter signed authority.
+    stamp[0] = NOW + 5_000
+    readers.authority_read = lambda *_: auth | {"expires_at": stamp[0]}
+    assert not services["qualify"](OWNER,complete,"ENTRY",stamp[0])
+    readers.authority_read = lambda *_: auth.copy()
+    # The local wallet and both entry gates retain the original cut.
+    stamp[0] = NOW + 10_000
+    assert services["wallet"].observe(OWNER,intent) == received
+    assert wallet_plan(OWNER,intent,received,now=stamp[0]) == ("FUNDS_READY","0")
+    assert services["qualify"](OWNER,complete,"ENTRY",stamp[0])
+    stamp[0] += 1
+    assert wallet_plan(OWNER,intent,received,now=stamp[0])[0] == "S2_WALLET_UNQUALIFIED"
+    with pytest.raises(ValueError):
+        services["wallet"].observe(OWNER,intent)
     assert not services["qualify"](OWNER,complete,"ENTRY",stamp[0])
     with factory() as db:
         assert not s2_execution.ledger(db,OWNER)

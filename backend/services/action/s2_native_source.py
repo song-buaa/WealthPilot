@@ -12,34 +12,36 @@ from backend.services.broker_sync.binance.client import (
 )
 from .m6_capital import MAX_CHUNK_MS, collect_interval
 from .s2_native_reader import _ROUTES, _require, _project
-from .s2_owner_inputs import _bind, _require_authority
+from .s2_owner_inputs import FUNDING_WINDOW_MS, _bind, _require_authority
 from .s2_astar import MANUAL_PREFUND, MANUAL_PREFUND_SOURCE, ORDER_OPERATIONS
 from .spot_sizing import fingerprint
 
 
-def _capture(config, name, clock, start, owner, batch_id):
+def _capture(config, name, clock, start, owner, batch_id, *, window_ms=FUNDING_WINDOW_MS):
     """Closed set of GETs. Neither a method nor a URL is supplied by the caller."""
+    _require(0 < window_ms <= FUNDING_WINDOW_MS)
     route = _ROUTES[name]
     at = clock()
-    _require(0 <= at - start < 2000)
+    _require(0 <= at - start < window_ms)
+    remaining = window_ms - (at - start)
     query, headers = "", {"Accept": "application/json"}
     if name != "venue":
         params = {"asset": "USDT", "current": 1, "size": 100} if name == "earn" else {}
-        query = urlencode(sorted(dict(params, timestamp=at, recvWindow=2000).items()))
+        query = urlencode(sorted(dict(params, timestamp=at, recvWindow=remaining).items()))
         digest = hmac_new(config.api_secret.encode(), query.encode(), sha256).hexdigest()
         headers["X-MBX-APIKEY"] = config.api_key
         query += "&signature=" + digest
     transport = connect_usdm_transport if route.startswith("/fapi/") else connect_spot_transport
-    status, _, raw = transport(config, "GET", route, query, headers, timeout=(2000-(at-start))/1000)
+    status, _, raw = transport(config, "GET", route, query, headers, timeout=remaining / 1000)
     end = clock()
-    _require(status == 200 and at <= end <= start+2000)
+    _require(status == 200 and at <= end <= start + window_ms)
     return dict(owner=owner, batch_id=batch_id, start=at, end=end, status=status, method="GET",
                 unfiltered=True, path=route, sha256=sha256(raw).hexdigest(), body_b64=b64encode(raw).decode())
 
 
 def _history(client, account, opening_at, cut, clock, pool):
     """Authenticate and sync the clock once before the twelve independent GET routes."""
-    _require(client.attempts == 1 and client.retry_after is None and 0 <= clock() - cut < 2000)
+    _require(client.attempts == 1 and client.retry_after is None and 0 <= clock() - cut < FUNDING_WINDOW_MS)
     verify_spot_identity(client.get("/api/v3/account", {"omitZeroBalances":"true"}), account)
     stopped = Event()
     slots = BoundedSemaphore(6)
@@ -47,10 +49,10 @@ def _history(client, account, opening_at, cut, clock, pool):
     class Window:
         def get(self, path, params):
             with slots:
-                _require(not stopped.is_set() and 0 <= clock() - cut < 2000)
+                _require(not stopped.is_set() and 0 <= clock() - cut < FUNDING_WINDOW_MS)
                 try:
                     page = client.get(path, params)
-                    _require(0 <= clock() - cut <= 2000)
+                    _require(0 <= clock() - cut <= FUNDING_WINDOW_MS)
                     return page
                 except Exception:
                     stopped.set()
@@ -123,7 +125,7 @@ def bind_read_once(owner, *, clock, authority_read, opening_at, history_client,
                      and risk["receipts_digest"] == proof["receipts_digest"])
             _require_authority(scope, auth, clock())
             _require(auth == authority_read(scope.copy(), clock()) and config == quant_read())
-            _require(0 <= clock() - cut <= 2000)
+            _require(0 <= clock() - cut <= FUNDING_WINDOW_MS)
             return batch | {"risk": risk}
         except (LookupError, TypeError, ArithmeticError, AttributeError, OSError, ValueError, RuntimeError):
             raise ValueError("S2_NATIVE_SOURCE_UNVERIFIED") from None

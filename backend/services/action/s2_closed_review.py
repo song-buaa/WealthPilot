@@ -5,7 +5,7 @@ from . import s2_execution
 from .s2_principal_only import cash_pending
 from .s2_allocation import bind_dynamic_readers
 from .s2_astar import HOUR
-from .s2_owner_inputs import bind_entry_reader
+from .s2_owner_inputs import FUNDING_WINDOW_MS, bind_entry_reader
 from .s2_runtime import m6_priority
 from .s2_protection_read import protection_state
 from .spot_sizing import number
@@ -58,7 +58,7 @@ def review(factory, owner, readers, *, clock, decision, read_once=None, position
         result = read(decision, now)
         done = clock()
         if (result is None or len(source_at) != 1 or not now <= done < decision + 240_000
-                or not 0 <= done - source_at[0] <= 2000 or owner != scoped
+                or not 0 <= done - source_at[0] <= FUNDING_WINDOW_MS or owner != scoped
                 or decision != done // HOUR * HOUR):
             return blocked("INPUT_UNKNOWN", "S2_SOURCE_OR_LEDGER_UNAVAILABLE")
         _, book = result

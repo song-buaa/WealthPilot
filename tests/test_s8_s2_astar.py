@@ -774,7 +774,7 @@ def test_owner_projection_missing_or_conflicting_facts_stay_blocked(owner_receip
         native["credential_source"] = "BINANCE_ACCOUNT_READER"
         allocation["native_digest"] = fingerprint(native)
     elif case == "STALE":
-        native["observed_at"] = NOW - 2001
+        native["observed_at"] = NOW - 10_001
         allocation.update(native_digest=fingerprint(native), native_at=native["observed_at"])
     elif case == "MISSING_OPENING":
         allocation["capital_events"] = allocation["capital_events"][1:]
@@ -1050,7 +1050,7 @@ def test_quant_host_binding_refuses_unqualified_entry_before_io(factory, owner_r
     def signal(*_):
         nonlocal stamp
         assert case == "expired_after_signal"
-        stamp += 2001
+        stamp += 10_001
         return [plan()]
 
     prepare_signal = Mock(side_effect=signal)
@@ -1493,7 +1493,7 @@ def test_native_reader_rejects_incomplete_or_mixed_inputs(native_batch, case):
     auth, _, bodies, proof, capture = native_batch
     if case == "uid": bodies["spot"]["uid"] = "wrong"
     if case == "wrong_scope": proof["owner"] = [8, OWNER[1]]
-    if case == "old": proof["observed_at"] -= 2001
+    if case == "old": proof["observed_at"] -= 10_001
     if case == "future": proof["observed_at"] += 1
     if case == "policy": proof["policy_ref"] = "c"*64
     if case == "approval": proof["authority_ref"] = "c"*64
@@ -1546,7 +1546,11 @@ def test_native_reader_binds_before_read_and_checks_after(native_batch):
             native_read(owner, approval)
     read.assert_not_called()
 
-    for finish in (NOW+2001, NOW+60_000):
+    for finish in (NOW+2_001, NOW+10_000):
+        times = iter([NOW, NOW, finish])
+        result = bind_native_reader(OWNER, clock=lambda: next(times), read_once=read)(OWNER, auth)
+        assert result["observed_at"] == NOW
+    for finish in (NOW+10_001, NOW+60_000):
         times = iter([NOW, NOW, finish])
         with pytest.raises(ValueError, match="S2_NATIVE_UNVERIFIED"):
             bind_native_reader(OWNER, clock=lambda: next(times), read_once=read)(OWNER, auth)
@@ -1607,7 +1611,7 @@ def test_native_read_once_composes_exact_get_batch(native_batch, monkeypatch, fa
 
     def independent(scope, native, history):
         assert scope == OWNER and history["end"] == NOW and history["start"] == T
-        if fault == "stale": moment[0] += 2001
+        if fault == "stale": moment[0] += 10_001
         return dict(schema=proof["schema"], issuer="4.5", method=proof["method"], complete=True,
                     policy_ref=auth["policy_ref"], authority_ref=auth["authorization_ref"], observed_at=NOW,
                     owner=scope, native_at=NOW, risk_passed=True, m6_pending=fault=="pending_ledger",

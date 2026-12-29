@@ -7,6 +7,7 @@ import logging
 
 from .s2_astar import HOUR, MANUAL_PREFUND
 from .s2_execution import FINAL, FLOW, ledger, observe_result
+from .s2_owner_inputs import FUNDING_WINDOW_MS
 from .s2_runtime import funding_step, m6_priority, prepare_batch, service_tick
 from .spot_sizing import fingerprint, number
 
@@ -178,7 +179,7 @@ def wallet_plan(owner, intent, receipt, *, now, returning=False):
     """Plan one leg at a time. Do not net an estimated or pending credit."""
     if (receipt is None or receipt["owner"] != owner or receipt["authority"] != intent["authority"]
             or receipt["sample_id"] != intent["sample_id"] or receipt["asset"] != "USDT"
-            or not 0 <= now - receipt["observed"] <= 2000 or receipt["settled"] is not True
+            or not 0 <= now - receipt["observed"] <= FUNDING_WINDOW_MS or receipt["settled"] is not True
             or receipt["m6_gap"] is None or receipt["m6_pending"] is not False
             or receipt["inflight"] is not False):
         return "S2_WALLET_UNQUALIFIED", "0"

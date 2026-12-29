@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 
 from .s2_execution import FLOW
-from .s2_owner_inputs import bind_entry_reader
+from .s2_owner_inputs import FUNDING_WINDOW_MS, bind_entry_reader
 from .s2_scheduler import run_cycle
 
 
@@ -143,7 +143,7 @@ def bind_observation(app, portfolio_id, *, factory=None):
                 from backend.services.broker_sync.binance.client import BinanceReadonlyClient, configuration
 
                 coverage = OwnerCoverage(factory, owner.copy(), region_read=region)
-                history = BinanceReadonlyClient(configuration(), attempts=1, timeout=2)
+                history = BinanceReadonlyClient(configuration(), attempts=1, timeout=FUNDING_WINDOW_MS / 1000)
                 return compose_source(factory, owner, app.state.s2_observation_readers,
                                       clock=obs.milliseconds, history_client=history,
                                       coverage_read=coverage, current=flat_current)()

@@ -3,7 +3,7 @@ from .s2_astar import METHOD, MANUAL_PREFUND, MANUAL_PREFUND_CAP, ORDER_OPERATIO
 from .s2_execution import FINAL, ledger
 from .s2_runtime import m6_priority
 from .s2_readiness import preflight, region_original
-from .s2_owner_inputs import _require_authority, project_entry_book
+from .s2_owner_inputs import FUNDING_WINDOW_MS, _require_authority, project_entry_book
 from .spot_sizing import fingerprint, number
 
 
@@ -53,7 +53,7 @@ class ManualEvidence:
         now = self.clock()
         book, source = project_entry_book(owner, now=now, authority=auth, native=native, allocation=allocation)
         if (m6_priority(now, book["m6_gap"], book["m6_pending"])
-                or self.readers.authority_read(owner, now) != auth or not 0 <= now-native["observed_at"] <= 2000):
+                or self.readers.authority_read(owner, now) != auth or not 0 <= now-native["observed_at"] <= FUNDING_WINDOW_MS):
             raise ValueError("S2_READBACK_UNSETTLED")
         self._cut = book, source
         return original
@@ -109,7 +109,7 @@ class ManualEvidence:
             book, source = self._cut
             end = self.clock()
             auth = book["authority"]
-            if (not 0 <= end - source["as_of_ms"] <= 2000
+            if (not 0 <= end - source["as_of_ms"] <= FUNDING_WINDOW_MS
                     or not self.entry_gate(self.owner, auth["authorization_ref"], end)
                     or not number(book["principal"], positive=True)
                     or not number(book["eligible_cash"], positive=True)
@@ -125,7 +125,7 @@ class ManualEvidence:
         book, proof = self._cut
         at = self.clock()
         auth = book["authority"]
-        if (not 0 <= at-proof["as_of_ms"] <= 2000 or intent["authority"] != auth["authorization_ref"]
+        if (not 0 <= at-proof["as_of_ms"] <= FUNDING_WINDOW_MS or intent["authority"] != auth["authorization_ref"]
                 or not self.entry_gate(scope, intent["authority"], at)
                 or intent["funds_digest"] != fingerprint([str(book["principal"]), str(book["eligible_cash"]),
                                                         book["occupied"], proof])
@@ -133,7 +133,7 @@ class ManualEvidence:
             raise ValueError("S2_FUNDS_CUT_CONFLICT")
         if (book["venue"][intent["asset"]]["gate"] != "QUALIFIED"
                 or number(intent["reserve"], positive=True) > number(book["available_after_reservations"])
-                or not 0 <= self.clock()-proof["as_of_ms"] <= 2000):
+                or not 0 <= self.clock()-proof["as_of_ms"] <= FUNDING_WINDOW_MS):
             raise ValueError("S2_RECEIPT_NOT_CURRENT")
         self._plan = intent.copy()
         self._receipt = dict(owner=scope.copy(), authority=intent["authority"], sample_id=intent["sample_id"],
@@ -151,7 +151,7 @@ class ManualEvidence:
         cfg = quant_configuration()
         if cfg.account_id != self.owner[1] or not cfg.https_connect_port:
             raise ValueError("S2_LOT_IDENTITY")
-        raw = _capture(cfg, "venue", self.clock, at, owner, fingerprint([owner,asset,at]))
+        raw = _capture(cfg, "venue", self.clock, at, owner, fingerprint([owner,asset,at]), window_ms=2000)
         body = _check_body(raw, _ROUTES["venue"])
         item, = [s for s in body["symbols"] if s["symbol"] == asset+"USDT"]
         lot, = [x for x in item["filters"] if x["filterType"] == "LOT_SIZE"]
@@ -176,7 +176,7 @@ class ManualEvidence:
             completed_intent = self._plan | dict(quantity=self._plan["qty"], remaining_short="0",
                                                  wallet_digest=fingerprint(original))
             if (digest != fingerprint(completed_intent)
-                    or not 0 <= at-original["observed"] <= 2000
+                    or not 0 <= at-original["observed"] <= FUNDING_WINDOW_MS
                     or book["occupied"] or m6_priority(at,book["m6_gap"],book["m6_pending"])
                     or not self.entry_gate(scope, original["authority"], at)):
                 raise ValueError("S2_LIQUIDITY_CHANGED")
@@ -211,7 +211,7 @@ class ManualEvidence:
                     or current["key"] != key or current["client_id"] != "s2-"+key[:29]
                     or fingerprint(current["intent"]) != digest or thread != get_ident()
                     or type(current["claimed_at"]) is not int or not recorded <= current["claimed_at"] <= at
-                    or not 0 <= at-observed <= 2000
+                    or not 0 <= at-observed <= (FUNDING_WINDOW_MS if action == "ENTRY" else 2000)
                     or fingerprint({k:v for k,v in rows.items() if k != key}) != before):
                 raise ValueError("S2_PRIOR_CLAIM_UNRESOLVED")
             return None
