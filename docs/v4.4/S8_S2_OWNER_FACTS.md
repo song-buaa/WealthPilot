@@ -1,4 +1,4 @@
-# S2 R03 · 4.1 / 4.5 联调合同
+# Astar 双顶做空策略 R03 · 4.1 / 4.5 联调合同
 
 候选方法 `S2-Astar-B-v1`。方法指纹 `c462c5b3ca370efab0dbeaa9dd7e1893a33d48fe4f864dc9a05616d76c71da28`。接口版本 `wp.s2.owner-input.v1`。接口版本变化与策略方法分开。只用现有私有 Owner 入口，本文示例字段不授予账户权限，也不作为实时资金凭证。GitHub 仅留字段、摘要和脱敏判定。
 
@@ -13,7 +13,7 @@
 |`hedge`、`multi_asset`|双向、单资产要求；配置实值|
 |`orders_complete`、`position_complete`、`history_complete`、`inflight`|全量证据及在途检查，缺失或不确定时阻断新增|
 |`wallet_settled`|精确十进制字符串，`spot`、`earn`、`um` 各为当期原生已清范围；不可用或未清不进字段|
-|`occupied_s2`|仅 S2 自有仓与挂单占用，每个币一个桶，金额为 USDT。部分成交与余单不可重复占槽|
+|`occupied_s2`|仅本策略自有仓与挂单占用，每个币一个桶，金额为 USDT。部分成交与余单不可重复占槽|
 |`symbols`、`configurations`、`venue_observed_at`|原生交易规则和逐标的设置，经原 `contract_grid` 适配，该部分最近 60 秒。只接受目标池、isolated 1x、合法交易格点及额度|
 
 保护恢复仍使用 `restore(row)` 返回 `position`、`m6_gap`、`quantity_step`、`net_release`。Position 含 `owner`、`sample_id`、`asset`、`at`、`complete`、`exclusive`、`side`、`unknown`、`entry_state`、累计 `entered/reduced/position`、保护 `stop_qty/take_qty/protect_state`、`first_fill`、`trigger`、`owned_entry_id`、`owned_protection_ids`、`revision`、`settled`、`owned_free_um`。现役恢复使用原审计键，子单填充归属须由父单交易所回执确认。M6 缺口未知时禁止新增，并在已有退出授权内保护已知存量。
@@ -30,7 +30,7 @@
 |`m6_reserved`、`withheld`、`m6_gap`、`m6_pending`|先扣 M6 现有占用，再扣独立的其他保留，只扣一次。M6 实际缺口大于零或未知、已有未决资金时暂停新增|
 |`occupied_s2`、`risk_passed`|与 4.1 同币集合，预算保留额不得低估，禁止重复扣除。风险结论以相同口径的正式结果为准|
 
-投影结果为现有 `prepare_batch` 关键字集合及 `owner_evidence`。输出的本金 P 和可调度额分别计算。后者按已清共享额减 `m6_reserved` 与 `withheld` 后再受获准上限约束；90% 及 S2 已有预留由原计划层扣除。凭证摘要、方法与截点绑定到计划资金指纹。联调用 `bind_entry_reader` 连接 `authority_read(owner, now)`、`native_read(owner, authority)`、`allocation_read(owner, authority, native)` 和 `signal_read(decision, now)`。默认关闭不读取新增风险凭证。该工厂不加到现役启动入口。
+投影结果为现有 `prepare_batch` 关键字集合及 `owner_evidence`。输出的本金 P 和可调度额分别计算。后者按已清共享额减 `m6_reserved` 与 `withheld` 后再受获准上限约束；90% 及本策略已有预留由原计划层扣除。凭证摘要、方法与截点绑定到计划资金指纹。联调用 `bind_entry_reader` 连接 `authority_read(owner, now)`、`native_read(owner, authority)`、`allocation_read(owner, authority, native)` 和 `signal_read(decision, now)`。默认关闭不读取新增风险凭证。该工厂不加到现役启动入口。
 
 ## 调度、钱包和 4.0 复核
 
@@ -40,31 +40,31 @@
 
 - 调度将同一状态接收器传入完整运行周期。保护失败先留告警，即使当步只撤剩余入场单且撤单成功；普通撤单不会报保护失败。事件进入现有服务日志，亦可转交已授权的 4.0 接收器。隔离回归核查了日志与回调。生产接收器是否绑定及实际收件仍需独立验收。
 
-- 后台仅在现有私域 SQLite 启动分支且 `WEALTHPILOT_S2_SCHEDULER_ENABLED=1` 时尝试注册。宿主必须预绑定 `app.state.s2_private_runtime`，同时提供 `tick(status=...)` 和现有授权接收器 `health(event)`。配置缺项时留 `HOST_BINDING_UNAVAILABLE` 并跳过 S2，M6/Earn 沿原路径。该开关只允许注册恢复周期，新增交易仍由原授权和资金门禁决定。线上尚未提供经核验的宿主绑定或外部收件回执。
+- 后台仅在现有私域 SQLite 启动分支且 `WEALTHPILOT_S2_SCHEDULER_ENABLED=1` 时尝试注册。宿主必须预绑定 `app.state.s2_private_runtime`，同时提供 `tick(status=...)` 和现有授权接收器 `health(event)`。配置缺项时留 `HOST_BINDING_UNAVAILABLE` 并跳过本策略，M6/Earn 沿原路径。该开关只允许注册恢复周期，新增交易仍由原授权和资金门禁决定。线上尚未提供经核验的宿主绑定或外部收件回执。
 
 - 私域宿主用 [assemble_runtime](../../backend/services/action/s2_host.py) 将原执行适配器、原 Owner 输入、对账事实和既有告警接收器装配为上述对象。受控量化凭据来源和已批准 CONNECT 的实时可达资格由原 Owner 读取器逐次提供，缺证时不触碰原生执行适配器或资金读取器；执行仍复核原授权。恢复已认领但未确认的订单先沿原生 GET 查询，受影响样本本轮不再推进写操作；仍无法核实时报告 `PROTECTION_RECONCILIATION_BLOCKED`。同样本仅有资金认领未决时，只允许对已证实的存量空头按原门禁加保护或紧急平仓，资金仍只走原 Owner 的查证入口。
 
 - 按 [#304 PO 裁决](https://github.com/song-buaa/WealthPilot/issues/304#issuecomment-8026653792)，固定公网 IP 与 IP 白名单不再作为资格字段。带旧网络元数据的快照仍须提供当期 CONNECT 可达及地区/产品资格，单凭旧字段无法准入。现役 M6 路径和权限沿用原配置。
 
-- 按 [#304 PO 同 Key 裁决](https://github.com/song-buaa/WealthPilot/issues/304#issuecomment-8026681833)，S2 复用现有受控 BTC/M6 量化来源。宿主须复用原私域配置引用，不复制凭据、不使用普通账户读取 Key。S2 与 M6 的个案授权、账本、资金占用及委托归属继续独立；共享凭据的实际权限不等于 S2 操作授权。
+- 按 [#304 PO 同 Key 裁决](https://github.com/song-buaa/WealthPilot/issues/304#issuecomment-8026681833)，本策略复用现有受控 BTC/M6 量化来源。宿主须复用原私域配置引用，不复制凭据、不使用普通账户读取 Key。本策略与 M6 的个案授权、账本、资金占用及委托归属继续独立；共享凭据的实际权限不等于本策略操作授权。
 
 - 私域宿主在生命周期开始前可显式调用 [bind_quant_runtime](../../backend/services/action/s2_host.py)，默认关闭时不读配置、不绑定任务。显式启用才经 BTC/M6 原配置读取函数取得同户凭据和原 CONNECT，并把既有 4.0 接收回调交给原调度。该函数不会启动任务或获取执行权限。原 M6 writer 的独立启用和账本门禁照常生效。
-- 每次进入原开仓窗口，先确认 S2 正式个案及动态资金，之后才读取信号。期初、M6 优先缺口或可用预算未具资格时退出；信号读取跨过证据有效期时拒绝。此顺序不改变已授权存量的原保护恢复路径。部署需在私域装配实际 Owner 读取器、资金及授权回执和现役告警接收器，隔离接收回执不作生产收件验收。
+- 每次进入原开仓窗口，先确认本策略正式个案及动态资金，之后才读取信号。期初、M6 优先缺口或可用预算未具资格时退出；信号读取跨过证据有效期时拒绝。此顺序不改变已授权存量的原保护恢复路径。部署需在私域装配实际 Owner 读取器、资金及授权回执和现役告警接收器，隔离接收回执不作生产收件验收。
 
 ## R03 手动预置增量
 
 按 [PO 固定输入](https://github.com/song-buaa/WealthPilot-Delivery/issues/27#issuecomment-8028125540)，单独个案采用 funding_mode=MANUAL_PREFUND、source=MANUAL_PREFUNDED_UM_USDT、明确正数 cap_usdt。仅允许 OPEN_SHORT / PROTECT / CANCEL_OWN / CLOSE_SHORT。原缺省模式和自动双向权限解读继续兼容，账户现有通用划转关闭不代表获得任何写授权。手动模式需确认通用划转仍关闭。
 
-- 4.1 在同户原生快照给 um_available（扣完券商占用后的 U 本位已清可用 USDT）。4.5 在绑定该快照摘要的已结算分袋给 shared_sleeves.um（归属 S2 的严格上界，含已在预算内的自有预留）与 prefund_settlement_sha256（实际已清、归属及划付凭据）。Spot/Earn 仅参与已审共享池计算，不能直接作合约资金。原现货挂单只有实际终态和解冻款复核后可调整分袋，不另计一次外部入金。收益、未清资金和其他所有者资金排除。
-- 手动模式总预算取 105 USDT、正式授权、扣除 M6 和其他保留后的共享资金、S2 已清合约分袋四者最小值。适用原 90% 缓冲及现有占用扣减一次，行业格点前再受原生已扣占用的可用余额限制。执行前仍须从钱包 Owner 读同户、同机会、同个案并带 MANUAL_PREFUND 的新鲜凭证，且实际归属 S2 的合约净可用够付约束费用。没有真实到账证据时不填可用额。105 是上限，不能作为授权金额或余额。
+- 4.1 在同户原生快照给 um_available（扣完券商占用后的 U 本位已清可用 USDT）。4.5 在绑定该快照摘要的已结算分袋给 shared_sleeves.um（归属本策略的严格上界，含已在预算内的自有预留）与 prefund_settlement_sha256（实际已清、归属及划付凭据）。Spot/Earn 仅参与已审共享池计算，不能直接作合约资金。原现货挂单只有实际终态和解冻款复核后可调整分袋，不另计一次外部入金。收益、未清资金和其他所有者资金排除。
+- 手动模式总预算取 105 USDT、正式授权、扣除 M6 和其他保留后的共享资金、本策略已清合约分袋四者最小值。适用原 90% 缓冲及现有占用扣减一次，行业格点前再受原生已扣占用的可用余额限制。执行前仍须从钱包 Owner 读同户、同机会、同个案并带 MANUAL_PREFUND 的新鲜凭证，且实际归属本策略的合约净可用够付约束费用。没有真实到账证据时不填可用额。105 是上限，不能作为授权金额或余额。
 - M6 月初保护窗口、正缺口、缺口未知及资金未决停新增，区分 M6_PRIORITY 与需人工回收检查的 PREFUND_M6_MANUAL_REVIEW。合格原存量继续保护、撤其余单与按原风险退出，不为回款凭空发起强制资金腿。平仓核销后资金留 U 本位，仍沿原终态证据解除占用，不自动回流。无自动申赎、转入、补款或转出。正式接收器实收、资金和签发另验。
 - 4.1 存量读取器在终态时附 order_reconciliation 原生证据，须与 position 同时间、同样本和同终态，含原 client_id/native_ref、owner、asset，明确 terminal、reconciled、flat、remaining=0、history_complete 和 no_siblings。只有原观测门禁及此证据均真实时，沿原 durable RECONCILED 结清入场认领，当前轮不补单，下个合格决策时点释放席位。缺证告警并保留占用，资金留 U 本位。
 
 ## R03 实际 M6 优先与已清内部调拨
 
-按 [PO 补充决定](https://github.com/song-buaa/WealthPilot-Delivery/issues/27#issuecomment-8029201816)，首次核额可在月前进行。4.5 可在同截点、当前保留齐备时提供 m6_gap_status=NOT_DUE，与当前资金缺证分开。原月初窗口、正缺口和未决停新增。4.1 的 non_s2_um_excluded=true 要有原生资金、挂单和持仓隔离证据，未知或未剥离的外部仓及赠金不能进入 S2 分袋。
+按 [PO 补充决定](https://github.com/song-buaa/WealthPilot-Delivery/issues/27#issuecomment-8029201816)，首次核额可在月前进行。4.5 可在同截点、当前保留齐备时提供 m6_gap_status=NOT_DUE，与当前资金缺证分开。原月初窗口、正缺口和未决停新增。4.1 的 non_s2_um_excluded=true 要有原生资金、挂单和持仓隔离证据，未知或未剥离的外部仓及赠金不能进入本策略分袋。
 
-4.5 可提供 s2_idle_returnable_usdt，须已清、无 S2 占用，且不超过该户实际可用额和 S2 分袋。提示金额取已证正缺口、无占用的可转闲资与正式上限三者最小值，只提示本人处理。真实缺口未知时使用 PREFUND_M6_GAP_UNKNOWN，且无金额。回收提示同一调度进程只提示一次，确认缺口清零后允许再次提示。原说明的三字段状态适用于其他事件。进程重启及真实收件未验。
+4.5 可提供 s2_idle_returnable_usdt，须已清、无本策略占用，且不超过该户实际可用额和本策略分袋。提示金额取已证正缺口、无占用的可转闲资与正式上限三者最小值，只提示本人处理。真实缺口未知时使用 PREFUND_M6_GAP_UNKNOWN，且无金额。回收提示同一调度进程只提示一次，确认缺口清零后允许再次提示。原说明的三字段状态适用于其他事件。进程重启及真实收件未验。
 
 M6 复用现有分页查询、同户身份和三钱包精确对账。仅数字划转号、USDT、CONFIRMED、MAIN_UMFUTURE 或 UMFUTURE_MAIN 与 Owner 凭证对应时消费。[Binance Universal Transfer History](https://developers.binance.com/en/docs/catalog/core-trading-wallet/api/rest-api/asset#query-user-universal-transfer-history-user_data)
 
@@ -74,9 +74,9 @@ Owner 候选输入为 SQLite 合同相邻的 0600 s2-m6-prefund-settlements.json
 
 ## R03 启用接线与外部保证金
 
-手动模式中，4.1 的同截点原生封套须附完整的非 S2 活动仓列表 non_s2_um_positions。原生查询完整且确无外部活动仓时使用空列表。每条外部仓包含 symbol、margin_type、auto_add_margin、isolated_wallet_usdt。现有 non_s2_um_excluded 仍须证明外部资金、占用和普通及条件单均已剥离。活动全仓、自动补充逐仓保证金、未知保证金模式或缺原生逐仓钱包余额都不能作为已隔离资金。已有逐仓且未启用自动补仓的其他标的可以保留，在同标的有外部仓时不新增 S2。当前读到的黄金全仓与同 U 本位钱包耦合，因此 S2 资格仍未通过。既有仓位不由 S2 接管，不要求追溯活动来源，也不以强平或改保证金模式为恢复操作。[Binance 保证金模式限制](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/error-code#-4048-there_exists_quantity)
+手动模式中，4.1 的同截点原生封套须附完整的非本策略活动仓列表 non_s2_um_positions。原生查询完整且确无外部活动仓时使用空列表。每条外部仓包含 symbol、margin_type、auto_add_margin、isolated_wallet_usdt。现有 non_s2_um_excluded 仍须证明外部资金、占用和普通及条件单均已剥离。活动全仓、自动补充逐仓保证金、未知保证金模式或缺原生逐仓钱包余额都不能作为已隔离资金。已有逐仓且未启用自动补仓的其他标的可以保留，在同标的有外部仓时不新增本策略仓位。当前读到的黄金全仓与同 U 本位钱包耦合，因此本策略资格仍未通过。既有仓位不由本策略接管，不要求追溯活动来源，也不以强平或改保证金模式为恢复操作。[Binance 保证金模式限制](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/error-code#-4048-there_exists_quantity)
 
-宿主复用原 Uvicorn 入口和 bind_quant_runtime，在 lifespan 前交入真实 Owner 回调。未提供归属、已清资金、原生仓单与保护事实、冻结信号和授权的组合不得启用。冻结 R3.6 detector 要求 TA-Lib 0.7.0，应由原有固定指标环境生成并提供符合真实收盘时点的信号证据。通用后端现有 <0.7 的指标约束继续适用，历史重放和纸盘计划无实盘资格。候选开仓前可将现有 S2 注册开关置 OFF 作为回退；若已有 S2 委托或持仓，由 PM 关新增并保留原保护、退出和对账的私域绑定，核销完成后再撤调度。4.0 合格的实收证据仍由批准的既有接收端单独记录。
+宿主复用原 Uvicorn 入口和 bind_quant_runtime，在 lifespan 前交入真实 Owner 回调。未提供归属、已清资金、原生仓单与保护事实、冻结信号和授权的组合不得启用。冻结 R3.6 detector 要求 TA-Lib 0.7.0，应由原有固定指标环境生成并提供符合真实收盘时点的信号证据。通用后端现有 <0.7 的指标约束继续适用，历史重放和纸盘计划无实盘资格。候选开仓前可将现有本策略注册开关置 OFF 作为回退；若已有本策略委托或持仓，由 PM 关新增并保留原保护、退出和对账的私域绑定，核销完成后再撤调度。4.0 合格的实收证据仍由批准的既有接收端单独记录。
 
 ### 冻结指标进程交接
 
@@ -96,7 +96,7 @@ Owner 候选输入为 SQLite 合同相邻的 0600 s2-m6-prefund-settlements.json
 
 ### Round 03 · #304 同钟只读复核
 
-4.4 在原观察任务读取当前账户范围内已有 S2 日志。已认领但未知的结果只提示查询，绝不在观察路径调用会追加日志的恢复器。已接收持仓须由独立归属证据、完整成交、原生单与保护腿逐笔对应。退出成交或未决子单须另外对清。告警沿原 report_state 的本地日志投影，隔离回执只用于测试。
+4.4 在原观察任务读取当前账户范围内已有本策略日志。已认领但未知的结果只提示查询，绝不在观察路径调用会追加日志的恢复器。已接收持仓须由独立归属证据、完整成交、原生单与保护腿逐笔对应。退出成交或未决子单须另外对清。告警沿原 report_state 的本地日志投影，隔离回执只用于测试。
 
 空簿路径沿 4.3 个案、4.1 同批只读账户与历史、4.5 资金归属及 M6 优先检查。在宿主显式提供覆盖、风险、同户只读历史和持仓事实之前保留拒绝。通过仅表示输入可读，执行 OFF。未注册订单消费者，未启用真实资金。
 仅原手动预置可读 PO 限定单笔的链路凭证，由 PM 在私域核原生身份和双腿；私件缺失即拒绝。该笔收益与残差单独排除，独立在途、M6 月初优先权和实际已清合约归属继续核实。原 M6 日志和自动资金路径保留。不得以此替代到账、发起划转或重发申购。
