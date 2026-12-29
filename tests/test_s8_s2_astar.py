@@ -1556,3 +1556,79 @@ def test_native_reader_binds_before_read_and_checks_after(native_batch):
         bind_native_reader(OWNER, clock=lambda: NOW, read_once=lambda: batch)(OWNER, auth)
     with pytest.raises(ValueError, match="S2_NATIVE_UNVERIFIED"):
         bind_native_reader(OWNER, clock=lambda: NOW, read_once=Mock(side_effect=TimeoutError))(OWNER, auth)
+
+
+@pytest.mark.parametrize("fault", ["ok", "wrong_uid", "blocked", "stale", "unknown", "error",
+                                   "partial", "stale_digest", "mismatch_owner", "wrong_history", "pending_ledger"])
+def test_native_read_once_composes_exact_get_batch(native_batch, monkeypatch, fault):
+    import json
+    from backend.services.action import s2_native_source as src
+    from backend.services.action.s2_native_reader import _ROUTES, bind_native_reader
+    from backend.services.action.spot_sizing import fingerprint
+    from backend.services.broker_sync.binance.client import Configuration, BinanceReadonlyClient
+
+    auth, _, payload, proof, _ = native_batch
+    config = Configuration(OWNER[1], "dummy", "unused", 1234)
+    calls = []
+    moment = [NOW]
+
+    def fake(config, method, path, query, headers, **kwargs):
+        assert method == "GET" and path in _ROUTES.values()
+        assert ("signature=" in query) == (path != _ROUTES["venue"])
+        assert ("X-MBX-APIKEY" in headers) == (path != _ROUTES["venue"])
+        assert "symbol=" not in query and "symbolList=" not in query
+        calls.append(path)
+        name, = [k for k, route in _ROUTES.items() if route == path]
+        if name == "earn":
+            assert "asset=USDT" in query and "current=1" in query and "size=100" in query
+        if fault == "error" and name == "um":
+            return 403, {}, b"private venue error"
+        return 200, {}, json.dumps(payload[name]).encode()
+
+    monkeypatch.setattr(src, "connect_spot_transport", fake)
+    monkeypatch.setattr(src, "connect_usdm_transport", fake)
+    visited = []
+
+    def original(path, parameters):
+        visited.append(path)
+        if path == "/api/v3/account":
+            return payload["spot"] | {"uid": "other" if fault == "wrong_uid" else OWNER[1]}
+        if fault == "partial":
+            return {"total": 1, "rows": []}
+        return {"rows": [], "total": 0} if path == "/sapi/v1/asset/transfer" else []
+
+    client = BinanceReadonlyClient(config, attempts=1)
+    monkeypatch.setattr(client, "get", original)
+    proof.update(manual_redemptions=[], um_exclusive=True)
+    if fault == "blocked": proof["settled_complete"] = False
+    if fault == "unknown": proof.pop("region_product_eligible")
+    if fault == "mismatch_owner": proof["owner"] = [OWNER[0]+1, OWNER[1]]
+    if fault == "wrong_history": client.config = Configuration("other", "dummy", "unused", 1234)
+
+    def independent(scope, native, history):
+        assert scope == OWNER and history["end"] == NOW and history["start"] == T
+        if fault == "stale": moment[0] += 2001
+        return dict(schema=proof["schema"], issuer="4.5", method=proof["method"], complete=True,
+                    policy_ref=auth["policy_ref"], authority_ref=auth["authorization_ref"], observed_at=NOW,
+                    owner=scope, native_at=NOW, risk_passed=True, m6_pending=fault=="pending_ledger",
+                    receipts_digest=native["receipts_digest"],
+                    history_digest=fingerprint(history) if fault != "stale_digest" else "f"*64)
+
+    def source():
+        return src.bind_read_once(OWNER, clock=lambda:moment[0], authority_read=lambda *_: auth,
+            opening_at=T, history_client=client, coverage_read=lambda *_: proof,
+            risk_read=independent, quant_read=lambda:config)()
+
+    if fault != "ok":
+        with pytest.raises(ValueError):
+            source()
+        if fault in {"blocked","unknown","mismatch_owner","wrong_history"}:
+            assert calls == visited == []
+        return
+    batch = source()
+    assert sorted(calls) == sorted(_ROUTES.values())
+    assert set(batch["history"]["pages"]) and len(visited) == 1+len(batch["history"]["pages"])
+    result = bind_native_reader(OWNER, clock=lambda:NOW, read_once=lambda:batch)(OWNER, auth)
+    assert result["history_digest"] == fingerprint(batch["history"])
+    assert result["receipts_digest"] == batch["risk"]["receipts_digest"]
+    assert "signature=" not in str(batch) and "dummy" not in str(batch)

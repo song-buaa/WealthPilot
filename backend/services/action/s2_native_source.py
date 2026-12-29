@@ -1,0 +1,109 @@
+"""Unregistered, GET-only source for one private S2 snapshot. No write adapter."""
+from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from hashlib import sha256
+from hmac import new as hmac_new
+from urllib.parse import urlencode
+
+from backend.services.broker_sync.binance.client import (
+    BinanceReadonlyClient, connect_spot_transport, connect_usdm_transport, verify_spot_identity,
+)
+from .m6_capital import MAX_CHUNK_MS, collect_interval
+from .s2_native_reader import _ROUTES, _require, _project
+from .s2_owner_inputs import _bind, _require_authority
+from .s2_astar import MANUAL_PREFUND, MANUAL_PREFUND_SOURCE, ORDER_OPERATIONS
+from .spot_sizing import fingerprint
+
+
+def _capture(config, name, clock, start, owner, batch_id):
+    """Closed set of GETs. Neither a method nor a URL is supplied by the caller."""
+    route = _ROUTES[name]
+    at = clock()
+    _require(0 <= at - start < 2000)
+    query, headers = "", {"Accept": "application/json"}
+    if name != "venue":
+        params = {"asset": "USDT", "current": 1, "size": 100} if name == "earn" else {}
+        query = urlencode(sorted(dict(params, timestamp=at, recvWindow=2000).items()))
+        digest = hmac_new(config.api_secret.encode(), query.encode(), sha256).hexdigest()
+        headers["X-MBX-APIKEY"] = config.api_key
+        query += "&signature=" + digest
+    transport = connect_usdm_transport if route.startswith("/fapi/") else connect_spot_transport
+    status, _, raw = transport(config, "GET", route, query, headers, timeout=(2000-(at-start))/1000)
+    end = clock()
+    _require(status == 200 and at <= end <= start+2000)
+    return dict(owner=owner, batch_id=batch_id, start=at, end=end, status=status, method="GET",
+                unfiltered=True, path=route, sha256=sha256(raw).hexdigest(), body_b64=b64encode(raw).decode())
+
+
+def bind_read_once(owner, *, clock, authority_read, opening_at, history_client,
+                   coverage_read, risk_read, quant_read=None):
+    """Supply read_once() to 4.5 bind_dynamic_readers, disabled until explicitly bound.
+
+    opening_at is the ledger opening event time. history_client is the existing
+    same-UID read-only Spot client. coverage_read(owner, cut) supplies independent
+    eligibility, settlement, UM attribution and manual redemption proofs.
+    risk_read(owner, native, history) must bind the exact resulting digests.
+    Neither proof is inferred from balances. Clock is UTC epoch milliseconds.
+    """
+    if quant_read is None:
+        from .brokers.binance_spot_execution import quant_configuration
+        quant_read = quant_configuration
+    _require(type(owner) is list and len(owner) == 2 and type(owner[0]) is int and owner[0] > 0
+             and isinstance(owner[1], str) and owner[1] and type(opening_at) is int
+             and isinstance(history_client, BinanceReadonlyClient)
+             and history_client.config.account_id == owner[1] and history_client.config.https_connect_port)
+    scope = owner.copy()
+
+    def read_once():
+        try:
+            cut = clock()
+            auth = deepcopy(authority_read(scope.copy(), cut))
+            _require_authority(scope, auth, cut)
+            _require(auth["funding_mode"] == MANUAL_PREFUND and auth["source"] == MANUAL_PREFUND_SOURCE
+                     and auth["operations"] == list(ORDER_OPERATIONS)
+                     and 0 < cut - opening_at <= MAX_CHUNK_MS)
+            config = quant_read()
+            _require(config.account_id == scope[1] and config.https_connect_port
+                     and config.https_connect_port == history_client.config.https_connect_port)
+            batch_id = fingerprint([scope, cut, auth["policy_ref"], auth["authorization_ref"]])
+            proof = deepcopy(coverage_read(scope.copy(), cut))
+            _bind(proof, "4.1", scope, clock(), auth["policy_ref"], auth["authorization_ref"])
+            _require(proof["owner"] == scope and proof["observed_at"] == cut
+                     and proof["policy_ref"] == auth["policy_ref"]
+                     and proof["authority_ref"] == auth["authorization_ref"]
+                     and proof["um_exclusive"] is True and proof["settled_complete"] is True
+                     and proof["inflight"] is False and proof["region_product_eligible"] is True)
+            _require(proof["settled_at"] == cut and proof["history_complete"] is True
+                     and proof["orders_complete"] is True and proof["position_complete"] is True
+                     and proof["credential_source"] == "BINANCE_QUANT"
+                     and proof["credential_source_verified"] is True and proof["connect_reachable"] is True
+                     and isinstance(proof["manual_redemptions"], list))
+
+            def history():
+                verify_spot_identity(history_client.get("/api/v3/account", {"omitZeroBalances":"true"}), scope[1])
+                return collect_interval(history_client, opening_at, cut)
+
+            with ThreadPoolExecutor(max_workers=len(_ROUTES)+1) as pool:
+                pages = pool.submit(history)
+                jobs = {key: pool.submit(_capture, config, key, clock, cut, scope, batch_id) for key in _ROUTES}
+                receipts = {key: job.result() for key, job in jobs.items()}
+                source = dict(owner=scope, start=opening_at, end=cut, pages=pages.result(),
+                              complete=True, um_exclusive=True, manual_redemptions=proof.pop("manual_redemptions"))
+            proof.update(batch_id=batch_id, receipts_digest=fingerprint(receipts), history_digest=fingerprint(source))
+            batch = dict(coverage=proof, history=source, receipts=receipts)
+            native = _project(scope.copy(), auth, batch, clock())
+            risk = deepcopy(risk_read(scope.copy(), native, deepcopy(source)))
+            _bind(risk, "4.5", scope, clock(), auth["policy_ref"], auth["authorization_ref"])
+            _require(risk["risk_passed"] is True and risk["m6_pending"] is False
+                     and risk["native_at"] == cut and risk["observed_at"] >= cut
+                     and risk["history_digest"] == proof["history_digest"]
+                     and risk["receipts_digest"] == proof["receipts_digest"])
+            _require_authority(scope, auth, clock())
+            _require(auth == authority_read(scope.copy(), clock()))
+            _require(0 <= clock() - cut <= 2000)
+            return batch | {"risk": risk}
+        except (LookupError, TypeError, ArithmeticError, AttributeError, OSError, ValueError, RuntimeError):
+            raise ValueError("S2_NATIVE_SOURCE_UNVERIFIED") from None
+
+    return read_once
