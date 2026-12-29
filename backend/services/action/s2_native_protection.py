@@ -1,4 +1,4 @@
-"""OFF inspection of already journaled S2 shorts through the existing native GET paths."""
+"""Read scoped S2 shorts through the original native GET paths. No writes."""
 from decimal import Decimal
 
 from .s2_astar import METHOD
@@ -35,7 +35,7 @@ def _read_leg(client, factory, owner, leg):
                        trigger_price=parent["triggerPrice"], basis=parent["workingType"])
 
 
-def bind_position_reader(factory, *, clock, config_read=None, transport=None):
+def bind_position_reader(factory, *, clock, config_read=None, transport=None, servicing=False):
     """Only called for a journaled, accepted entry. No claim writes or replay."""
     from .brokers.binance_s2_execution import S2NativeExecution, ALGO, ORDER
     from .brokers.binance_spot_execution import quant_configuration
@@ -80,9 +80,17 @@ def bind_position_reader(factory, *, clock, config_read=None, transport=None):
         if any(not Decimal(p["positionAmt"]).is_finite() for p in account):
             raise ValueError("S2_NONFINITE_POSITION")
         scoped = [p for p in account if Decimal(p["positionAmt"]) != 0]
-        if (len(scoped) != 1 or scoped[0]["symbol"] != symbol or scoped[0]["positionSide"] != "SHORT"
-                or not Decimal(scoped[0]["positionAmt"]) < 0 or not number(scoped[0]["isolatedWallet"], positive=True)):
-            raise ValueError("S2_UNATTRIBUTED_POSITION")
+        working_flat = (servicing is True and not scoped and group == [origin]
+                        and len(orders) == 1 and orders[0]["state"] == "NEW"
+                        and not number(orders[0]["filled"]) and not orders[0]["first_fill"])
+        if working_flat:
+            quantity = "0"
+        else:
+            if (len(scoped) != 1 or scoped[0]["symbol"] != symbol or scoped[0]["positionSide"] != "SHORT"
+                    or not Decimal(scoped[0]["positionAmt"]) < 0
+                    or not number(scoped[0]["isolatedWallet"], positive=True)):
+                raise ValueError("S2_UNATTRIBUTED_POSITION")
+            quantity = str(-Decimal(scoped[0]["positionAmt"]))
         # The account must have no other outstanding native references.
         for conditional, batch in ((False, normal), (True, algo)):
             ids = ("clientAlgoId","algoId") if conditional else ("clientOrderId","orderId")
@@ -95,9 +103,18 @@ def bind_position_reader(factory, *, clock, config_read=None, transport=None):
         if registry(owner, key) != (origin, group) or not 0 <= clock() - start <= 2000:
             raise ValueError("S2_POSITION_CUT_CHANGED")
         legs = {r["action"] for r in orders if r["action"] == "ENTRY" or r["state"] == "NEW"}
+        state = "VERIFIED" if legs == {"ENTRY","STOP","TAKE"} else "FAILED"
+        # Only never-attempted legs can be initialized. Never retry a failed,
+        # cancelled, triggered or ambiguous protection as a missing first leg.
+        entry, = [r for r in orders if r["action"] == "ENTRY"]
+        if (servicing is True and legs in ({"ENTRY"}, {"ENTRY","STOP"})
+                and len(group) == len(legs) and all(r["state"] == "ACCEPTED" for r in group)
+                and (working_flat or (entry["state"] in {"FILLED","PARTIALLY_FILLED","CANCELED","EXPIRED"}
+                                      and number(quantity, positive=True) == number(entry["filled"])
+                                      and entry["first_fill"] is not None))):
+            state = "PENDING"
         return dict(owner=owner, entry_key=key, method=METHOD, journal_digest=fingerprint(group),
                     complete=True, exclusive=True, history_complete=True, inflight=False, observed_at=start,
-                    orders=orders, reduced="0", quantity=str(-Decimal(scoped[0]["positionAmt"])),
-                    trigger=None, protect_state="VERIFIED" if legs == {"ENTRY","STOP","TAKE"} else "FAILED")
+                    orders=orders, reduced="0", quantity=quantity, trigger=None, protect_state=state)
 
     return snapshot
