@@ -244,6 +244,10 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
             opening, flows, inventory, account=owner[1], cash_total=wallet["spot"], now=at,
             earn_principal=earn, earn_spot_rewards=rewards)
         if _batch is not None:
+            risk = _batch["risk"]
+            if "m6_target_digest" in risk and (risk["m6_events_digest"] != fingerprint([asdict(e) for e in events])
+                    or number(risk["m6_cash"]) != spot + earn):
+                raise ValueError("S2_M6_TARGET_NOT_RECONCILED")
             # Flat first funding only. A gift or other strategy's UM cannot
             # be assigned by subtracting a guessed amount from native free.
             owned = prefunded_cash(events, as_of=at)
@@ -372,3 +376,105 @@ def bind_dynamic_readers(factory, owner, *, clock, read_once):
             raise ValueError("S2_DYNAMIC_SOURCE_INCOMPLETE") from exc
 
     return dict(native_read=native_read, allocation_read=allocation_read)
+
+
+def bind_risk_read(factory, owner, *, clock, current):
+    """4.1 bind_read_once risk_read hook. current is a trusted local read of the
+    existing S2 risk verdict and holds, never a portfolio diagnostic or request.
+    Missing independent evidence cannot be inferred from venue permission.
+    """
+    from .m6_execution_job import opportunity_now
+    from .s2_runtime import m6_priority
+
+    bound = owner.copy()
+
+    def risk_read(scope, native, history):
+        at = native["observed_at"]
+        if (scope != bound or history["owner"] != bound or history["end"] != at
+                or native["history_digest"] != fingerprint(history)
+                or native["inflight"] is not False or native["occupied_s2"] != {}):
+            raise ValueError("S2_RISK_SOURCE_MISMATCH")
+        _bind(native, "4.1", bound, clock(), native["policy_ref"], native["authority_ref"])
+        opening, chain, inventory, _, rewards, _, _ = _ledger(factory, bound, flat=True)
+        if history["start"] != opening["event"]["effective_at"] or chain[0] > at:
+            raise ValueError("S2_RISK_LEDGER_CLOCK")
+        # No online read_risk_context here: portfolio diagnostics do not
+        # qualify an independent short and may fetch market data.
+        if not callable(current):
+            raise ValueError("S2_RISK_UNBOUND")
+        source = current(bound.copy(), at)
+        _bind(source, "4.5", bound, clock(), native["policy_ref"], native["authority_ref"])
+        if (source["observed_at"] != at or source["risk_passed"] is not True
+                or source.get("receipts_digest", native["receipts_digest"]) != native["receipts_digest"]
+                or source.get("history_digest", native["history_digest"]) != native["history_digest"]
+                or source["m6_pending"] is not False):
+            raise ValueError("S2_RISK_UNQUALIFIED")
+        risk = {key: source[key] for key in (
+            "schema", "issuer", "owner", "method", "policy_ref", "authority_ref", "complete",
+            "observed_at", "risk_passed", "m6_pending")}
+        risk.update(native_at=at, receipts_digest=native["receipts_digest"],
+                    history_digest=native["history_digest"], checkpoint_digest=chain[1],
+                    inventory_receipt_sha256=inventory["receipt_sha256"],
+                    opening_evidence_sha256=opening["receipt_sha256"],
+                    occupied_s2=native["occupied_s2"], withheld=str(number(source["withheld"])),
+                    m6_reserved=str(number(source["m6_reserved"])))
+        if (source.get("m6_gap_status") == "UNKNOWN"
+                or (source.get("m6_gap_status") == "KNOWN" and source.get("m6_gap") is None)):
+            raise ValueError("S2_M6_GAP_UNKNOWN")
+        opportunity = opportunity_now(at)
+        if opportunity:
+            risk.update(_current_m6(factory, bound, opportunity, at, native, source, inventory, rewards))
+        elif m6_priority(at, "0", False):
+            raise ValueError("S2_MONTH_OPEN_PRIORITY")
+        elif "m6_gap" in source:
+            # A current known shortage is never erased by the calendar.
+            if source["m6_gap"] is None and source.get("m6_gap_status") == "NOT_DUE":
+                risk.update(m6_gap=None, m6_gap_status="NOT_DUE")
+            else:
+                risk.update(m6_gap=str(number(source["m6_gap"])), m6_gap_status="KNOWN")
+        else:
+            risk.update(m6_gap=None, m6_gap_status="NOT_DUE")
+        _bind(risk, "4.5", bound, clock(), native["policy_ref"], native["authority_ref"])
+        return risk
+
+    return risk_read
+
+
+def _current_m6(factory, owner, opportunity, at, native, source, inventory, rewards):
+    """Only the active five-minute opportunity. No future signal or dispatch."""
+    from .m6_signal_job import read_frozen
+    from .m6_monthly import current_target, net_principal
+    from .spot_sizing import calculate_intent
+    from dataclasses import replace
+
+    with factory() as session, session.no_autoflush:
+        signal = read_frozen(session, *owner, opportunity)
+    if signal is None:
+        raise ValueError("S2_CURRENT_M6_NOT_FROZEN")
+    evidence = source["m6_evidence"]
+    snapshot, limits = evidence["snapshot"], evidence["bounded_limits"]
+    events = evidence["capital_events"]
+    if (snapshot.account != owner[1] or snapshot.observed_at != at or snapshot.pending
+            or number(snapshot.allocated_btc) != inventory["allocated_btc"]
+            or limits.policy_ref != native["policy_ref"] or evidence["risk_result"].passed is not True
+            or number(snapshot.account_free_usdt) != number(native["wallet_settled"]["spot"])):
+        raise ValueError("S2_CURRENT_M6_MISMATCH")
+    target = current_target(signal, snapshot, net_external_principal=net_principal(events, as_of=at),
+                            now=at, s2_prefunded=prefunded_cash(events, as_of=at))
+    if target["signal"] is None:
+        raise ValueError("S2_CURRENT_M6_UNKNOWN")
+    # Only sizing arithmetic on already qualified inputs. No order object
+    # leaves this function; the scheduler retains its month-opening hold.
+    result = calculate_intent(target["signal"], replace(snapshot, account_free_usdt=snapshot.cash_total),
+                              evidence["quote"], limits, at, reserve_sell_fee=True)
+    if result["reason"] not in {"AT_TARGET", "INTENT_ONLY"}:
+        raise ValueError("S2_CURRENT_M6_SIZE_UNKNOWN")
+    reserve = number(result["intent"]["reserve_usdt"]) if result["intent"] else number(0)
+    held = max(number(source["m6_reserved"]), reserve)
+    spot = number(snapshot.account_free_usdt) - number(rewards)
+    if spot < 0:
+        raise ValueError("S2_M6_REWARD_MISMATCH")
+    gap = max(number(0), held - spot, number(source.get("m6_gap", "0")))
+    return dict(m6_reserved=str(held), m6_gap=str(gap), m6_gap_status="KNOWN",
+                m6_target_digest=target["market_signal_digest"], m6_cash=snapshot.cash_total,
+                m6_events_digest=fingerprint([asdict(e) for e in events]))

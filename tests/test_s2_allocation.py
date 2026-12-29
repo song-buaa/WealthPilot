@@ -352,3 +352,97 @@ def test_flat_native_cannot_clear_an_unresolved_local_claim(dynamic_case, factor
             dict(owner=OWNER, key="entry", state="CLAIMED", action="ENTRY"))))
         session.commit()
     assert entry() is None
+
+
+def test_read_once_actual_pair_without_future_signal(dynamic_case, native_batch, factory, monkeypatch):
+    from backend.services.action import s2_native_source as src
+    from backend.services.action.s2_allocation import bind_dynamic_readers, bind_risk_read
+    from backend.services.broker_sync.binance.client import Configuration, BinanceReadonlyClient
+
+    batch, _, _, _, auth, sub, path = dynamic_case
+    _, _, bodies, coverage, _ = native_batch
+    config = Configuration(OWNER[1], "offline", "unused", 1234)
+    client = BinanceReadonlyClient(config, attempts=1)
+    history = batch["history"]
+    coverage.update(manual_redemptions=history["manual_redemptions"], um_exclusive=True)
+    verdict = {k: batch["risk"][k] for k in (
+        "schema", "issuer", "owner", "method", "policy_ref", "authority_ref", "complete",
+        "observed_at", "risk_passed", "m6_pending", "m6_reserved", "withheld")}
+    calls = []
+
+    def original(route, params):
+        if route == "/api/v3/account":
+            return bodies["spot"]
+        if route == "/sapi/v1/asset/transfer":
+            return history["pages"][params["type"]][0]
+        return []
+
+    def offline(config, method, path, *args, **kwargs):
+        assert method == "GET"
+        key, = [name for name, route in src._ROUTES.items() if path == route]
+        calls.append(key)
+        return 200, {}, canonical(bodies[key]).encode()
+
+    monkeypatch.setattr(client, "get", original)
+    monkeypatch.setattr(src, "connect_spot_transport", offline)
+    monkeypatch.setattr(src, "connect_usdm_transport", offline)
+    clock = lambda: NOW
+    risk = bind_risk_read(factory, OWNER, clock=clock, current=lambda *_: verdict)
+    once = src.bind_read_once(OWNER, clock=clock, authority_read=lambda *_: auth,
+                              opening_at=T, history_client=client, coverage_read=lambda *_: coverage,
+                              risk_read=risk, quant_read=lambda: config)
+    readers = bind_dynamic_readers(factory, OWNER, clock=clock, read_once=once)
+    entry = bind_entry_reader(OWNER, clock=clock, authority_read=lambda *_: auth,
+                              signal_read=lambda *_: ["signal"], **readers)
+    before = path.read_bytes()
+    plans, book = entry(T, NOW)
+    assert sorted(calls) == sorted(src._ROUTES)
+    assert plans == ["signal"] and book["eligible_cash"] == "30" and book["m6_gap"] == "0"
+    verdict.update(m6_gap="2", m6_gap_status="KNOWN")
+    assert entry(T, NOW)[0] == []
+    verdict.update(m6_gap=None, m6_gap_status="UNKNOWN")
+    assert entry(T, NOW) is None
+    verdict.update(m6_gap="0", m6_gap_status="KNOWN")
+    for key in ("risk_passed", "withheld", "m6_reserved", "m6_pending"):
+        value = verdict.pop(key)
+        assert entry(T, NOW) is None
+        verdict[key] = value
+    with factory() as session:
+        assert session.query(AuditLog).count() == 2
+        session.add(AuditLog(event_type=m6_earn.EVENT, payload=canonical(dict(sub, state="ACCEPTED"))))
+        session.commit()
+    assert entry(T, NOW) is None
+    assert path.read_bytes() == before
+
+
+def test_only_current_month_uses_frozen_target_and_original_sizing(factory):
+    from dataclasses import asdict
+    from backend.services.action import m6_signal_job
+    from backend.services.action.m6_monthly import CapitalMovement, METHOD
+    from backend.services.action.risk_engine import RiskCheckResult
+    from backend.services.action.s2_allocation import _current_m6
+    from backend.services.action.spot_sizing import Limits, Quote, Snapshot, number
+    from tests.test_s8_m6_monthly import MONTHS, BASE, WINDOW, signal
+
+    scope = dict(portfolio_id=OWNER[0], account=OWNER[1], opportunity="2027-01-01")
+    native = dict(wallet_settled={"spot": "1"}, policy_ref="a"*64)
+    evidence = dict(snapshot=Snapshot(OWNER[1], "M6", WINDOW, "0", "170", "0", "1", (), True, "100", "0"),
+                    risk_result=RiskCheckResult(passed=True),
+                    quote=Quote(WINDOW, "99", "100", "0.01", "0.01", "0.01", "5", True),
+                    bounded_limits=Limits("a"*64, True, True, False, "170", "170", "0.001", "110", "80", 2000),
+                    capital_events=[CapitalMovement("opening", "OPENING_ALLOCATION", "200", T, True),
+                                    CapitalMovement("s2-prefund:MAIN_UMFUTURE:12", "INTERNAL_TRANSFER", "30", T+4, True)])
+    args = (factory, OWNER, scope["opportunity"], WINDOW, native,
+            dict(m6_evidence=evidence, m6_reserved="0"), dict(allocated_btc=0), 1)
+    with pytest.raises(ValueError, match="CURRENT_M6_NOT_FROZEN"):
+        _current_m6(*args)
+    with factory() as session:
+        saved = dict(scope, observations=MONTHS, signal=asdict(signal()), method=METHOD, known_at=BASE+60000)
+        session.add(AuditLog(event_type=m6_signal_job.EVENT, payload=canonical(saved)))
+        session.commit()
+    result = _current_m6(*args)
+    assert result["m6_gap"] == result["m6_reserved"]
+    assert number(result["m6_reserved"]) == number("100.1")
+    evidence["risk_result"].passed = False
+    with pytest.raises(ValueError, match="MISMATCH"):
+        _current_m6(*args)
