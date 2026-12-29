@@ -407,6 +407,26 @@ def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_
     monkeypatch.setattr(src, "connect_spot_transport", offline)
     monkeypatch.setattr(src, "connect_usdm_transport", offline)
     clock = lambda: NOW
+    from backend.services.action.s2_allocation import flat_current
+
+    flat = bind_risk_read(factory, OWNER, clock=clock, current=flat_current)
+    capture = src.bind_read_once(OWNER, clock=clock, authority_read=lambda *_: auth,
+                                 opening_at=T, history_client=client, coverage_read=lambda *_: coverage,
+                                 risk_read=flat, quant_read=lambda: config)
+    inspect = bind_entry_reader(OWNER, clock=clock, authority_read=lambda *_: auth,
+                                signal_read=lambda *_: [],
+                                **bind_dynamic_readers(factory, OWNER, clock=clock, read_once=capture))
+    _, flat_book = inspect(T, NOW)
+    assert flat_book["risk_passed"] and flat_book["eligible_cash"] == "30"
+    assert flat_book["m6_gap"] == "0" and flat_book["principal"] == "200"
+    assert sorted(calls) == sorted(src._ROUTES)
+    bodies["um"]["assets"][0]["availableBalance"] = "29"
+    assert inspect(T, NOW) is None
+    bodies["um"]["assets"][0]["availableBalance"] = "30"
+    bodies["algo"].append({"open": True})
+    assert inspect(T, NOW) is None
+    bodies["algo"].clear()
+    calls.clear()
     risk = bind_risk_read(factory, OWNER, clock=clock, current=lambda *_: verdict)
     once = src.bind_read_once(OWNER, clock=clock, authority_read=lambda *_: auth,
                               opening_at=T, history_client=client, coverage_read=lambda *_: coverage,
@@ -497,3 +517,57 @@ def test_only_current_month_uses_frozen_target_and_original_sizing(factory):
     evidence["risk_result"].passed = False
     with pytest.raises(ValueError, match="MISMATCH"):
         _current_m6(*args)
+
+
+def test_flat_current_preserves_priority_and_local_holds(dynamic_case, factory, monkeypatch):
+    from backend.services.action import s2_runtime
+    from backend.services.action.models import OrderRecord
+    from backend.services.action.s2_allocation import bind_risk_read, flat_current
+    from backend.services.action.s2_native_reader import _project
+
+    batch, _, _, _, auth, _, _ = dynamic_case
+    native = _project(OWNER, auth, batch, NOW)
+    check = bind_risk_read(factory, OWNER, clock=lambda: NOW, current=flat_current)
+    for key, value in (("non_s2_um_positions", [{}]), ("position_complete", False),
+                       ("wallet_settled", dict(native["wallet_settled"], um="0"))):
+        with pytest.raises(ValueError):
+            check(OWNER, native | {key: value}, batch["history"])
+    with monkeypatch.context() as patch:
+        patch.setattr(s2_runtime, "m6_priority", lambda *_: True)
+        with pytest.raises(ValueError, match="FLAT_RISK"):
+            check(OWNER, native, batch["history"])
+    with factory() as db:
+        db.add(OrderRecord(strategy_id="offline", portfolio_id=OWNER[0], broker_name="binance",
+                           broker_account_id=OWNER[1], status="unknown", symbol="BTCUSDT",
+                           side="BUY", quantity=1))
+        db.commit()
+    with pytest.raises(ValueError, match="LOCAL_ORDER_PENDING"):
+        check(OWNER, native, batch["history"])
+
+
+@pytest.mark.parametrize("case", ["pinned"], indirect=True)
+def test_principal_only_requires_empty_covered_reward_window(case, private_case, factory):
+    from backend.services.action.s2_allocation import verify_manual_redemption
+
+    proof = case[0]["manual_redemptions"][0]
+    source = proof["native"]
+    def verify():
+        return verify_manual_redemption(factory, OWNER, proof, clock=lambda: T+2)
+
+    assert verify()["amount"] == "30"  # no rewardId anywhere
+    source["rewards_complete"] = False
+    with pytest.raises(ValueError, match="REDEMPTION_HISTORY"):
+        verify()
+    source["rewards_complete"] = True
+    del source["rewards"]
+    with pytest.raises(ValueError, match="REWARD_WINDOW"):
+        verify()
+    source["opening"].update(earn_total="200.08", cumulativeRealtimeRewards="0.08")
+    source["rewards"] = []
+    with pytest.raises(ValueError, match="REDEMPTION_RECONCILIATION"):
+        verify()
+    reward = dict(productId="USDT001", asset="USDT", type="REALTIME", rewards="0.02", time=T+2)
+    for row in (reward, dict(reward, rewardId="r1")):
+        source["rewards"] = [row]
+        with pytest.raises(ValueError, match="REWARD_WINDOW"):
+            verify()

@@ -13,7 +13,8 @@ from pathlib import Path
 import re
 
 from backend.services.broker_sync.binance.earn import reconcile_native
-from .models import AuditLog
+from .models import AuditLog, OrderRecord
+from .state_machine import OrderStatus
 
 from . import m6_capital, m6_earn, m6_inventory, m6_legacy, s2_execution
 from .m6_monthly import PREFUND_ROUTES, prefunded_cash
@@ -38,6 +39,10 @@ def _ledger(factory, owner, *, flat=False):
         if flat and any(r["state"] not in s2_execution.FINAL
                         for r in s2_execution.ledger(session, owner).values()):
             raise ValueError("S2_PENDING_CLAIM")
+        if flat and session.query(OrderRecord.id).filter_by(
+                broker_name="binance", broker_account_id=owner[1]).filter(
+                OrderRecord.status.notin_(OrderStatus.TERMINAL)).first():
+            raise ValueError("S2_LOCAL_ORDER_PENDING")
         # Do not rely on the incoming journal_excluded flag alone.
         claimed = set()
         for log in session.query(AuditLog).filter_by(event_type=m6_earn.EVENT):
@@ -123,13 +128,17 @@ def _native_redemption(owner, product, proof, reward_ids):
         raise ValueError("S2_REDEMPTION_RECONCILIATION")
 
 
-def _redeemed(owner, start, end, product, proofs, claimed):
+def _redeemed(owner, start, end, product, proofs, claimed, *, principal_only):
     # Only independently settled redemptions absent from the journal.
     # Redemption moves Earn to Spot. It is never a capital outflow.
     seen = claimed.copy()
     reward_ids = set()
     total = number(0)
     for proof in proofs:
+        # The single-principal decision covers no intervening reward event.
+        # A covered empty window requires no reward identifier.
+        if principal_only and proof["native"].get("rewards") != []:
+            raise ValueError("S2_REDEMPTION_REWARD_WINDOW")
         ref = proof["native_ref"]
         if (not isinstance(ref, str) or not re.fullmatch(r"[1-9][0-9]{0,39}", ref)
                 or ref in seen or not product or proof["product"] != product
@@ -154,7 +163,8 @@ def verify_manual_redemption(factory, owner, proof, *, clock):
     earn, product = view.principal, view.product
     if any(type(proof[k]) is not int for k in ("opening_at", "closing_at")):
         raise ValueError("S2_REDEMPTION_CLOCK")
-    amount = _redeemed(owner, opening["event"]["effective_at"], clock(), product, [proof], claimed)
+    amount = _redeemed(owner, opening["event"]["effective_at"], clock(), product, [proof], claimed,
+                       principal_only=bool(view.evidence))
     if amount > earn or number(proof["before"]["earn"]) != earn:
         raise ValueError("S2_REDEMPTION_PRINCIPAL")
     return {"operation": "REDEEM", "native_ref": proof["native_ref"], "amount": str(amount),
@@ -241,7 +251,8 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
         start = opening["event"]["effective_at"]
         flows = _flows(owner, start, at, history, facts, proofs)
         wallet = native["wallet_settled"]
-        earn -= _redeemed(owner, start, at, product, facts["manual_redemptions"], claimed)
+        earn -= _redeemed(owner, start, at, product, facts["manual_redemptions"], claimed,
+                          principal_only=bool(view.evidence))
         qualified_spot = view.qualified_spot(wallet["spot"])
         spot = qualified_spot - rewards
         if spot < 0 or earn < 0 or earn + number(facts["earn_excluded_rewards"]) != number(wallet["earn"]):
@@ -386,6 +397,33 @@ def bind_dynamic_readers(factory, owner, *, clock, read_once):
     return dict(native_read=native_read, allocation_read=allocation_read)
 
 
+def flat_current(owner, at, *, native, history, inventory):
+    """Explicit first-prefund path after _ledger(flat=True) and 4.1 _project.
+
+    No current order reserve outside M6 priority. This account check alone
+    never qualifies cash: _flows, the exact capital bridge and the UM cap
+    still run before the book can be consumed.
+    """
+    from .s2_runtime import m6_priority
+
+    if (m6_priority(at, "0", False) or inventory["allocated_btc"]
+            or history["complete"] is not True or history["um_exclusive"] is not True
+            or native["venue_observed_at"] != at or native["denomination"] != "USDT"
+            or native["non_s2_um_positions"] != [] or native["transfer_allowed"] is not False
+            or native["withdrawals_enabled"] is not False or native["multi_asset"] is not False
+            or native["credential_source"] != "BINANCE_QUANT"
+            or any(native[k] is not True for k in (
+                "identity_verified", "credential_source_verified", "connect_reachable",
+                "region_product_eligible", "orders_complete", "position_complete",
+                "history_complete", "non_s2_um_excluded", "hedge", "futures_allowed"))
+            or number(native["um_available"], positive=True) != number(native["wallet_settled"]["um"])):
+        raise ValueError("S2_FLAT_RISK_UNQUALIFIED")
+    return dict(schema=native["schema"], issuer="4.5", owner=owner, method=native["method"],
+                policy_ref=native["policy_ref"], authority_ref=native["authority_ref"],
+                complete=True, observed_at=at, risk_passed=True, m6_pending=False,
+                m6_reserved="0", withheld="0", m6_gap=None, m6_gap_status="NOT_DUE")
+
+
 def bind_risk_read(factory, owner, *, clock, current):
     """4.1 bind_read_once risk_read hook. current is a trusted local read of the
     existing S2 risk verdict and holds, never a portfolio diagnostic or request.
@@ -410,7 +448,10 @@ def bind_risk_read(factory, owner, *, clock, current):
         # qualify an independent short and may fetch market data.
         if not callable(current):
             raise ValueError("S2_RISK_UNBOUND")
-        source = current(bound.copy(), at)
+        if current is flat_current:
+            source = flat_current(bound.copy(), at, native=native, history=history, inventory=inventory)
+        else:
+            source = current(bound.copy(), at)
         _bind(source, "4.5", bound, clock(), native["policy_ref"], native["authority_ref"])
         if (source["observed_at"] != at or source["risk_passed"] is not True
                 or source.get("receipts_digest", native["receipts_digest"]) != native["receipts_digest"]
