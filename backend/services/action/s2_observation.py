@@ -1,0 +1,164 @@
+"""Default-off hourly evidence on the existing scheduler, with no execution runtime."""
+from datetime import datetime
+from hashlib import sha256
+import importlib.util
+import json
+import logging
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import time
+
+from app.shared_sqlite import private_file
+from .s2_astar import DETECTOR, HOUR, PARAMETERS, POOL
+from .s2_signal_input import publish_frozen_input, read_frozen_input
+
+LOG = logging.getLogger('uvicorn.error.s2_observe')
+SCOPE = POOL | {"BTC"}
+ROOT = Path.home() / "Library" / "WealthPilotS8"
+SOURCE = ROOT / "r36"
+FOLDER = ROOT / "s2-observe"
+
+
+def milliseconds():
+    return time.time_ns() // 1_000_000
+
+
+def check_dir(folder):
+    info = folder.stat()
+    if (folder.resolve(strict=True) != folder or info.st_uid != os.getuid()
+            or not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700):
+        raise ValueError("S2_OBSERVER_PATH_UNQUALIFIED")
+
+
+def load_detector():
+    """Only the approved detector and its original private environment."""
+    check_dir(SOURCE)
+    check_dir(SOURCE / "hourly")
+    import talib
+    if talib.__version__ != "0.7.0":
+        raise ValueError("S2_INDICATOR_VERSION")
+    path = SOURCE / "strategy.py"
+    for source, digest in ((path, DETECTOR), (SOURCE / "parameters.json", PARAMETERS)):
+        if sha256(private_file(source, 0o600).read_bytes()).hexdigest() != digest:
+            raise ValueError("S2_METHOD_CHANGED")
+    spec = importlib.util.spec_from_file_location("s2_pinned_strategy", path)
+    detector = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(detector)
+    return detector
+
+
+def capture(folder, source, detector, *, decision, clock, sleep):
+    """Capture before the original R3.6 update, never reconstruct earlier signals."""
+    start = clock()
+    if not decision <= start < decision + 120_000 or decision % HOUR:
+        raise ValueError("S2_OBSERVER_PREFIX_LATE")
+    check_dir(folder)
+    check_dir(source)
+    if folder == source:
+        raise ValueError("S2_OBSERVER_PATH_UNQUALIFIED")
+    before = {}
+    for asset in sorted(SCOPE):
+        bars = json.loads(private_file(source / f"{asset}.hours.json", 0o600).read_bytes())
+        detector.validate(bars, 721)
+        if bars[-1]["t"] + HOUR != decision - HOUR:
+            raise ValueError("S2_OBSERVER_PREFIX_STALE")
+        before[asset] = bars
+    captured = clock()
+    if not start <= captured < decision + 120_000:
+        raise ValueError("S2_OBSERVER_PREFIX_LATE")
+    inputs = {}
+    while len(inputs) != len(SCOPE):
+        now = clock()
+        if now < captured or now >= decision + 170_000:
+            raise ValueError("S2_OBSERVER_INCOMPLETE")
+        if now >= decision + 120_000:
+            for asset in sorted(SCOPE - inputs.keys()):
+                path = source / f"{asset}-{decision}.delta.json"
+                try:
+                    item = json.loads(private_file(path, 0o600).read_bytes())
+                except FileNotFoundError:
+                    continue
+                at = datetime.fromisoformat(item["observed"])
+                if at.utcoffset() is None:
+                    raise ValueError("S2_OBSERVER_LOCAL_CLOCK")
+                item["observed"] = int(at.timestamp() * 1000)
+                if not captured <= item["observed"] <= clock():
+                    raise ValueError("S2_OBSERVER_CLOCK_CONFLICT")
+                inputs[asset] = before[asset], item
+        if len(inputs) < len(SCOPE):
+            sleep(max(.1, min(1., (decision + 120_000 - now) / 1000)))
+    return publish_frozen_input(folder, detector, inputs, decision=decision, clock=clock)
+
+
+def indicator_worker():
+    # The host supplies no account, database, proxy, key, paper plan or model input.
+    decision = int(sys.argv[1])
+    capture(FOLDER, SOURCE / "hourly", load_detector(), decision=decision,
+            clock=milliseconds, sleep=time.sleep)
+
+
+def produce():
+    """Run in the original pinned interpreter without changing the app's indicator libraries."""
+    now = milliseconds()
+    decision = now // HOUR * HOUR
+    try:
+        if not 60_000 <= now - decision < 120_000:
+            raise ValueError("S2_OBSERVER_PREFIX_LATE")
+        check_dir(SOURCE)
+        FOLDER.mkdir(mode=0o700, exist_ok=True)
+        check_dir(FOLDER)
+        code = Path(__file__).resolve().parents[3]
+        site = Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+        bootstrap = (
+            "import sys;sys.path.extend(sys.argv[2:]);"
+            "from backend.services.action.s2_observation import indicator_worker;indicator_worker()"
+        )
+        result = subprocess.run(
+            [str(SOURCE / "env/bin/python"), "-I", "-B", "-c", bootstrap, str(decision),
+             str(code), str(code / "backend"), str(site)],
+            cwd=SOURCE, env={"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"},
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=(decision + 180_000 - now) / 1000, check=False,
+        )
+        if result.returncode:
+            raise ValueError("S2_OBSERVER_INPUT_UNKNOWN")
+        LOG.info("component=s2_observe decision=%d code=PUBLISHED", decision)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        LOG.warning("component=s2_observe decision=%d code=PUBLICATION_UNKNOWN", decision)
+
+
+def inspect_hour():
+    """Record qualification and faults independently. Never forward a plan to the broker."""
+    now = milliseconds()
+    decision = now // HOUR * HOUR
+    try:
+        plans = read_frozen_input(FOLDER, decision, now, require_full=True)
+        if not decision + 180_000 <= milliseconds() < decision + 240_000:
+            raise ValueError("S2_OBSERVER_INCOMPLETE")
+        verdict = "CANDIDATE" if plans else "NO_SETUP"
+        LOG.info("component=s2_observe decision=%d code=%s coverage=%d candidates=%d",
+                 decision, verdict, len(SCOPE), len(plans))
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+        verdict = "SOURCE_UNKNOWN"
+        LOG.warning("component=s2_observe decision=%d code=SOURCE_UNKNOWN", decision)
+    try:
+        health = json.loads(private_file(SOURCE / "state/live-health.json", 0o600).read_bytes())
+        stamp = datetime.fromisoformat(health["observed"])
+        if (stamp.utcoffset() is None or not 0 <= now - int(stamp.timestamp()*1000) <= 15_000
+                or health["hard_fault"] is not False or health["storage_ok"] is not True
+                or set(health["live_route"]) != {"market", "public"}):
+            raise ValueError("S2_OBSERVER_FAULT")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        LOG.error("component=s2_observe decision=%d code=STREAM_UNQUALIFIED", decision)
+    return verdict
+
+
+def register_observation(scheduler):
+    """No strategy journal, trading adapter or automatic fallback to a writer."""
+    for fn, minute in ((produce, 1), (inspect_hour, 3)):
+        scheduler.add_job(fn, "cron", minute=minute, second=5, timezone="UTC",
+                          id="s2_observation_" + fn.__name__, replace_existing=True,
+                          max_instances=1, coalesce=True, misfire_grace_time=5)
