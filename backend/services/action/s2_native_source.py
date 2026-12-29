@@ -2,6 +2,7 @@
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from threading import BoundedSemaphore, Event
 from hashlib import sha256
 from hmac import new as hmac_new
 from urllib.parse import urlencode
@@ -34,6 +35,29 @@ def _capture(config, name, clock, start, owner, batch_id):
     _require(status == 200 and at <= end <= start+2000)
     return dict(owner=owner, batch_id=batch_id, start=at, end=end, status=status, method="GET",
                 unfiltered=True, path=route, sha256=sha256(raw).hexdigest(), body_b64=b64encode(raw).decode())
+
+
+def _history(client, account, opening_at, cut, clock, pool):
+    """Authenticate and sync the clock once before the twelve independent GET routes."""
+    _require(client.attempts == 1 and client.retry_after is None and 0 <= clock() - cut < 2000)
+    verify_spot_identity(client.get("/api/v3/account", {"omitZeroBalances":"true"}), account)
+    stopped = Event()
+    slots = BoundedSemaphore(6)
+
+    class Window:
+        def get(self, path, params):
+            with slots:
+                _require(not stopped.is_set() and 0 <= clock() - cut < 2000)
+                try:
+                    page = client.get(path, params)
+                    _require(0 <= clock() - cut <= 2000)
+                    return page
+                except Exception:
+                    stopped.set()
+                    raise
+
+    # No speculative pages, route substitution, retries or cross-cut reuse.
+    return collect_interval(Window(), opening_at, cut, executor=pool)
 
 
 def bind_read_once(owner, *, clock, authority_read, opening_at, history_client,
@@ -75,15 +99,13 @@ def bind_read_once(owner, *, clock, authority_read, opening_at, history_client,
             finish = coverage_read(scope.copy(), cut)
             _require(callable(finish))
 
-            def history():
-                verify_spot_identity(history_client.get("/api/v3/account", {"omitZeroBalances":"true"}), scope[1])
-                return collect_interval(history_client, opening_at, cut)
-
             with ThreadPoolExecutor(max_workers=len(_ROUTES)+1) as pool:
-                pages = pool.submit(history)
                 jobs = {key: pool.submit(_capture, config, key, clock, cut, scope, batch_id) for key in _ROUTES}
+                # The caller verifies UID while native GETs run. Reuse the same
+                # bounded pool for history without blocking a worker on its own jobs.
+                pages = _history(history_client, scope[1], opening_at, cut, clock, pool)
                 receipts = {key: job.result() for key, job in jobs.items()}
-                source = dict(owner=scope, start=opening_at, end=cut, pages=pages.result())
+                source = dict(owner=scope, start=opening_at, end=cut, pages=pages)
             proof = deepcopy(finish(deepcopy(auth), deepcopy(receipts), deepcopy(source)))
             _bind(proof, "4.1", scope, clock(), auth["policy_ref"], auth["authorization_ref"])
             _require(proof["observed_at"] == cut and proof["um_exclusive"] is True
