@@ -347,3 +347,16 @@ def test_retirement_overview_preserves_stored_fx_and_distinguishes_zero_from_abs
     item = third["items"][0]
     assert item["original_amount"] is None and item["registered_amount_cny_minor"] == 1000
     assert {"MANUAL_FX_UNVERIFIED", "ORIGINAL_AMOUNT_UNKNOWN"} <= set(item["issues"])
+
+
+def test_binance_unpriced_balance_preserves_wealth_subtotal_status(wealth_db, monkeypatch):
+    source = wealth_service.portfolio_service.get_summary(1)
+    gap = dict(broker="binance", asset="LDUSDC", valuation="UNKNOWN", market_value_cny=None)
+    source.update(valuation_complete=False, valuation_scope="STORED_KNOWN_AND_LAST_GOOD_SUBTOTAL",
+                  unvalued_assets=[gap])
+    monkeypatch.setattr(wealth_service.portfolio_service, "get_summary", lambda _: source)
+    result = wealth_service.get_summary(1, record_snapshot=False, include_cashflow=False)
+    assert result["valuation_complete"] is False
+    assert result["valuation_scope"] == source["valuation_scope"]
+    assert result["unvalued_assets"] == [gap]
+    assert result["total_assets"] == result["net_worth"] == 1000

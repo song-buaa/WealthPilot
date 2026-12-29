@@ -124,3 +124,15 @@ def test_spot_only_cash_fx_and_public_price_never_extend_to_receipt(session):
     result=read(session)
     assert "spot_usdt_only_cny" not in result["opening"]
     assert "btc_price_reference_only" not in result["opening"]
+
+
+def test_registered_wallet_does_not_promote_observation_subtotal(session):
+    insert(session, 2, T, "cron", earn="12")
+    insert(session, 3, T + timedelta(days=1), "cron", earn="12")
+    raw = json.loads(session.execute(text("select context_json from position_snapshot_runs where id=3")).scalar())
+    raw["binance_valuation"] = {"status": "PARTIAL"}
+    session.execute(text("UPDATE position_snapshot_runs SET context_json=:raw WHERE id=3"), dict(raw=json.dumps(raw)))
+    ref = read(session)
+    assert ref["closing"]["registered_wallets_observed"] is True
+    assert "registered_wallets_observed" not in ref["opening"]
+    assert ref["account_gain"] is None and ref["external_principal"] is None

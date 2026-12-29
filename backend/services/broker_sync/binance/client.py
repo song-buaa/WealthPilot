@@ -160,16 +160,21 @@ def _connect_transport(config, host, method, path, query, headers, timeout):
         conn.close()
 
 
+WALLET_DETAILS = "/sapi/v1/asset/wallet/balance"
+UM_ACCOUNT = "/fapi/v3/account"
+
+
 class BinanceReadonlyClient:
     HOST = "https://api.binance.com"
     PUBLIC = {"/api/v3/time", "/api/v3/ticker/price", "/api/v3/aggTrades", "/api/v3/ticker/24hr", "/api/v3/klines", "/api/v3/ticker/bookTicker", "/api/v3/exchangeInfo"}
-    SIGNED = {"/api/v3/account", "/api/v3/account/commission", "/api/v3/myTrades", "/api/v3/openOrders"} | HISTORY_PARAMS.keys() | EARN_PARAMS.keys() | {HELD_CREDIT_PATH}
+    SIGNED = {"/api/v3/account", "/api/v3/account/commission", "/api/v3/myTrades", "/api/v3/openOrders"} | HISTORY_PARAMS.keys() | EARN_PARAMS.keys() | {HELD_CREDIT_PATH, WALLET_DETAILS, UM_ACCOUNT}
 
     def __init__(self, config, *, transport=None, clock=time.time, sleep=time.sleep, timeout=6, attempts=2):
         self.config = config
         self.transport = transport or self._send
         self.clock, self.sleep = clock, sleep
         self.timeout, self.attempts = timeout, attempts
+        self.owner_verified = False
         self.offset_ms = None
         self.retry_after = None
         self.held_flexible_candidates = frozenset()
@@ -183,6 +188,10 @@ class BinanceReadonlyClient:
         return cls(Configuration("", "", "", connect_port()), timeout=timeout, attempts=1)
 
     def _send(self, path, query, headers):
+        if path == UM_ACCOUNT:
+            if not self.config.https_connect_port:
+                raise ValueError("BINANCE_CONNECTION_UNAVAILABLE")
+            return connect_usdm_transport(self.config, "GET", UM_ACCOUNT, query, headers, timeout=self.timeout)
         if self.config.https_connect_port is not None:
             return self._send_via_connect(path, query, headers)
         # urllib's non-debug transport does not log authenticated request URLs.
@@ -265,6 +274,7 @@ class BinanceReadonlyClient:
 
     def get(self, path, parameters=None):
         if path == "/api/v3/account":
+            self.owner_verified = False
             self.held_flexible_candidates = frozenset()
             self.verified_flexible_underlyings.clear()
             self._listed_flexible_ids.clear()
@@ -282,10 +292,14 @@ class BinanceReadonlyClient:
             "/api/v3/ticker/24hr": {"symbol"}, "/api/v3/ticker/bookTicker": {"symbol"},
             "/api/v3/exchangeInfo": {"symbol"},
             "/api/v3/klines": {"symbol", "interval", "limit", "startTime", "endTime"},
+            WALLET_DETAILS: {"needBalanceDetail"}, UM_ACCOUNT: set(),
             HELD_CREDIT_PATH: {"asset", "startTime", "endTime", "limit"},
             **HISTORY_PARAMS,
             **EARN_PARAMS,
         }[path]
+        if path in {WALLET_DETAILS, UM_ACCOUNT} and (
+                not self.owner_verified or params != ({"needBalanceDetail":"true"} if path == WALLET_DETAILS else {})):
+            raise ValueError("BINANCE_PARAMETER_REJECTED")
         if path == HELD_CREDIT_PATH:
             self._authorize_held_payout(params, allowed)
         if (set(params) - allowed or (path in HISTORY_PARAMS and not _valid_history_parameters(path, params))
@@ -381,6 +395,7 @@ class BinanceReadonlyClient:
                 verify_spot_identity(data, self.config.account_id)
                 from .earn import receipt_assets
                 self.held_flexible_candidates = receipt_assets(data)
+                self.owner_verified = True
             if path in {EARN_PREFIX+"position", EARN_PREFIX+"list"} and params["asset"] in self.held_flexible_candidates:
                 asset = params["asset"]
                 self._linked_payouts.pop(asset, None)

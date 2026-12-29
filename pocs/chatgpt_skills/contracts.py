@@ -34,6 +34,9 @@ class Details(BaseModel):
     items: list[dict]
     accounts: list[dict] = Field(default_factory=list)
     portfolio_summary: dict | None = None
+    valuation_complete: Literal[False] | None = None
+    valuation_scope: Literal["STORED_KNOWN_AND_LAST_GOOD_SUBTOTAL"] | None = None
+    unvalued_assets: list[dict] | None = None
     sources: dict[str, str] = Field(default_factory=dict)
     snapshot_id: str | None = None
     data_quality: dict | None = None

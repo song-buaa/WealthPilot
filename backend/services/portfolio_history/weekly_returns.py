@@ -179,6 +179,10 @@ def inventory(session, run):
 
 
 def spot_value(session, run):
+    # A cross-wallet position is not a Spot leg. Its quantities already include
+    # Earn and possibly USD-M; the old deposit-only bridge cannot qualify it.
+    if run and "binance_valuation" in json.loads(run.context_json):
+        raise ValueError("SPOT_SCOPE")
     values = {}
     for h in inventory(session, run):
         if not h.quantity:

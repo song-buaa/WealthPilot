@@ -75,3 +75,77 @@ def test_manual_guojin_partial_mark_does_not_claim_six_account_total(monkeypatch
     assert assets.guojin_mark(session, 1, owner, date(2026, 12, 19)).amount == 170
     holding.symbol = ""
     assert assets.guojin_mark(session, 1, owner, date(2026, 12, 19)) is None
+
+
+def test_bound_native_wallet_mark_counts_underlying_once_and_never_establishes_spot_principal(monkeypatch):
+    import json
+    import pytest
+    from backend.services.portfolio_history.weekly_returns import spot_value
+
+    seen = "2026-12-18T15:58:00Z"
+    assets_by_coin = {
+        "USDT": dict(spot_quantity="1", earn_quantity="8", um_equity="2", quantity="11", price="1"),
+        "BTC": dict(spot_quantity="0.1", earn_quantity=".2", um_equity="0", quantity=".3", price="100"),
+        "USDC": dict(spot_quantity="0", earn_quantity="3", um_equity="0", quantity="3", price=".98"),
+    }
+    for item in assets_by_coin.values():
+        item.update(observed_at=seen, source_status="RECONCILED", price_as_of=seen, quote_asset="USDT")
+    native = dict(schema="wp.binance.valuation.v1", status="RECONCILED", assets=assets_by_coin,
+                  scope="REGISTERED_WALLETS", receipt_basis="REFERENCE_ONLY", positions_counted_once=True)
+    meta = dict(source="binance_spot_account", complete=True, binance_valuation=native,
+                asset_price_times={asset+":CRYPTO": dict(pair=asset+"USDT", price_as_of=seen,
+                    age_at_validation_ms=18000) for asset in ("BTC", "USDC")},
+                balance_inventory=[dict(asset="LDBTC", quantity="1200")])
+    run = SimpleNamespace(id=8, account_id="fixture", broker="binance", sync_source="api",
+                          finished_at=datetime(2026, 12, 18, 15, 59))
+    items = [SimpleNamespace(symbol=a+":CRYPTO", raw_symbol=a, quantity=Decimal(v["quantity"]),
+                              current_price=Decimal(v["price"]), currency="USDT")
+             for a, v in assets_by_coin.items()]
+
+    class Bound:
+        def filter_by(self, **kwargs):
+            assert kwargs == dict(run_id=8, account_id="fixture", broker="binance")
+            return items
+        def first(self):
+            return run
+
+    session = SimpleNamespace(query=lambda *_: Bound())
+    monkeypatch.setattr(assets, "runs", lambda *args: Bound())
+
+    def mark():
+        run.context_json = json.dumps(meta)
+        return assets.broker_mark(session, 7, None, "BINANCE_SPOT", ("fixture", None),
+                                  date(2026, 12, 19), lambda day: (day, None, Decimal("7")))
+
+    result = mark()
+    assert result.amount == Decimal("43.94") * 7
+    assert result.categories == {"BTC": 210, "CASH": 77, "OTHER": Decimal("2.94") * 7}
+    assert result.instruments["BTC:CRYPTO"].quantity == Decimal(".3")
+    assert result.evidence_refs == ("Run 8",)
+    assert result.complete
+    with pytest.raises(ValueError, match="SPOT_SCOPE"):
+        spot_value(session, run)
+    native["status"] = "PARTIAL"
+    assert not mark().complete
+    # Last good inventory cannot be used as a current missing wallet.
+    assets_by_coin["BTC"]["earn_quantity"] = None
+    assert mark() is None
+    assets_by_coin["BTC"]["earn_quantity"] = ".2"
+    assets_by_coin["USDT"]["observed_at"] = "2026-12-18T16:00:00Z"
+    assert mark() is None
+    assets_by_coin["USDT"]["observed_at"] = seen
+    assets_by_coin["USDC"]["quantity"] = "6"
+    assert mark() is None
+    assets_by_coin["USDC"]["quantity"] = "3"
+    assets_by_coin["USDC"]["price_as_of"] = "2026-12-18T16:00:00Z"
+    assert mark() is None
+    assets_by_coin["USDC"]["price_as_of"] = seen
+    assets_by_coin["USD"] = dict(spot_quantity="3", earn_quantity="0", um_equity="0", quantity="3", price="1",
+                                 observed_at=seen, source_status="RECONCILED", price_as_of=None, quote_asset="USD")
+    items.append(SimpleNamespace(symbol="CASH-USD:US", raw_symbol="CASH-USD", quantity=Decimal("3"),
+                                 current_price=Decimal(1), currency="USD"))
+    native["status"] = "RECONCILED"
+    with_cash = mark()
+    assert with_cash.amount == result.amount + 21 and with_cash.complete
+    items.append(items[0])
+    assert mark() is None

@@ -569,7 +569,13 @@ def project(session, pid, folder, result):
             bridge_row, flexible = combined_reference(
                 session, pid, *owners['BINANCE_SPOT'], period, raw.events, rates, folder,
                 (document.get("opening_boundary"), document.get("closing_boundary")))
-            if bridge_row:
+            if bridge_row and any(wallet.get(side, {}).get("registered_wallets_observed")
+                                  for side in ("opening", "closing")):
+                # Keep the observation as evidence; do not substitute the
+                # narrower inventory for the registered account.
+                bridge_row = None
+                notes["BINANCE_SPOT"] = "已勾稽现货与活期；合约钱包未纳入该数量桥，整户收益待核"
+            elif bridge_row:
                 estimate, opening['BINANCE_SPOT'], closing['BINANCE_SPOT'] = bridge_row
                 rows.append(estimate)
                 notes.pop('BINANCE_SPOT', None)

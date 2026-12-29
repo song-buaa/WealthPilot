@@ -77,6 +77,8 @@ P1–P5 均 DONE：资产负债查询、明确交易预填链接、单标决策�
 
 Binance Spot 只读接入沿原SyncExecutor → Repository → PositionUpsertService/B2事务 → U0/U1 → 原Web/MCP，不另建同步或财富Owner。UID绑定原Portfolio，BTC现货、原生USD现金与USDT原币分开；账户权限组与Key权限分离，缺报价资产数量/UNKNOWN沿原Run及observed_rows质量投影保留，不写伪零估值；USDT仅用批准美元等值约定，成本与源有效时间缺证保持UNKNOWN。四列nullable快照迁移为原CLI显式stage，默认不启用、不自动DDL。配置、证据、B3/C身份及首次接入边界见[Binance合同](BINANCE_SPOT.md)。实际账户覆盖、同步状态与来源质量以对应 Run 为准。
 
+WP-286 R03 修订同一入口的[钱包估值口径](BINANCE_SPOT.md#登记钱包估值)。原 Spot 库存仍供策略取可用量。账户估值沿同户 [Run 钱包核对](../backend/services/broker_sync/binance/wallet_valuation.py)按底层币种汇总现货、活期及 U 本位净权益，LD 只作凭证。原 MCP 查询按账户引用与全量共用该账本。分类、策略资金归属、期间本金和正式收益仍需各自独立证据。
+
 ## 2. 生产调用关系
 
 ### 统一规划与能力消费

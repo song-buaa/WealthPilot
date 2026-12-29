@@ -3,10 +3,12 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
+import re
 from threading import Lock
 
 _QUOTE_LOCK = Lock()
 
+from . import valid_asset_code
 from .client import EARN_PREFIX, receipt_candidate, verify_spot_identity
 
 
@@ -651,20 +653,24 @@ def period_scope_issue(session, portfolio_id, owner, opening, closing, start, en
     if owner is None:
         return None
     native, _ = owner
-    activated = session.execute(text("SELECT 1 FROM position_snapshot_runs WHERE portfolio_id=:pid "
+    # The original zero-USDT check cannot certify other Flexible products
+    # or USD-M movements. Preserve any earlier, exclusively Spot window.
+    activated = session.execute(text("SELECT max(json_type(context_json,'$.binance_valuation') IS NOT NULL) "
+        "FROM position_snapshot_runs WHERE portfolio_id=:pid "
         "AND broker='binance' AND account_id=:account AND status='success' AND sync_source='api' "
         "AND datetime(finished_at)<datetime(:end) "
-        "AND json_type(context_json,'$.usdt_flexible_observation')='object' LIMIT 1"),
+        "AND (json_type(context_json,'$.usdt_flexible_observation')='object' "
+        "OR json_type(context_json,'$.binance_valuation') IS NOT NULL)"),
         dict(pid=portfolio_id, account=native, end=end.isoformat())).scalar()
     before = read_boundary_reference(session, portfolio_id, owner, opening, start)
     after = read_boundary_reference(session, portfolio_id, owner, closing, end)
-    if not activated and before is None and after is None:
+    if activated is None and before is None and after is None:
         return None
     if any(not value or value.get('status') not in {'OBSERVED', 'OBSERVED_EMPTY'} or
            value.get('earn_native_total') is None or _decimal(value['earn_native_total']) != 0
            for value in (before, after)):
         return 'BINANCE_EARN_BOUNDARY_COVERAGE_UNVERIFIED'
-    if before['run_id'] == after['run_id']:
+    if activated or before['run_id'] == after['run_id']:
         return 'BINANCE_EARN_BOUNDARY_COVERAGE_UNVERIFIED'
     raw = session.execute(text("SELECT context_json FROM position_snapshot_runs WHERE id=:id AND portfolio_id=:pid "
         "AND broker='binance' AND account_id=:account AND status='success' AND sync_source='api'"),
@@ -688,12 +694,62 @@ def period_scope_issue(session, portfolio_id, owner, opening, closing, start, en
     return None
 
 
-def period_rewards(session, portfolio_id, owner, closing, start, end):
-    """Read uniquely identified native rewards from the exact closing Run only.
+def _credited_rewards(obs, asset, start, end, run_id):
+    """One credit per identified provider leg; never use a change in cumulative rewards."""
+    try:
+        page = obs['endpoints']['history/rewardsRecord']
+        rows = page.get('rows')
+        digests = page.get('page_sha256')
+        if (page.get('status') != 'OBSERVED' or not isinstance(rows, list)
+                or not isinstance(digests, list) or not 0 < len(digests) <= 20
+                or len(set(digests)) != len(digests)
+                or any(not isinstance(h, str) or not re.fullmatch('[0-9a-f]{64}', h) for h in digests)):
+            return ()
+        observed = datetime.fromisoformat(page['observed_at'])
+        if observed.tzinfo is None or observed >= end:
+            return ()
+        if asset != 'USDT':
+            # Additional coins require a product actually observed for this
+            # account. Do not bind by a receipt ticker or the name suffix.
+            if (obs.get('scope') != asset + '_FLEXIBLE_ONLY' or obs.get('qualification') != 'OBSERVATION_ONLY'
+                    or page.get('total') != len(rows) or page.get('identity_coverage') != 'UNIQUE_OBSERVED'):
+                return ()
+            position, = obs['endpoints']['position']['rows']
+            product, = obs['endpoints']['list']['rows']
+            if (not position.get("productId") or position["asset"] != asset
+                    or any(x["asset"] != asset or x["productId"] != position["productId"] for x in [product, *rows])):
+                return ()
+            for endpoint in ("position", "list"):
+                inventory = obs["endpoints"][endpoint]
+                stamp = datetime.fromisoformat(inventory["observed_at"])
+                if (stamp.tzinfo is None or stamp >= end or inventory.get("status") != "OBSERVED"
+                        or inventory.get("total") != 1 or not inventory.get("page_sha256")):
+                    return ()
+            window = obs["history_window_ms"]
+            if not all(window["startTime"] <= r["time"] <= window["endTime"] for r in rows):
+                return ()
+        identities, results = set(), []
+        for row in rows:
+            identity = _identity('history/rewardsRecord', row)
+            if not identity or identity in identities:
+                return ()
+            identities.add(identity)
+            if (row.get('asset') != asset or row.get('type') not in {'REALTIME', 'BONUS'}
+                    or row.get('status', 'SUCCESS') not in {'SUCCESS', 'PAID'} or type(row.get('time')) is not int):
+                return ()
+            stamp = datetime.fromtimestamp(row['time']/1000, timezone.utc)
+            if stamp > observed:
+                return ()
+            amount = _decimal(row.get('rewards'))
+            if start <= stamp < end and amount > 0:
+                results.append((identity, stamp, amount, row['type'], run_id, tuple(digests), asset))
+    except (ValueError, TypeError, AttributeError, KeyError, OverflowError, OSError):
+        return ()
+    return results
 
-    The provider's reward ID and credited wallet type are required. No APR,
-    cumulative reward amount, inferred transaction, or anonymous row is posted.
-    """
+
+def period_rewards(session, portfolio_id, owner, closing, start, end):
+    """Read identified, credited native rewards only from the frozen closing Run."""
     from sqlalchemy import text
     reference = read_boundary_reference(session, portfolio_id, owner, closing, end)
     if reference is None or owner is None:
@@ -701,30 +757,15 @@ def period_rewards(session, portfolio_id, owner, closing, start, end):
     raw = session.execute(text("SELECT context_json FROM position_snapshot_runs WHERE id=:id AND portfolio_id=:pid "
         "AND broker='binance' AND account_id=:account AND status='success' AND sync_source='api'"),
         dict(id=reference['run_id'], pid=portfolio_id, account=owner[0])).scalar()
-    obs = json.loads(raw or '{}').get('usdt_flexible_observation', {})
-    page = obs.get('endpoints', {}).get('history/rewardsRecord', {})
-    rows = page.get('rows')
-    if page.get('status') != 'OBSERVED' or not isinstance(rows, list) or not page.get('page_sha256'):
-        return ()
-    try:
-        observed = datetime.fromisoformat(page['observed_at'])
-        if observed.tzinfo is None or observed >= end:
-            return ()
-        identities, results = set(), []
-        for row in rows:
-            identity = _identity('history/rewardsRecord', row)
-            if identity is None or identity in identities:
-                return ()
-            identities.add(identity)
-            if row.get('asset') != 'USDT' or row.get('type') not in {'REALTIME', 'BONUS'} or type(row.get('time')) is not int:
-                return ()
-            stamp = datetime.fromtimestamp(row['time']/1000, timezone.utc)
-            if stamp > observed:
-                return ()
-            amount = _decimal(row.get('rewards'))
-            if start <= stamp < end and amount > 0:
-                results.append((identity, stamp, amount, row['type']))
-    except (ValueError, TypeError, KeyError, OverflowError, OSError):
-        return ()
-    return tuple((identity, stamp, amount, wallet, reference['run_id'], tuple(page['page_sha256']))
-                 for identity, stamp, amount, wallet in results)
+    meta = json.loads(raw or '{}')
+    coins = {'USDT'}
+    scope = meta.get("binance_valuation")
+    if (isinstance(scope, dict) and scope.get("schema") == "wp.binance.valuation.v1"
+            and isinstance(scope.get("assets"), dict)):
+        for coin, leg in scope["assets"].items():
+            if (valid_asset_code(coin) and not receipt_candidate(coin) and isinstance(leg, dict)
+                    and leg.get("source_status") == "RECONCILED"):
+                coins.add(coin)
+    return tuple(fact for coin in sorted(coins)
+                 for fact in _credited_rewards(meta.get(coin.lower()+'_flexible_observation', {}),
+                                               coin, start, end, reference['run_id']))

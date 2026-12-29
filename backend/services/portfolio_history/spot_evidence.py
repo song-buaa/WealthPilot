@@ -101,6 +101,10 @@ def _reference(session, pid, native, book, document, day):
                   unpriced_receipts={a: str(balances[a]) for a in sorted(balances) if a.startswith("LD") and balances[a]},
                   earn_observation=earn, spot_usdt_plus_earn_reference=None,
                   btc_execution_query=(meta.get("history_query") or {}).get("status"))
+    if "binance_valuation" in meta:
+        # The paired Spot/Flexible bridge excludes USD-M even when both
+        # balances are known. Never substitute that narrower result for NAV.
+        result["registered_wallets_observed"] = True
     activity_meta = meta
     if "usdt_flexible_observation" not in meta and result["unpriced_receipts"]:
         result["prior_earn_observation"], activity_meta = _adjacent_earn(
