@@ -48,3 +48,20 @@ def test_failed_receipt_is_not_acknowledged_or_logged_as_delivered(caplog):
     assert len(calls) == 3 and calls[0] == calls[1] == calls[2]
     assert caplog.text.count("S2_HEALTH_DELIVERY_FAILED code=PROTECTION_FAILURE") == 2
     assert "private exception detail" not in caplog.text
+
+
+def test_local_health_projects_only_stable_fields_and_unique_references(monkeypatch):
+    from unittest.mock import Mock
+    from backend.services.action import s2_health_receipt as receipts
+
+    sink = Mock()
+    monkeypatch.setattr(receipts.logging.getLogger("uvicorn.error.s2_health"), "log", sink.log)
+    for code in ("PROTECTION_FAILURE", "PROTECTION_RECONCILIATION_BLOCKED"):
+        receipts.local_health(dict(component="s2_usdm", code=code, severity="ERROR",
+                                   returnable_usdt="private", order="private"))
+    assert len(sink.log.call_args_list) == 2
+    assert len({call.args[-1] for call in sink.log.call_args_list}) == 2
+    assert "private" not in str(sink.log.call_args_list)
+    with pytest.raises(ValueError, match="S2_INVALID_HEALTH_EVENT"):
+        receipts.local_health(dict(component="s2_usdm", code="PROTECTION_FAILURE", severity="INFO"))
+    assert sink.log.call_count == 2

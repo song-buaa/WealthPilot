@@ -167,6 +167,9 @@ def test_host_checks_claims_with_case_absent_and_entries_off(bound, factory, mon
         assert hourly() == "CASE_UNQUALIFIED"
     readers.s2_position_snapshot_read.assert_called_once_with(OWNER, leg["key"])
     assert "PROTECTION_FAILURE" in caplog.text
+    assert sum(record.name == "uvicorn.error.s2_health" and record.levelname == "ERROR"
+               and "code=PROTECTION_FAILURE severity=ERROR event_ref=" in record.getMessage()
+               and record.getMessage().endswith("sink=LOCAL_LOG") for record in caplog.records) == 1
     assert "execution=OFF" in caplog.text
     assert leg["client_id"] not in caplog.text
     assert not hasattr(readers, "s2_private_runtime")

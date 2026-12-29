@@ -1,4 +1,5 @@
-"""In-process S2 health projection. No transport, scheduler, or execution authority."""
+"""Local S2 health projection only. No external transport or execution authority."""
+import logging
 from uuid import uuid4
 
 
@@ -17,6 +18,26 @@ _ALLOWED = {
 }
 
 
+def _project(event):
+    if type(event) is not dict or type(event.get("component")) is not str or event["component"] != "s2_usdm":
+        raise ValueError("S2_INVALID_HEALTH_EVENT")
+    code, severity = event.get("code"), event.get("severity")
+    if (type(code) is not str or type(severity) is not str
+            or code not in _ALLOWED.get(severity, ())):
+        raise ValueError("S2_INVALID_HEALTH_EVENT")
+    return code, severity
+
+
+def local_health(event):
+    """Emit a redacted local marker only. No acknowledgement of human delivery."""
+    code, severity = _project(event)
+    logging.getLogger("uvicorn.error.s2_health").log(
+        getattr(logging, severity),
+        "component=s2_usdm code=%s severity=%s event_ref=%s sink=LOCAL_LOG",
+        code, severity, uuid4().hex,
+    )
+
+
 def isolated_health(receive):
     """Bind one offline receiver for one diagnostic, never a live delivery receipt."""
     if not callable(receive):
@@ -25,12 +46,7 @@ def isolated_health(receive):
     received = set()
 
     def health(event):
-        if type(event) is not dict or event.get("component") != "s2_usdm":
-            raise ValueError("S2_INVALID_HEALTH_EVENT")
-        code, severity = event.get("code"), event.get("severity")
-        if (type(code) is not str or type(severity) is not str
-                or code not in _ALLOWED.get(severity, ())):
-            raise ValueError("S2_INVALID_HEALTH_EVENT")
+        code, severity = _project(event)
         if code in received:
             return
         # Never forward amounts, native identifiers, exception text or free-form fields.
