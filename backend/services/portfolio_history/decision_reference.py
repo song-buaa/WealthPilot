@@ -331,6 +331,21 @@ def project(session, pid, folder, result):
     valid = {(source, ref) for source, refs in source_accounts.items() for ref in refs}
     owners = {src: owner for src, owner in bound_books(session, pid, folder).items()
               if (src, owner[1].account_ref) in valid}
+    # Keep PeriodInputs, account identities, archived B-1 and formal returns byte-stable.
+    from .boundary_selection import select
+    observations = {}
+    selection = {}
+    for label, day in (("opening", period.start), ("closing", period.end)):
+        key = label + "_boundary"
+        retained = document.get(key)
+        chosen, reasons = select(folder, pid, day, retained, owners)
+        selection[label] = {"checks": reasons}
+        if chosen:
+            capture = next(iter(chosen.values()))
+            selection[label].update(capture_digest=capture["evidence_sha256"],
+                                    retained_digest=retained["evidence_sha256"])
+        observations[label] = {source: chosen.get(source, retained) for source in owners}
+
     rates = lru_cache(None)(lambda day: fx(session, pid, owners, day))
     with localcontext() as ctx:
         ctx.prec = 60
@@ -343,9 +358,9 @@ def project(session, pid, folder, result):
         for source in ("IBKR", "TIGER"):
             if source in owners:
                 first = broker_observation(session, pid, source, owners[source],
-                                           document.get("opening_boundary"), period.start)
+                                           observations["opening"][source], period.start)
                 last = broker_observation(session, pid, source, owners[source],
-                                          document.get("closing_boundary"), period.end)
+                                          observations["closing"][source], period.end)
                 persisted_observations[source] = (first, last)
                 if (source == "IBKR" and len(source_accounts[source]) == 1
                         and not any(w.period == period for w in getattr(owners[source][1], "reviewed", ()))):
@@ -545,18 +560,20 @@ def project(session, pid, folder, result):
         earn_reference = {}
         wallet = None
         if 'BINANCE_SPOT' in owners:
+            spot_start = observations["opening"]["BINANCE_SPOT"]
+            spot_end = observations["closing"]["BINANCE_SPOT"]
             from .spot_evidence import wallet_reference
             if len(source_accounts['BINANCE_SPOT']) == 1 and owners["BINANCE_SPOT"][1].account_ref == source_accounts["BINANCE_SPOT"][0]:
                 wallet = wallet_reference(session, pid, *owners['BINANCE_SPOT'], period,
-                    boundaries=(document.get("opening_boundary"), document.get("closing_boundary")))
+                    boundaries=(spot_start, spot_end))
             for label, day in (("opening", period.start), ("closing", period.end)):
                 value = read_boundary_reference(session, pid, owners['BINANCE_SPOT'],
-                    document.get(label + '_boundary'), boundary(day))
+                    observations[label]['BINANCE_SPOT'], boundary(day))
                 if value is not None:
                     earn_reference[label] = value
         spot_scope_incomplete = ('BINANCE_SPOT' in owners and period_scope_issue(
-            session, pid, owners['BINANCE_SPOT'], document.get('opening_boundary'),
-            document.get('closing_boundary'), boundary(period.start), boundary(period.end)) is not None)
+            session, pid, owners['BINANCE_SPOT'], spot_start,
+            spot_end, boundary(period.start), boundary(period.end)) is not None)
         spot_only = next((row for row in rows if row.source == 'BINANCE_SPOT'), None) if spot_scope_incomplete else None
         if spot_scope_incomplete:
             rows = [row for row in rows if row.source != 'BINANCE_SPOT']
@@ -568,7 +585,7 @@ def project(session, pid, folder, result):
             from .flexible_reference import combined_reference
             bridge_row, flexible = combined_reference(
                 session, pid, *owners['BINANCE_SPOT'], period, raw.events, rates, folder,
-                (document.get("opening_boundary"), document.get("closing_boundary")))
+                (spot_start, spot_end))
             if bridge_row and any(wallet.get(side, {}).get("registered_wallets_observed")
                                   for side in ("opening", "closing")):
                 # Keep the observation as evidence; do not substitute the
@@ -852,4 +869,6 @@ def project(session, pid, folder, result):
                                              for k, v in sorted(instruments.items(), key=lambda item: (-item[1], item[0]))],
                "price_contribution_gaps": missing, "formal_evidence_digest": result.evidence_digest,
                "qualification": "REFERENCE_AND_CONDITIONAL_ONLY"}
+    if any(item["checks"] for item in selection.values()):
+        payload["account_selection"] = selection
     return {**payload, "evidence_digest": sha256(canonical(payload)).hexdigest()}
