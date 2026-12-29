@@ -422,6 +422,9 @@ def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_
     import json
 
     doc = json.loads(path.read_bytes())
+    if sub["transfer"]["amount"] == "170":
+        history["manual_redemptions"][0]["native"]["opening"].update(
+            earn_total="200.08", cumulativeRealtimeRewards="0.08")
     doc["manual_redemptions"] = history["manual_redemptions"]
     path.write_text(canonical(doc))
     bodies["um"].update(totalWalletBalance="30", totalOpenOrderInitialMargin="0", totalMaintMargin="0")
@@ -626,6 +629,11 @@ def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_
         assert entry(T, NOW)[1] == book
         row = bodies["earn"]["rows"][0]
         original = row.copy()
+        row.update(totalAmount="170.09", cumulativeRealTimeRewards="0.09")
+        assert inspect(T, NOW) is None
+        row.update(totalAmount="170.11", cumulativeRealTimeRewards="0.11")
+        assert inspect(T, NOW)[1]["eligible_cash"] == "30"
+        row.update(original)
         for cumulative, total in (("1.01", "1.11"), ("1.017", "1.117")):
             bodies["spot"]["balances"][0]["free"] = cumulative
             row.update(cumulativeBonusRewards=cumulative, cumulativeTotalRewards=total, autoSubscribe=False)
@@ -760,8 +768,17 @@ def test_principal_only_requires_empty_covered_reward_window(case, private_case,
         verify()
     source["opening"].update(earn_total="200.08", cumulativeRealtimeRewards="0.08")
     source["rewards"] = []
-    with pytest.raises(ValueError, match="REDEMPTION_RECONCILIATION"):
-        verify()
+    assert verify()["amount"] == "30"
+    assert source["rewards"] == []
+    with pytest.raises(ValueError, match="REDEMPTION_WALLET"):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setitem(source["closing"], "earn_total", "170.10000001")
+            verify()
+    with pytest.raises(ValueError, match="REWARD_WINDOW"):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setitem(source["opening"], "earn_total", "200.11")
+            patch.setitem(source["opening"], "cumulativeRealtimeRewards", "0.11")
+            verify()
     reward = dict(productId="USDT001", asset="USDT", type="REALTIME", rewards="0.02", time=T+2)
     for row in (reward, dict(reward, rewardId="r1")):
         source["rewards"] = [row]
