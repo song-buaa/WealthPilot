@@ -624,6 +624,23 @@ def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_
         allocation = readers["allocation_read"](OWNER, auth, native)
         assert allocation["shared_sleeves"] == dict(spot="0", earn="170", um="30")
         assert entry(T, NOW)[1] == book
+        row = bodies["earn"]["rows"][0]
+        original = row.copy()
+        for cumulative, total in (("1.01", "1.11"), ("1.017", "1.117")):
+            bodies["spot"]["balances"][0]["free"] = cumulative
+            row.update(cumulativeBonusRewards=cumulative, cumulativeTotalRewards=total, autoSubscribe=False)
+            _, next_book = inspect(T, NOW)
+            assert next_book["principal"] == "200" and next_book["eligible_cash"] == "30"
+            assert next_book["available_after_reservations"] == "30"
+        for change in (dict(cumulativeBonusRewards="1.016", cumulativeTotalRewards="1.116"),
+                       dict(cumulativeTotalRewards="1.118"), dict(autoSubscribe=True),
+                       dict(cumulativeBonusRewards="0.9", cumulativeTotalRewards="1.0")):
+            prior = row.copy()
+            row.update(change)
+            assert inspect(T, NOW) is None
+            row.update(prior)
+        row.clear()
+        row.update(original)
         bodies["spot"]["balances"][0]["free"] = "1.01"
         assert entry(T, NOW) is None
         bodies["spot"]["balances"][0]["free"] = "1"
