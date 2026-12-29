@@ -1,13 +1,15 @@
 """Read-only R03 allocation for s2_host.assemble_runtime(allocation_read=...).
 
-Bind a fresh session factory and a private, read-only evidence_read(owner,
-authority, native) callable. It supplies independently verified risk/reserves,
-the complete transfer history since opening and any non-journal redemptions.
+Bind a fresh session factory and clock. The default reader consumes the private
+settlement envelope once, including independently qualified risk and reserves.
+The original explicit reader seam remains available for isolated tests.
 Never bind this to client arguments. No initialization, reconciliation writes,
 network requests, wallet actions or inference of ownership from balances.
 """
 from dataclasses import asdict
 import json
+import os
+from pathlib import Path
 import re
 
 from backend.services.broker_sync.binance.earn import reconcile_native
@@ -154,8 +156,55 @@ def verify_manual_redemption(factory, owner, proof, *, clock):
             "receipt_sha256": fingerprint(proof), "closing_at": proof["closing_at"]}
 
 
-def bind_allocation_read(factory, *, clock, evidence_read, proofs_read=m6_capital.read_prefund_proofs):
-    """Return the existing three-argument allocation_read hook, manual prefund only."""
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("S2_AMBIGUOUS_EVIDENCE")
+    return result
+
+
+def _private_evidence(owner, authority, native):
+    """Consume the Owner-installed 0600 envelope. A transfer alone proves no reserves.
+
+    allocation_evidence is an optional sibling of proofs on the original private
+    envelope. Its absence leaves legacy M6 consumption unchanged and blocks S2.
+    Never source risk, gap or exclusions from caller arguments or cached balances.
+    """
+    from app.shared_sqlite import private_file
+
+    contract = os.environ.get("WEALTHPILOT_SQLITE_CONTRACT")
+    if not contract:
+        raise ValueError("S2_PRIVATE_EVIDENCE_REQUIRED")
+    path = Path(contract).parent / "s2-m6-prefund-settlements.json"
+    doc = json.loads(private_file(path, 0o600).read_bytes(), object_pairs_hook=_unique_fields)
+    if (not isinstance(doc, dict) or doc.get("schema") != "wp.s2.m6-prefund-settlements.v1"
+            or doc.get("owner") != owner or not isinstance(doc.get("proofs"), list)
+            or not doc["proofs"] or not all(isinstance(p, dict) for p in doc["proofs"])):
+        raise ValueError("S2_PRIVATE_SETTLEMENT_REQUIRED")
+    facts = doc.get("allocation_evidence")
+    # The private input contains reserves and source evidence, never a second
+    # principal or sleeve projection that could conflict with the original books.
+    derived = {"capital_events", "capital_complete", "capital_basis", "shared_sleeves", "shared_settled"}
+    if (not isinstance(facts, dict) or derived.intersection(facts) or facts.get("owner") != owner
+            or facts.get("policy_ref") != authority["policy_ref"]
+            or facts.get("authority_ref") != authority["authorization_ref"]
+            or facts.get("native_digest") != fingerprint(native)
+            or facts.get("prefund_settlement_sha256") != fingerprint(doc["proofs"])
+            or not isinstance(facts.get("manual_redemptions"), list)
+            or not isinstance(facts.get("prefund_rows"), list)
+            or not all(isinstance(row, dict) for row in facts["manual_redemptions"] + facts["prefund_rows"])
+            or not isinstance(facts.get("occupied_s2"), dict)):
+        raise ValueError("S2_PRIVATE_ALLOCATION_REQUIRED")
+    return facts, doc["proofs"]
+
+
+def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None):
+    """Inject into assemble_runtime with allocation_read=bind_allocation_read(factory, clock=clock)."""
+    if evidence_read is None and proofs_read is not None:
+        raise ValueError("S2_SPLIT_PRIVATE_SOURCE")
+    if evidence_read is not None and proofs_read is None:
+        proofs_read = m6_capital.read_prefund_proofs
+
     def allocation_read(owner, authority, native):
         now = clock()
         _require_authority(owner, authority, now)
@@ -165,14 +214,20 @@ def bind_allocation_read(factory, *, clock, evidence_read, proofs_read=m6_capita
         _bind(native, "4.1", owner, now, policy, auth)
         at, digest = native["observed_at"], fingerprint(native)
         opening, history, inventory, earn, rewards, product, claimed = _ledger(factory, owner)
-        facts = evidence_read(owner, authority, native)
+        if evidence_read is None:
+            facts, proofs = _private_evidence(owner, authority, native)
+            if (facts["opening_evidence_sha256"] != opening["receipt_sha256"]
+                    or facts["inventory_receipt_sha256"] != inventory["receipt_sha256"]):
+                raise ValueError("S2_M6_LEDGER_MISMATCH")
+        else:
+            facts = evidence_read(owner, authority, native)
+            proofs = proofs_read(*owner)
         _bind(facts, "4.5", owner, clock(), policy, auth)
         if (facts["native_digest"] != digest or facts["native_at"] != at or facts["observed_at"] < at
                 or facts["settled_complete"] is not True or facts["risk_passed"] is not True
                 or facts["m6_pending"] is not False or native["inflight"] is not False):
             raise ValueError("S2_UNQUALIFIED_ALLOCATION_FACTS")
         start = opening["event"]["effective_at"]
-        proofs = proofs_read(*owner)
         flows = _flows(owner, start, at, history, facts, proofs)
         wallet = native["wallet_settled"]
         earn -= _redeemed(owner, start, at, product, facts["manual_redemptions"], claimed)
@@ -185,7 +240,8 @@ def bind_allocation_read(factory, *, clock, evidence_read, proofs_read=m6_capita
         um = number(facts["s2_um_owned"])
         if um > prefunded_cash(events, as_of=at) or number(native["um_available"]) > um:
             raise ValueError("S2_UNATTRIBUTED_UM")
-        if facts["m6_gap"] is None and facts["m6_gap_status"] != "NOT_DUE":
+        if ((facts["m6_gap"] is None and facts["m6_gap_status"] != "NOT_DUE")
+                or (facts["m6_gap"] is not None and facts["m6_gap_status"] != "KNOWN")):
             raise ValueError("S2_M6_GAP_UNKNOWN")
         result = {key: facts[key] for key in (
             "schema", "issuer", "owner", "method", "policy_ref", "authority_ref", "complete",

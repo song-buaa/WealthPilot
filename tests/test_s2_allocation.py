@@ -177,3 +177,76 @@ def test_replay_before_transfer_no_journal_or_cash_grant(case, factory):
     assert entry() is None
     with factory() as session:
         assert session.query(AuditLog).count() == 2
+
+
+@pytest.fixture
+def private_case(case, factory, prefund_receipts, tmp_path, monkeypatch):
+    facts, proofs, sub, _, _ = case
+    auth, native, _ = prefund_receipts
+    for key in ("capital_events", "capital_complete", "capital_basis", "shared_sleeves", "shared_settled"):
+        facts.pop(key)
+    facts.update(prefund_settlement_sha256=fingerprint(proofs), inventory_receipt_sha256=fingerprint([]))
+    doc = dict(schema="wp.s2.m6-prefund-settlements.v1", owner=OWNER, proofs=proofs,
+               allocation_evidence=facts)
+    folder = tmp_path.resolve()
+    monkeypatch.setenv("WEALTHPILOT_SQLITE_CONTRACT", str(folder / "contract.json"))
+    path = folder / "s2-m6-prefund-settlements.json"
+    entry = bind_entry_reader(OWNER, clock=lambda: NOW, authority_read=lambda *_: auth,
+                              native_read=lambda *_: native,
+                              allocation_read=bind_allocation_read(factory, clock=lambda: NOW),
+                              signal_read=lambda *_: ["signal"])
+    return doc, path, lambda: entry(T, NOW), sub
+
+
+def test_private_reader_end_to_end_no_injected_facts(private_case, factory):
+    doc, path, entry, sub = private_case
+    assert entry() is None
+    path.write_text(canonical(doc))
+    path.chmod(0o600)
+    original = path.read_bytes()
+    signals, book = entry()
+    assert signals == ["signal"] and book["principal"] == "200" and book["eligible_cash"] == "30"
+    assert path.read_bytes() == original
+    with factory() as session:
+        assert session.query(AuditLog).count() == 2
+        session.add(AuditLog(event_type=m6_earn.EVENT, payload=canonical(dict(sub, state="ACCEPTED"))))
+        session.commit()
+    assert entry() is None
+
+
+@pytest.mark.parametrize("change", [
+    lambda d: d.pop("allocation_evidence"),
+    lambda d: d["allocation_evidence"].update(shared_settled="999"),
+    lambda d: d.update(owner=[7, "other"]),
+    lambda d: d["proofs"][0].update(native_receipt_sha256="f"*64),
+    lambda d: d["allocation_evidence"].update(inventory_receipt_sha256="0"*64),
+    lambda d: d["allocation_evidence"].update(opening_evidence_sha256="0"*64),
+    lambda d: d["allocation_evidence"].update(native_digest="0"*64),
+    lambda d: d["allocation_evidence"].update(observed_at=NOW-2001),
+    lambda d: d["allocation_evidence"].update(authority_ref="0"*64),
+    lambda d: d["allocation_evidence"].update(policy_ref="0"*64),
+    lambda d: d["allocation_evidence"].update(m6_gap_status="UNKNOWN"),
+    lambda d: d["allocation_evidence"].pop("m6_reserved"),
+    lambda d: d["allocation_evidence"].pop("risk_passed"),
+    lambda d: d["allocation_evidence"].update(m6_pending=True),
+])
+def test_private_evidence_must_match_current_receipts(private_case, change):
+    doc, path, entry, _ = private_case
+    change(doc)
+    path.write_text(canonical(doc))
+    path.chmod(0o600)
+    assert entry() is None
+
+
+def test_private_reader_no_cache_or_permission_fallback(private_case):
+    doc, path, entry, _ = private_case
+    path.write_text(canonical(doc))
+    path.chmod(0o600)
+    assert entry()[0] == ["signal"]
+    path.chmod(0o644)
+    assert entry() is None
+    path.chmod(0o600)
+    path.write_text('{"owner":[],' + canonical(doc)[1:])
+    assert entry() is None
+    path.unlink()
+    assert entry() is None
