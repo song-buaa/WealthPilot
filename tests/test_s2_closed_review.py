@@ -271,6 +271,76 @@ def test_region_original_must_be_verified_and_exactly_scoped(tmp_path, monkeypat
             region_original(OWNER,NOW)
 
 
+
+@pytest.mark.parametrize("fault", ["ok", "owner_missing", "po_changed", "unreviewed", "denied", "uid",
+                                   "future", "stale", "contract", "leverage", "other_case", "revoked",
+                                   "transfer", "wrong_route", "incomplete", "duplicated", "usdm_only", "restricted", "missing_applicability", "key_only"])
+def test_owner_and_bound_gets_need_both_sources(tmp_path, monkeypatch, fault):
+    from base64 import b64encode
+    from hashlib import sha256
+    from backend.services.action import s2_runtime, s2_readiness
+    from backend.services.action.s2_astar import MANUAL_PREFUND, METHOD, POOL
+    from backend.services.action.s2_native_reader import _ROUTES
+    from backend.services.action.spot_sizing import fingerprint
+    from tests.test_s8_s2_astar import eth_contract
+
+    statement = "b"*64
+    auth = dict(account=OWNER[1], portfolio_id=OWNER[0], funding_mode=MANUAL_PREFUND,
+                method=METHOD, policy_ref="a"*64, approval_ref="pm-po-sha256:"+statement,
+                approved_at=T-1, expires_at=NOW+9999, enabled=True)
+    auth["authorization_ref"] = fingerprint(auth)
+    monkeypatch.setattr(s2_runtime, "read_authority", lambda *_: None if fault=="revoked" else auth)
+    batch = fingerprint([OWNER,T,auth["policy_ref"],auth["authorization_ref"]])
+    spot = dict(uid=int(OWNER[1]), accountType="SPOT", canTrade=True)
+    mode = dict(canTrade=True, dualSidePosition=True, multiAssetsMargin=False)
+    rights = dict(enableReading=True,enableFutures=True,enableWithdrawals=False,enableSpotAndMarginTrading=True,
+                  enableInternalTransfer=False,permitsUniversalTransfer=False)
+    venue = dict(symbols=[eth_contract() | dict(symbol=a+"USDT",baseAsset=a) for a in sorted(POOL)])
+    configs = [dict(symbol=a+"USDT",marginType="ISOLATED",leverage=1) for a in sorted(POOL)]
+    if fault=="restricted":mode.update(isRestricted=True)
+    if fault=="denied":mode.update(canTrade=False)
+    if fault=="transfer":rights.update(enableInternalTransfer=True)
+    if fault=="uid":spot.update(uid=888)
+    if fault=="contract":venue["symbols"][0]["status"]="BREAK"
+    if fault=="leverage":configs[0].update(leverage=2)
+    if fault=="duplicated":configs.append(configs[0])
+    packet = {}
+    for k, obj in dict(spot=spot,rights=rights,mode=mode,venue=venue,config=configs).items():
+        body = canonical(obj).encode()
+        packet[k] = dict(batch_id=batch, owner=OWNER, start=T, end=T+1, method="GET",
+                         path=_ROUTES[k], unfiltered=True, status=200,
+                         body_b64=b64encode(body).decode(), sha256=sha256(body).hexdigest())
+    if fault=="future":packet["mode"]["end"]=NOW+1
+    if fault=="wrong_route":packet["rights"]["path"]=_ROUTES["mode"]
+    if fault=="incomplete":packet.pop("venue")
+    if fault=="usdm_only":packet={"mode":packet["mode"]}
+    raw = canonical(packet).encode()
+    scope = dict(owner=OWNER,schema="wp.s2.verified-scope.v2",method=METHOD,venue="BINANCE",
+                 product="USDT_PERPETUAL",disposition="OWNER_CONFIRMED",source="OWNER_AND_NATIVE_GET",
+                 original_sha256=sha256(raw).hexdigest(),captured_at=T,verified_at=T+100,
+                 expires_at=NOW+5000,review_ref="a"*64,authorization_ref=auth["authorization_ref"],
+                 owner_statement_sha256=statement)
+    if fault=="owner_missing":scope.update(disposition="UNKNOWN")
+    if fault=="missing_applicability":scope.update(review_ref="")
+    if fault=="key_only":scope.update(source="VENUE_ORIGINAL")
+    if fault=="po_changed":scope.update(owner_statement_sha256="c"*64)
+    if fault=="other_case":scope.update(authorization_ref="d"*64)
+    if fault=="stale":scope.update(expires_at=NOW)
+    meta=canonical(scope).encode()
+    for name,blob in [("s2-product-original.bin",raw),("s2-product-scope.json",meta)]:
+        path=tmp_path/name
+        path.write_bytes(blob)
+        path.chmod(0o600)
+    monkeypatch.setenv("WEALTHPILOT_SQLITE_CONTRACT",str(tmp_path/"contract"))
+    if fault!="unreviewed":
+        monkeypatch.setenv("WEALTHPILOT_S2_VERIFIED_SCOPE_SHA256",sha256(meta).hexdigest())
+    if fault=="ok":
+        assert s2_readiness.region_original(OWNER,NOW)==raw
+    else:
+        with pytest.raises(ValueError):
+            s2_readiness.region_original(OWNER,NOW)
+
+
 def test_release_unavailable_does_not_construct_runtime(factory,monkeypatch):
     from backend.services.action import s2_manual_host as host, s2_host
     app = SimpleNamespace(state=SimpleNamespace())
@@ -434,7 +504,7 @@ def test_original_private_tick_stays_paused_and_never_calls_venue_in_rehearsal(f
         assert not s2_execution.ledger(db,OWNER)
 
 
-@pytest.mark.parametrize("case_state", ["active","expired","changed","missing","revoked","invalid_time"])
+@pytest.mark.parametrize("case_state", ["active","expired","changed","missing","revoked","invalid_time","initial"])
 def test_scope_before_and_after_claim_with_real_local_guard(factory, dynamic_case, monkeypatch, case_state):
     from backend.services.action.s2_private_evidence import ManualEvidence
     from backend.services.action.s2_manual_host import private_services
@@ -453,6 +523,8 @@ def test_scope_before_and_after_claim_with_real_local_guard(factory, dynamic_cas
     intent = original["intent"]
     intent.update(funding_mode=MANUAL_PREFUND, liquid_cap="30", authority=auth["authorization_ref"],
                   funds_digest="2"*64, wallet_digest="3"*64)
+    if case_state=="initial":
+        native["protect_state"]="PENDING"
     native["journal_digest"] = fingerprint([original])
     with factory() as db:
         db.add(AuditLog(event_type=s2_execution.EVENT, payload=canonical(original)))
@@ -475,34 +547,35 @@ def test_scope_before_and_after_claim_with_real_local_guard(factory, dynamic_cas
     facts=services["position_read"](OWNER,original,after)
     step=service_tick(intent,facts["position"],now=NOW,paused=True,m6_gap="0",managed=True,
                       step=facts["quantity_step"],net_release="0")
-    assert step["operation"] == "EXIT"
+    operation = "STOP" if case_state=="initial" else "EXIT"
+    assert step["operation"] == operation
     payload = intent | dict(quantity=step["params"]["quantity"], sequence=step["sequence"],
                             remaining_short=facts["position"]["position"])
     check=services["qualify"]
     assert release.has_own_risk(NOW)
     assert not services["entries_enabled"](OWNER,after)
-    if case_state not in {"active","expired"}:
-        assert not check(OWNER,payload,"EXIT",after)
+    if case_state not in {"active","expired","initial"}:
+        assert not check(OWNER,payload,operation,after)
         return
-    assert not check(OWNER,payload | {"quantity":"999"},"EXIT",after)
-    key=fingerprint([OWNER,METHOD,intent["sample_id"],"EXIT",payload["sequence"]])
-    reservation=dict(owner=OWNER,key=key,action="EXIT",intent=payload,client_id="s2-"+key[:29],
+    assert not check(OWNER,payload | {"quantity":"999"},operation,after)
+    key=fingerprint([OWNER,METHOD,intent["sample_id"],operation,payload["sequence"]])
+    reservation=dict(owner=OWNER,key=key,action=operation,intent=payload,client_id="s2-"+key[:29],
                      state="CLAIMED",claimed_at=after)
-    assert check(OWNER,payload,"EXIT",after)
+    assert check(OWNER,payload,operation,after)
     with factory() as db:
         db.add(AuditLog(event_type=s2_execution.EVENT,payload=canonical(reservation)))
         db.commit()
     # No command, signed request or transport. The very next validation only.
-    assert check(OWNER,payload,"EXIT",after)
-    assert not check(OWNER,payload,"EXIT",after)
-    assert not check(OWNER,payload,"EXIT",after)
+    assert check(OWNER,payload,operation,after)
+    assert not check(OWNER,payload,operation,after)
+    assert not check(OWNER,payload,operation,after)
     assert not check(OWNER,payload,"ENTRY",after)
     # A new process cannot treat an old pending reservation as this call's own.
     restarted = ManualEvidence(factory, OWNER, clock=clock, readers=readers,
                                snapshot=Mock(side_effect=AssertionError), positions=read)
     assert restarted.has_own_risk(after)
     with pytest.raises(ValueError,match="QUERY_ONLY"):
-        restarted.owner_guard(OWNER, fingerprint(payload),"EXIT",after)
+        restarted.owner_guard(OWNER, fingerprint(payload),operation,after)
     readers.signal_read.assert_not_called()
 
 
@@ -619,3 +692,91 @@ def test_original_restart_never_admits_entries_on_recovery(factory, dynamic_case
     boundary.assert_not_called()
     with factory() as db:
         assert list(s2_execution.ledger(db,OWNER).values()) == ([] if condition=="flat" else [old])
+
+
+@pytest.mark.parametrize("condition", ["new","fresh","late","missing","stray","partial","stop","take_only","failed_stop","unmatched","missing_ref","foreign_order","stale_cut"])
+def test_manual_first_protection_from_native_get(factory, condition):
+    import json
+    from backend.services.action.s2_native_protection import bind_position_reader, ACCOUNT, REGULAR, CONDITIONAL
+    from backend.services.action.brokers.binance_s2_execution import ORDER
+
+    line, _ = exposure()
+    plan = line["intent"]
+    plan.update(quantity=plan["qty"], remaining_short="0")
+    ref = int(line["native_ref"])
+    with factory() as db:
+        db.add(AuditLog(event_type=s2_execution.EVENT,payload=canonical(line)))
+        db.commit()
+    symbol = plan["asset"]+"USDT"
+    position = dict(symbol=symbol, positionSide="SHORT", positionAmt="-"+plan["qty"], isolatedWallet="1")
+    ticket = dict(symbol=symbol, positionSide="SHORT", side="SELL", orderId=ref, status="FILLED",
+                  clientOrderId=line["client_id"], origQty=plan["qty"], price=plan["entry"],
+                  type="LIMIT", timeInForce="GTC", executedQty=plan["qty"])
+    fill = dict(symbol=symbol, positionSide="SHORT", side="SELL", orderId=ref, id=1, qty=plan["qty"],
+                time=NOW, commissionAsset="USDT", commission="0.01")
+    pages = {ORDER:ticket, "/fapi/v1/userTrades":[fill], ACCOUNT:dict(positions=[position]),
+             REGULAR:[], CONDITIONAL:[]}
+    if condition in {"new", "stray"}:
+        ticket.update(status="NEW", executedQty="0")
+        pages["/fapi/v1/userTrades"] = []
+        pages[REGULAR] = [ticket]
+        if condition == "new":
+            pages[ACCOUNT]["positions"] = []
+    if condition == "partial":
+        ticket.update(status="PARTIALLY_FILLED", executedQty="0.001")
+        fill["qty"] = "0.001"
+        position.update(positionAmt="-0.001")
+        pages[REGULAR] = [ticket]
+    if condition in {"stop","take_only","failed_stop"}:
+        from backend.services.action.brokers.binance_s2_execution import ALGO
+        from backend.services.action.spot_sizing import fingerprint
+        action = "TAKE" if condition == "take_only" else "STOP"
+        key = fingerprint([OWNER, plan["method"], plan["sample_id"], action, 1])
+        child = dict(line, key=key, client_id="s2-"+key[:29], native_ref="55",
+                     action=action, intent=plan | dict(sequence=1, remaining_short=plan["qty"]))
+        with factory() as db:
+            db.add(AuditLog(event_type=s2_execution.EVENT,payload=canonical(child)))
+            db.commit()
+        pages[ALGO] = dict(clientAlgoId=child["client_id"], algoId=55, symbol=symbol, side="BUY",
+                           positionSide="SHORT", algoType="CONDITIONAL", quantity=plan["qty"],
+                           algoStatus="CANCELED" if condition=="failed_stop" else "NEW",
+                           closePosition=False, priceProtect=False, triggerPrice=plan[action.lower()],
+                           workingType="CONTRACT_PRICE", orderType="STOP_MARKET" if action=="STOP" else "TAKE_PROFIT_MARKET")
+        pages[CONDITIONAL] = [pages[ALGO]]
+    if condition == "foreign_order":
+        pages[CONDITIONAL] = [dict(symbol=symbol, positionSide="SHORT", clientAlgoId="other", algoId=303)]
+    if condition == "missing_ref":
+        ticket.update(status="NEW", executedQty="0")
+        pages["/fapi/v1/userTrades"] = []
+        pages[ACCOUNT]["positions"] = []
+    if condition == "unmatched":
+        position["positionAmt"]="-0.00000001"
+    if condition == "missing":
+        pages[ACCOUNT]["positions"] = []
+    if condition == "late":
+        fill["time"] = plan["expiry"]
+    calls=[]
+    def get(config, method, route, *args, **kwargs):
+        assert method=="GET" and route in pages
+        calls.append(route)
+        return 200, {}, canonical(pages[route]).encode()
+    config=SimpleNamespace(account_id=OWNER[1], api_secret="offline",
+                           api_key="fixture",https_connect_port=1234)
+    def clock():
+        return NOW + (2001 if condition=="stale_cut" and calls else 0)
+    read=bind_position_reader(factory,clock=clock,config_read=lambda:config,transport=get,servicing=True)
+    from backend.services.action.s2_protection_read import read_position
+    if condition in {"missing", "failed_stop", "missing_ref", "foreign_order", "stale_cut"}:
+        with pytest.raises(ValueError):
+            read(OWNER, line["key"])
+        return
+    snap = read(OWNER, line["key"])
+    if condition in {"stray","unmatched"}:
+        with pytest.raises(ValueError):
+            read_position(OWNER, line, [line], snap, NOW)
+        return
+    siblings = [line,child] if condition in {"stop","take_only"} else [line]
+    verdict = read_position(OWNER, line, siblings, snap, NOW)
+    assert verdict == {"new":"CANCEL_ENTRY", "fresh":"PROTECT_STOP_FIRST",
+                       "partial":"PROTECT_STOP_FIRST", "late":"RECONCILE_ALERT",
+                       "stop":"PROTECT_TAKE", "take_only":"EMERGENCY_CLOSE_ALERT"}[condition]

@@ -213,6 +213,27 @@ def _private_evidence(owner, authority, native):
     return facts, doc["proofs"]
 
 
+def spot_without_bonus(view, observed, row):
+    """Only the pinned subscription: its verified opening bonus counter was zero.
+
+    A new cumulative bonus may explain Spot only if it accounts for the entire
+    unallocated balance. Never add a reward to either principal or available cash.
+    """
+    base = view.qualified_spot(observed)
+    if not view.evidence or not row or not ({"cumulativeBonusRewards", "cumulativeTotalRewards"} & row.keys()):
+        return base  # unchanged strict bridge; no new exclusion without counters
+    bonus = number(row.get("cumulativeBonusRewards"))
+    realtime = number(row["cumulativeRealTimeRewards"])
+    if (row["asset"] != "USDT" or row["productId"] != view.product
+            or bonus < view.spot_withheld or bonus + realtime != number(row.get("cumulativeTotalRewards"))):
+        raise ValueError("S2_BONUS_COUNTER_CONFLICT")
+    extra = bonus - view.spot_withheld
+    if extra and (row["autoSubscribe"] is not False or number(row["collateralAmount"])
+                  or base != view.spot_rewards + extra):
+        raise ValueError("S2_BONUS_SPOT_CONFLICT")
+    return base - extra
+
+
 def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None, _batch=None):
     """Inject into assemble_runtime with allocation_read=bind_allocation_read(factory, clock=clock)."""
     if evidence_read is None and proofs_read is not None:
@@ -233,7 +254,7 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
         if _batch is not None:
             if _batch["risk"].get("principal_evidence_sha256") != view.evidence:
                 raise ValueError("S2_PRINCIPAL_VIEW_CHANGED")
-            facts = _dynamic_facts(owner, native, _batch, opening, history, inventory, product)
+            facts, earn_row = _dynamic_facts(owner, native, _batch, opening, history, inventory, product)
             proofs = m6_capital.read_prefund_proofs(*owner)
         elif evidence_read is None:
             facts, proofs = _private_evidence(owner, authority, native)
@@ -253,7 +274,13 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
         wallet = native["wallet_settled"]
         earn -= _redeemed(owner, start, at, product, facts["manual_redemptions"], claimed,
                           principal_only=bool(view.evidence))
-        qualified_spot = view.qualified_spot(wallet["spot"])
+        qualified_spot = spot_without_bonus(view, wallet["spot"], earn_row if _batch is not None else None)
+        if _batch is not None and view.evidence:
+            last = max(proofs, key=lambda p: p["closing_at"])
+            if (number(wallet["spot"]) < number(last["after"]["spot"])
+                    or (qualified_spot != view.qualified_spot(wallet["spot"])
+                        and "m6_target_digest" in _batch["risk"])):
+                raise ValueError("S2_BONUS_RESERVE_CONFLICT")
         spot = qualified_spot - rewards
         if spot < 0 or earn < 0 or earn + number(facts["earn_excluded_rewards"]) != number(wallet["earn"]):
             raise ValueError("S2_REWARD_OR_PRINCIPAL_CONFLICT")
@@ -356,9 +383,10 @@ def _dynamic_facts(owner, native, batch, opening, history, inventory, product):
     if earn and earn[0]["productId"] != product:
         raise ValueError("S2_EARN_PRODUCT_MISMATCH")
     excluded = number(earn[0]["cumulativeRealTimeRewards"]) if earn else number(0)
-    return dict(facts, native_digest=fingerprint(native), settled_complete=batch["coverage"]["settled_complete"],
-                earn_excluded_rewards=str(excluded), manual_redemptions=source["manual_redemptions"],
-                external_tail_empty=True, prefund_rows=moves, risk_digest=fingerprint(risk))
+    facts.update(native_digest=fingerprint(native), settled_complete=batch["coverage"]["settled_complete"],
+                 earn_excluded_rewards=str(excluded), manual_redemptions=source["manual_redemptions"],
+                 external_tail_empty=True, prefund_rows=moves, risk_digest=fingerprint(risk))
+    return facts, earn[0] if earn else None
 
 
 def bind_dynamic_readers(factory, owner, *, clock, read_once):
