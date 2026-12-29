@@ -492,6 +492,60 @@ def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_
     assert "code=READ_ONLY_BOOK execution=OFF" in caplog.text
     assert sorted(calls) == sorted(src._ROUTES)
     assert not hasattr(host.state, "s2_private_runtime")
+    # A single native group is valid only against this owner's sealed opening
+    # and independent pre-opening spot observation. No new provider calls.
+    from datetime import datetime, timezone
+    from backend.services.broker_sync.models import PositionSnapshotRun as Run
+
+    with factory() as session:
+        Run.__table__.create(session.connection(), checkfirst=True)
+        session.commit()
+    with monkeypatch.context() as patch:
+        group = ["TRD_GRP_987"]
+        patch.setitem(bodies["spot"], "permissions", group)
+        patch.setitem(bodies["rights"], "enableSpotAndMarginTrading", True)
+        assert inspect(T, NOW) is None
+        meta = dict(source="binance_spot_account", source_completeness="SPOT_RESPONSE_ONLY",
+                    permission_semantics="ACCOUNT_TRADING_GROUPS_NOT_API_KEY_SCOPES",
+                    account_permission_groups=group)
+
+        def record(delta, **changes):
+            at = datetime.fromtimestamp((T + delta) / 1000, timezone.utc).replace(tzinfo=None)
+            row = dict(portfolio_id=OWNER[0], account_id=OWNER[1], broker="binance", status="success",
+                       sync_source="api", finished_at=at, context_json=canonical(meta))
+            with factory() as session:
+                session.add(Run(**(row | changes)))
+                session.commit()
+
+        record(-2000, portfolio_id=OWNER[0]+1)
+        record(-2000, account_id="999")
+        record(1)
+        record(-2000, status="failed")
+        assert inspect(T, NOW) is None
+        record(-1000)
+        if sub["transfer"]["amount"] == "170":
+            calls.clear()
+            assert inspect(T, NOW)[1]["eligible_cash"] == flat_book["eligible_cash"]
+            assert sorted(calls) == sorted(src._ROUTES)
+            with monkeypatch.context() as missing:
+                missing.delitem(bodies["rights"], "enableSpotAndMarginTrading")
+                assert inspect(T, NOW) is None
+            for obj, key, wrong in [
+                (bodies["spot"], "permissions", [["TRD_GRP_986"], ["SPOT", *group], [], "SPOT"]),
+                (bodies["spot"], "uid", ["999"]),
+                (bodies["spot"], "accountType", ["MARGIN", "spot"]),
+                (bodies["spot"], "canTrade", [False, 1]),
+                (bodies["rights"], "enableSpotAndMarginTrading", [False, 1, None]),
+                (bodies["rights"], "enableFutures", [False]),
+                (bodies["rights"], "enableWithdrawals", [True]),
+                (bodies["rights"], "permitsUniversalTransfer", [True]),
+            ]:
+                for value in wrong:
+                    with monkeypatch.context() as bad:
+                        bad.setitem(obj, key, value)
+                        assert inspect(T, NOW) is None
+            record(-500, context_json=canonical(dict(meta, account_permission_groups=["TRD_GRP_986"])))
+        assert inspect(T, NOW) is None
     bodies["um"]["assets"][0]["availableBalance"] = "29"
     assert inspect(T, NOW) is None
     bodies["um"]["assets"][0]["availableBalance"] = "30"
