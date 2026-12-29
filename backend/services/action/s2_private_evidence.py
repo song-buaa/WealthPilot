@@ -17,6 +17,7 @@ class ManualEvidence:
         self.readers = readers
         self.snapshot = snapshot
         self.positions = positions
+        self.recovery_only = False
         self._cut = None
         self._receipt = self._plan = self._pending = self._reservation = None
 
@@ -25,7 +26,7 @@ class ManualEvidence:
                 and 0 <= self.clock()-at <= 2000 and bool(region_original(scope, at)))
 
     def approved(self, scope, method, at):
-        if method != METHOD or not self.connected(scope, at):
+        if self.recovery_only or method != METHOD or not self.connected(scope, at):
             return False
         auth = self.readers.authority_read(scope.copy(), at)
         _require_authority(scope, auth, at)
@@ -56,6 +57,51 @@ class ManualEvidence:
             raise ValueError("S2_READBACK_UNSETTLED")
         self._cut = book, source
         return original
+
+    def has_own_risk(self, now):
+        """A restart with journaled risk can never take the flat startup path."""
+        with self.factory() as db, db.no_autoflush:
+            rows = ledger(db, self.owner)
+        active = [r for r in rows.values() if r["state"] not in FINAL]
+        if not active:
+            return False
+        self.recovery_only = True
+        # Unknown results go to the venue's original query-only recovery.
+        # No trade is authorized by registration. New risk stays latched off
+        # even after the last old leg settles, until a new flat startup.
+        for row in active:
+            intent = row["intent"]
+            key = fingerprint([self.owner, METHOD, intent["sample_id"], row["action"], intent["sequence"]])
+            if (intent.get("funding_mode") != MANUAL_PREFUND or intent["owner"] != self.owner
+                    or intent["method"] != METHOD or row["owner"] != self.owner
+                    or row["state"] not in {"CLAIMED", "ACCEPTED"} or row["key"] != key
+                    or row["client_id"] != "s2-"+key[:29] or type(row["claimed_at"]) is not int
+                    or not 0 < row["claimed_at"] <= now
+                    or row["action"] not in {"ENTRY","STOP","TAKE","EXIT","CANCEL_ENTRY","CANCEL_PROTECTION"}):
+                raise ValueError("S2_RESTART_SCOPE_UNVERIFIED")
+        return True
+
+    def original_entry(self, owner, entry, at):
+        """Correlate only the original accepted entry. Never return an entry mandate."""
+        leg, stamp = entry["intent"], entry["claimed_at"]
+        key = fingerprint([owner, METHOD, leg["sample_id"], "ENTRY", 0])
+        if (entry["owner"] != owner or entry["action"] != "ENTRY" or entry["state"] != "ACCEPTED"
+                or leg["owner"] != owner or leg["method"] != METHOD or leg["sequence"] != 0
+                or leg.get("funding_mode") != MANUAL_PREFUND or not entry.get("native_ref")
+                or entry["key"] != key or entry["client_id"] != "s2-"+key[:29]
+                or type(stamp) is not int or stamp > at or not leg["ready"] <= stamp < min(leg["ready"]+60000,leg["expiry"])):
+            raise ValueError("S2_PRIOR_ENTRY_UNVERIFIED")
+        # Read the existing unmodified file again, with the current active
+        # policy and identity. Correlate this entry at its durable claim time;
+        # the only document difference permitted since then is the clock.
+        prior = self.readers.authority_read(owner.copy(), stamp)
+        _require_authority(owner, prior, stamp)
+        if (prior["authorization_ref"] != leg["authority"]
+                or prior["funding_mode"] != MANUAL_PREFUND
+                or prior["operations"] != list(ORDER_OPERATIONS)
+                or not number(leg["liquid_cap"],positive=True) <= number(prior["cap_usdt"],positive=True) <= MANUAL_PREFUND_CAP):
+            raise ValueError("S2_ORIGINAL_MANDATE_CONFLICT")
+        return leg["authority"]
 
     def check_startup(self):
         try:
@@ -183,9 +229,8 @@ class ManualEvidence:
                 raise ValueError("S2_QUERY_ONLY")
             reservation, proof = prior
             self.recheck(rows, owner, digest, action, at, proof["observed_at"], reservation)
-            doc = self.readers.authority_read(owner.copy(), at)
-            _require_authority(owner, doc, at)
-            if doc["authorization_ref"] != proof["authority"]:
+            root = rows[proof["root_key"]]
+            if self.original_entry(owner, root, at) != proof["authority"]:
                 raise ValueError("S2_RECOVERY_AUTHORITY_CHANGED")
             return proof
         for entry in rows.values():
@@ -194,9 +239,7 @@ class ManualEvidence:
             leg = entry["intent"]
             if leg.get("funding_mode") != MANUAL_PREFUND or leg["owner"] != owner or leg["method"] != METHOD:
                 continue
-            read = self.readers.authority_read(owner.copy(), at)
-            _require_authority(owner,read,at)
-            if read["authorization_ref"] != leg["authority"]:
+            if self.original_entry(owner, entry, at) != leg["authority"]:
                 continue
             snapshot = self.positions(owner.copy(), entry["key"])
             step = self.contract_step(owner.copy(), leg["asset"], self.clock())["step"]
@@ -217,7 +260,7 @@ class ManualEvidence:
             else:
                 continue
             if fingerprint(scoped)==digest:
-                proof = dict(authority=leg["authority"], observed_at=fact["at"], recovery_only=True)
+                proof = dict(authority=leg["authority"], observed_at=fact["at"], recovery_only=True, root_key=entry["key"])
                 self._pending = self.recheck(rows,owner,digest,action,at,fact["at"],None), proof.copy()
                 return proof
         raise ValueError("S2_RECOVERY_UNVERIFIED")

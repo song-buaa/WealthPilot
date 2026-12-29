@@ -47,6 +47,8 @@ def private_services(factory, owner, readers, *, clock, batch_read, position_rea
                 and release.connected(bound.copy(), at) is True)
 
     def can_enter(scope, at):
+        if getattr(release, "recovery_only", False) is not False:
+            return False
         try:
             auth = readers.authority_read(scope.copy(), at)
             _require_authority(bound, auth, at)
@@ -150,12 +152,14 @@ def install_private_host(app, factory, portfolio_id, *, enabled=False):
         services = private_services(factory, owner, trusted, clock=obs.milliseconds,
                                     batch_read=release.batch, position_read=exposure, release=release)
         now = obs.milliseconds()
-        if (not release.approved(owner.copy(), METHOD, now)
-                or not services["connection_ready"](owner, now)):
+        if not services["connection_ready"](owner, now):
             raise ValueError("S2_STARTUP_OWNER_UNQUALIFIED")
         # No mutable app.state release object, no independent writer switch.
         # Discard this snapshot before any later scheduled natural decision.
-        release.check_startup()
+        if not release.has_own_risk(now):
+            if not release.approved(owner.copy(), METHOD, now):
+                raise ValueError("S2_STARTUP_CASE_UNQUALIFIED")
+            release.check_startup()
         return bind_quant_runtime(app, factory, owner.copy(), enabled=enabled, **services)
     except (AttributeError, LookupError, TypeError, OSError, ValueError, RuntimeError, ArithmeticError, SQLAlchemyError):
         report_state("S2_HOST_BINDING_UNAVAILABLE", local_health)
