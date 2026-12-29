@@ -4,7 +4,7 @@
 
 ## 4.1 同户原生快照 `native`
 
-共同封套用于两方数据。字段 `schema`、`issuer`（`4.1` 或 `4.5`）、`owner`（私域中原 `[portfolio_id, account]`）、`method`、`policy_ref`、`authority_ref`、`complete`、`observed_at`（UTC 毫秒）。账户、方法与已签独立授权必须完全一致。两份资金观察各自有最长 2 秒时效。
+共同封套用于两方数据。字段 `schema`、`issuer`（`4.1` 或 `4.5`）、`owner`（私域中原 `[portfolio_id, account]`）、`method`、`policy_ref`、`authority_ref`、`complete`、`observed_at`（UTC 毫秒）。账户、方法与已签独立授权必须完全一致。两份资金观察从原生资金采集起共用一个 10 秒窗口。资金历史、余额、分配、钱包和 ENTRY 复核沿用原始截点。10,000 毫秒仍可核验，超出即拒绝，后续读取不能续期。授权和信号到期独立生效，持仓保护、撤单、退出及恢复仍按原 2 秒检查。
 
 |字段|含义|
 |---|---|
@@ -34,7 +34,7 @@
 
 ## 调度、钱包和 4.0 复核
 
-- 钱包 `observe(owner,intent)` 仍使用两秒内同所有者、授权、机会的真实已清 USDT 快照。字段 `owner/authority/sample_id/asset/observed/settled/m6_gap/m6_pending/inflight`，以及 `owned_free_um/owned_free_spot/owned_earn/redeem_quota/transfer_cap/authority_expires`，回流另需 `flat_reconciled`。必须按原资金授权、关联原生唯一标识并回读账实。不因余额静态相同而解除待清状态。
+- 钱包 `observe(owner,intent)` 仍使用同一 10 秒窗口内同所有者、授权、机会的真实已清 USDT 快照。字段 `owner/authority/sample_id/asset/observed/settled/m6_gap/m6_pending/inflight`，以及 `owned_free_um/owned_free_spot/owned_earn/redeem_quota/transfer_cap/authority_expires`，回流另需 `flat_reconciled`。必须按原资金授权、关联原生唯一标识并回读账实。不因余额静态相同而解除待清状态。
 - 4.0 复跑原隔离停止/保护/结果未知用例，新增 `S2_SOURCE_OR_LEDGER_UNAVAILABLE`。状态输出 `component/code/severity`，无账户、委托、金额或凭据。授权的现有告警渠道绑定和收件验收待 PM，隔离测试使用记录器。
 - 当前 4.5 正式期初与 M6 占用缺证时，输出缺证并保持关闭。无账户配置、资金动作、测试订单或生产部署授权在此接口签发。
 
@@ -100,3 +100,7 @@ Owner 候选输入为 SQLite 合同相邻的 0600 s2-m6-prefund-settlements.json
 
 空簿路径沿 4.3 个案、4.1 同批只读账户与历史、4.5 资金归属及 M6 优先检查。在宿主显式提供覆盖、风险、同户只读历史和持仓事实之前保留拒绝。通过仅表示输入可读，执行 OFF。未注册订单消费者，未启用真实资金。
 仅原手动预置可读 PO 限定单笔的链路凭证，由 PM 在私域核原生身份和双腿；私件缺失即拒绝。该笔收益与残差单独排除，独立在途、M6 月初优先权和实际已清合约归属继续核实。原 M6 日志和自动资金路径保留。不得以此替代到账、发起划转或重发申购。
+
+### R03 私域宿主消费和恢复 · 缺原件保持未绑定
+
+沿原 backend.main lifespan 的唯一调度注册点，先检查 PM 受控运行服务及实例身份，再调用 bind_quant_runtime。观察态维持独立，无权限时不得向执行端补默认。沿用原 4.1 账户与产品事实、4.3 时效个案、4.5 本人同户已清风险及原本地白名单收件。手动范围只读资金，不创建资金写者。原有订单未知只查，原仓先恢复，恢复需同链精确归属及可核步长；现有风险不随开仓暂停而消失，未证子腿与费用不作结清。真实交易需独立权限和 PM 正式运行事实，OFF 签收不得代替。

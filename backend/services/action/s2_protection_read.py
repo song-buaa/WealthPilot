@@ -4,7 +4,7 @@ from .s2_execution import FINAL, OPEN, TERMINAL, next_action
 from .spot_sizing import fingerprint, number
 
 
-def read_position(owner, row, siblings, snapshot, now):
+def project_position(owner, row, siblings, snapshot, now):
     """Use a preverified 4.1 position envelope, never the flat-entry projection.
 
     The source must provide exclusive attribution and cumulative entry and
@@ -87,7 +87,12 @@ def read_position(owner, row, siblings, snapshot, now):
     for kind in ("STOP","TAKE"):
         protection = linked.get(kind)
         fact[kind.lower()+"_qty"] = (protection["quantity"] if protection and protection["state"]=="NEW" else "0")
-    return next_action(intent, fact, now=now, paused=True, m6_gap="0")
+    return fact
+
+
+def read_position(owner, row, siblings, snapshot, now):
+    fact = project_position(owner, row, siblings, snapshot, now)
+    return next_action(row["intent"], fact, now=now, paused=True, m6_gap="0")
 
 
 def protection_state(owner, rows, position_read, clock):

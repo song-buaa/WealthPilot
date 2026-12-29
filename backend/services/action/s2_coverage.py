@@ -13,7 +13,7 @@ from . import m6_capital, s2_allocation
 from .m6_monthly import PREFUND_ROUTES, prefunded_cash
 from .s2_astar import METHOD
 from .s2_native_reader import _check_body, _require, _ROUTES, _wallets
-from .s2_owner_inputs import SCHEMA, _require_authority
+from .s2_owner_inputs import FUNDING_WINDOW_MS, SCHEMA, _require_authority
 from .spot_sizing import fingerprint, number
 
 
@@ -133,7 +133,7 @@ def _start(factory, bound, region_read, scope, cut):
         batch_id = fingerprint([bound, cut, auth["policy_ref"], auth["authorization_ref"]])
         _require(all(r["owner"] == bound and r["method"] == "GET" and r["batch_id"] == batch_id
                      and type(r["start"]) is int and type(r["end"]) is int
-                     and cut <= r["start"] <= r["end"] <= cut+2000 for r in receipts.values()))
+                     and cut <= r["start"] <= r["end"] <= cut+FUNDING_WINDOW_MS for r in receipts.values()))
         data = {name: _check_body(receipts[name], path) for name, path in _ROUTES.items()}
         from backend.services.broker_sync.binance.client import verify_spot_identity
         verify_spot_identity(data["spot"], bound[1])

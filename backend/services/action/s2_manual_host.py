@@ -1,0 +1,167 @@
+"""Private composition of existing recovery and manual pre-funding services.
+
+This module never approves an account or creates a risk verdict. Missing
+independent transaction receipts keep the execution schedule unbound.
+"""
+from types import SimpleNamespace
+
+from .s2_astar import METHOD, MANUAL_PREFUND, MANUAL_PREFUND_CAP
+from .s2_execution import ledger
+from .s2_health_receipt import local_health
+from .s2_owner_inputs import FUNDING_WINDOW_MS, _require_authority
+from .s2_protection_read import project_position
+from .s2_runtime import m6_priority
+from .spot_sizing import fingerprint, number
+
+
+def restore_owned(factory, owner, row, snapshot, now):
+    """Only a fully attributed native short may reach the existing exit planner."""
+    with factory() as session, session.no_autoflush:
+        rows = ledger(session, owner)
+    if rows.get(row["key"]) != row:
+        raise ValueError("S2_PLAN_CHANGED_DURING_READ")
+    same = [r for r in rows.values() if r["intent"]["sample_id"] == row["intent"]["sample_id"]]
+    position = project_position(owner, row, same, snapshot, now)
+    position["revision"] = 1 + max(r["intent"]["sequence"] for r in same)
+    step = number(snapshot["quantity_step"], positive=True)
+    if number(position["position"]) % step:
+        raise ValueError("S2_POSITION_STEP_UNVERIFIED")
+    # A missing M6 reading prohibits entries, never suppresses existing protection.
+    # No synthetic release, repayment or wallet operation is supplied.
+    return dict(position=position, m6_gap=None, m6_pending=True, net_release="0",
+                quantity_step=str(step))
+
+
+def private_services(factory, owner, readers, *, clock, batch_read, position_read, release):
+    """Recheck independent host facts at claim and immediately before transport."""
+    from .s2_allocation import bind_dynamic_readers
+
+    bound = owner.copy()
+    if not all(callable(f) for f in (batch_read, position_read, release.connected, release.approved, release.contract_step,
+            release.entry_gate, release.funding_receipt, release.owner_guard, readers.authority_read,
+            readers.signal_read, clock)):
+        raise ValueError("S2_TRUSTED_LOCAL_INPUT_REQUIRED")
+
+    def connected(scope, at):
+        return (type(scope) is list and scope == bound and type(scope[0]) is int and type(at) is int
+                and release.connected(bound.copy(), at) is True)
+
+    def can_enter(scope, at):
+        if getattr(release, "recovery_only", False) is not False:
+            return False
+        try:
+            auth = readers.authority_read(scope.copy(), at)
+            _require_authority(bound, auth, at)
+            return (scope == bound and auth.get("funding_mode") == MANUAL_PREFUND
+                    and number(auth["cap_usdt"], positive=True) <= MANUAL_PREFUND_CAP
+                    and release.entry_gate(bound.copy(), auth["authorization_ref"], at) is True)
+        except (OSError, LookupError, ArithmeticError, TypeError, ValueError, RuntimeError, AttributeError):
+            return False
+
+    def restore(scope, row, at):
+        if scope != bound or row["owner"] != bound or row["intent"].get("funding_mode") != MANUAL_PREFUND:
+            raise ValueError("S2_SCOPE_MISMATCH")
+        snap = position_read(scope.copy(), row["key"])
+        lot = release.contract_step(scope.copy(), row["intent"]["asset"], at)
+        if (lot["owner"] != bound or lot["asset"] != row["intent"]["asset"]
+                or lot["method"] != METHOD or lot["complete"] is not True
+                or type(lot["observed_at"]) is not int or not 0 <= clock()-lot["observed_at"] <= 2000):
+            raise ValueError("S2_PROTECTION_LOT_UNKNOWN")
+        snap = snap | {"quantity_step": lot["step"]}
+        if clock() < at:
+            raise ValueError("S2_CLOCK_REGRESSION")
+        return restore_owned(factory, scope, row, snap, clock())
+
+    def qualify(scope, intent, action, at):
+        if (scope != bound or intent["owner"] != bound or intent["method"] != METHOD
+                or intent.get("funding_mode") != MANUAL_PREFUND
+                or action not in {"ENTRY","CANCEL_ENTRY","CANCEL_PROTECTION","STOP","TAKE","EXIT"}):
+            return False
+        try:
+            if action == "ENTRY":
+                if not can_enter(scope, at):
+                    return False
+                doc = readers.authority_read(scope.copy(), at)
+                if (doc["authorization_ref"] != intent["authority"]
+                        or number(intent["liquid_cap"], positive=True) > number(doc["cap_usdt"], positive=True)
+                        or not intent["ready"] <= at < min(intent["ready"]+60_000, intent["expiry"])):
+                    return False
+            # The scope owner must independently verify the same durable claim,
+            # protection leg or remaining short on each call. No cached "ready".
+            proof = release.owner_guard(scope.copy(), fingerprint(intent), action, at)
+            end = clock()
+            if (proof["owner"] != bound or type(proof["owner"][0]) is not int
+                    or proof["method"] != METHOD or proof["action"] != action
+                    or proof["intent_digest"] != fingerprint(intent) or proof["complete"] is not True
+                    or proof["exclusive"] is not True or proof["unknown"] is not False
+                    or proof["authority"] != intent["authority"] or proof["passed"] is not True
+                    or type(proof["observed_at"]) is not int or not at <= end
+                    or not 0 <= end - proof["observed_at"] <= (FUNDING_WINDOW_MS if action == "ENTRY" else 2000)
+                    or not connected(scope, end)):
+                return False
+            if action == "ENTRY":
+                return (can_enter(scope,end) and end < min(intent["ready"]+60_000,intent["expiry"])
+                        and readers.authority_read(scope.copy(), end) == doc
+                        and proof["funds_digest"] == intent["funds_digest"]
+                        and proof["wallet_digest"] == intent["wallet_digest"]
+                        and proof["m6_pending"] is False and not m6_priority(end,proof["m6_gap"],False))
+            return proof["recovery_only"] is True
+        except (OSError, LookupError, ArithmeticError, TypeError, ValueError, AttributeError, RuntimeError):
+            return False
+
+    return dict(clock=clock, connection_ready=connected, entries_enabled=can_enter,
+                authority_read=readers.authority_read, signal_read=readers.signal_read,
+                position_read=restore, qualify=qualify, health=local_health,
+                wallet=SimpleNamespace(observe=release.funding_receipt),
+                **bind_dynamic_readers(factory, bound, clock=clock, read_once=batch_read))
+
+
+def install_private_host(app, factory, portfolio_id, *, enabled=False):
+    """Called before the original registry. Only original Owner readers are composed."""
+    import os
+    from . import s2_observation as obs
+    from .s2_scheduler import report_state
+    from sqlalchemy.exc import SQLAlchemyError
+
+    if enabled is not True:
+        return False
+    if getattr(app.state, "s2_private_runtime", None) is not None:
+        return False
+    owner = [portfolio_id, os.environ.get("BINANCE_UID", "").strip()]
+    try:
+        from .s2_host import bind_observation, bind_quant_runtime
+        from .s2_private_evidence import ManualEvidence
+        from .s2_native_protection import bind_position_reader
+        from .s2_closed_review import compose_source
+        from .s2_readiness import region_original
+        from .s2_coverage import OwnerCoverage
+        from .s2_allocation import flat_current
+
+        def read_once():
+            from backend.services.broker_sync.binance.client import BinanceReadonlyClient, configuration
+            return compose_source(factory, owner, trusted, clock=obs.milliseconds,
+                                  history_client=BinanceReadonlyClient(configuration(), attempts=1, timeout=FUNDING_WINDOW_MS / 1000),
+                                  coverage_read=OwnerCoverage(factory,owner,region_read=region_original),
+                                  current=flat_current)()
+
+        bind_observation(app, portfolio_id, factory=factory)
+        trusted = app.state.s2_observation_readers
+        exposure = bind_position_reader(factory, clock=obs.milliseconds)
+        release = ManualEvidence(factory, owner.copy(), clock=obs.milliseconds,
+                                 readers=trusted,
+                                 snapshot=read_once, positions=exposure)
+        services = private_services(factory, owner, trusted, clock=obs.milliseconds,
+                                    batch_read=release.batch, position_read=exposure, release=release)
+        now = obs.milliseconds()
+        if not services["connection_ready"](owner, now):
+            raise ValueError("S2_STARTUP_OWNER_UNQUALIFIED")
+        # No mutable app.state release object, no independent writer switch.
+        # Discard this snapshot before any later scheduled natural decision.
+        if not release.has_own_risk(now):
+            if not release.approved(owner.copy(), METHOD, now):
+                raise ValueError("S2_STARTUP_CASE_UNQUALIFIED")
+            release.check_startup()
+        return bind_quant_runtime(app, factory, owner.copy(), enabled=enabled, **services)
+    except (AttributeError, LookupError, TypeError, OSError, ValueError, RuntimeError, ArithmeticError, SQLAlchemyError):
+        report_state("S2_HOST_BINDING_UNAVAILABLE", local_health)
+        return False

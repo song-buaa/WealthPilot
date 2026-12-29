@@ -53,13 +53,13 @@ def collect(client, start, end):
                             int(boundary(end).timestamp())*1000)
 
 
-def collect_interval(client, lower, end_exclusive):
+def collect_interval(client, lower, end_exclusive, *, executor=None):
     """The same bounded, terminal-page verified routes for an exact UTC interval."""
     upper = end_exclusive - 1
     if type(lower) is not int or type(end_exclusive) is not int or not 0 < lower <= upper < lower+30*86400000:
         raise ValueError("SPOT_WALLET_WINDOW_INVALID")
-    result = {}
-    for label, path, transfer in _routes():
+
+    def route(label, path, transfer):
         pages = []
         count = 0
         for page in range(1, 21):
@@ -75,8 +75,18 @@ def collect_interval(client, lower, end_exclusive):
             elif len(response) < 1000:
                 break
         _rows(pages, transfer)
-        result[label] = pages
-    return result
+        return pages
+
+    if executor is None:
+        return {label: route(label, path, transfer) for label, path, transfer in _routes()}
+    # Only independent routes overlap. Preserve native pagination, terminal
+    # evidence, route order and the same exclusive cutoff for every page.
+    jobs = {label: executor.submit(route, label, path, transfer) for label, path, transfer in _routes()}
+    try:
+        return {label: job.result() for label, job in jobs.items()}
+    finally:
+        for job in jobs.values():
+            job.cancel()
 
 
 def archive(folder, book, client, *, end):
