@@ -22,7 +22,7 @@ from .s2_owner_inputs import _bind, _require_authority, project_entry_book
 from .spot_sizing import fingerprint, number
 
 
-def _ledger(factory, owner):
+def _ledger(factory, owner, *, flat=False):
     with factory() as session, session.no_autoflush:
         conn = session.connection()
         if conn.dialect.name == "sqlite" and not conn.connection.driver_connection.in_transaction:
@@ -34,6 +34,9 @@ def _ledger(factory, owner):
         attempted, done = m6_legacy._records(session, *owner)
         if pending or attempted.keys() != done.keys() or s2_execution.cash_blocked(session, *owner):
             raise ValueError("S2_UNSETTLED_LEDGER")
+        if flat and any(r["state"] not in s2_execution.FINAL
+                        for r in s2_execution.ledger(session, owner).values()):
+            raise ValueError("S2_PENDING_CLAIM")
         # Do not rely on the incoming journal_excluded flag alone.
         claimed = set()
         for log in session.query(AuditLog).filter_by(event_type=m6_earn.EVENT):
@@ -198,7 +201,7 @@ def _private_evidence(owner, authority, native):
     return facts, doc["proofs"]
 
 
-def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None):
+def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None, _batch=None):
     """Inject into assemble_runtime with allocation_read=bind_allocation_read(factory, clock=clock)."""
     if evidence_read is None and proofs_read is not None:
         raise ValueError("S2_SPLIT_PRIVATE_SOURCE")
@@ -213,8 +216,11 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
         policy, auth = authority["policy_ref"], authority["authorization_ref"]
         _bind(native, "4.1", owner, now, policy, auth)
         at, digest = native["observed_at"], fingerprint(native)
-        opening, history, inventory, earn, rewards, product, claimed = _ledger(factory, owner)
-        if evidence_read is None:
+        opening, history, inventory, earn, rewards, product, claimed = _ledger(factory, owner, flat=_batch is not None)
+        if _batch is not None:
+            facts = _dynamic_facts(owner, native, _batch, opening, history, inventory, product)
+            proofs = m6_capital.read_prefund_proofs(*owner)
+        elif evidence_read is None:
             facts, proofs = _private_evidence(owner, authority, native)
             if (facts["opening_evidence_sha256"] != opening["receipt_sha256"]
                     or facts["inventory_receipt_sha256"] != inventory["receipt_sha256"]):
@@ -237,6 +243,15 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
         events = m6_capital.reconciled_capital(
             opening, flows, inventory, account=owner[1], cash_total=wallet["spot"], now=at,
             earn_principal=earn, earn_spot_rewards=rewards)
+        if _batch is not None:
+            # Flat first funding only. A gift or other strategy's UM cannot
+            # be assigned by subtracting a guessed amount from native free.
+            owned = prefunded_cash(events, as_of=at)
+            first = min(proofs, key=lambda p: p["opening_at"])
+            if (number(first["before"]["um"]) or number(wallet["um"]) != owned
+                    or number(native["um_available"]) != owned):
+                raise ValueError("S2_UNATTRIBUTED_UM")
+            facts["s2_um_owned"] = str(owned)
         um = number(facts["s2_um_owned"])
         if um > prefunded_cash(events, as_of=at) or number(native["um_available"]) > um:
             raise ValueError("S2_UNATTRIBUTED_UM")
@@ -257,3 +272,103 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
         return result
 
     return allocation_read
+
+
+def _dynamic_facts(owner, native, batch, opening, history, inventory, product):
+    """Project the original private batch, never a client payload or a balance-derived risk verdict."""
+    from .s2_native_reader import _check_body, _ROUTES
+
+    at = native["observed_at"]
+    risk = batch["risk"]
+    if (risk["receipts_digest"] != native["receipts_digest"] or risk["native_at"] != at
+            or risk["history_digest"] != native["history_digest"]
+            or risk["risk_passed"] is not True or risk["m6_pending"] is not False
+            or risk["opening_evidence_sha256"] != opening["receipt_sha256"]
+            or risk["inventory_receipt_sha256"] != inventory["receipt_sha256"]
+            or risk["checkpoint_digest"] != history[1]
+            or risk["occupied_s2"] != native["occupied_s2"]):
+        raise ValueError("S2_DYNAMIC_RISK_UNQUALIFIED")
+    # Reuse the independently qualified Owner verdict and actual reserves.
+    # No inferred NOT_DUE, zero reserve or fallback to a prior verdict.
+    facts = {k: risk[k] for k in (
+        "schema", "issuer", "owner", "method", "policy_ref", "authority_ref", "complete", "observed_at",
+        "native_at", "risk_passed", "m6_pending", "m6_reserved", "withheld",
+        "m6_gap", "m6_gap_status", "occupied_s2", "checkpoint_digest", "opening_evidence_sha256",
+        "inventory_receipt_sha256")}
+    source = batch["history"]
+    if (fingerprint(source) != native["history_digest"] or source["owner"] != owner
+            or source["start"] != opening["event"]["effective_at"] or source["end"] != at
+            or not 0 < at - source["start"] <= m6_capital.MAX_CHUNK_MS
+            or source["complete"] is not True or source["um_exclusive"] is not True):
+        raise ValueError("S2_DYNAMIC_HISTORY_UNQUALIFIED")
+    if set(source["pages"]) != {key for key, _, _ in m6_capital._routes()}:
+        raise ValueError("S2_DYNAMIC_ROUTE_SCOPE")
+    moves = []
+    deposits = {}
+    for label, _, transfer in m6_capital._routes():
+        rows = m6_capital._rows(source["pages"][label], transfer)
+        if label in PREFUND_ROUTES:
+            if any(r["type"] != label for r in rows):
+                raise ValueError("S2_PREFUND_ROUTE")
+            moves.extend(rows)
+        elif label == "deposit":
+            for row in rows:
+                ref = "binance:deposit:" + str(row["id"])
+                if (ref in deposits or row["coin"] != "USDT" or row["status"] != 1
+                        or row["walletType"] != 0 or row["transferType"] != 0
+                        or not source["start"] <= row["insertTime"] <= row["completeTime"] < history[0]):
+                    raise ValueError("S2_DEPOSIT_UNVERIFIED")
+                deposits[ref] = (row["completeTime"], number(row["amount"], positive=True))
+        elif rows:
+            raise ValueError("S2_UNCLASSIFIED_FLOW")
+    if deposits != {e.event_ref: (e.effective_at, number(e.amount)) for e in history[2]
+                    if e.kind == "EXTERNAL_DEPOSIT"}:
+        raise ValueError("S2_DEPOSIT_PREFIX_CONFLICT")
+    earn = _check_body(batch["receipts"]["earn"], _ROUTES["earn"])["rows"]
+    if earn and earn[0]["productId"] != product:
+        raise ValueError("S2_EARN_PRODUCT_MISMATCH")
+    excluded = number(earn[0]["cumulativeRealTimeRewards"]) if earn else number(0)
+    return dict(facts, native_digest=fingerprint(native), settled_complete=batch["coverage"]["settled_complete"],
+                earn_excluded_rewards=str(excluded), manual_redemptions=source["manual_redemptions"],
+                external_tail_empty=True, prefund_rows=moves, risk_digest=fingerprint(risk))
+
+
+def bind_dynamic_readers(factory, owner, *, clock, read_once):
+    """Return native_read/allocation_read kwargs for bind_entry_reader or assemble_runtime.
+
+    Trusted read_once returns the 4.1 batch with its covered history preimage
+    and independent same-window risk fields. Static transfer proofs stay local.
+    No file emission, query retry, credential loading or observation fallback.
+    """
+    from contextvars import ContextVar
+    from copy import deepcopy
+    from .s2_native_reader import bind_native_reader
+
+    pending = ContextVar("s2_private_batch", default=None)
+    owner = owner.copy()
+
+    def native_read(scope, authority):
+        pending.set(None)
+        batch = None
+
+        def capture():
+            nonlocal batch
+            batch = deepcopy(read_once())
+            return batch
+
+        reader = bind_native_reader(owner, clock=clock, read_once=capture)
+        native = reader(scope, authority)
+        pending.set((fingerprint(native), batch))
+        return native
+
+    def allocation_read(scope, authority, native):
+        item = pending.get()
+        pending.set(None)
+        if not item or item[0] != fingerprint(native):
+            raise ValueError("S2_DYNAMIC_BATCH_REQUIRED")
+        try:
+            return bind_allocation_read(factory, clock=clock, _batch=item[1])(scope, authority, native)
+        except (AttributeError, IndexError, KeyError, TypeError) as exc:
+            raise ValueError("S2_DYNAMIC_SOURCE_INCOMPLETE") from exc
+
+    return dict(native_read=native_read, allocation_read=allocation_read)

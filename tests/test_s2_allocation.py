@@ -7,7 +7,7 @@ from backend.services.action.models import AuditLog
 from backend.services.action.s2_allocation import bind_allocation_read
 from backend.services.action.s2_owner_inputs import bind_entry_reader
 from backend.services.action.spot_sizing import canonical, fingerprint
-from tests.test_s8_s2_astar import NOW, OWNER, T, factory, owner_receipts, prefund_receipts  # noqa: F401
+from tests.test_s8_s2_astar import NOW, OWNER, T, factory, owner_receipts, prefund_receipts, native_batch  # noqa: F401
 
 
 @pytest.fixture
@@ -249,4 +249,106 @@ def test_private_reader_no_cache_or_permission_fallback(private_case):
     path.write_text('{"owner":[],' + canonical(doc)[1:])
     assert entry() is None
     path.unlink()
+    assert entry() is None
+
+
+@pytest.fixture
+def dynamic_case(private_case, native_batch, factory):
+    from backend.services.action.s2_allocation import bind_dynamic_readers
+
+    doc, path, _, sub = private_case
+    facts = doc.pop("allocation_evidence")
+    path.write_text(canonical(doc))
+    path.chmod(0o600)
+    auth, _, bodies, coverage, capture = native_batch
+    bodies["spot"]["balances"][0]["free"] = "1"
+    bodies["earn"]["rows"][0].update(totalAmount="170.1", productId="USDT001", cumulativeRealTimeRewards="0.1")
+    bodies["um"]["assets"][0].update(walletBalance="30", availableBalance="30")
+    pages = {k: [{"total": 0}] if transfer else [[]] for k, _, transfer in m6_capital._routes()}
+    pages["MAIN_UMFUTURE"] = [dict(total=1, rows=facts.pop("prefund_rows"))]
+    history = dict(start=T, end=NOW, owner=OWNER, complete=True, um_exclusive=True,
+                   manual_redemptions=facts.pop("manual_redemptions"), pages=pages)
+    coverage["history_digest"] = fingerprint(history)
+    batch = capture()
+    for k in ("native_digest", "external_tail_empty", "s2_um_owned", "prefund_settlement_sha256",
+              "settled_complete", "earn_excluded_rewards"):
+        facts.pop(k)
+    facts.update(history_digest=coverage["history_digest"], receipts_digest=batch["coverage"]["receipts_digest"])
+    batch.update(history=history, risk=facts)
+    calls = []
+
+    def source():
+        calls.append(1)
+        return batch
+
+    readers = bind_dynamic_readers(factory, OWNER, clock=lambda: NOW, read_once=source)
+    entry = bind_entry_reader(OWNER, clock=lambda: NOW, authority_read=lambda *_: auth,
+                              signal_read=lambda *_: ["signal"], **readers)
+    return batch, lambda: entry(T, NOW), calls, readers, auth, sub, path
+
+
+def test_dynamic_single_capture_static_proofs_only(dynamic_case, factory):
+    batch, entry, calls, readers, auth, sub, path = dynamic_case
+    initial = path.read_bytes()
+    plans, book = entry()
+    assert plans == ["signal"] and len(calls) == 1
+    assert (book["principal"], book["eligible_cash"]) == ("200", "30")
+    batch["risk"].update(m6_reserved="172", withheld="3")
+    assert entry()[1]["eligible_cash"] == "25"
+    batch["risk"]["m6_gap"] = "1"
+    assert entry()[0] == []
+    native = readers["native_read"](OWNER, auth)
+    readers["allocation_read"](OWNER, auth, native)
+    with pytest.raises(ValueError, match="BATCH_REQUIRED"):
+        readers["allocation_read"](OWNER, auth, native)
+    assert path.read_bytes() == initial
+    with factory() as session:
+        assert session.query(AuditLog).count() == 2
+        session.add(AuditLog(event_type=m6_earn.EVENT, payload=canonical(dict(sub, state="ACCEPTED"))))
+        session.commit()
+    assert entry() is None
+
+
+@pytest.mark.parametrize("change", [
+    lambda b: b.pop("risk"),
+    lambda b: b["risk"].pop("risk_passed"),
+    lambda b: b["risk"].update(risk_passed=False),
+    lambda b: b["risk"].pop("withheld"),
+    lambda b: b["risk"].pop("m6_reserved"),
+    lambda b: b["risk"].update(m6_pending=True),
+    lambda b: b["risk"].update(owner=[7, "another"]),
+    lambda b: b["risk"].update(receipts_digest="c"*64),
+    lambda b: b["risk"].update(history_digest="c"*64),
+    lambda b: b["coverage"].update(settled_complete=False),
+    lambda b: b["history"].update(um_exclusive=False),
+    lambda b: b["history"].update(end=NOW-1),
+    lambda b: b["history"]["pages"].pop("withdraw"),
+    lambda b: b["history"]["pages"].update(MAIN_FUNDING=[dict(total=1, rows=[{}])]),
+])
+def test_dynamic_no_implicit_approval(dynamic_case, change):
+    batch, entry, *_ = dynamic_case
+    old = fingerprint(batch["history"])
+    change(batch)
+    if old != fingerprint(batch["history"]):
+        batch["coverage"]["history_digest"] = batch["risk"]["history_digest"] = fingerprint(batch["history"])
+    assert entry() is None
+
+
+def test_foreign_wallet_is_not_shared_even_if_flat(dynamic_case, native_batch):
+    batch, entry, *_ = dynamic_case
+    _, _, bodies, _, capture = native_batch
+    bodies["um"]["assets"][0].update(walletBalance="31", availableBalance="31")
+    batch.update(capture())
+    batch["risk"]["receipts_digest"] = batch["coverage"]["receipts_digest"]
+    assert entry() is None
+
+
+def test_flat_native_cannot_clear_an_unresolved_local_claim(dynamic_case, factory):
+    from backend.services.action import s2_execution
+
+    _, entry, *_ = dynamic_case
+    with factory() as session:
+        session.add(AuditLog(event_type=s2_execution.EVENT, payload=canonical(
+            dict(owner=OWNER, key="entry", state="CLAIMED", action="ENTRY"))))
+        session.commit()
     assert entry() is None
