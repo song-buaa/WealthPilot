@@ -11,6 +11,19 @@ from .weekly_returns import Row, returns, dietz_details
 ZERO = D(0)
 
 
+def _receipt_route(item, bank):
+    """The broker receipt identifies a deposit day. Its arrival time is not the posting clock."""
+    refs = item.get("evidence_refs")
+    return (item.get("counterparty_route") == "HSBC_ONE"
+            and item.get("bank_event_ref") == bank.event_ref
+            and bank.source_ref and item.get("bank_source_ref") == bank.source_ref
+            and item.get("currency") == bank.currency == "HKD"
+            and bank.native_amount < 0 and D(item["amount"]) == -bank.native_amount
+            and item.get("business_date") == bank.business_date.isoformat()
+            and isinstance(refs, (list, tuple)) and len(refs) > 0
+            and all(isinstance(ref, str) and ref for ref in refs))
+
+
 def verified_route_pairs(session, folder, owners, period, raw, activity):
     """Reuse existing authenticated bank notices and the cash bridge, no imports."""
     from .tiger_hsbc import _notices, PAYER, NOTICE_LAG
@@ -45,6 +58,10 @@ def verified_route_pairs(session, folder, owners, period, raw, activity):
                                       (t["funding_sha256"],t["ledger_sha256"],notice["archive_sha256"])))
         elif n["direction"]=="OUT" and PAYEE.fullmatch(notice["counterparty"]):
             registered_routes.add(leg.event_ref)
+            for item in activity.get("IBKR", {}).get("principal", ()):
+                if _receipt_route(item, leg):
+                    proposals.append((leg.event_ref, item["event_ref"],
+                                      (notice["archive_sha256"], *item["evidence_refs"])))
             for e in ibkr:
                 if (e.native_amount==-leg.native_amount and e.business_date==leg.business_date
                     and e.event_at.astimezone(BJT).date()==leg.business_date
@@ -126,6 +143,23 @@ def conditional_portfolio(period, rows, raw, rate, activity, bank_facts, route_p
         add(ref,source,date.fromisoformat(item["business_date"]),item["currency"],D(item["native_amount"]),
             D(item["cny_amount"]),item.get("transfer_scope"),"BANK_OBSERVATION")
     known_routes=set(registered_routes)
+    # A dated deposit attestation is a conditional account leg only. Its
+    # midpoint may be consumed once, exclusively against the bound bank debit.
+    deposits = set()
+    for item in activity.get("IBKR", {}).get("principal", ()):
+        if not item.get("bank_event_ref"):
+            continue  # Existing Flex activity is already represented by period events.
+        bank = originals.get(item.get("bank_event_ref"))
+        ref = item["event_ref"]
+        if (not bank or bank.source_type != "HSBC_ONE" or bank.kind != "CASH_TRANSFER"
+                or not _receipt_route(item, bank) or bank.event_ref not in known_routes
+                or not any(a == bank.event_ref and b == ref for a, b, _ in route_pairs)
+                or any(e.source_type == "IBKR" for e in originals.values())):
+            return reject("BROKER_DEPOSIT_ROUTE_UNVERIFIED")
+        deposits.add(ref)
+        known_routes.add(ref)
+        add(ref, "IBKR", bank.business_date, bank.currency, D(item["amount"]),
+            D(item["amount_cny"]), "UNKNOWN", "BROKER_RECEIPT_DATE_ONLY")
     for item in activity.get("TIGER",{}).get("principal",()):
         ref=item["event_ref"]
         day=date.fromisoformat(item["business_date"])
@@ -148,7 +182,7 @@ def conditional_portfolio(period, rows, raw, rate, activity, bank_facts, route_p
     for ref,leg in legs.items():
         r=by_source[leg["source"]]
         candidates=[i for i,(day,value) in enumerate(r.flows) if day==leg["day"] and value==leg["cny"]
-                    and i not in r.midpoint_flow_indices and (r.source,i) not in used]
+                    and (i in r.midpoint_flow_indices) == (ref in deposits) and (r.source,i) not in used]
         if len(candidates)!=1:
             candidates=[i for i,(day,value) in enumerate(r.flows) if day==leg["day"] and value*leg["cny"]>0
                         and i not in r.midpoint_flow_indices and (r.source,i) not in used
@@ -187,6 +221,8 @@ def conditional_portfolio(period, rows, raw, rate, activity, bank_facts, route_p
         if a not in legs or b not in legs or a in used_refs or b in used_refs:
             return reject("INTERNAL_PAIR_DUPLICATE_OR_UNBOUND")
         x,y=legs[a],legs[b]
+        if b in deposits:
+            kind = "CONDITIONAL_BOUND_RECEIPT_AND_NATIVE_CASH_BRIDGE_DATE_ONLY"
         same_native=x["currency"]==y["currency"] and x["native"]+y["native"]==0
         cross_currency_proven=(kind=="AUTHORITATIVE_INTERNAL_PAIR" and x["currency"]!=y["currency"]
                                and a in originals and b in originals and _authoritative_pair(originals[a],originals[b]))

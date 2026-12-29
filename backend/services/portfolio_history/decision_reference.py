@@ -378,7 +378,9 @@ def project(session, pid, folder, result):
                 activity = {}
                 try:
                     observed = ibkr_activity_row(session, pid, folder, owners["IBKR"], period,
-                                                 first, last, owned, activity=activity, opening_proxy=opening.get("IBKR"))
+                                                 first, last, owned, activity=activity, opening_proxy=opening.get("IBKR"),
+                                                 all_events=raw.events, tiger_book=owners.get("TIGER", (None, None))[1],
+                                                 rates=lambda day, currency: fx(session, pid, owners, day, currency=currency)[2])
                 except INVALID:
                     observed = None
                 if observed is not None and activity:
@@ -737,8 +739,14 @@ def project(session, pid, folder, result):
         reference_totals[side] = {"status": ("ESTIMATED" if len(known) == len(SOURCES) and all(m["status"] == "ESTIMATED" for m in known) else "PARTIAL") if known else "UNKNOWN",
                                   "value": str(sum((Decimal(m["value"]) for m in known), Decimal(0))) if known else None,
                                   "covered_sources": len(known)}
+    # The account cash bridge has already deducted this deposit. A sensitivity
+    # that assumes all unmatched cash external must never count the two legs again.
+    receipts = {leg["event_ref"]: leg["bank_event_ref"]
+                for leg in observed_activity.get("IBKR", {}).get("principal", ())
+                if leg.get("bank_event_ref")}
     portfolio = _portfolio_reference(accounts, period, rows, raw,
-                   scenario_rates=lambda day,currency: fx(session,pid,owners,day,currency=currency)[2])
+                   scenario_rates=None if receipts else lambda day,currency: fx(session,pid,owners,day,currency=currency)[2])
+    pairs = []
     with localcontext() as ctx:
         ctx.prec=60
         diagnostics=[]
@@ -780,7 +788,14 @@ def project(session, pid, folder, result):
             portfolio["conditional_six_source_net_gain"] = {"status":"UNKNOWN","value":None}
             portfolio["conditional_six_source_modified_dietz"] = {"status":"UNKNOWN","value":None}
             portfolio["conditional_six_source_reasons"] = diagnostics
-            pending = _unresolved_principal(raw.events)
+            routed = {bank for bank, receipt, refs in pairs
+                      if receipts.get(receipt) == bank and refs and all(refs)}
+            pending = [leg for leg in _unresolved_principal(raw.events) if leg["event_ref"] not in routed]
+            if routed:
+                portfolio["conditional_deposit_pairs"] = [
+                    dict(bank_event_ref=a, broker_event_ref=b, evidence_refs=list(proof),
+                         qualification="CONDITIONAL_BOUND_RECEIPT_AND_NATIVE_CASH_BRIDGE_DATE_ONLY")
+                    for a, b, proof in pairs if a in routed and receipts.get(b) == a]
             if pending:
                 portfolio["unresolved_principal_legs"] = pending
                 diagnostics.append("UNVERIFIED_TRANSFER_SCOPE_OR_MISSING_COUNTERLEG")

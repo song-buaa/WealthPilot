@@ -10,6 +10,49 @@ from backend.services.portfolio_history.weekly_assets import AssetMark, Componen
 from backend.services.portfolio_history.weekly_returns import Row, returns, dietz_details
 
 
+def test_receipt_requires_bound_bank_leg_and_unique_midpoint(monkeypatch):
+    from backend.services.portfolio_history import tiger_hsbc
+    from backend.services.portfolio_history.decision_flow_plan import verified_route_pairs
+
+    day = date(2026, 6, 3)
+    period = Period(start=day, end=date(2026, 6, 4))
+    accounts = [N(source=s, accounts=[N(account_ref=s)]) for s in SOURCES]
+    state = N(payload=N(sources=accounts, transit=()))
+    bank = PeriodEvent(event_ref="bank", source_ref="original", account_ref="HSBC_ONE",
+                       source_type="HSBC_ONE", business_date=day, currency="HKD",
+                       native_amount=D(-100), cny_amount=D(-85), kind="CASH_TRANSFER",
+                       transfer_ref="route", quality="FACT", transfer_scope="UNKNOWN")
+    raw = N(sources=accounts, opening_boundary=state, closing_boundary=state, events=(bank,))
+    notice = dict(event=dict(transfer_ref="route", native_amount="-100", business_date=str(day),
+                             direction="OUT", observed_at="2026-06-03T09:00:00+08:00"),
+                  counterparty="INTERACTIVE BROKERS LLC", archive_sha256="mail")
+    monkeypatch.setattr(tiger_hsbc, "_notices", lambda *_: [notice])
+    receipt = dict(event_ref="receipt", bank_event_ref="bank", bank_source_ref="original",
+                   counterparty_route="HSBC_ONE", business_date=str(day), currency="HKD",
+                   amount="100", amount_cny="85", evidence_refs=["receipt-proof"])
+    flows = {"HSBC_ONE": ((day, D(-85)),), "IBKR": ((day, D(85)),)}
+    rows = [Row(s, D(200), D(201) + sum(v for _, v in flows.get(s, ())),
+                flows.get(s, ()), "observed", ("proof",),
+                midpoint_flow_indices=(0,) if s == "IBKR" else ()) for s in SOURCES]
+
+    def evaluate(*entries):
+        activity = {"IBKR": {"principal": entries}}
+        pairs, routes = verified_route_pairs(None, None, {"TIGER": (None, None)}, period, raw, activity)
+        return conditional_portfolio(period, rows, raw, lambda *_: D(".85"), activity, {},
+                                     pairs, registered_routes=routes)
+
+    result = evaluate(receipt)
+    assert D(result["performance"]["net_external_flow"]["value"]) == 0
+    assert D(result["performance"]["net_investment_gain"]["value"]) == 6
+    pair, = result["matched_internal_transfers"]
+    assert pair["qualification"].endswith("DATE_ONLY")
+    assert not result["external_flow_evidence"]
+    assert evaluate(receipt, receipt) is None
+    for conflict in (dict(bank_source_ref="other"), dict(currency="USD"), dict(amount="99"),
+                     dict(business_date="2026-06-02"), dict(evidence_refs=[])):
+        assert evaluate({**receipt, **conflict}) is None
+
+
 def test_multi_day_native_pair_with_different_account_fx_and_weighted_external_flows():
     p=Period(start=date(2026,1,1),end=date(2026,1,5))
     accounts=[N(source=s,accounts=[N(account_ref=s)]) for s in SOURCES]
