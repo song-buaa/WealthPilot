@@ -31,6 +31,19 @@ _INVENTORY_OBSERVATIONS = {
 }
 
 
+def _binance_valuation_gaps(quality, accounts):
+    # An unpriced balance may have no Position, or a retained older price.
+    # Neither the current rows nor their sum prove a complete denominator.
+    gaps = {"BINANCE_UNVALUED_ASSETS", "BINANCE_EARN_VALUATION_RECONCILIATION_REQUIRED"}
+    found = gaps.intersection(quality.get("issues") or ())
+    for account in accounts:
+        if account.get("broker") == "binance":
+            found.update(gaps.intersection(account.get("issues") or ()))
+            if account.get("unvalued_assets"):
+                found.add("BINANCE_UNVALUED_ASSETS")
+    return found
+
+
 def _account_observation(account, at):
     """An identified complete download proves observed inventory, no as_of is assigned."""
     rule = _INVENTORY_OBSERVATIONS.get(account.get('source'))
@@ -182,8 +195,8 @@ def project_investable_assets(view, *, portfolio_id, snapshot_id, snapshot_sha25
     account_map = {a.get('account_ref'): a for a in accounts}
     if len(account_map) != len(accounts) or None in account_map:
         issues.append('INVESTABLE_ACCOUNT_IDENTITY_UNKNOWN')
-    if "BINANCE_EARN_VALUATION_RECONCILIATION_REQUIRED" in quality.get("issues", ()):
-        issues.append("BINANCE_EARN_VALUATION_RECONCILIATION_REQUIRED")
+    binance_gaps = _binance_valuation_gaps(quality, accounts)
+    issues.extend(binance_gaps)
     for account in accounts:
         # Inventory includes excluded rows too. A failed/partial last-good
         # account cannot prove that other freely investable holdings are absent.
@@ -331,12 +344,14 @@ def project_investable_assets(view, *, portfolio_id, snapshot_id, snapshot_sha25
         issues.append('INVESTABLE_POSITIVE_DENOMINATOR_UNVERIFIED')
     totals = source.get('totals', {})
     assets, debt = _amount(totals.get('total_assets')), _amount(totals.get('total_liabilities'))
+    if binance_gaps:
+        assets = None
     wealth_ok = all(not manual_quality_issues(row) for row in manual)
     net = assets-debt if assets is not None and debt is not None and wealth_ok else None
     qualified = not issues
     receipt = PolicyAssets(portfolio_id=portfolio_id, snapshot_id=snapshot_id, as_of=source['captured_at'],
         denominator_cny=included if qualified else None, denominator_qualified=qualified,
-        complete_inventory=all(coverage_ok.values()), fx_qualified=fx_ok,
+        complete_inventory=not binance_gaps and all(coverage_ok.values()), fx_qualified=fx_ok,
         pension_exclusion_verified=bool(pension_ok),
         deduplication_verified=bool(pension_ok and coverage_ok['deduplication'] and not issues),
         external_assets_verified=bool(coverage_ok['gold'] and coverage_ok['btc']),
@@ -414,6 +429,31 @@ def _registered_liquid_disposition(ref, row, accounts, scope, bank_scope):
     return "UNKNOWN", "REGISTERED_LIQUID_SCOPE_REVIEW_REQUIRED"
 
 
+def _priced_binance_usdc(row, account, at):
+    """A native price can prove registered value without assigning USDC a policy bucket."""
+    if (row.get("broker") != "binance" or row.get("broker_security_type") != "SPOT_ASSET"
+            or row.get("symbol") != "USDC:CRYPTO" or row.get("security_symbol") != row["symbol"]
+            or row.get("vehicle_type") != "UNKNOWN" or row.get("economic_asset_class") != "UNKNOWN"
+            or (row.get("original_currency") or row.get("currency")) != "USDT"
+            or row.get("security_currency") != "USDT" or row.get("market_valuation") is not None
+            or account.get("broker") != "binance" or account.get("source") != "binance_spot_account"
+            or account.get("complete") is not True
+            or account.get("publication_status") != "matched" or account.get("last_attempt_status") != "success"
+            or not _account_observation(account, at)):
+        return False
+    times = account.get("asset_price_times")
+    proof = times.get(row["symbol"]) if isinstance(times, dict) else None
+    if (not isinstance(proof, dict) or proof.get("pair") != "USDCUSDT"
+            or type(proof.get("age_at_validation_ms")) is not int or not 0 <= proof["age_at_validation_ms"] <= 300_000
+            or proof.get("price_time_basis") != "last_trade" or row.get("price_time_basis") != "last_trade"
+            or proof.get("price_as_of") != row.get("price_as_of")
+            or not _source_current(row.get("price_as_of"), at, 86400)):
+        return False
+    price, qty = _amount(row.get("current_price")), _amount(row.get("quantity"))
+    converted, rate = _amount(row.get("market_value_cny")), _amount(row.get("fx_rate_to_cny"))
+    return bool(price and qty and rate and converted and abs(qty * price * rate - converted) <= Decimal("0.02"))
+
+
 def _project_registered(source, at, actual_hash, *, strategic, denominator_basis):
     liquid = denominator_basis == REGISTERED_LIQUID_ASSETS
     from backend.services.wealth_service import registered_pension_refs
@@ -429,8 +469,6 @@ def _project_registered(source, at, actual_hash, *, strategic, denominator_basis
     expiry = at + timedelta(seconds=VIEW_TTL) if strategic else observation + timedelta(minutes=5)
     warnings = {code for code in quality.get("issues", ()) if not code.startswith("INVESTABLE_OWNER_")}
     blockers = set()
-    if "BINANCE_EARN_VALUATION_RECONCILIATION_REQUIRED" in warnings:
-        blockers.add("BINANCE_EARN_VALUATION_RECONCILIATION_REQUIRED")
     if not _source_current(clock, at, VIEW_TTL):
         warnings.add("STALE_ANALYSIS_VIEW")
     if expiry < at:
@@ -450,6 +488,8 @@ def _project_registered(source, at, actual_hash, *, strategic, denominator_basis
     account_map = {r["account_ref"]: r for r in accounts}
     if len(account_map) != len(accounts) or None in account_map:
         blockers.add("INVESTABLE_ACCOUNT_IDENTITY_UNKNOWN")
+    binance_gaps = _binance_valuation_gaps(quality, accounts)
+    blockers.update(binance_gaps)
     missing_guojin_cash = "GUOJIN_CASH_BALANCE_UNKNOWN" in warnings or any(
         a.get("source") == "guojin_manual_market" and a.get("cash_balance_cny") is None for a in accounts)
     if missing_guojin_cash:
@@ -517,7 +557,8 @@ def _project_registered(source, at, actual_hash, *, strategic, denominator_basis
                 seen.add(identity)
             if row.get("broker") and (row.get("account_ref") not in account_map or not symbol):
                 row_issues.append("ASSET_SECURITY_IDENTITY_INVALID")
-            if row.get("broker") and symbol and not cash and row.get("vehicle_type") != "CRYPTO":
+            if (row.get("broker") and symbol and not cash and row.get("vehicle_type") != "CRYPTO"
+                    and not (strategic and _priced_binance_usdc(row, account_map.get(row.get("account_ref"), {}), at))):
                 try:
                     ticker, market = parse_symbol(symbol)
                     if not ticker or symbol != f"{ticker}:{market}":
@@ -603,7 +644,7 @@ def _project_registered(source, at, actual_hash, *, strategic, denominator_basis
             wealth_net = None
     else:
         wealth_net = wealth_assets - debt - negative_cash if wealth_assets is not None and debt is not None else None
-    if missing_guojin_cash:
+    if missing_guojin_cash or binance_gaps:
         wealth_assets = wealth_net = None
     return InvestableProjection(snapshot_sha256=actual_hash, evaluated_at=at.isoformat(),
         status="QUALIFIED" if qualified else "UNKNOWN", valid_until=expiry if qualified else None,

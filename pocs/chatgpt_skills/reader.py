@@ -202,7 +202,7 @@ def _read_details(path, portfolio_id, operation, arguments, *, database_contract
                                 symbol_weight_of_investments=weights.get(by_id[row.id].get("security_symbol") or row.symbol or row.ticker))
                     items.append(item); issues.extend(row_issues)
                 accounts = list(owner_map.values())
-                if arguments.get("account_ref"):
+                if arguments.get("account_ref") is not None:
                     accounts = [a for a in accounts if a["account_ref"] == arguments["account_ref"]]
                     if not accounts:
                         raise ReadError("ACCOUNT_NOT_FOUND")
@@ -217,13 +217,12 @@ def _read_details(path, portfolio_id, operation, arguments, *, database_contract
                                   else "BINANCE_UNVALUED_ASSETS" for g in source_gaps)
                 if any(g.get("reason_code") == "BINANCE_EARN_VALUATION_RECONCILIATION_REQUIRED" for g in source_gaps):
                     issues.append("BINANCE_EARN_VALUATION_RECONCILIATION_REQUIRED")
-                if arguments.get("account_ref"):
-                    source_gaps = [g for g in source_gaps if g["account_ref"] == arguments["account_ref"]]
-                if arguments.get("symbol"):
-                    source_gaps = [g for g in source_gaps if arguments["symbol"] in (g["symbol"], g["asset"])]
+                from app.asset_views import scoped_valuation_gaps
+                source_gaps = scoped_valuation_gaps(source_gaps, arguments.get("account_ref"), arguments.get("symbol"))
                 summary["unvalued_assets"] = source_gaps
             return dict(**({"unvalued_assets": source_gaps, "valuation_complete": False,
-                        "valuation_scope": "STORED_KNOWN_AND_LAST_GOOD_SUBTOTAL"} if source_gaps else {}),
+                        "valuation_scope": summary["valuation_scope"]}
+                        if summary and summary.get("valuation_complete") is False else {}),
                         schema_version="wealthpilot.details.v1", synthetic=synthetic,
                         queried_at=datetime.now(timezone.utc).isoformat(), status="partial" if issues else "ok",
                         issues=sorted(set(issues)), amount_unit="major", scope=scope,

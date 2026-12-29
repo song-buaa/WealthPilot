@@ -395,6 +395,11 @@ def annual_wealth_fields(view, operation, *, kind=None, item_id=None):
             "registered": {**registered, "items": items, "coverage_by_scope": by_scope}}
 
 
+def scoped_valuation_gaps(gaps, account_ref, symbol):
+    """Filter source rows only. The existing subtotal and its quality remain portfolio-wide."""
+    return [g for g in gaps if (account_ref is None or g.get("account_ref") == account_ref)
+            and (not symbol or symbol in (g.get("symbol"), g.get("asset")))]
+
 
 def frozen_result(payload, operation, arguments):
     view = public_view(payload, symbol=arguments.get("symbol") if operation == "get_investment_details" else None)
@@ -408,16 +413,27 @@ def frozen_result(payload, operation, arguments):
             raise ValueError("ITEM_NOT_FOUND")
     elif operation == "get_investment_details":
         ref, symbol = arguments.get("account_ref"), arguments.get("symbol")
-        if ref and ref not in {i["account_ref"] for i in result["accounts"]}:
+        if ref is not None and ref not in {i["account_ref"] for i in result["accounts"]}:
             raise ValueError("ACCOUNT_NOT_FOUND")
         result["items"] = [i for i in result["items"] if (not ref or i["account_ref"] == ref)
                            and (not symbol or symbol in (i["symbol"], i["ticker"], i.get("security_symbol")))]
         if ref:
             result["accounts"] = [i for i in result["accounts"] if i["account_ref"] == ref]
+        if ref or symbol:
+            for target in (result, result.get("portfolio_summary") or {}):
+                if target.get("unvalued_assets"):
+                    target["unvalued_assets"] = scoped_valuation_gaps(target["unvalued_assets"], ref, symbol)
     if operation == "get_manual_wealth_items":
         for item in result["items"]:
             item["quality_issues"] = manual_quality_issues(item)
     quality = view["data_quality"]
+    if operation == "get_wealth_overview" or (operation == "get_investment_details"
+            and (arguments.get("account_ref") or arguments.get("symbol"))):
+        # Keep the portfolio-level quality blockers. Original Run metadata can
+        # also embed unfiltered gap quantities, even on old frozen views.
+        for group in ("accounts", "investable_accounts"):
+            for account in quality.get(group, []):
+                account.pop("unvalued_assets", None)
     if annual:
         quality = {**quality, "annual_wealth": annual}
     result.update(snapshot_id=view["snapshot_id"], data_quality=quality)

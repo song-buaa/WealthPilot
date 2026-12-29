@@ -133,6 +133,30 @@ def test_bound_spot_failure_cannot_reenter_generic_mark_estimate(monkeypatch):
     assert spot["conditional_estimate"] is None and spot["reason"] == "wallet conflict"
 
 
+def test_spot_earn_bridge_cannot_overwrite_marks_that_include_um(monkeypatch):
+    from backend.services.broker_sync.binance import earn
+    from backend.services.portfolio_history import flexible_reference, spot_evidence
+    start, end = date(2026, 12, 13), date(2026, 12, 20)
+    active = Period(start=start, end=end)
+    raw = inputs({"d": [cash(100)]}, {"d": [cash(110)]}, start=start, end=end)
+    monkeypatch.setattr(ref, "read_period_inputs", lambda *_: raw)
+    monkeypatch.setattr(ref, "bound_books", lambda *_: {"BINANCE_SPOT": ("native", N(account_ref="d", reviewed=()))})
+    monkeypatch.setattr(ref, "marks", lambda *args: {"BINANCE_SPOT": AssetMark(D(100), "whole", {})})
+    monkeypatch.setattr(ref, "account_rows", lambda *args, **kwargs: ([], {}))
+    monkeypatch.setattr(ref, "priced_sources", lambda *args: ([], [], []))
+    monkeypatch.setattr(earn, "period_scope_issue", lambda *a: "BINANCE_EARN_BOUNDARY_COVERAGE_UNVERIFIED")
+    monkeypatch.setattr(earn, "read_boundary_reference", lambda *a: None)
+    monkeypatch.setattr(spot_evidence, "wallet_reference", lambda *a, **kw: {"closing":{"registered_wallets_observed":True}})
+    subset = (Row("BINANCE_SPOT", D(50), D(60), (), "subset"), AssetMark(D(50), "subset", {}),
+              AssetMark(D(60), "subset", {}))
+    monkeypatch.setattr(flexible_reference, "combined_reference", lambda *a: (subset, {"quantity_bridge":"RECONCILED_CONDITIONAL_SCOPE"}))
+    result = ref.project(None, 1, None, N(effective_period=active, evidence_digest="formal"))
+    account = next(x for x in result["accounts"] if x["source"] == "BINANCE_SPOT")
+    assert account["opening"]["value"] == account["closing"]["value"] == "100"
+    assert account["conditional_estimate"] is None and account["flexible_reference"]["quantity_bridge"]
+    assert result["decision_portfolio"]["full_six_source_net_gain"]["value"] is None
+
+
 def test_bank_observed_deposit_cannot_be_overridden_by_generic_zero_principal():
     p = Period(start=date(2026,12,21), end=date(2026,12,22))
     source="CMB_CHAOCHAOBAO"

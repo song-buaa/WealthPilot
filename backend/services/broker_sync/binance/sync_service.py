@@ -120,10 +120,15 @@ def _wallet_archive_eligible(meta):
 
 
 class BinanceSyncService:
-    def __init__(self, config=None, *, client=None):
+    def __init__(self, config=None, *, client=None, registered_wallets=None):
         self.config = config or configuration()
         self.account_id = self.config.account_id
         self.client = client or BinanceReadonlyClient(self.config)
+        # The account factory owns the full wallet scope. Existing injected
+        # Spot-only sources have no implicit additional API capability.
+        self.registered_wallets = client is None if registered_wallets is None else registered_wallets
+        if self.registered_wallets and self.client.config.account_id != self.account_id:
+            raise ValueError("BINANCE_UID_MISMATCH")
         self.metadata = {}
         self.events = []
 
@@ -243,6 +248,64 @@ class BinanceSyncService:
             price_as_of=stamp.isoformat(), price_time_basis="last_trade", pair=asset + "USDT",
             age_at_validation_ms=age_ms, validation_clock="binance_server_offset")
         return price, proof
+
+    def _registered_positions(self, balances, received):
+        from .wallet_valuation import inventory
+        try:
+            if self.market_data_limited:
+                raise ValueError("BINANCE_RATE_LIMITED")
+            combined, stamp = inventory(self.client, balances, received, self.metadata)
+        except (ValueError, TypeError, KeyError, IndexError, ArithmeticError, AttributeError) as exc:
+            # A Spot-only run must never overwrite a previous combined row with
+            # zero on an Earn timeout. Keep the old publication with its clock.
+            code = str(exc) if str(exc) in SAFE_SYNC_CODES else "BINANCE_WALLET_UNVERIFIED"
+            self.metadata.update(complete=False, binance_valuation=dict(schema="wp.binance.valuation.v1",
+                                 status="PARTIAL", reason=code, assets={}))
+            self.metadata["issues"].append("BINANCE_UNVALUED_ASSETS")
+            self.metadata["retry_after_seconds"] = self.client.retry_after
+            raise ValueError(code) from None
+        valuation = self.metadata["binance_valuation"]
+        # Missing native rows remain unknown. An LD receipt can disappear
+        # when the wallet directory and verified product scope both close.
+        gaps = [gap for gap in self.metadata["unvalued_assets"]
+                if gap["asset"] not in combined and not receipt_candidate(gap["asset"])]
+        self.metadata["unvalued_assets"] = gaps
+        if not gaps:
+            self.metadata["issues"] = [v for v in self.metadata["issues"] if v != "BINANCE_UNVALUED_ASSETS"]
+            self.metadata.update(complete=True)
+        # Only a closed inventory can retire a prior symbol.
+        positions = self._positions(combined, stamp)
+        for index, pos in enumerate(positions):
+            asset = pos.raw_data["asset"]
+            item = valuation["assets"][asset]
+            item.update(price=str(pos.current_price), quote_asset=pos.currency,
+                        price_as_of=self.metadata["asset_price_times"].get(pos.symbol, {}).get("price_as_of"),
+                        market_value_usdt=str(pos.market_value))
+            item["source_status"] = "RECONCILED"
+            if asset=="USD":
+                item["market_value_usd"] = item.pop("market_value_usdt")
+            spot_free, spot_locked = balances.get(asset, (Decimal(0), Decimal(0)))
+            position_raw = dict(pos.raw_data, wallet_components=item, account_response_at=received.isoformat(),
+                                locked=str(spot_locked), free=str(spot_free))
+            updates = {"raw_data": position_raw}
+            if Decimal(item["earn_quantity"]) or Decimal(item["um_equity"]):
+                updates["name"] = asset + "（钱包合计）"
+            if Decimal(item["earn_quantity"]) and not (spot_free + spot_locked) and asset != "USDT":
+                reference = dict(pair=asset+"USDT", price=item["price"], price_as_of=item["price_as_of"],
+                                 qualification="UNDERLYING_ONLY_NOT_RECEIPT_VALUE")
+                if asset == "BTC":
+                    self.metadata["btc_underlying_reference"] = reference
+                else:
+                    self.metadata.setdefault("flexible_underlying_references", {})[asset] = reference
+            positions[index] = pos.model_copy(update=updates)
+        if not self.metadata["complete"]:
+            valuation["status"] = "PARTIAL"
+            for gap in self.metadata["unvalued_assets"]:
+                if gap["asset"] in valuation["assets"]:
+                    valuation["assets"][gap["asset"]]["source_status"] = "UNPRICED"
+
+        valuation["price_complete"] = self.metadata["complete"]
+        return positions
 
     def _positions(self, balances, received):
         result = []
@@ -364,7 +427,7 @@ class BinanceSyncService:
                 if self.metadata[key].get("rate_limited"):
                     self.market_data_limited = True
                     continue
-                if (asset != "BTC" and _bound_product(self.metadata, asset)
+                if (not getattr(self, "registered_wallets", False) and asset != "BTC" and _bound_product(self.metadata, asset)
                         and not sum(balances.get(asset, ()))):
                     self._underlying_quote(asset)
             except ValueError as exc:
@@ -461,7 +524,8 @@ class BinanceSyncService:
                 self.metadata["issues"].append("USDT_PARITY_REFERENCE_UNVERIFIED")
             else:
                 self._parity_reference()
-            positions = self._positions(balances, received)
+            if not self.registered_wallets:
+                positions = self._positions(balances, received)
             if triggered_by == "cron" and not self.market_data_limited:
                 from .earn import collect
                 try:
@@ -480,6 +544,8 @@ class BinanceSyncService:
                     "qualification": "UNKNOWN", "reason": "BINANCE_EARN_SKIPPED_AFTER_RATE_LIMIT",
                     "scope": "USDT_FLEXIBLE_ONLY", "rate_limited": True,
                     "retry_after_seconds": self.client.retry_after}
+            if self.registered_wallets:
+                return self._registered_positions(balances, received)
             return positions
 
         def reconcile(session, upsert, snapshots):

@@ -38,6 +38,8 @@ WP_BUSINESS_PYTHON="$BUSINESS_PYTHON" "$MCP_PYTHON" -m pytest -q pocs/chatgpt_sk
 
 账户是已有持仓中的归属分组，不宣称可查询未同步账户或实时可用资金。持仓 `profit_loss_rate` 原样沿用 PortfolioService 的百分数；`symbol_weight_of_investments` 为 0..1，分母为全部投资类持仓，不含手工资产，也不是单账户仓位。无来源日期不使用查询时间替代。
 
+查询单个投资账户时，原样传入持仓列表 `accounts[].account_ref` 或同一持仓账户同步回执的 `account_ref`。券商简称、原生账号及成交历史引用均不作为持仓账户引用。缺价时 `valuation_complete=false` 及 `valuation_scope=STORED_KNOWN_AND_LAST_GOOD_SUBTOTAL` 说明组合估值仅覆盖已知值及保留值；`unvalued_assets` 与 `portfolio_summary.unvalued_assets` 按同一账户及标的筛选，组合小计、权重资格和快照质量仍沿用全组合口径。财富总览仅输出估值资格和口径，缺价持仓明细由投资查询提供。
+
 重试草稿使用相同 request_id（最长36字符）；修改指令使用新 ID。显示预览后才可传 `confirmed=true`，风险提示要求时必须保留 `我已知晓风险并坚持下单`。该布尔参数不能证明用户真实点击，ChatGPT 端的写工具确认仍须账号实测。用户未确认、hash 变化、草稿被 Web 改动不提交；重复确认只返回既有尝试。拒单/未知/确认后崩溃均不自动重试。
 
 ## 真实读取与部署边界

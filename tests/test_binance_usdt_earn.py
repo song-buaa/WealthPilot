@@ -199,6 +199,11 @@ def test_zero_endpoint_activity_cannot_qualify_spot_period():
     owner=('a',SimpleNamespace(account_ref='opaque'))
     with Session(engine) as session:
         assert period_scope_issue(session,1,owner,doc(1),doc(2),start,end) is None
+        # Empty USDT history cannot certify all other pockets or contracts.
+        combined = dict(usdt_flexible_observation=observation, binance_valuation={"status":"RECONCILED"})
+        session.execute(text("UPDATE position_snapshot_runs SET context_json=:raw WHERE id=2"),dict(raw=json.dumps(combined)))
+        assert period_scope_issue(session,1,owner,doc(1),doc(2),start,end)=="BINANCE_EARN_BOUNDARY_COVERAGE_UNVERIFIED"
+
         observation['endpoints']['history/subscriptionRecord']={'status':'OBSERVED','rows':[{'time':int(start.timestamp()*1000),'amount':'1'}]}
         session.execute(text('UPDATE position_snapshot_runs SET context_json=:raw WHERE id=2'),dict(raw=json.dumps({'usdt_flexible_observation':observation})))
         assert period_scope_issue(session,1,owner,doc(1),doc(2),start,end)=='BINANCE_EARN_PERIOD_ACTIVITY_UNVERIFIED'
@@ -237,3 +242,34 @@ def test_period_rewards_only_unique_native_credited_rows():
         page['rows']=[{k:v for k,v in row.items() if k!='rewardId'}]
         session.execute(text('UPDATE position_snapshot_runs SET context_json=:raw'),dict(raw=json.dumps(meta)))
         assert period_rewards(session,1,owner,doc,start,end)==()
+
+
+def test_dynamic_reward_requires_product_owner_window_and_unique_native_event():
+    from datetime import datetime, timezone, timedelta
+    from backend.services.broker_sync.binance.earn import _credited_rewards
+
+    begin = datetime(2026, 12, 17, tzinfo=timezone.utc)
+    end = begin + timedelta(days=1)
+    seen = end - timedelta(minutes=20)
+    stamp = int(begin.timestamp()*1000)
+    product = dict(asset="BTC", productId="test")
+    row = dict(product, time=stamp, rewards="0.001", type="REALTIME", rewardId=100)
+    def page(data):
+        return dict(status="OBSERVED", total=len(data), rows=data, observed_at=seen.isoformat(),
+                    page_sha256=["2"*64],identity_coverage="UNIQUE_OBSERVED")
+    def inspect(rows, *, key=product, position=product, tail=seen, start=stamp, through=stamp+1):
+        obs = dict(scope="BTC_FLEXIBLE_ONLY", qualification="OBSERVATION_ONLY",
+                   history_window_ms={"startTime":start, "endTime":through},
+                   endpoints={"position":page([position]),"list":page([key]),
+                              "history/rewardsRecord":{**page(rows),"observed_at":tail.isoformat()}})
+        return _credited_rewards(obs, "BTC", begin, end, 31)
+
+    assert len(inspect([row,row|dict(rewardId=101)]))==2
+    assert not inspect([row,row])
+    assert not inspect([row],tail=end)
+    assert not inspect([row],key=dict(product, productId="other"))
+    assert not inspect([row],position=dict(product, asset="USDT"))
+    assert not inspect([row],start=stamp+1)
+    for edit in [dict(type="PENDING"),dict(status="FAILED"),dict(type="SUBSCRIPTION"),
+                 dict(asset="USDC"),dict(rewardId=None),dict(productId="unknown")]:
+        assert not inspect([row | edit])

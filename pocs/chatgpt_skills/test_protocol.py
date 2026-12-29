@@ -223,6 +223,46 @@ def test_consumption_tools_are_opt_in_and_reuse_private_bridge(monkeypatch):
     asyncio.run(run())
 
 
+def test_partial_valuation_roundtrip_preserves_opaque_ref_and_overview_privacy(monkeypatch):
+    """Validate structured output as well as text; no provider, credentials or live DB."""
+    from types import SimpleNamespace
+    from pocs.chatgpt_skills.server import create_server, BusinessClient
+
+    ref = "account_" + "d"*20
+    gaps = [{"asset": "PRIVATE_SAMPLE", "account_ref": ref, "market_value_cny": None}]
+    scope = "STORED_KNOWN_AND_LAST_GOOD_SUBTOTAL"
+
+    def call(self, operation, arguments):
+        common = dict(synthetic=True, status="partial", issues=["BINANCE_UNVALUED_ASSETS"],
+                      valuation_complete=False, valuation_scope=scope, unvalued_assets=gaps,
+                      queried_at="2026-01-01T00:00:00+00:00", scope="synthetic")
+        if operation == "get_wealth_overview":
+            return dict(common, schema_version="poc02.wealth-overview.v1", currency="CNY", amount_unit="minor",
+                        minor_unit_scale=2, total_assets_minor=12, total_liabilities_minor=0, net_worth_minor=12,
+                        data_updated_date=None, oldest_component_date=None, sources={}, notice="synthetic")
+        assert operation == "get_investment_details" and arguments["account_ref"] in (None, ref)
+        return dict(common, accounts=[{"account_ref": ref}], items=[], portfolio_summary=dict(unvalued_assets=gaps))
+
+    monkeypatch.setattr(BusinessClient, "call", call)
+
+    async def run():
+        server = create_server(SimpleNamespace(real_config="not-opened", web_base_url="https://mini.example.invalid"))
+        async with Client(server, mode="legacy") as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            for name, args in (("get_investment_details", {}), ("get_investment_details", {"account_ref": ref}),
+                               ("get_wealth_overview", {"snapshot_id": "fixture"})):
+                result = await client.call_tool(name, args)
+                assert not result.is_error
+                payload = result.structured_content
+                jsonschema.validate(payload, tools[name].output_schema)
+                assert payload["valuation_complete"] is False and payload["valuation_scope"] == scope
+                if name == "get_wealth_overview":
+                    assert "unvalued_assets" not in payload and "PRIVATE_SAMPLE" not in str(result.content)
+                else:
+                    assert payload["unvalued_assets"] == gaps and payload["accounts"][0]["account_ref"] == ref
+    asyncio.run(run())
+
+
 def test_analysis_discovery_and_calls_keep_nonblank_validation_without_regex(monkeypatch):
     """Live tools/list + call over the MCP runtime, no business/provider I/O."""
     from types import SimpleNamespace

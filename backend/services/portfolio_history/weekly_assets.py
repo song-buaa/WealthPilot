@@ -1,7 +1,7 @@
 """Boundary valuation for the six registered sources, independent of return eligibility."""
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
 from functools import lru_cache
@@ -305,12 +305,80 @@ def guojin_mark(session, pid, owner, day):
     return max(choices, key=lambda entry: entry[:2])[2] if choices else None
 
 
+def _binance_mark(session, run, receipt, day, rate, fx_basis):
+    """Use each underlying snapshot once. This is a mark, never movement evidence."""
+    scope = receipt["binance_valuation"]
+    if (not isinstance(scope, dict) or receipt["source"] != "binance_spot_account" or run.broker != "binance"
+            or scope.get("scope") != "REGISTERED_WALLETS" or scope.get("receipt_basis") != "REFERENCE_ONLY"
+            or scope.get("positions_counted_once") is not True
+            or run.sync_source != "api" or scope["schema"] != "wp.binance.valuation.v1"
+            or scope["status"] not in {"RECONCILED", "PARTIAL"} or rate <= 0):
+        return None
+    end = boundary(day)
+    at = run.finished_at if run.finished_at.tzinfo else run.finished_at.replace(tzinfo=timezone.utc)
+    if not end - DAY <= at < end:
+        return None
+    categories, components = defaultdict(Decimal), {}
+    rows = session.query(PositionSnapshot).filter_by(run_id=run.id, broker=run.broker, account_id=run.account_id)
+    assets = scope["assets"]
+    if not isinstance(assets, dict) or not assets or not all(isinstance(v, dict) for v in assets.values()):
+        return None
+    for row in rows:
+        if row.quantity == 0:
+            continue
+        asset = "USD" if row.symbol == "CASH-USD:US" else row.raw_symbol
+        currency = "USD" if asset == "USD" else "USDT"
+        if (not asset or asset.startswith("LD") or row.currency != currency
+                or asset != "USD" and row.symbol != asset + ":CRYPTO"):
+            return None
+        if asset == "USD" and row.symbol != "CASH-USD:US":
+            return None
+        item = assets.get(asset)
+        if not item or item.get("source_status") != "RECONCILED" or item.get("quote_asset") != currency:
+            return None
+        if any(item.get(k) is None for k in
+               ("quantity", "price", "spot_quantity", "earn_quantity", "um_equity")):
+            return None
+        qty = _number(item["quantity"])
+        px = _number(item["price"])
+        parts = [_number(item[k]) for k in ("spot_quantity", "earn_quantity", "um_equity")]
+        observed = _instant(item["observed_at"])
+        quote_at = observed if asset in {"USD", "USDT"} else _instant(item.get("price_as_of"))
+        if (min(parts) < 0 or qty != sum(parts) or qty <= 0 or px <= 0 or qty != row.quantity
+                or px != row.current_price or (asset in {"USD", "USDT"} and px != 1)
+                or not quote_at or not end - DAY <= quote_at <= at
+                or row.symbol in components or not observed or not end - DAY <= observed <= at):
+            return None
+        if asset not in {"USD", "USDT"}:
+            quote = receipt.get("asset_price_times", {}).get(row.symbol, {})
+            if (quote.get("pair") != asset+"USDT" or quote.get("price_as_of") != item["price_as_of"]
+                    or not 0 <= _number(quote["age_at_validation_ms"]) <= 300_000):
+                return None
+        category = "BTC" if asset == "BTC" else "CASH" if asset in {"USD", "USDT"} else "OTHER"
+        value = qty * px
+        categories[category] += value * rate
+        components[row.symbol] = ComponentMark(currency, qty, px, value, rate, category, row.symbol,
+                                               f"BINANCE_UNDERLYING:{quote_at.isoformat()}", fx_basis)
+    if not components:
+        return None
+    complete = (scope["status"] == "RECONCILED" and receipt.get("complete") is True
+                and all(_number(r["quantity"]) == 0 or ("CASH-USD:US" if a == "USD" else a+":CRYPTO") in components
+                        for a, r in assets.items()))
+    return AssetMark(sum(categories.values()), f"同户已核底层资产（Run {run.id}），现货、活期与合约净权益按币种合并，"
+                     "理财凭证不另计；钱包位置不证明策略归属、期间本金或收益" + ("" if complete else "；仅已核小计"),
+                     dict(categories), complete=complete, evidence_refs=(f"Run {run.id}",),
+                     instruments=components)
+
+
 def broker_mark(session, pid, folder, source, owner, day, rates):
     native, book = owner
     rate_day,rate_at,rate = rates(day-DAY)
     fx_basis=f"USD:CNY:{rate_day}/{rate_at}"
     if source == "BINANCE_SPOT":
         run = runs(session, pid, source, native, day-DAY, day).first()
+        receipt = json.loads(run.context_json) if run else {}
+        if "binance_valuation" in receipt:
+            return _binance_mark(session, run, receipt, day, rate, fx_basis)
         values = spot_value(session, run)
         categories = defaultdict(Decimal)
         for key, (quantity, price) in values.items():

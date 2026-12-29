@@ -489,7 +489,8 @@ def test_reviewed_non_applicable_principal_kind_needs_interval_and_yields_to_con
     assert _coverage("a", [receipt], [fact], a, b)["principal_coverage"] == "PARTIAL"
 
 
-def test_bound_earn_reward_reaches_period_inputs_once_without_complete_returns(database):
+@pytest.mark.parametrize("r3", [False, True])
+def test_bound_earn_reward_reaches_period_inputs_once_without_complete_returns(database, r3):
     import json
     from services.broker_sync.models import PositionSnapshotRun
     from backend.services.portfolio_history.period_performance_contracts import PeriodInputsV1
@@ -506,6 +507,23 @@ def test_bound_earn_reward_reaches_period_inputs_once_without_complete_returns(d
         rewards = [] if run == 4 else [dict(asset='USDT',productId='p',rewardId=1,type='BONUS',rewards='0.1',time=int(daily.boundary(start).timestamp()*1000))]
         receipt = dict(usdt_flexible_observation=dict(endpoints={'position':dict(status='OBSERVED_EMPTY',rows=[],observed_at=clock.isoformat()),
             'history/rewardsRecord':dict(status='OBSERVED' if rewards else 'OBSERVED_EMPTY',rows=rewards,observed_at=clock.isoformat(),page_sha256=['a'*64])}))
+        if r3:
+            receipt.update(binance_valuation={"schema":"wp.binance.valuation.v1", "status":"PARTIAL",
+                              "assets":{coin:dict(source_status="RECONCILED", earn_quantity="1") for coin in ("BTC","USDC")}},
+                           balance_inventory=[{"asset":"LDBTC"}, {"asset":"LDUSDC"}, {"asset":"LDUSDC"}])
+            for coin in ("BTC", "USDC"):
+                product = dict(asset=coin, productId="x")
+                rows = [] if run == 4 else [dict(product, rewardId=1, type="REALTIME", rewards=".00007",
+                                              time=int(daily.boundary(start).timestamp()*1000))]
+                receipt[coin.lower()+"_flexible_observation"] = dict(
+                    scope=coin+"_FLEXIBLE_ONLY", qualification="OBSERVATION_ONLY",
+                    history_window_ms=dict(startTime=int(daily.boundary(start).timestamp()*1000),
+                                           endTime=int(clock.timestamp()*1000)),
+                    endpoints={**{kind:dict(rows=[product], status="OBSERVED", observed_at=clock.isoformat(),
+                                            total=1, page_sha256=["c"*64]) for kind in ("position","list")},
+                               "history/rewardsRecord": dict(rows=rows,total=len(rows),identity_coverage="UNIQUE_OBSERVED",
+                                                             observed_at=clock.isoformat(),status="OBSERVED" if rows else "OBSERVED_EMPTY",
+                                                             page_sha256=["b"*64])})
         with Session(engine) as session:
             session.add(PositionSnapshotRun(id=run,portfolio_id=7,broker='binance',account_id='fixture',status='success',sync_source='api',finished_at=clock.replace(tzinfo=None),context_json=json.dumps(receipt)))
             session.commit()
@@ -516,10 +534,16 @@ def test_bound_earn_reward_reaches_period_inputs_once_without_complete_returns(d
             result=read_period_inputs(session,7,start,end)
             again=read_period_inputs(session,7,start,end)
     facts=[event for event in result['events'] if event['source_type']=='BINANCE_SPOT' and event['kind']=='INTEREST']
-    assert len(facts)==1 and facts[0]['native_amount']=='0.1' and facts[0]['cny_amount'] is None
+    assert {e["currency"]: e["native_amount"] for e in facts} == (
+        {"USDT": "0.1", "USDC": "0.00007", "BTC":"0.00007"} if r3 else {"USDT": "0.1"})
+    assert len({e["event_ref"] for e in facts}) == len(facts) == (3 if r3 else 1)
+    assert all(e["cny_amount"] is None for e in facts)
+    assert not any(e["kind"] in {"CASH_TRANSFER", "EXTERNAL_CASH"} for e in result["events"])
+
     assert facts[0]['event_ref'] in {row['event_ref'] for row in again['events']}
     assert PeriodInputsV1.model_validate(result)
     source=next(row for row in result['sources'] if row['source']=='BINANCE_SPOT')
-    assert 'BINANCE_EARN_PERIOD_ACTIVITY_UNVERIFIED' in source['reasons']
+    expected = "BINANCE_EARN_BOUNDARY_COVERAGE_UNVERIFIED" if r3 else "BINANCE_EARN_PERIOD_ACTIVITY_UNVERIFIED"
+    assert expected in source["reasons"]
     assert source['accounts'][0]['principal_coverage'] != 'COMPLETE'
     engine.dispose()

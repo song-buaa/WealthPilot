@@ -15,6 +15,14 @@ SAFE_SYNC_CODES = {"IBKR_MIDNIGHT_WINDOW_CLOSED", "HISTORY_OWNER_UNPROVEN", "HIS
     "NATIVE_RECONCILIATION_FAILED","NATIVE_BATCH_STALE","NATIVE_LEGACY_REVIEW_REQUIRED", 'BINANCE_UNSUPPORTED_ASSETS', 'BINANCE_PRICE_UNAVAILABLE', 'BINANCE_CONNECTION_UNAVAILABLE', 'BINANCE_PERMISSION_DENIED', 'BINANCE_SIGNATURE_INVALID', 'BINANCE_CLOCK_SKEW', 'BINANCE_RATE_LIMITED', 'BINANCE_SOURCE_UNAVAILABLE', 'BINANCE_RESPONSE_INVALID', 'BINANCE_PRECISION_UNSUPPORTED', 'BINANCE_HISTORY_LIMIT', 'BINANCE_TRADE_VALUE_CONFLICT', 'BINANCE_HISTORY_PAGE_INVALID', 'BINANCE_SCHEMA_REQUIRED'}
 
 
+SAFE_SYNC_CODES.update({
+    "BINANCE_WALLET_CONFLICT", "BINANCE_WALLET_OUTSIDE_VALUATION", "BINANCE_WALLET_IN_TRANSIT",
+    "BINANCE_WALLET_SCOPE_INCOMPLETE", "BINANCE_UM_EQUITY_CONFLICT", "BINANCE_EARN_SCOPE_CONFLICT",
+    "BINANCE_EARN_PRODUCT_UNBOUND", "BINANCE_WALLET_EARN_CONFLICT", "BINANCE_SPOT_WALLET_CONFLICT",
+    "BINANCE_WALLET_CLOCK_OR_MOVEMENT", "BINANCE_WALLET_UNVERIFIED",
+})
+
+
 def safe_sync_reason(run):
     """Shared safe failure projection; never forward raw SDK/connection text."""
     if run is None:
@@ -47,6 +55,10 @@ def _public_quality(run):
         "time_evidence","price_time_basis", "account_response_at", "account_update_time", "outside_scope",
         "unsupported_assets", "retry_after_seconds", "price_pair", "price_quote_asset", "history_coverage", "history_reason_code", "usdt_relative_reference", "unvalued_assets", "asset_price_times",
         "account_permission_groups", "permission_semantics")}
+    facts = meta.get("binance_valuation")
+    if meta.get("source") == "binance_spot_account" and isinstance(facts, dict):
+        result["wallet_reconciliation"] = {key: facts.get(key) for key in
+            ("status", "scope", "observed_at", "receipt_basis", "available_basis", "attribution")}
     if meta.get("source") == "guojin_manual_market":
         result.update({key: meta.get(key) for key in
             ("ownership_mode", "position_confirmed_at", "available_cash_cny", "withdrawable_cash_cny", "liquidity_as_of")})
@@ -100,13 +112,22 @@ def unvalued_source_assets(connection, portfolio_id):
         from types import SimpleNamespace
         ref = stored_account_ref(portfolio_id, SimpleNamespace(broker="binance",
             broker_account_id=row["account_id"], platform="Binance Spot"))
-        for item in json.loads(row["context_json"] or "{}").get("unvalued_assets", []):
+        run_meta = json.loads(row["context_json"] or "{}")
+        for item in run_meta.get("unvalued_assets", []):
             result.append({"broker": "binance", "account_ref": ref, **{k:item.get(k) for k in (
                 "asset", "symbol", "quantity", "free", "locked", "valuation", "market_value_cny",
                 "reason_code", "last_good_retained")}})
-        # Earn is a different wallet. Until the account-level timing and
-        # formal asset classification are qualified, keep any amount visible
-        # as a gap instead of overstating the complete current net asset value.
+        # A successful registered-wallet run already publishes the native
+        # product quantity and emits its own price gaps. Never add an older
+        # cron-only observation as a second, unvalued holding.
+        valuation = run_meta.get("binance_valuation") or {}
+        if (valuation.get("schema") == "wp.binance.valuation.v1"
+                and valuation.get("positions_counted_once") is True
+                and valuation.get("status") in {"RECONCILED", "PARTIAL"}
+                and valuation.get("assets", {}).get("USDT", {}).get("source_status") == "RECONCILED"
+                and valuation["assets"]["USDT"].get("earn_quantity") is not None
+                and (valuation.get("status") == "RECONCILED" or run_meta.get("unvalued_assets"))):
+            continue
         from backend.services.broker_sync.binance.earn import read_reference, public_observation
         earned = read_reference(connection, portfolio_id, row["account_id"])
         if earned is not None:

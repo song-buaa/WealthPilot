@@ -11,7 +11,7 @@ from typing import Literal
 from mcp.server import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class Overview(BaseModel):
@@ -34,6 +34,11 @@ class Overview(BaseModel):
     notice: str
     snapshot_id: str | None = None
     data_quality: dict | None = None
+    valuation_complete: Literal[False] | None = None
+    valuation_scope: Literal["STORED_KNOWN_AND_LAST_GOOD_SUBTOTAL"] | None = None
+    # The original RO reader also supplies the gap rows to internal consumers.
+    # The wealth tool discloses quality only; holdings belong to investment details.
+    unvalued_assets: list[dict] | None = Field(default=None, exclude=True, repr=False)
     investment_valuation_basis: Literal["STORED_PENSION_LINK_BASIS", "CURRENT_AVAILABLE_BASIS"] | None = None
 
 

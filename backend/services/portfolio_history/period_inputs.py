@@ -737,20 +737,23 @@ def read_period_inputs(session, portfolio_id, start, end, *, security_closes=())
                 reasons[event["source_type"]].add(issue)
         activity[event["source_type"]].add(event["account_ref"])
     existing_interest = tuple(facts)
-    for ref, (identity, stamp, amount, wallet, run_id, hashes) in earn_rewards:
+    for ref, (identity, stamp, amount, wallet, run_id, hashes, asset) in earn_rewards:
         # No amount/time heuristic may deduplicate a distinct provider event.
         # A competing existing interest row makes this source ambiguous.
         if any(event['account_ref'] == ref and event['kind'] in {'INTEREST', 'DIVIDEND'}
-               and event.get('currency') in {'USDT', 'USD'} for event in existing_interest):
+               and (event.get('currency') == asset or asset == 'USDT' and event.get('currency') == 'USD')
+               for event in existing_interest):
             reasons['BINANCE_SPOT'].add('BINANCE_EARN_CROSS_CHANNEL_REWARD_UNVERIFIED')
             continue
-        native_id = _opaque('BINANCE_EARN', ref, *identity)
+        # Preserve all pre-existing USDT event IDs.
+        key = identity if asset == "USDT" else (asset, *identity)
+        native_id = _opaque('BINANCE_EARN', ref, *key)
         source_ref = f'position-sync-run:{run_id}'
         facts.append(dict(event_ref=_opaque('BINANCE_SPOT', ref, 'INTEREST', native_id),
             source_type='BINANCE_SPOT', source_event_id=native_id, source_ref=source_ref,
             evidence_ref=source_ref, evidence_refs=[source_ref, *hashes], revision=_opaque(native_id, stamp.isoformat(), str(amount), wallet),
             account_ref=ref, kind='INTEREST', business_date=stamp.astimezone(daily.BJT).date().isoformat(),
-            event_at=stamp.isoformat(), date_precision='INSTANT', direction='IN', currency='USDT',
+            event_at=stamp.isoformat(), date_precision='INSTANT', direction='IN', currency=asset,
             native_amount=number(amount), cny_amount=None, fx_ref=None, quality='FACT',
             issues=['BINANCE_EARN_NATIVE_REWARD_FX_UNVERIFIED']))
         activity['BINANCE_SPOT'].add(ref)

@@ -471,3 +471,59 @@ def test_guojin_missing_cash_account_blocks_registered_total_not_other_rows(view
     if balance is None:
         assert "GUOJIN_CASH_BALANCE_UNKNOWN" in result.policy_assets.issues
         assert result.total_assets_cny is result.net_assets_cny is result.policy_assets.denominator_cny is None
+
+
+@pytest.mark.parametrize("source", ["top", "account", "row"])
+def test_binance_gap_cannot_qualify_a_known_subtotal(view, source):
+    from backend.services.investment_policy.contracts import REGISTERED_ASSETS, REGISTERED_LIQUID_ASSETS
+
+    quality = view["data_quality"]
+    account = quality["accounts"][0]
+    account.update(broker="binance", last_good_run_id=7)
+    quality["security_inputs"][0].update(broker="binance", segment="投资")
+    if source == "row":
+        account["unvalued_assets"] = [{"asset": "LDUSDC", "valuation": "UNKNOWN"}]
+    else:
+        target = account if source == "account" else quality
+        target["issues"] = ["BINANCE_UNVALUED_ASSETS"]
+    for mode in (REGISTERED_ASSETS, REGISTERED_LIQUID_ASSETS, "QUALIFIED_INVESTABLE_ASSETS"):
+        result = project(view, denominator_basis=mode)
+        assert result.policy_assets.denominator_cny is None
+        assert "BINANCE_UNVALUED_ASSETS" in result.policy_assets.issues
+        assert not result.policy_assets.complete_inventory
+        assert result.net_assets_cny is result.total_assets_cny is None
+        assert result.wealth_totals_status == "UNKNOWN"
+        if mode != "QUALIFIED_INVESTABLE_ASSETS":
+            assert result.known_registered_assets_cny == 1000
+
+
+def test_registered_usdc_requires_native_pair_without_claiming_cash_or_execution(view):
+    from backend.services.investment_policy.contracts import REGISTERED_LIQUID_ASSETS
+    from backend.services.allocation_service import _classified_amounts
+
+    quality = view["data_quality"]
+    account = quality["accounts"][0]
+    proof = dict(pair="USDCUSDT", price_as_of=STAMP, price_time_basis="last_trade", age_at_validation_ms=100)
+    account.update(broker="binance", source="binance_spot_account", last_good_run_id=7, last_attempt_id=7,
+                   account_response_at=STAMP, asset_price_times={"USDC:CRYPTO": proof})
+    row = quality["security_inputs"][0]
+    row.update(broker="binance", symbol="USDC:CRYPTO", security_symbol="USDC:CRYPTO",
+               broker_security_type="SPOT_ASSET", vehicle_type="UNKNOWN", economic_asset_class="UNKNOWN",
+               original_currency="USDT", security_currency="USDT", currency="USDT", segment="投资",
+               price_as_of=STAMP, price_time_basis="last_trade", current_price="0.99", quantity="10",
+               market_value_cny="69.30", fx_rate_to_cny="7", fx_rate_date=AT.date().isoformat())
+    result = project(view, denominator_basis=REGISTERED_LIQUID_ASSETS)
+    assert result.policy_assets.denominator_cny == Decimal("69.30")
+    included, buckets, unknown = _classified_amounts(view, result, registered=True)
+    assert len(included) == 1 and not any(buckets.values()) and unknown == Decimal("69.30")
+    assert not result.execution_authorized
+    for target, key, value in [
+            (proof, "pair", "BTCUSDT"), (proof, "price_as_of", None), (proof, "age_at_validation_ms", 300001),
+            (account, "last_attempt_id", 8), (account, "complete", False),
+            (row, "price_as_of", (AT - timedelta(hours=25)).isoformat()),
+            (row, "market_value_cny", "70"), (row, "economic_asset_class", "CASH"),
+            (row, "broker_security_type", "STABLECOIN"), (row, "symbol", "XYZ:CRYPTO")]:
+        old = target[key]
+        target[key] = value
+        assert project(view, denominator_basis=REGISTERED_LIQUID_ASSETS).policy_assets.denominator_cny is None
+        target[key] = old
