@@ -65,7 +65,7 @@ def _hex(value, size):
     return isinstance(value, str) and len(value) == size and all(c in "0123456789abcdef" for c in value)
 
 
-def read_frozen_input(folder, decision, now):
+def read_frozen_input(folder, decision, now, *, require_full=False):
     """Read only during dispatch. Blank qualified observations are distinct from missing input."""
     path = _path(folder, decision)
     if type(now) is not int or not decision + 180_000 <= now < decision + 240_000:
@@ -84,6 +84,8 @@ def read_frozen_input(folder, decision, now):
     if (type(published_at) is not int or not decision + 120_000 <= published_at < decision + 180_000
             or not isinstance(observations, dict) or not observations or not observations.keys() <= POOL | {"BTC"}):
         raise ValueError("S2_SIGNAL_PUBLICATION_UNQUALIFIED")
+    if require_full and set(observations) != POOL | {'BTC'}:
+        raise ValueError('S2_SIGNAL_COVERAGE_UNKNOWN')
     plans = []
     for asset, observation in observations.items():
         acquired = observation["acquired_at"]
