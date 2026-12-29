@@ -495,7 +495,7 @@ def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_
     # A single native group is valid only against this owner's sealed opening
     # and independent pre-opening spot observation. No new provider calls.
     from datetime import datetime, timezone
-    from backend.services.broker_sync.models import PositionSnapshotRun as Run
+    from services.broker_sync.models import PositionSnapshotRun as Run
 
     with factory() as session:
         Run.__table__.create(session.connection(), checkfirst=True)

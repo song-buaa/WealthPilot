@@ -32,7 +32,7 @@ def _spot_contract(factory, owner, auth, opening, view, spot, rights):
 
     # Only the sealed manual opening can anchor a group-only response. Never
     # learn a new group from the current batch or a subsequent account sync.
-    from backend.services.broker_sync.models import PositionSnapshotRun as Run
+    from services.broker_sync.models import PositionSnapshotRun as Run
     from .s2_principal_only import _PIN
 
     _require(view.evidence == _PIN and auth.get("funding_mode") == MANUAL_PREFUND
