@@ -364,3 +364,97 @@ def test_linked_payout_read_is_not_a_recurring_blanket_authority():
     current[0] += 7*86400000
     fetch("history/subscriptionRecord")
     assert not reader._linked_payouts
+
+
+def flexible_delivery(packet, rows):
+    from backend.services.broker_sync.binance.earn import credit_observation
+    from backend.services.broker_sync.binance.flexible_evidence import _utc
+    packet["spot_credits"] = credit_observation(
+        dict(total=len(rows), rows=rows), dict(asset="XY7", startTime=NOW-80000, endTime=NOW))
+    packet["spot_credits"]["observed_at"] = _utc(NOW+1000)
+
+
+def test_signed_bonus_delivery_is_proof_not_an_extra_increase_or_an_internal_subscription_reward():
+    from backend.services.broker_sync.binance.flexible_evidence import _spot_credits
+    packet, result, row = held_activity()
+    bonus = packet["endpoints"]["history/rewardsRecord"]["rows"][1]
+    incoming = dict(row, enInfo="Flexible", amount=bonus["rewards"], tranId=3, divTime=NOW-15000)
+    subscribed = packet["endpoints"]["history/subscriptionRecord"]["rows"]
+    subscribed.append(dict(subscribed[0], purchaseId=5, time=NOW-11000, amount=bonus["rewards"]))
+    flexible_delivery(packet, [incoming, row])
+    result["activity"]["XY7"]["bonus_paid"] = bonus["rewards"]
+    _spot_credits(result, packet, "XY7", NOW-70000, NOW)
+    activity = result["activity"]["XY7"]
+    assert activity["spot_dividends_paid"] == "12" and len(activity["spot_dividend_legs"]) == 1
+    proof, = activity["spot_bonus_corroboration"]
+    assert proof["bonus_at"] < proof["time"] < proof["auto_subscribed_at"]
+    assert Decimal(proof["quantity"]) == Decimal(activity["bonus_paid"]) and not proof["additional_inventory"]
+    assert "SPOT_FLEXIBLE_CREDIT_ALREADY_IN_BONUS" in result["limits"]
+    assert result["evidence_refs"] == [packet["spot_credits"]["page_sha256"]]
+
+
+@pytest.mark.parametrize("change", [
+    {"type": "REALTIME"}, {"time": NOW-1000}, {"asset": "ETH"},
+    {"productId": "different"}, {"rewards": "12.01"}, {"duplicate": True},
+    {"replayed": True}, {"unproven_auto": True}, {"duplicate_auto": True},
+])
+def test_flexible_source_label_cannot_override_missing_or_conflicting_proofs(change):
+    from backend.services.broker_sync.binance.flexible_evidence import _spot_credits
+    packet, result, row = held_activity()
+    pages = packet["endpoints"]
+    reward = pages["history/rewardsRecord"]["rows"][1]
+    reward.update(time=NOW-69000, rewards="12")
+    reward.update({k: v for k, v in change.items() if k in reward})
+    if change.get("duplicate"):
+        pages["history/rewardsRecord"]["rows"].append(dict(reward, time=NOW-68000))
+    subscribed = pages["history/subscriptionRecord"]["rows"]
+    if change.get("unproven_auto"):
+        subscribed[0]["type"] = "MANUAL"
+    if change.get("duplicate_auto"):
+        subscribed.append(dict(subscribed[0], purchaseId=2, time=NOW-58000))
+    incoming = dict(row, enInfo="Flexible")
+    flexible_delivery(packet, [incoming, dict(incoming, tranId=8, divTime=NOW-62000)]
+                      if change.get("replayed") else [incoming])
+    with pytest.raises(ValueError):
+        _spot_credits(result, packet, "XY7", NOW-70000, NOW)
+    assert not result["activity"]["XY7"]
+
+
+@pytest.mark.parametrize("change", [dict(), dict(type="MANUAL"), dict(sourceAccount="FUNDING"),
+                                    dict(status="FAILED"), dict(productId="other"), dict(time=NOW-86400000),
+                                    dict(asset="ETH"), dict(amount=0)])
+def test_renewal_needs_fresh_auto_into_current_verified_product_and_recent_separate_scope(change):
+    from backend.services.broker_sync.binance.client import HELD_CREDIT_PATH
+
+    packet = product("XY7")
+    current, = packet["endpoints"]["history/subscriptionRecord"]["rows"]
+    current.update(type="AUTO")
+    past = dict(current, purchaseId=22, productId="different", time=NOW-8*86400000)
+    calls = []
+
+    def signed(route, query, headers):
+        calls.append(route)
+        if route == "/api/v3/account":
+            raw = inventory()
+        elif route == HELD_CREDIT_PATH:
+            raw = dict(total=0, rows=[])
+        else:
+            sample = packet["endpoints"][route[len(EARN_PREFIX):]]
+            raw = dict(total=sample["total"], rows=sample["rows"])
+        return 200, {}, json.dumps(raw).encode()
+
+    api = BinanceReadonlyClient(CFG, clock=lambda: NOW/1000, transport=signed)
+    api.offset_ms = 0
+    api.get("/api/v3/account")
+    _page(api, "list", {}, asset="XY7")
+    _page(api, "position", {}, asset="XY7")
+    params = dict(asset="XY7", startTime=NOW-30*86400000+1, endTime=NOW, current=1, size=100)
+    scope = dict(asset="XY7", startTime=NOW-7*86400000+1, endTime=NOW, limit=500)
+    api._bind_held_payout(params, dict(total=1, rows=[current]))
+    assert not api._linked_payouts
+    api._bind_held_payout(params, dict(total=2, rows=[past, dict(current, **change)]))
+    if not change:
+        assert api.get(HELD_CREDIT_PATH, scope) == dict(total=0, rows=[])
+    with pytest.raises(ValueError):
+        api.get(HELD_CREDIT_PATH, scope)
+    assert calls.count(HELD_CREDIT_PATH) == int(not change)

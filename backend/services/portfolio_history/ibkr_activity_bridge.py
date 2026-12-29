@@ -394,7 +394,8 @@ def _session_tail(session, pid, folder, owner, period, first, last, events, prox
                refs, flags, principal_reconciled=False)
 
 
-def ibkr_activity_row(session, pid, folder, owner, period, first, last, events, *, activity=None, opening_proxy=None):
+def ibkr_activity_row(session, pid, folder, owner, period, first, last, events, *, activity=None, opening_proxy=None,
+                      all_events=None, tiger_book=None, rates=None):
     """Conditional reference only. A missing session is never a zero-flow fact."""
     try:
         account, book = owner
@@ -412,9 +413,15 @@ def ibkr_activity_row(session, pid, folder, owner, period, first, last, events, 
         start = datetime.fromisoformat(first.observed_at).replace(tzinfo=timezone.utc).astimezone(NY).date()
         end = datetime.fromisoformat(last.observed_at).replace(tzinfo=timezone.utc).astimezone(NY).date()
         rows = {x.day: x for x in book.daily if start <= x.day <= end}
+        if (start != boundary(period.start).astimezone(NY).date()
+                or end != boundary(period.end).astimezone(NY).date()):
+            return None
         if end-start != DAY or len(rows) != sum(start <= x.day <= end for x in book.daily):
             return None
         closed_tail = end not in rows
+        if closed_tail and not events and not _closed_tail(end, last, start):
+            return _pending_activity(session, pid, folder, owner, period, first, last, rows, start, end,
+                                     activity, all_events, tiger_book, rates)
         anchor = None
         if start not in rows:
             if not (utc(period.start) <= datetime.fromisoformat(first.observed_at)
@@ -455,3 +462,132 @@ def ibkr_activity_row(session, pid, folder, owner, period, first, last, events, 
                    refs, flags, principal_reconciled=not closed_tail and anchor is None)
     except INVALID + (ImportError, IndexError):
         return None
+
+
+def _pending_cash_runs(session, pid, native, period, first, last):
+    """Read already retained API evidence only. The Gateway scope is narrower than Flex."""
+    import json
+    from services.broker_sync.models import PositionSnapshotRun as Run
+    from .decision_snapshot import _observe
+    if (not first.near_boundary or not first.cash or first.cash.keys() != last.cash.keys()
+            or first.positions != last.positions or first.mark.evidence_refs == last.mark.evidence_refs
+            or first.run_id == last.run_id
+            or not first.positions or _identity_map(first) != _identity_map(last)
+            or not utc(period.start) <= datetime.fromisoformat(first.observed_at)
+            or datetime.fromisoformat(last.observed_at) < utc(period.end)):
+        return None
+    runs = session.query(Run).filter_by(portfolio_id=pid, account_id=native, broker="snowball",
+        sync_source="api", status="success").filter(
+            Run.finished_at >= datetime.fromisoformat(first.observed_at),
+            Run.finished_at <= datetime.fromisoformat(last.observed_at)).order_by(Run.finished_at).limit(33).all()
+    if not 3 <= len(runs) <= 32 or (runs[0].id, runs[-1].id) != (first.run_id, last.run_id):
+        return None
+    from services.broker_sync.snowball.midnight import PUBLICATION_WINDOW
+    endpoint_proofs = set()
+    marks = []
+    for run in runs:
+        query = json.loads(run.context_json)["history_query"]
+        if (query["status"] != "completed_empty" or query["scope"] != "current_gateway_visible_executions"
+                or query["exec_details_end"] is not True or query["persistence_status"] != "no_events"
+                or any(query[k] != 0 for k in ("queried_count", "excluded_fx_count", "unprocessed_count",
+                                               "failed_or_conflict_count"))):
+            return None
+        if run.id in (first.run_id, last.run_id):
+            endpoint = first if run.id == first.run_id else last
+            # A retained endpoint names a *daily boundary* digest; a separate
+            # observation names a Run digest. Re-read and compare the whole
+            # same-account observation without replacing either proof.
+            day = period.start if run.id == first.run_id else period.end
+            proof = sha256(run.context_json.encode()).hexdigest()
+            rebuilt = _observe(session, "IBKR", run, day, proof, boundary(day)+PUBLICATION_WINDOW, retained=False)
+            if (not rebuilt or not rebuilt.net_value_certified or not rebuilt.near_boundary
+                    or rebuilt.observed_at != endpoint.observed_at or rebuilt.positions != endpoint.positions
+                    or rebuilt.cash != endpoint.cash or rebuilt.mark.amount != endpoint.mark.amount
+                    or rebuilt.mark.instruments != endpoint.mark.instruments
+                    or rebuilt.mark.fx_rates != endpoint.mark.fx_rates
+                    or f"Run {run.id}" not in endpoint.mark.evidence_refs):
+                return None
+            endpoint_proofs.add(proof)
+            continue
+        proof = sha256(run.context_json.encode()).hexdigest()
+        mid = _observe(session, "IBKR", run, period.end, proof, None, retained=False)
+        if (not mid or not mid.net_value_certified or not utc(period.start) < run.finished_at < utc(period.end)
+                or _identity_map(mid) != _identity_map(first) or mid.cash not in (first.cash, last.cash)
+                or (marks and marks[-1].cash == last.cash and mid.cash != last.cash)):
+            return None
+        marks.append(mid)
+    return marks, endpoint_proofs
+
+
+def _pending_activity(session, pid, folder, owner, period, first, last, rows, start, end,
+                      activity, all_events, tiger_book, rates):
+    """A conditional cash bridge while the final NY session is unpublished.
+
+    Never extrapolate an old NY close. Reconcile all held currencies against
+    independent same-account observations and reject any contrary statement.
+    """
+    from .ibkr_receipt import deposit_leg
+    native, book = owner
+    if end in rows or any(x.day >= end for x in book.daily):
+        return None
+    observations = _pending_cash_runs(session, pid, native, period, first, last)
+    if not observations:
+        return None
+    marks, endpoint_proofs = observations
+    if not marks:
+        return None
+    if start in rows:
+        prior = rows[start]
+        statement = _statement(folder, owner, prior)
+        positions, cash = _identity_map(first), dict(first.cash)
+        _reconcile_day(statement, prior, None, positions, cash, {}, book, [], None, {})
+        if set(cash) != set(first.cash) or any(abs(cash[k]-first.cash[k]) >= D(".005") for k in cash):
+            return None
+        # Reject off-boundary activities in the already published overlapping session.
+        if any(len(group) for tag in ("Trades", "CashTransactions") for group in statement.findall(tag)):
+            return None
+        if any(len(statement.findall(tag)) != 1 for tag in ("Trades", "CashTransactions")):
+            return None
+    else:
+        bridge = _last_statement_before_gap(folder, owner, first, start, start, rows)
+        if not bridge:
+            return None
+        prior, _ = bridge
+    changed = {c for c in first.cash if last.cash[c] != first.cash[c]}
+    flows, principal_legs = (), []
+    proofs = {prior.sha, *endpoint_proofs, *first.mark.evidence_refs, *last.mark.evidence_refs,
+              *(ref for mark in marks for ref in mark.mark.evidence_refs)}
+    flags = ("BROKER_NET_LIQUIDATION_BJT_OBSERVATION", "NEAR_BOUNDARY_OBSERVATION_NOT_EFFECTIVE_AT_CUTOFF",
+             "NY_ACTIVITY_PENDING", "GATEWAY_VISIBLE_EXECUTIONS_ONLY",
+             "UNOBSERVED_OFFSETTING_MOVEMENTS_NOT_CERTIFIED")
+    label = "北京日界附近同户净值、日内及两端原币现金、证券数量及可见成交核对；纽约完整账单待核"
+    if not changed and all_events is not None:
+        from .tiger_hsbc import _notices
+        from .ibkr_hsbc import PAYEE
+        if (not tiger_book or any(n["event"]["direction"] == "OUT" and PAYEE.fullmatch(n["counterparty"])
+                for n in _notices(session, folder, tiger_book, period.start, period.end))):
+            return None  # a potentially in-transit principal requires separate coverage
+    if changed:
+        if changed != {"HKD"} or all_events is None or rates is None:
+            return None
+        leg = deposit_leg(session, folder, owner, tiger_book, period, all_events,
+                          last.cash["HKD"]-first.cash["HKD"], rates)
+        stamp = datetime.fromisoformat(leg["observed_at"]).astimezone(timezone.utc).replace(tzinfo=None)
+        if not any(datetime.fromisoformat(r.observed_at) >= stamp and r.cash == last.cash for r in marks):
+            return None
+        leg["evidence_refs"] = sorted(proofs.union(leg["evidence_refs"]))
+        proofs.update(leg["evidence_refs"])
+        principal_legs.append(leg)
+        flows = ((period.start, D(leg["amount_cny"])),)
+        flags += ("DEPOSIT_DATE_ONLY_MIDPOINT_ESTIMATE", "MASKED_RECEIPT_UNIQUE_BANK_CASH_MATCH")
+        label += "；同户券商可用通知、银行指定收款方及原币到账观察唯一相符，按日中估算，到账钟未证"
+    else:
+        label += "；三次及以上原币现金和持仓一致，未见交易或净流，未认证抵消流水"
+    refs = tuple(sorted(proofs))
+    if activity is not None:
+        activity.update(entries=[dict(kind="DEPOSIT", **{k: item[k] for k in
+            ("event_ref", "currency", "amount", "business_date", "event_at")}) for item in principal_legs],
+                        principal=principal_legs, unresolved=[], evidence_refs=list(refs),
+                        qualification="VISIBLE_EXECUTIONS_AND_CASH_ONLY_PENDING_FLEX")
+    return Row("IBKR", first.mark.amount, last.mark.amount, flows, label, refs, flags,
+               principal_reconciled=False, midpoint_flow_indices=(0,) if flows else ())

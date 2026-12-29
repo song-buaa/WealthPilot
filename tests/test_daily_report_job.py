@@ -217,3 +217,61 @@ def test_early_slot_requires_six_distinct_bound_estimates_and_no_eligibility_los
     accounts[-1]["closing"]["value"] = "1"
     accounts[-1]["conditional_estimate"]["performance"]["modified_dietz"]["value"] = None
     assert job._waiting(data) and not earlier < job._coverage(data)
+
+
+def test_late_cash_correction_is_bound_and_only_supplements_once(tmp_path):
+    root = tmp_path / "late"
+    root.mkdir(mode=0o700)
+
+    def revision(amount, evidence):
+        data = source("investment", DAY)
+        data["metrics"]["report"]["decision_reference"]["accounts"] = [
+            dict(source="IBKR", conditional_estimate=dict(
+                evidence_refs=[evidence], source_coverage="BOUND_ACCOUNT",
+                performance=dict(net_investment_gain=dict(status="ESTIMATED", value=amount))))]
+        data["input_digest"] = digest({k: v for k, v in data.items() if k != "input_digest"})
+        return data
+
+    with closing(ReportWorkflow(root, 1)) as service:
+        first, _ = job.draft(service, "investment", DAY, revision("10", "initial"), slot=25)
+        for amount, ref in (("11", "initial"), ("10", "later")):
+            assert job.draft(service, "investment", DAY, revision(amount, ref), slot=28)[1] == "NO_IMPROVEMENT"
+        later = revision("9", "cash")
+        record, action = job.draft(service, "investment", DAY, later, slot=28)
+        assert action == "SUPPLEMENTED" and record["parent"] == first["fingerprint"]
+        assert job.draft(service, "investment", DAY, later, slot=28)[1] == "REUSED"
+        assert service.read("investment", DAY, 1) == first
+
+
+def test_late_weekend_read_requalifies_inputs_only(monkeypatch, tmp_path):
+    from datetime import timedelta
+    import app.shared_sqlite as shared
+    import backend.services.portfolio_history.report_input as investment
+    from apscheduler.schedulers.background import BackgroundScheduler
+
+    root = tmp_path / "archive"
+    root.mkdir(mode=0o700)
+    conf = {"root": str(root), "enable_writes": True, "auto_daily_html_first_cutoff": (DAY-timedelta(days=7)).isoformat()}
+    monkeypatch.setattr(shared, "load_contract", lambda _: {"portfolio_id": 1})
+    monkeypatch.setattr(job, "read_config", lambda *_: conf)
+    calls = []
+
+    def reader(db, pid, day, *, database_contract, html):
+        calls.append((day, html))
+        return source("investment", day)
+
+    monkeypatch.setattr(investment, "read_report_inputs", reader)
+    scheduler = BackgroundScheduler()
+    job.register_scheduler(scheduler, None, tmp_path/"contract.json")
+    tick = scheduler.get_jobs()[0].trigger
+    sunday = datetime(2026, 12, 20, 22, 49, tzinfo=job.BJT)
+    closed = tick.get_next_fire_time(None, sunday)
+    assert closed == sunday + timedelta(minutes=1)
+    for delay in (0, 60):
+        result = job.run(None, tmp_path/"contract.json", now=closed + timedelta(seconds=delay))
+        assert set(result.values()) == {"RECALCULATED"}
+    assert calls[:4] == [(DAY-timedelta(days=i), i != 1) for i in range(1, 5)]
+    assert calls[:4] == calls[4:]
+    with closing(ReportWorkflow(root, 1)) as service:
+        assert service.latest("investment", sunday.date()) is None
+        assert service.latest("investment", sunday.date()-timedelta(days=1)) is None

@@ -139,6 +139,8 @@ def _spot_credits(result, observation, asset, lower, upper):
     subscribed = actual["history/subscriptionRecord"]["rows"]
     earned = actual["history/rewardsRecord"]["rows"]
     ids, timestamps, claims = set(), set(), []
+    aliases = {}
+    subscriptions = set()
     for row in receipt["rows"]:
         stamp = row["divTime"]
         ident = row["tranId"]
@@ -146,26 +148,45 @@ def _spot_credits(result, observation, asset, lower, upper):
         _require(row["asset"] == asset and type(stamp) is int and start <= stamp <= through
                  and type(ident) is int and ident and ident not in ids and row["direction"] == 1
                  and type(row["direction"]) is int and amount > 0
-                 and row["enInfo"] == "Savings Trial Fund" and stamp not in timestamps
-                 and not any(v["time"] == stamp and _decimal(v["rewards"]) == amount for v in earned))
+                 and stamp not in timestamps)
         ids.add(ident)
         timestamps.add(stamp)
         if not lower <= stamp < upper:
             continue
-        match, = [v for v in subscribed if v["productId"] == position["productId"]
+        _require(row["enInfo"] in ("Savings Trial Fund", "Flexible"))
+        match, = [v for v in subscribed if v["productId"] == position["productId"] and v["asset"] == asset
                   and v.get("type") == "AUTO" and v["sourceAccount"] == "SPOT"
                   and v["status"] == "SUCCESS" and 0 < v["time"]-stamp < 86400000
                   and _decimal(v["amount"]) == amount]
+        _require(match["time"] not in subscriptions)
+        subscriptions.add(match["time"])
+        reference = sha256((ref["page_sha256"]+":"+str(ident)).encode()).hexdigest()
+        if row["enInfo"] == "Flexible":
+            # assetDividend reports the Spot delivery of the same tier reward.
+            # Require an unambiguous product reward before the credit and the
+            # corresponding Spot AUTO after it. Never issue a second reward.
+            reward, = [v for v in earned if v["type"] == "BONUS" and v["asset"] == asset
+                       and v["productId"] == position["productId"]
+                       and 0 <= stamp-v["time"] < 86400000 and _decimal(v["rewards"]) == amount]
+            _require(reward["time"] not in aliases)
+            aliases[reward["time"]] = dict(
+                time=_utc(stamp), bonus_at=_utc(reward["time"]), auto_subscribed_at=_utc(match["time"]),
+                reference=reference, asset=asset, quantity=str(amount), additional_inventory=False)
+            continue
+        _require(not any(v["time"] == stamp and _decimal(v["rewards"]) == amount for v in earned))
         claims.append(dict(time=_utc(stamp), auto_subscribed_at=_utc(match["time"]),
-                           reference=sha256((ref["page_sha256"]+":"+str(ident)).encode()).hexdigest(),
+                           reference=reference,
                            kind="OTHER_EARN_ACTIVITY_CREDIT", destination="SPOT", asset=asset,
                            quantity=str(amount), principal=False, additional_inventory=False))
-    _require(len(set(c["auto_subscribed_at"] for c in claims)) == len(claims))
     value = sum((_decimal(c["quantity"]) for c in claims), Decimal(0))
     if claims:
         result["activity"][asset].update(spot_dividends_paid=str(value), spot_dividend_legs=claims)
-        result["evidence_refs"].append(ref.get("archive") or ref["page_sha256"])
         result["limits"].append("SPOT_DISTRIBUTION_ONLY_OTHER_PRODUCT_OWNERSHIP_UNPROVEN")
+    if aliases:
+        result["activity"][asset]["spot_bonus_corroboration"] = [aliases[t] for t in sorted(aliases)]
+        result["limits"].append("SPOT_FLEXIBLE_CREDIT_ALREADY_IN_BONUS")
+    if claims or aliases:
+        result["evidence_refs"].append(ref.get("archive") or ref["page_sha256"])
 
 
 def _closed_left_window(folder, book, asset, first, signed, original_sha):

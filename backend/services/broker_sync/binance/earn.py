@@ -47,12 +47,12 @@ def can_trace_payout(row):
         return False
 
 
-def successful_other_subscription(row, asset, primary):
-    """Only a signed, successful, same-asset Spot subscription to a DIFFERENT product."""
+def successful_spot_subscription(row, asset):
+    """A native subscription fully funded from this Spot wallet."""
     if not (isinstance(row, dict) and row.get("asset") == asset and row.get("status") == "SUCCESS"
             and row.get("sourceAccount") == "SPOT" and type(row.get("time")) is int
             and _identity("history/subscriptionRecord", row) and isinstance(row.get("productId"), str)
-            and row["productId"] and row["productId"] != primary):
+            and row["productId"]):
         return False
     try:
         amount = _decimal(row["amount"])

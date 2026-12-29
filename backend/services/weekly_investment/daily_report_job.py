@@ -52,8 +52,9 @@ class ReportText(HTMLParser):
 def _coverage(metrics):
     """Compare business qualifications, never changing presentation, clocks or prices."""
     covered = set()
-    for window in ("report", "week_to_date", "month_to_date"):
-        data = metrics.get(window) or {}
+    for window, data in metrics.items():
+        if not isinstance(data, dict):
+            continue
         for group in data.get("sources", []):
             for field in ("coverage", "principal_coverage", "attribution_coverage"):
                 grade = group.get(field)
@@ -134,6 +135,42 @@ def _waiting(metrics):
                 "conditional_six_source"))
 
 
+def _economic_change(previous, current):
+    """Re-evaluate dated evidence even when the same accounts still qualify."""
+    def proof(data, window, source):
+        rows = (data[window].get("decision_reference") or {}).get("accounts", ())
+        return {ref for row in rows if row["source"] == source
+                for ref in (row.get("conditional_estimate") or {}).get("evidence_refs", ())}
+
+    def facts(metrics):
+        for window, data in metrics.items():
+            if not isinstance(data, dict):
+                continue
+            ref = data.get("decision_reference") or {}
+            for account in ref.get("accounts", ()):
+                estimate = account.get("conditional_estimate") or {}
+                for metric in ("net_investment_gain", "net_external_flow", "modified_dietz"):
+                    value = (estimate.get("performance") or {}).get(metric) or {}
+                    if value.get("value") is not None:
+                        yield (window, account["source"], metric), (value.get("status"), value["value"])
+                if estimate.get("dietz", {}).get("flows"):
+                    yield (window, account["source"], "principal"), estimate["dietz"]["flows"]
+
+    old, new = dict(facts(previous)), dict(facts(current))
+    if not old.keys() <= new.keys() or any(
+            old[key][0] == "KNOWN" and new[key][0] != "KNOWN"
+            for key in old if key[2] != "principal"):
+        return False
+    # A payload timestamp, a changed quote, or a re-ordered list of references
+    # alone must not consume the only automatic supplement.
+    for (window, source, name), value in new.items():
+        if old.get((window, source, name)) == value:
+            continue
+        if proof(current, window, source) - proof(previous, window, source):
+            return True
+    return False
+
+
 def draft(service, kind, cutoff, source, *, slot=None):
     qualified = source_qualification(kind, service.portfolio_id, cutoff, source)
     existing = service.latest(kind, cutoff)
@@ -148,8 +185,10 @@ def draft(service, kind, cutoff, source, *, slot=None):
             return existing, "REUSED"
         if not natural or slot < 28 or not service.natural_parent(cutoff):
             raise ValueError("DAILY_REPORT_EXISTING_VERSION")
-        if (document.get("template_version") != CURRENT_TEMPLATES[kind]
-                or not _coverage(document["metrics"]) < _coverage(qualified["required_metrics"])):
+        before, after = document["metrics"], qualified["required_metrics"]
+        old, new = _coverage(before), _coverage(after)
+        if (document.get("template_version") != CURRENT_TEMPLATES[kind] or not old <= new
+                or (old == new and not _economic_change(before, after))):
             return existing, "NO_IMPROVEMENT"
         parent = existing["fingerprint"]
     elif natural and slot < 25 and _waiting(qualified["required_metrics"]):
@@ -174,7 +213,9 @@ def run(database, contract, *, now=None):
     now = now or datetime.now(BJT)
     local = now.astimezone(BJT)
     cutoff = local.date()
-    if local.weekday() == 6 or local.hour != 0 or not 13 <= local.minute < 30:
+    scheduled = local.replace(hour=22, minute=50, second=0, microsecond=0)
+    late = scheduled <= local <= scheduled + timedelta(seconds=60)
+    if not late and (local.weekday() == 6 or local.hour != 0 or not 13 <= local.minute < 30):
         return {}
     folder = Path(contract).parent
     pid = load_contract(contract)["portfolio_id"]
@@ -183,6 +224,8 @@ def run(database, contract, *, now=None):
         return {}
     if cutoff < date.fromisoformat(config["auto_daily_html_first_cutoff"]):
         return {}
+    if late:
+        return _late_windows(database, contract, pid, config, cutoff, read_report_inputs)
     result = {}
     readers = {
         "wealth": lambda: read_report_input(folder, pid, cutoff, html=True),
@@ -222,8 +265,45 @@ def run(database, contract, *, now=None):
     return result
 
 
+def _late_windows(database, contract, pid, config, cutoff, reader):
+    """Bounded replay on the same job after normal broker archives, including weekends."""
+    from app.shared_sqlite import load_contract
+
+    start = date.fromisoformat(config["auto_daily_html_first_cutoff"])
+    folder = Path(contract).parent
+    result = {}
+    # The Friday book can arrive on the Monday read. Include the latest
+    # completed Sunday separately, even after its underlying daily slot ages out.
+    weekly = cutoff - timedelta(days=(cutoff.weekday() + 1) % 7)
+    for day in sorted({cutoff - timedelta(days=i) for i in range(4)} | {weekly}, reverse=True):
+        if day < start:
+            continue
+        try:
+            is_daily = day.weekday() != 6
+            source = reader(database, pid, day, database_contract=contract, html=is_daily)
+            if config != read_config(folder, pid) or load_contract(contract)["portfolio_id"] != pid:
+                raise ValueError("DAILY_REPORT_SCOPE_CHANGED")
+            source_qualification("investment", pid, day, source)
+            day_report = source["metrics"]["report"]
+            benchmark = day_report.get("decision_reference") or {}
+            count = sum(_account_ready(account) for account in benchmark.get("accounts", ()))
+            action = "RECALCULATED"
+            if is_daily:
+                with closing(ReportWorkflow(config["root"], pid, DEFAULT_QUOTA)) as service:
+                    if service.natural_parent(day):
+                        _, action = draft(service, "investment", day, source, slot=28)
+            result[str(day)] = action
+            LOG.info("Investment late evidence %s %s accounts=%d digest=%s",
+                     day, action, count, source["input_digest"])
+        except Exception as exc:
+            result[str(day)] = "UNAVAILABLE"
+            LOG.warning("Investment late evidence %s unavailable (%s)", day, type(exc).__name__)
+    return result
+
+
 def register_scheduler(scheduler, database, contract):
     from apscheduler.triggers.cron import CronTrigger
+    from apscheduler.triggers.combining import OrTrigger
 
     def execute():
         try:
@@ -231,6 +311,9 @@ def register_scheduler(scheduler, database, contract):
         except (OSError, ValueError, RuntimeError) as exc:
             LOG.error("Daily HTML gate unavailable (%s)", type(exc).__name__)
 
-    scheduler.add_job(execute, CronTrigger(day_of_week="mon-sat", hour=0, minute="13,17,21,25,28", timezone=BJT),
-                      id="daily_report_workflow_html", replace_existing=True, max_instances=1,
+    trigger = OrTrigger([
+        CronTrigger(day_of_week="mon-sat", hour=0, minute="13,17,21,25,28", timezone=BJT),
+        CronTrigger(hour=22, minute=50, timezone=BJT),
+    ])
+    scheduler.add_job(execute, trigger, id="daily_report_workflow_html", replace_existing=True, max_instances=1,
                       coalesce=True, misfire_grace_time=60)
