@@ -9,7 +9,7 @@ from types import SimpleNamespace as N
 import pytest
 
 from backend.services.portfolio_history import ibkr_activity_bridge as bridge
-from backend.services.portfolio_history import ibkr_receipt as receipt
+from backend.services.portfolio_history import ibkr_receipt as receipt, tiger_hsbc
 from backend.services.portfolio_history.period_estimates import owner_digest
 from backend.services.portfolio_history.period_performance_contracts import Period
 from backend.services.portfolio_history.weekly_returns import dietz_details
@@ -52,6 +52,7 @@ def estimate_case(monkeypatch):
              counterparty="INTERACTIVE BROKERS LLC", archive_sha256="proof")
     routes = [notice]
     monkeypatch.setattr(receipt, "_notices", lambda *args: routes)
+    monkeypatch.setattr(tiger_hsbc, "_notices", lambda *args: routes)
     monkeypatch.setattr(receipt, "_receipt", lambda *_: (datetime.fromisoformat("2026-12-28T06:00:00+00:00"), "signed"))
     entry = N(sha="prior")
     first = N(run_id=1, near_boundary=True, net_value_certified=True, observed_at="2026-12-27T16:00:01",
@@ -59,7 +60,7 @@ def estimate_case(monkeypatch):
     last = N(run_id=3, near_boundary=True, net_value_certified=True, observed_at="2026-12-28T16:00:01",
              cash={"USD": D(3), "HKD": D(51)}, mark=N(evidence_refs=("b",), amount=D(551)))
     marks = [N(cash=dict(last.cash), mark=N(evidence_refs=("mid",)), observed_at="2026-12-28T14:01:00")]
-    monkeypatch.setattr(bridge, "_pending_cash_runs", lambda *_: marks)
+    monkeypatch.setattr(bridge, "_pending_cash_runs", lambda *_: (marks, {"r1", "r3"}))
     monkeypatch.setattr(bridge, "_last_statement_before_gap", lambda *_: (entry, None))
     monkeypatch.setattr(bridge, "_closed_tail", lambda *_: False)
     evidence = {}
@@ -75,7 +76,7 @@ def test_same_account_cash_bridge_midpoint_debit_one_leg(monkeypatch):
     result = read()
     assert result.flows == ((period.start, D(40)),) and not result.principal_reconciled
     assert dietz_details([result], period)["denominator_cny"] == "520.00"
-    assert not evidence["entries"] and not evidence["unresolved"]
+    assert len(evidence["entries"]) == 1 and not evidence["unresolved"]
     item, = evidence["principal"]
     assert item["bank_source_ref"] == bank.source_ref and item["bank_event_ref"] == bank.event_ref
     assert item["observed_at"].endswith("+00:00") and item["event_at"] is None
