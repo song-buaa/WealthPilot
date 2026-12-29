@@ -181,8 +181,11 @@ def inspect_hour():
 
 
 def register_observation(scheduler, *, inspect=inspect_hour):
-    """No strategy journal, trading adapter or automatic fallback to a writer."""
-    for fn, minute in ((produce, 1), (inspect, 3)):
+    """The private scheduler consumes the same hour itself, without the OFF inspector."""
+    jobs = [(produce, 1)]
+    if inspect is not None:
+        jobs.append((inspect, 3))
+    for fn, minute in jobs:
         scheduler.add_job(fn, "cron", minute=minute, second=5, timezone="UTC",
                           id="s2_observation_" + fn.__name__, replace_existing=True,
                           max_instances=1, coalesce=True, misfire_grace_time=5)

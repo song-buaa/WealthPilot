@@ -829,7 +829,7 @@ def test_default_off_cycle_never_requests_owner_books(factory, owner_receipts):
     assert cycle(True) == "NO_QUALIFIED_ENTRY" and touched == ["native"]
 
 
-@pytest.mark.parametrize("mode", ["off", "no_consumer", "bound"])
+@pytest.mark.parametrize("mode", ["off", "no_consumer", "bound", "installed"])
 def test_backend_lifespan_registers_only_bound_s2_runtime(monkeypatch, mode, caplog):
     import asyncio
     from types import SimpleNamespace
@@ -878,6 +878,18 @@ def test_backend_lifespan_registers_only_bound_s2_runtime(monkeypatch, mode, cap
     receiver = Mock()
     app.state.s2_private_runtime = SimpleNamespace(tick=tick, health=None if mode == "no_consumer" else receiver)
 
+    from backend.services.action import s2_manual_host, s2_observation
+    if mode == "installed":
+        runtime = app.state.s2_private_runtime
+        del app.state.s2_private_runtime
+
+        def private_start(host, factory, portfolio_id, *, enabled):
+            assert enabled and not hasattr(host.state, "s2_private_runtime")
+            host.state.s2_private_runtime = runtime
+            return True
+
+        monkeypatch.setattr(s2_manual_host, "install_private_host", private_start)
+
     async def start_and_stop():
         async with main.lifespan(app):
             scheduler.start.assert_called_once()
@@ -885,7 +897,9 @@ def test_backend_lifespan_registers_only_bound_s2_runtime(monkeypatch, mode, cap
             m6_execution_job.register_scheduler.assert_called_once()
             tick.assert_not_called()
             receiver.assert_not_called()
-            if mode == "bound":
+            hourly = [fn for key, fn in jobs.items() if key.startswith("s2_observation_")]
+            assert hourly == ([s2_observation.produce] if mode == "installed" else [])
+            if mode in {"bound", "installed"}:
                 jobs["s2_usdm_qualification"]()
                 receiver.assert_called_once_with(
                     {"component": "s2_usdm", "code": "PROTECTION_FAILURE", "severity": "ERROR"}
