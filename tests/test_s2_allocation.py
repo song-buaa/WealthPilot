@@ -11,7 +11,7 @@ from tests.test_s8_s2_astar import NOW, OWNER, T, factory, owner_receipts, prefu
 
 
 @pytest.fixture
-def case(factory, prefund_receipts):
+def case(factory, prefund_receipts, request, tmp_path, monkeypatch):
     auth, native, base = prefund_receipts
     auth["cap_usdt"] = "105"
     opening = dict(portfolio_id=OWNER[0], account=OWNER[1], receipt_sha256="1"*64,
@@ -19,9 +19,28 @@ def case(factory, prefund_receipts):
                               amount="200", effective_at=T, settled=True))
     sub = dict(owner=OWNER, key="s", state="SETTLED", spot_delta="-199",
                transfer=dict(operation="subscribe", amount="200", product="USDT001"))
+    extra = []
+    if getattr(request, "param", None) == "pinned":
+        from hashlib import sha256
+        from backend.services.action import s2_principal_only
+
+        sub.update(spot_delta="-170", transfer=dict(sub["transfer"], amount="170"))
+        transfer = m6_earn.Transfer(*OWNER, "USDT001", "subscribe", "30", "sample", "a"*64, T)
+        claim = dict(owner=OWNER, key=m6_earn._key(transfer), state="CLAIMED", transfer=vars(transfer),
+                     opening=dict(spot_free="30", locked_usdt="0", open_refs=[]))
+        accepted = dict(claim, state="ACCEPTED", broker_id="1235")
+        extra = [claim, accepted]
+        proof = dict(schema="wp.s2.single-principal.v1", opening=opening, accepted=accepted,
+                     prior_principal="170", prior_rewards="0", spot_withheld="1",
+                     rewards="UNKNOWN", residual="UNKNOWN")
+        path = tmp_path.resolve() / "s2-single-principal.json"
+        path.write_bytes(canonical(proof).encode())
+        path.chmod(0o600)
+        monkeypatch.setattr(s2_principal_only, "_PIN", sha256(path.read_bytes()).hexdigest())
     with factory() as session:
         session.add(AuditLog(event_type=m6_capital.OPENING_EVENT, payload=canonical(opening)))
-        session.add(AuditLog(event_type=m6_earn.EVENT, payload=canonical(sub)))
+        for row in [sub, *extra]:
+            session.add(AuditLog(event_type=m6_earn.EVENT, payload=canonical(row)))
         session.commit()
     a = dict(spot="1", earn="200", um="0")
     b = dict(spot="31", earn="170", um="0")
@@ -354,7 +373,8 @@ def test_flat_native_cannot_clear_an_unresolved_local_claim(dynamic_case, factor
     assert entry() is None
 
 
-def test_read_once_actual_pair_without_future_signal(dynamic_case, native_batch, factory, monkeypatch):
+@pytest.mark.parametrize("case", ["ordinary", "pinned"], indirect=True)
+def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_batch, factory, monkeypatch):
     from backend.services.action import s2_native_source as src
     from backend.services.action.s2_allocation import bind_dynamic_readers, bind_risk_read
     from backend.services.broker_sync.binance.client import Configuration, BinanceReadonlyClient
@@ -398,6 +418,16 @@ def test_read_once_actual_pair_without_future_signal(dynamic_case, native_batch,
     plans, book = entry(T, NOW)
     assert sorted(calls) == sorted(src._ROUTES)
     assert plans == ["signal"] and book["eligible_cash"] == "30" and book["m6_gap"] == "0"
+    assert book["principal"] == "200"
+    pin = path.with_name("s2-single-principal.json")
+    if sub["transfer"]["amount"] == "170":
+        native = readers["native_read"](OWNER, auth)
+        allocation = readers["allocation_read"](OWNER, auth, native)
+        assert allocation["shared_sleeves"] == dict(spot="0", earn="170", um="30")
+        assert entry(T, NOW)[1] == book
+        bodies["spot"]["balances"][0]["free"] = "1.01"
+        assert entry(T, NOW) is None
+        bodies["spot"]["balances"][0]["free"] = "1"
     verdict.update(m6_gap="2", m6_gap_status="KNOWN")
     assert entry(T, NOW)[0] == []
     verdict.update(m6_gap=None, m6_gap_status="UNKNOWN")
@@ -407,10 +437,16 @@ def test_read_once_actual_pair_without_future_signal(dynamic_case, native_batch,
         value = verdict.pop(key)
         assert entry(T, NOW) is None
         verdict[key] = value
-    with factory() as session:
-        assert session.query(AuditLog).count() == 2
-        session.add(AuditLog(event_type=m6_earn.EVENT, payload=canonical(dict(sub, state="ACCEPTED"))))
-        session.commit()
+    if sub["transfer"]["amount"] == "170":
+        with factory() as session:
+            assert session.query(AuditLog).count() == 4
+            assert m6_earn.journal(session, *OWNER)[3]["state"] == "ACCEPTED"
+        pin.unlink()
+    else:
+        with factory() as session:
+            assert session.query(AuditLog).count() == 2
+            session.add(AuditLog(event_type=m6_earn.EVENT, payload=canonical(dict(sub, state="ACCEPTED"))))
+            session.commit()
     assert entry(T, NOW) is None
     assert path.read_bytes() == before
 

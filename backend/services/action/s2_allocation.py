@@ -17,6 +17,7 @@ from .models import AuditLog
 
 from . import m6_capital, m6_earn, m6_inventory, m6_legacy, s2_execution
 from .m6_monthly import PREFUND_ROUTES, prefunded_cash
+from .s2_principal_only import prefund_view
 from .s2_astar import MANUAL_PREFUND
 from .s2_owner_inputs import _bind, _require_authority, project_entry_book
 from .spot_sizing import fingerprint, number
@@ -30,9 +31,9 @@ def _ledger(factory, owner, *, flat=False):
         opening = m6_capital._opening(session, *owner)
         if not opening:
             raise ValueError("S2_PRIOR_OPENING_REQUIRED")
-        earn, rewards, product, pending = m6_earn.journal(session, *owner)
+        view = prefund_view(session, *owner)
         attempted, done = m6_legacy._records(session, *owner)
-        if pending or attempted.keys() != done.keys() or s2_execution.cash_blocked(session, *owner):
+        if attempted.keys() != done.keys() or s2_execution.cash_blocked(session, *owner):
             raise ValueError("S2_UNSETTLED_LEDGER")
         if flat and any(r["state"] not in s2_execution.FINAL
                         for r in s2_execution.ledger(session, owner).values()):
@@ -47,7 +48,7 @@ def _ledger(factory, owner, *, flat=False):
                 if row.get("broker_id"):
                     claimed.add(str(row["broker_id"]))
         return (opening, m6_capital.capital_history(session, *owner, opening),
-                m6_inventory.inventory(session, *owner), earn, rewards, product, claimed)
+                m6_inventory.inventory(session, *owner), view, claimed)
 
 
 def _flows(owner, start, end, history, facts, proofs):
@@ -149,7 +150,8 @@ def verify_manual_redemption(factory, owner, proof, *, clock):
     This is a replayable check only. No claim, cash availability, approval or
     ledger update. The allocation reader verifies the entire sequence again.
     """
-    opening, _, _, earn, _, product, claimed = _ledger(factory, owner)
+    opening, _, _, view, claimed = _ledger(factory, owner)
+    earn, product = view.principal, view.product
     if any(type(proof[k]) is not int for k in ("opening_at", "closing_at")):
         raise ValueError("S2_REDEMPTION_CLOCK")
     amount = _redeemed(owner, opening["event"]["effective_at"], clock(), product, [proof], claimed)
@@ -216,8 +218,11 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
         policy, auth = authority["policy_ref"], authority["authorization_ref"]
         _bind(native, "4.1", owner, now, policy, auth)
         at, digest = native["observed_at"], fingerprint(native)
-        opening, history, inventory, earn, rewards, product, claimed = _ledger(factory, owner, flat=_batch is not None)
+        opening, history, inventory, view, claimed = _ledger(factory, owner, flat=_batch is not None)
+        earn, rewards, product = view.principal, view.spot_rewards, view.product
         if _batch is not None:
+            if _batch["risk"].get("principal_evidence_sha256") != view.evidence:
+                raise ValueError("S2_PRINCIPAL_VIEW_CHANGED")
             facts = _dynamic_facts(owner, native, _batch, opening, history, inventory, product)
             proofs = m6_capital.read_prefund_proofs(*owner)
         elif evidence_read is None:
@@ -237,11 +242,12 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
         flows = _flows(owner, start, at, history, facts, proofs)
         wallet = native["wallet_settled"]
         earn -= _redeemed(owner, start, at, product, facts["manual_redemptions"], claimed)
-        spot = number(wallet["spot"]) - number(rewards)
+        qualified_spot = view.qualified_spot(wallet["spot"])
+        spot = qualified_spot - rewards
         if spot < 0 or earn < 0 or earn + number(facts["earn_excluded_rewards"]) != number(wallet["earn"]):
             raise ValueError("S2_REWARD_OR_PRINCIPAL_CONFLICT")
         events = m6_capital.reconciled_capital(
-            opening, flows, inventory, account=owner[1], cash_total=wallet["spot"], now=at,
+            opening, flows, inventory, account=owner[1], cash_total=qualified_spot, now=at,
             earn_principal=earn, earn_spot_rewards=rewards)
         if _batch is not None:
             risk = _batch["risk"]
@@ -266,6 +272,8 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
             "schema", "issuer", "owner", "method", "policy_ref", "authority_ref", "complete",
             "observed_at", "native_at", "native_digest", "risk_passed", "settled_complete",
             "m6_pending", "m6_reserved", "m6_gap", "m6_gap_status", "withheld", "occupied_s2")}
+        if view.evidence:
+            result["principal_evidence_sha256"] = view.evidence
         result.update(
             capital_basis="QUALIFIED_EXTERNAL_NET_CONTRIBUTIONS", capital_complete=True,
             opening_evidence_sha256=opening["receipt_sha256"], capital_events=[asdict(e) for e in events],
@@ -395,7 +403,7 @@ def bind_risk_read(factory, owner, *, clock, current):
                 or native["inflight"] is not False or native["occupied_s2"] != {}):
             raise ValueError("S2_RISK_SOURCE_MISMATCH")
         _bind(native, "4.1", bound, clock(), native["policy_ref"], native["authority_ref"])
-        opening, chain, inventory, _, rewards, _, _ = _ledger(factory, bound, flat=True)
+        opening, chain, inventory, view, _ = _ledger(factory, bound, flat=True)
         if history["start"] != opening["event"]["effective_at"] or chain[0] > at:
             raise ValueError("S2_RISK_LEDGER_CLOCK")
         # No online read_risk_context here: portfolio diagnostics do not
@@ -412,6 +420,8 @@ def bind_risk_read(factory, owner, *, clock, current):
         risk = {key: source[key] for key in (
             "schema", "issuer", "owner", "method", "policy_ref", "authority_ref", "complete",
             "observed_at", "risk_passed", "m6_pending")}
+        if view.evidence:
+            risk["principal_evidence_sha256"] = view.evidence
         risk.update(native_at=at, receipts_digest=native["receipts_digest"],
                     history_digest=native["history_digest"], checkpoint_digest=chain[1],
                     inventory_receipt_sha256=inventory["receipt_sha256"],
@@ -423,7 +433,8 @@ def bind_risk_read(factory, owner, *, clock, current):
             raise ValueError("S2_M6_GAP_UNKNOWN")
         opportunity = opportunity_now(at)
         if opportunity:
-            risk.update(_current_m6(factory, bound, opportunity, at, native, source, inventory, rewards))
+            risk.update(_current_m6(factory, bound, opportunity, at, native, source, inventory,
+                                    view.spot_rewards + view.spot_withheld))
         elif m6_priority(at, "0", False):
             raise ValueError("S2_MONTH_OPEN_PRIORITY")
         elif "m6_gap" in source:
