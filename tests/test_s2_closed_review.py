@@ -261,3 +261,95 @@ def test_region_original_must_be_verified_and_exactly_scoped(tmp_path, monkeypat
     else:
         with pytest.raises(ValueError):
             region_original(OWNER,NOW)
+
+
+def test_release_unavailable_does_not_construct_runtime(factory,monkeypatch):
+    from backend.services.action import s2_manual_host as host, s2_host
+    app = SimpleNamespace(state=SimpleNamespace())
+    hook = Mock(side_effect=AssertionError("key lookup"))
+    monkeypatch.setattr(s2_host, "bind_quant_runtime", hook)
+    assert not host.install_private_host(app, factory, OWNER[0], enabled=True)
+    app.state.s2_private_release=Mock(side_effect=AssertionError("not approved"))
+    assert not host.install_private_host(app, factory, OWNER[0])
+    hook.assert_not_called()
+    assert not hasattr(app.state, "s2_private_runtime")
+
+
+@pytest.mark.parametrize("problem", ["normal","unknown","stale","other","missing","withdrawn","flow","foreign","changed","callback"])
+def test_scoped_final_gate_and_paused_recovery_before_mandate(factory,bound,problem):
+    from backend.services.action.s2_manual_host import private_services
+    from backend.services.action.s2_astar import METHOD, MANUAL_PREFUND
+    from backend.services.action.spot_sizing import fingerprint
+    from backend.services.action.s2_runtime import service_tick
+    _, _, inputs, _, _, _ = bound
+    doc=inputs.authority_read.return_value
+    leg, snap=exposure()
+    intent=leg["intent"]
+    intent.update(funding_mode=MANUAL_PREFUND,liquid_cap="30",authority=doc["authorization_ref"],
+                  funds_digest="2"*64,wallet_digest="3"*64)
+    snap["journal_digest"]=fingerprint([leg])
+    with factory() as db:
+        db.add(AuditLog(event_type=s2_execution.EVENT,payload=canonical(leg)))
+        db.commit()
+    release=SimpleNamespace(connected=Mock(return_value=True),approved=Mock(return_value=False),
+        entry_gate=Mock(return_value=False), funding_receipt=Mock(side_effect=AssertionError("cash")),
+        contract_step=Mock(return_value=dict(owner=OWNER,asset=intent["asset"],method=METHOD,observed_at=NOW,
+                          complete=True,step="0.001")),owner_guard=Mock())
+    proof = dict(owner=OWNER,method=METHOD,action="EXIT",intent_digest=fingerprint(intent),
+                 complete=True,exclusive=True,unknown=False,authority=intent["authority"],passed=True,
+                 observed_at=NOW,recovery_only=True)
+    release.owner_guard.return_value=proof
+    services=private_services(factory,OWNER,inputs,clock=lambda:NOW,batch_read=Mock(),position_read=lambda *_:snap,release=release)
+    facts=services["position_read"](OWNER,leg,NOW)
+    forecast=service_tick(intent,facts["position"],now=NOW,paused=True,m6_gap="0",managed=True,
+                         step=facts["quantity_step"],net_release=facts["net_release"])
+    assert forecast["protection_failure"] and forecast["operation"]=="EXIT"
+    assert not services["entries_enabled"](OWNER,NOW)
+    if problem=="unknown":proof.update(unknown=True)
+    if problem=="stale":proof.update(observed_at=NOW-2001)
+    if problem=="other":proof.update(action="STOP")
+    if problem=="missing":proof.pop("owner")
+    if problem=="withdrawn":release.connected.return_value=False
+    if problem=="foreign":proof.update(owner=[99,"foreign"])
+    if problem=="changed":proof.update(intent_digest="4"*64)
+    if problem=="callback":release.owner_guard.side_effect=ValueError("unknown")
+    assert services["qualify"](OWNER,intent,"REDEEM" if problem=="flow" else "EXIT",NOW) is (problem=="normal")
+    assert not services["qualify"](OWNER,intent,"ENTRY",NOW)
+    with factory() as db:
+        assert db.query(AuditLog).count()==3
+    release.funding_receipt.assert_not_called()
+
+
+def test_original_private_tick_stays_paused_and_never_calls_venue_in_rehearsal(factory, monkeypatch, caplog):
+    from backend.services.action import s2_manual_host as startup, s2_scheduler
+    from backend.services.action.brokers import binance_spot_execution, binance_s2_execution
+    from backend.services.action import s2_observation as obs
+    from backend.services.action.s2_astar import METHOD
+    from backend.services.broker_sync.binance.client import Configuration
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("BINANCE_UID", OWNER[1])
+    monkeypatch.setattr(obs, "milliseconds", lambda:NOW)
+    monkeypatch.setattr(binance_spot_execution,"quant_configuration",
+                        lambda:Configuration(OWNER[1],"isolated","unused",1234))
+    fail=Mock(side_effect=AssertionError("no transport, no entry, no transfer"))
+    monkeypatch.setattr(binance_s2_execution.S2NativeExecution, "_request", fail)
+    app = SimpleNamespace(state=SimpleNamespace())
+    release=SimpleNamespace(approved=Mock(return_value=False),connected=Mock(return_value=True),
+        funding_receipt=fail,contract_step=fail,entry_gate=fail,owner_guard=fail)
+    app.state.s2_private_release = release
+    assert not startup.install_private_host(app, factory, OWNER[0])
+    release.approved.assert_not_called()
+    assert not startup.install_private_host(app, factory, OWNER[0], enabled=True)
+    release.approved.assert_called_once_with(OWNER, METHOD, NOW)
+    assert not hasattr(app.state,"s2_private_runtime")
+    release.approved.return_value=True
+    assert startup.install_private_host(app, factory, OWNER[0], enabled=True)
+    scheduler=Mock()
+    assert s2_scheduler.register_host_scheduler(scheduler,app.state.s2_private_runtime)
+    callback=scheduler.add_job.call_args.args[0]
+    callback()
+    assert not startup.install_private_host(app, factory, OWNER[0], enabled=True)
+    fail.assert_not_called()
+    with factory() as db:
+        assert db.query(AuditLog).count()==0
