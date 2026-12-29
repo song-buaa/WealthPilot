@@ -87,7 +87,7 @@ def _flows(owner, start, end, history, facts, proofs):
     return [*prior, *(e for e in transfers if e.effective_at >= boundary)]
 
 
-def _native_redemption(owner, product, proof, reward_ids):
+def _native_redemption(owner, product, proof, reward_ids, *, principal_only):
     """Verify one covered, owner-bound history window without issuing an Earn receipt.
 
     before/after.earn are principal. The private native envelope carries gross
@@ -121,8 +121,21 @@ def _native_redemption(owner, product, proof, reward_ids):
                 or number(snap["spot_free"]) != number(leg["spot"])
                 or number(snap["earn_total"]) - number(snap["cumulativeRealtimeRewards"]) != number(leg["earn"])):
             raise ValueError("S2_REDEMPTION_WALLET")
-    result = reconcile_native(before["spot_free"], before["earn_total"], after["spot_free"],
-                              after["earn_total"], subscriptions=[], redemptions=[row], rewards=source["rewards"])
+    bridge_before, bridge_after = before["earn_total"], after["earn_total"]
+    if principal_only:
+        # The sealed single subscription pays realtime accrual inside Earn.
+        # A covered empty reward page is not a reward receipt. Reconcile only
+        # exact principal legs, retaining the gross snapshots in the proof.
+        old = number(before["cumulativeRealtimeRewards"])
+        new = number(after["cumulativeRealtimeRewards"])
+        if new < old or source["rewards"] != []:
+            raise ValueError("S2_REDEMPTION_REWARD_WINDOW")
+        if new > old:
+            if number(bridge_after) + number(row["amount"]) != number(bridge_before) + (new - old):
+                raise ValueError("S2_REDEMPTION_RECONCILIATION")
+            bridge_before, bridge_after = proof["before"]["earn"], proof["after"]["earn"]
+    result = reconcile_native(before["spot_free"], bridge_before, after["spot_free"],
+                              bridge_after, subscriptions=[], redemptions=[row], rewards=source["rewards"])
     if (result["qualification"] != "CONDITIONAL_NATIVE_RECONCILIATION"
             or result["reward_identity_coverage"] != "UNIQUE_OBSERVED"):
         raise ValueError("S2_REDEMPTION_RECONCILIATION")
@@ -135,7 +148,7 @@ def _redeemed(owner, start, end, product, proofs, claimed, *, principal_only):
     reward_ids = set()
     total = number(0)
     for proof in proofs:
-        # The single-principal decision covers no intervening reward event.
+        # Only the sealed principal path permits counter-only accrual, never reward rows.
         # A covered empty window requires no reward identifier.
         if principal_only and proof["native"].get("rewards") != []:
             raise ValueError("S2_REDEMPTION_REWARD_WINDOW")
@@ -147,7 +160,7 @@ def _redeemed(owner, start, end, product, proofs, claimed, *, principal_only):
             raise ValueError("S2_REDEMPTION_CONFLICT")
         amount = number(proof["amount"], positive=True)
         s2_execution.verify_transfer("REDEEM", amount, proof, owner=owner, native_ref=ref, client_id=None)
-        _native_redemption(owner, product, proof, reward_ids)
+        _native_redemption(owner, product, proof, reward_ids, principal_only=principal_only)
         seen.add(ref)
         total += amount
     return total
@@ -274,6 +287,13 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
         wallet = native["wallet_settled"]
         earn -= _redeemed(owner, start, at, product, facts["manual_redemptions"], claimed,
                           principal_only=bool(view.evidence))
+        if _batch is not None and view.evidence:
+            realtime = number(facts["earn_excluded_rewards"])
+            if (any(realtime < number(r["native"]["closing"]["cumulativeRealtimeRewards"])
+                    for r in facts["manual_redemptions"])
+                    or any(realtime < number(p["earn_realtime_at_close"])
+                           for p in proofs if "earn_realtime_at_close" in p)):
+                raise ValueError("S2_REALTIME_COUNTER_ROLLBACK")
         qualified_spot = spot_without_bonus(view, wallet["spot"], earn_row if _batch is not None else None)
         if _batch is not None and view.evidence:
             last = max(proofs, key=lambda p: p["closing_at"])
