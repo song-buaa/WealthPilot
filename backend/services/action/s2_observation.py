@@ -130,6 +130,35 @@ def produce():
         LOG.warning("component=s2_observe decision=%d code=PUBLICATION_UNKNOWN", decision)
 
 
+def check_stream(now):
+    """Market continuity only. No paper equity, fees, orders or owner facts."""
+    health = json.loads(private_file(SOURCE / "state/live-health.json", 0o600).read_bytes())
+    if not isinstance(health, dict):
+        raise ValueError("S2_OBSERVER_FAULT")
+    stamp = datetime.fromisoformat(health["observed"])
+    if (stamp.utcoffset() is None or not 0 <= now - int(stamp.timestamp() * 1000) <= 15_000
+            or health["hard_fault"] is not False or health["storage_ok"] is not True
+            or type(health["live_route"]) is not list or len(health["live_route"]) != 2
+            or set(health["live_route"]) != {"market", "public"}):
+        raise ValueError("S2_OBSERVER_FAULT")
+    if (health.get("armed") is not True or type(health.get("healthy_since")) is not int
+            or int(stamp.timestamp() * 1000) - health["healthy_since"] < 60_000
+            or health.get("rewarm") != [] or any(
+                type(health.get(label)) is not int or health[label] != len(SCOPE)
+                for label in ("trade", "mark", "depth"))):
+        raise ValueError("S2_OBSERVER_NOT_WARM")
+
+
+def read_current_hour(decision, now):
+    """Shared signal_read boundary. No missing evidence can become an empty plan."""
+    plans = read_frozen_input(FOLDER, decision, now, require_full=True)
+    at = milliseconds()
+    check_stream(at)
+    if not now <= at <= milliseconds() < decision + 240_000:
+        raise ValueError("S2_OBSERVER_INCOMPLETE")
+    return plans
+
+
 def inspect_hour():
     """Record qualification and faults independently. Never forward a plan to the broker."""
     now = milliseconds()
@@ -145,20 +174,15 @@ def inspect_hour():
         verdict = "SOURCE_UNKNOWN"
         LOG.warning("component=s2_observe decision=%d code=SOURCE_UNKNOWN", decision)
     try:
-        health = json.loads(private_file(SOURCE / "state/live-health.json", 0o600).read_bytes())
-        stamp = datetime.fromisoformat(health["observed"])
-        if (stamp.utcoffset() is None or not 0 <= now - int(stamp.timestamp()*1000) <= 15_000
-                or health["hard_fault"] is not False or health["storage_ok"] is not True
-                or set(health["live_route"]) != {"market", "public"}):
-            raise ValueError("S2_OBSERVER_FAULT")
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        check_stream(milliseconds())
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         LOG.error("component=s2_observe decision=%d code=STREAM_UNQUALIFIED", decision)
     return verdict
 
 
-def register_observation(scheduler):
+def register_observation(scheduler, *, inspect=inspect_hour):
     """No strategy journal, trading adapter or automatic fallback to a writer."""
-    for fn, minute in ((produce, 1), (inspect_hour, 3)):
+    for fn, minute in ((produce, 1), (inspect, 3)):
         scheduler.add_job(fn, "cron", minute=minute, second=5, timezone="UTC",
                           id="s2_observation_" + fn.__name__, replace_existing=True,
                           max_instances=1, coalesce=True, misfire_grace_time=5)

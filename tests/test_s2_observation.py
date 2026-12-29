@@ -127,3 +127,76 @@ def test_failure_and_timeout_are_redacted(feed, monkeypatch, caplog):
     monkeypatch.setattr(obs.subprocess, "run", Mock(side_effect=obs.subprocess.TimeoutExpired("sensitive_path",1)))
     obs.produce()
     assert "PUBLICATION_UNKNOWN" in caplog.text and "sensitive_path" not in caplog.text
+
+
+def warm(now):
+    return dict(observed=datetime.fromtimestamp(now/1000, timezone.utc).isoformat(),
+                live_route=["market", "public"], hard_fault=False, storage_ok=True,
+                armed=True, trade=21, mark=21, depth=21, rewarm=[], healthy_since=now-60000,
+                failures={"funding": 8})
+
+
+@pytest.mark.parametrize("change", [
+    {"armed":False}, {"hard_fault": True}, {"rewarm": ["XMR"]}, {"trade": 18}, {"mark": 20}, {"depth": 19},
+    {"healthy_since":D+125001}, {"healthy_since":False}, {"storage_ok":False},
+    {"observed":"2026-01-01"}, {"live_route":["market"]}, {"live_route":None}, {"observed":False},
+])
+def test_host_never_returns_a_tradeable_blank_on_bad_stream(feed, change):
+    capture, now, folder, _ = feed
+    capture()
+    now[0] = D+185000
+    save(folder.parent/"state/live-health.json", warm(now[0]) | change)
+    with pytest.raises((ValueError,TypeError)):
+        obs.read_current_hour(D,now[0])
+
+
+def test_actual_reader_uses_full_hour_no_replay(feed):
+    capture, now, folder, _ = feed
+    capture()
+    now[0]=D+185000
+    save(folder.parent/"state/live-health.json", warm(now[0]))
+    assert obs.read_current_hour(D, now[0])==[]
+    now[0]+=16000
+    with pytest.raises(ValueError):
+        obs.read_current_hour(D, now[0])
+    with pytest.raises(ValueError):
+        obs.read_current_hour(D-HOUR, now[0])
+
+
+@pytest.mark.parametrize("reason",["source","stream","case","ok"])
+def test_host_readers_remain_off_and_log_denial(feed, monkeypatch, caplog, reason):
+    import logging
+    from backend.services.action import s2_host, s2_runtime
+    from backend.services.action.s2_astar import METHOD, MANUAL_PREFUND, MANUAL_PREFUND_SOURCE, ORDER_OPERATIONS
+    capture, now, folder, _ = feed
+    if reason!="source":
+        capture()
+    now[0]=D+185000
+    if reason!="stream":
+        save(folder.parent/"state/live-health.json", warm(now[0]))
+    owner=SimpleNamespace(state=SimpleNamespace())
+    authority=Mock(return_value=None)
+    if reason=="ok":
+        authority.return_value=dict(cap_usdt="105",enabled=True,portfolio_id=1,account="private-test-only",method=METHOD,
+            policy_ref="a"*64,authorization_ref="b"*64,approved_at=D,expires_at=D+240000,
+            funding_mode=MANUAL_PREFUND,source=MANUAL_PREFUND_SOURCE,operations=list(ORDER_OPERATIONS))
+    monkeypatch.setattr(s2_runtime,'read_authority',authority)
+    monkeypatch.setenv("BINANCE_UID","private-test-only")
+    monkeypatch.setattr(s2_host,'assemble_runtime',Mock(side_effect=AssertionError("no writer")))
+    observer=s2_host.bind_observation(owner,1)
+    assert not hasattr(owner.state,"s2_private_runtime")
+    with pytest.raises(ValueError):
+        owner.state.s2_observation_readers.authority_read([1, 'other'], now[0])
+    with caplog.at_level(logging.INFO):
+        observer()
+    assert "private-test-only" not in caplog.text
+    assert "b"*64 not in caplog.text
+    if reason in {"source","stream"}:
+        authority.assert_not_called()
+        assert 'READER_BOUND' not in caplog.text
+        assert ('QUALIFIED_INPUT_UNAVAILABLE' if reason=='source' else "CONNECTION_UNQUALIFIED") in caplog.text
+    else:
+        authority.assert_called_once()
+        assert ("CASE_READ_ONLY" if reason=="ok" else "CASE_UNQUALIFIED") in caplog.text
+        assert "execution=OFF" in caplog.text and "HOST_BINDING_UNAVAILABLE" not in caplog.text
+    assert not hasattr(owner.state,"s2_private_runtime")
