@@ -212,7 +212,8 @@ async def lifespan(app: FastAPI):
             register_host_scheduler(scheduler, getattr(app.state, "s2_private_runtime", None))
         elif _os.environ.get("WEALTHPILOT_S2_OBSERVE_ONLY") == "1":
             from backend.services.action.s2_observation import register_observation
-            register_observation(scheduler)
+            from backend.services.action.s2_host import bind_observation
+            register_observation(scheduler, inspect=bind_observation(app, m6_portfolio_id))
         print("[scheduler] daily_portfolio_asset_state registered (00:10 Asia/Shanghai, gated)", flush=True)
     scheduler.start()
     print("[scheduler] 定时同步(22:00) + 触发评估(每15分钟) 已启动")

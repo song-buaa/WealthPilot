@@ -71,3 +71,54 @@ def bind_quant_runtime(app, factory, owner, *, clock, enabled=False, **owner_ser
     runtime = assemble_runtime(factory, owner, venue, clock=clock, **owner_services)
     app.state.s2_private_runtime = runtime
     return True
+
+
+def bind_observation(app, portfolio_id):
+    """Bind real read-only inputs without a journal, scheduler tick or credential loader."""
+    import os
+    from . import s2_observation as obs
+    from .s2_astar import MANUAL_PREFUND, MANUAL_PREFUND_SOURCE, ORDER_OPERATIONS, MANUAL_PREFUND_CAP
+    from .spot_sizing import number
+    from .s2_owner_inputs import _require_authority
+    from .s2_runtime import read_authority
+    from .s2_scheduler import report_state
+
+    def authority_read(owner, now):
+        expected = [portfolio_id, os.environ.get("BINANCE_UID", "").strip()]
+        if (type(portfolio_id) is not int or portfolio_id <= 0 or not expected[1]
+                or type(owner) is not list or len(owner) != 2
+                or type(owner[0]) is not int or owner != expected):
+            raise ValueError("S2_OWNER_REQUIRED")
+        doc = read_authority(*owner, now)
+        _require_authority(owner, doc, now)
+        if (doc.get("funding_mode") != MANUAL_PREFUND or doc.get("source") != MANUAL_PREFUND_SOURCE
+                or doc.get("operations") != list(ORDER_OPERATIONS)
+                or number(doc["cap_usdt"], positive=True) > MANUAL_PREFUND_CAP):
+            raise ValueError("S2_MANUAL_PREFUND_REQUIRED")
+        return doc
+
+    def inspect_hour():
+        at = obs.milliseconds()
+        decision = at // obs.HOUR * obs.HOUR
+        verdict = obs.inspect_hour()
+        owner = [portfolio_id, os.environ.get("BINANCE_UID", "").strip()]
+        if verdict == "SOURCE_UNKNOWN":
+            return report_state("S2_SOURCE_OR_LEDGER_UNAVAILABLE")
+        try:
+            plans = obs.read_current_hour(decision, at)
+        except (OSError, ValueError, KeyError, ArithmeticError, TypeError, AttributeError):
+            return report_state("S2_HOST_CONNECTION_UNQUALIFIED")
+        try:
+            authority_read(owner, obs.milliseconds())
+            mandate = "CASE_READ_ONLY"
+        except (OSError, ValueError, TypeError, ArithmeticError, KeyError, AttributeError, RuntimeError):
+            mandate = "CASE_UNQUALIFIED"
+        obs.LOG.info("component=s2_observe decision=%d code=READER_BOUND candidates=%d authority=%s execution=OFF",
+                     decision, len(plans), mandate)
+        # An observation-only host has intentionally no execution tick.
+        return mandate
+
+    app.state.s2_observation_readers = SimpleNamespace(
+        signal_read=obs.read_current_hour, authority_read=authority_read,
+    )
+    return inspect_hour
