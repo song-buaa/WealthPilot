@@ -225,17 +225,29 @@ class BinanceReadonlyClient:
         self._linked_payouts.pop(asset, None)
         if type(data.get("total")) is not int or not isinstance(data.get("rows"), list):
             return
-        from .earn import successful_other_subscription
+        from .earn import successful_spot_subscription
         if (not 0 < len(data["rows"]) == data["total"] <= params["size"]
                 or not 0 <= self.exchange_time_ms()-params["endTime"] <= 300000):
             return
+        starts, auto = [], []
+        end = params["endTime"]
         for row in data["rows"]:
-            if (successful_other_subscription(row, asset, primary)
-                    and params["startTime"] <= row["time"] <= params["endTime"]):
-                if row["time"] <= params["endTime"]-7*86400000:
-                    continue
-                since = min(row["time"], self._linked_payouts.get(asset, (row["time"],))[0])
-                self._linked_payouts[asset] = (since, params["endTime"])
+            if not successful_spot_subscription(row, asset) or not params["startTime"] <= row["time"] <= end:
+                continue
+            if row["productId"] != primary:
+                starts.append(row["time"])
+            elif row.get("type") == "AUTO" and end-86400000 < row["time"]:
+                auto.append(row["time"])
+        if not starts:
+            return
+        earliest = end - 7*86400000 + 1
+        if auto and min(starts) < max(auto):
+            # An older, separate signed Spot subscription can remain pertinent
+            # only while a fresh AUTO for this verified holding is still seen.
+            # The credit GET remains a one-use, same-asset, seven-day maximum.
+            self._linked_payouts[asset] = (max(min(starts), earliest), end)
+        elif any(stamp >= earliest for stamp in starts):
+            self._linked_payouts[asset] = (min(stamp for stamp in starts if stamp >= earliest), end)
 
     def _authorize_held_payout(self, params, allowed):
         if (set(params) != allowed or not valid_asset_code(params["asset"])
