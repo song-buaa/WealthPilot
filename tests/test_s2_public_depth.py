@@ -22,6 +22,16 @@ def push(stream, kind, event, now=None):
     stream.accept(route, data, event["T"], event["T"] if now is None else now)
 
 
+def snapshot(at, prev, version):
+    return dict(packet(at, prev, version),
+                b=[[str(20-i), "2"] for i in range(5)],
+                a=[[str(21+i), "3"] for i in range(5)])
+
+
+def outer(at, prev, version):
+    return dict(packet(at, prev, version), b=[["12","1"]], a=[["29","1"]])
+
+
 def sample():
     feed = SimpleNamespace(normalize_depth=lambda x: (
         "KAS", dict(previous=x["pu"], version=x["u"], at=x["T"], asks=x["a"], bids=x["b"])))
@@ -46,30 +56,30 @@ def test_public_subscription_preserves_original_topics():
 
 def test_quiet_top_five_still_requires_current_depth_for_same_contract():
     prior = sample()
-    push(prior, "depth5", packet(T, 9, 10))
+    push(prior, "depth5", snapshot(T, 9, 10))
     prior.marks["KAS"] = T+5532
     with pytest.raises(ValueError, match="depth lost"):
         prior.report(T+5532)
     current = sample()
-    push(current, "depth5", packet(T, 9, 10))
+    push(current, "depth5", snapshot(T, 9, 10))
     assert current.report(T)["healthy_since"] == T
     for i in range(1, 71):
         at = T + i*800
         current.marks["KAS"] = at
-        push(current, "depth", packet(at, 9+i, 10+i))
+        push(current, "depth", outer(at, 9+i, 10+i))
         assert current.report(at)["healthy_since"] == T
     # Partial snapshots link to their own predecessor, never to a delta ID.
-    push(current, "depth5", packet(at+1, 10, 81))
+    push(current, "depth5", snapshot(at+1, 10, 81))
     assert current.books["KAS"] == 81
     with pytest.raises(ValueError, match="book gap"):
-        push(current, "depth5", packet(at+2, 80, 82))
+        push(current, "depth5", snapshot(at+2, 80, 82))
 
 
 @pytest.mark.parametrize("side", ["bids", "asks"])
-def test_one_side_cannot_claim_a_fresh_bilateral_observation(side):
+def test_change_to_one_visible_side_cannot_certify_unchanged_snapshot(side):
     stream = sample()
-    push(stream, "depth5", packet(T, 9, 10))
-    push(stream, "depth", packet(T+4600, 10, 13, **{side: False}))
+    push(stream, "depth5", snapshot(T, 9, 10))
+    push(stream, "depth", dict(packet(T+4600, 10, 13, **{side: False}), **({"b": [["20","4"]]} if side=="asks" else {"a": [["21","3"]]})))
     stream.marks["KAS"] = T+5001
     with pytest.raises(ValueError, match="depth lost"):
         stream.report(T+5001)
@@ -79,12 +89,12 @@ def test_no_cross_session_warmth_or_unanchored_deltas():
     stream = sample()
     push(stream, "depth", packet(T, 6, 8))
     assert stream.report(T)["healthy_since"] is None
-    push(stream, "depth5", packet(T+1, 9, 10))
-    push(stream, "depth", packet(T+2, 8, 11))
+    push(stream, "depth5", snapshot(T+1, 9, 10))
+    push(stream, "depth", outer(T+2, 8, 11))
     assert stream.report(T+2)["healthy_since"] == T+2
     fresh = sample()
-    push(fresh, "depth5", packet(T, 9, 10))
-    push(fresh, "depth", packet(T+4000, 13, 15))
+    push(fresh, "depth5", snapshot(T, 9, 10))
+    push(fresh, "depth", outer(T+4000, 13, 15))
     fresh.marks["KAS"] = T+5001
     with pytest.raises(ValueError, match="depth lost"):
         fresh.report(T+5001)
@@ -94,8 +104,8 @@ def test_no_cross_session_warmth_or_unanchored_deltas():
     (13, 15, 3, 0), (12, 12, 3, 0), (12, 14, 0, 0), (12, 14, 3, 2001)])
 def test_true_delta_break_never_extends_freshness(prev, version, dt, latency):
     stream = sample()
-    push(stream, "depth5", packet(T, 9, 10))
-    push(stream, "depth", packet(T+1, 10, 12))
+    push(stream, "depth5", snapshot(T, 9, 10))
+    push(stream, "depth", outer(T+1, 10, 12))
     with pytest.raises(ValueError):
         push(stream, "depth", packet(T+dt, prev, version), T+dt+latency)
     assert stream.depth_times["KAS"] == T+1
@@ -103,11 +113,49 @@ def test_true_delta_break_never_extends_freshness(prev, version, dt, latency):
 
 def test_mark_loss_still_blocks_and_no_trade_inference():
     stream = sample()
-    push(stream, "depth5", packet(T, 9, 10))
-    push(stream, "depth", packet(T+4000, 10, 12))
+    push(stream, "depth5", snapshot(T, 9, 10))
+    push(stream, "depth", outer(T+4000, 10, 12))
     with pytest.raises(ValueError, match="mark lost"):
         stream.report(T+5001)
     stream.trades.clear()
     stream.marks["KAS"] = T+5001
     receipt = stream.report(T+5001)
     assert receipt["healthy_since"] is None and receipt["rewarm"] == ["KAS"]
+
+
+def test_six_consecutive_deep_edits_while_top_five_unchanged():
+    stream = sample()
+    push(stream, "depth5", snapshot(T, 9, 10))
+    for i in range(6):
+        edit = outer(T + (i+1)*800, 10+i, 11+i)
+        edit["a"] = []
+        push(stream, "depth", edit)
+    stream.marks["KAS"] = T+5276
+    assert stream.report(T+5276)["depth"] == 1
+    assert stream.books["KAS"] == 10
+    stream.marks["KAS"] = T+9801
+    with pytest.raises(ValueError, match="depth lost"):
+        stream.report(T+9801)
+
+
+@pytest.mark.parametrize("side,price", [("b","16"),("b","21"),("a","25"),("a","20")])
+def test_delete_or_insert_touching_five_needs_new_snapshot(side, price):
+    stream = sample()
+    push(stream, "depth5", snapshot(T, 9, 10))
+    push(stream, "depth", dict(outer(T+700, 10, 11), **{side:[[price,"0"]]}))
+    push(stream, "depth", outer(T+4800, 11, 12))
+    stream.marks["KAS"] = T+5001
+    with pytest.raises(ValueError, match="depth lost"):
+        stream.report(T+5001)
+    push(stream, "depth5", snapshot(T+5002, 10, 12))
+    push(stream, "depth", outer(T+6000, 12, 13))
+    assert stream.depth_times["KAS"] == T+6000
+
+
+def test_no_empty_witness_or_partial_anchor():
+    stream = sample()
+    push(stream, "depth5", packet(T, 9, 10))
+    push(stream, "depth", outer(T+4000, 10, 11))
+    assert stream.depth_times["KAS"] == T
+    with pytest.raises(ValueError, match="empty delta"):
+        push(stream, "depth", packet(T+4100, 11, 12, False, False))

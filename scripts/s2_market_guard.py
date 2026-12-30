@@ -1,4 +1,5 @@
 """Live public-only continuity witness. No simulated journal, account, signal or order access."""
+from decimal import Decimal
 import fcntl
 import hashlib
 import json
@@ -31,6 +32,26 @@ class Continuity:
         self.depth_times = {}
         # Separate sequence spaces: never put a delta ID into the top-five cursor.
         self.deltas = {}
+        self.boundaries = {}
+
+    @staticmethod
+    def _levels(rows):
+        values = []
+        for price, size in rows:
+            p, q = Decimal(price), Decimal(size)
+            if not p.is_finite() or not q.is_finite() or p <= 0 or q < 0:
+                raise ValueError("invalid delta level")
+            values.append((p, q))
+        return values
+
+    def _outside(self, asset, book):
+        # A one-sided deep edit can attest that the five best levels on
+        # BOTH sides are unchanged only while the entire chain stays outside.
+        if asset not in self.boundaries:
+            return False
+        floor, ceiling = self.boundaries[asset]
+        return (all(p < floor for p, _ in self._levels(book["bids"])) and
+                all(p > ceiling for p, _ in self._levels(book["asks"])))
 
     def _delta(self, data, received):
         asset, book = self.feed.normalize_depth(data)
@@ -40,16 +61,21 @@ class Continuity:
                 or not 0 <= book["previous"] < version or not 0 < int(data["U"]) <= version
                 or (previous and (previous[0] != book["previous"] or stamp < previous[1]))):
             raise ValueError("delta gap")
-        # A new chain must first overlap a verified bilateral partial snapshot.
-        # A one-sided edit advances the cursor but cannot refresh the receipt.
+        # Anchor the first delta to a genuine partial snapshot. The
+        # overlapping frame itself is never a replacement for the snapshot.
         anchor = self.books.get(asset)
         linked = bool(previous and previous[2]) or (
-            anchor is not None and book["previous"] <= anchor <= version
+            anchor is not None and (book["previous"] == anchor or version == anchor)
         )
         self.deltas[asset] = version, stamp, linked
-        if (linked and version >= anchor and book["asks"] and book["bids"]
-                and stamp > self.depth_times[asset]):
-            self.depth_times[asset] = stamp
+        if not linked or version <= anchor:
+            return
+        if not book["asks"] and not book["bids"]:
+            raise ValueError("empty delta")
+        if not self._outside(asset, book):
+            self.boundaries.pop(asset, None)
+            return
+        self.depth_times[asset] = max(self.depth_times[asset], stamp)
 
     def accept(self, channel, data, received, at):
         kind = data["e"]
@@ -65,6 +91,16 @@ class Continuity:
                     or (previous and (book["previous"] != previous or book["version"] <= previous))):
                 raise ValueError("book gap")
             self.books[asset] = book["version"]
+            self.boundaries.pop(asset, None)
+            if len(book["bids"]) == len(book["asks"]) == 5:
+                bids = self._levels(book["bids"])
+                asks = self._levels(book["asks"])
+                if (min(q for p, q in bids+asks) <= 0 or
+                        not all(x[0] > y[0] for x,y in zip(bids, bids[1:])) or
+                        not all(x[0] < y[0] for x,y in zip(asks, asks[1:])) or
+                        bids[0][0] >= asks[0][0]):
+                    raise ValueError("invalid partial book")
+                self.boundaries[asset] = bids[-1][0], asks[-1][0]
             self.depth_times[asset] = max(self.depth_times.get(asset, 0), book["at"])
             delta = self.deltas.get(asset)
             if delta and delta[0] == book["version"]:
