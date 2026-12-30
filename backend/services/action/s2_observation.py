@@ -64,7 +64,10 @@ def capture(folder, source, detector, *, decision, clock, sleep):
     for asset in sorted(SCOPE):
         bars = json.loads(private_file(source / f"{asset}.hours.json", 0o600).read_bytes())
         detector.validate(bars, 721)
-        if bars[-1]["t"] + HOUR != decision - HOUR:
+        # The existing source and archived_delta both allow a bounded catch-up.
+        # Only the fresh decision's own complete receipt can bridge a missing hour.
+        span = decision - (bars[-1]["t"] + HOUR)
+        if span % HOUR or not HOUR <= span <= 24*HOUR:
             raise ValueError("S2_OBSERVER_PREFIX_STALE")
         before[asset] = bars
     captured = clock()
