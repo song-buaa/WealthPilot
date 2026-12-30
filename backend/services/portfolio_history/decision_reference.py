@@ -586,8 +586,9 @@ def project(session, pid, folder, result):
             bridge_row, flexible = combined_reference(
                 session, pid, *owners['BINANCE_SPOT'], period, raw.events, rates, folder,
                 (spot_start, spot_end))
-            if bridge_row and any(wallet.get(side, {}).get("registered_wallets_observed")
-                                  for side in ("opening", "closing")):
+            if (bridge_row and (flexible or {}).get("registered_wallets_consumed") is not True
+                    and any(wallet.get(side, {}).get("registered_wallets_observed")
+                            for side in ("opening", "closing"))):
                 # Keep the observation as evidence; do not substitute the
                 # narrower inventory for the registered account.
                 bridge_row = None
@@ -638,7 +639,9 @@ def project(session, pid, folder, result):
                     if flexible.get('quantity_bridge') == 'RECONCILED_CONDITIONAL_SCOPE':
                         account["wallet_reference"] = {**wallet, "superseded_scope_only": True}
                 if row is not None and NATIVE_BRIDGE in row.assumptions:
-                    account['scope_limitation'] = 'SPOT_AND_BOUND_FLEXIBLE_ONLY'
+                    account['scope_limitation'] = (
+                        'REGISTERED_WALLETS' if (flexible or {}).get("registered_wallets_consumed") is True
+                        else 'SPOT_AND_BOUND_FLEXIBLE_ONLY')
             if source == 'BINANCE_SPOT' and earn_reference:
                 account['earn_boundary_reference'] = earn_reference
                 bridge = reconcile_boundary_references(session, pid, owners.get('BINANCE_SPOT'), earn_reference)

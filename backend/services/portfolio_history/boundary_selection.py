@@ -4,7 +4,7 @@ from contextlib import closing
 from datetime import timedelta
 
 from ..daily_wealth.service import open_archive, ReportError
-from .daily_state import _instant, boundary, pending_window, project, ANNUAL_BOUNDARY_DAY
+from .daily_state import _instant, boundary, pending_window, project, OPENING_DAY, ANNUAL_BOUNDARY_DAY
 
 
 def _single(record, source):
@@ -19,6 +19,9 @@ def _eligible(old, candidate, account, day, source):
         return "OWNER_CONFLICT"
     if current.get("source_ref") == previous.get("source_ref"):
         return "ALREADY_SELECTED"
+    if not current["source_ref"] or not current["source_ref"].startswith("position-sync-run:") or not (
+            current["source_ref"].split(":")[-1].isdecimal()):
+        return "INVALID_PUBLICATION_REF"
     if current["source"] != previous["source"] or current["last_attempt_status"] != "success":
         return "PUBLICATION_UNVERIFIED"
     clock = _instant(current.get("account_synced_at"))
@@ -26,7 +29,10 @@ def _eligible(old, candidate, account, day, source):
     cutoff = boundary(day)
     if not clock or not retained or clock <= retained:
         return "STALE_OR_CONFLICT"
-    if clock >= _instant(candidate["payload"]["captured_at_utc"]):
+    captured = _instant(candidate["payload"]["captured_at_utc"])
+    native = _instant(current.get("observed_at"))
+    if (not captured or not native or native > clock or clock >= captured
+            or native < cutoff - timedelta(hours=12)):
         return "COMMIT_NOT_VISIBLE"
     if source == "IBKR" and clock >= cutoff:
         # The separately bound midnight observer validates its signed marker,
@@ -47,7 +53,7 @@ def select(folder, pid, day, retained, owners):
     """Select per source; consumers must still bind native run, inventory and activity."""
     selected = {}
     reasons = {}
-    if not retained or day == ANNUAL_BOUNDARY_DAY:
+    if not retained or day <= OPENING_DAY or day == ANNUAL_BOUNDARY_DAY:
         return selected, reasons
     try:
         with closing(open_archive(folder, pid)) as archive:
