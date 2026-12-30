@@ -180,4 +180,3 @@ class Heartbeat:
         write_file(journal,data)
         write_file(pulse,{k:v for k,v in data.items() if k not in {"outbox","incidents"}} |
                    {"active_faults":sorted(data["incidents"]), "pending_notifications":len(data["outbox"])})
-
