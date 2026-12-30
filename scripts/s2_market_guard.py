@@ -29,11 +29,35 @@ class Continuity:
         self.marks, self.trades, self.books = {}, {}, {}
         self.since = None
         self.depth_times = {}
+        # Separate sequence spaces: never put a delta ID into the top-five cursor.
+        self.deltas = {}
+
+    def _delta(self, data, received):
+        asset, book = self.feed.normalize_depth(data)
+        previous = self.deltas.get(asset)
+        version, stamp = book["version"], book["at"]
+        if (asset not in self.assets or not -1000 <= received-stamp <= 5000
+                or not 0 <= book["previous"] < version or not 0 < int(data["U"]) <= version
+                or (previous and (previous[0] != book["previous"] or stamp < previous[1]))):
+            raise ValueError("delta gap")
+        # A new chain must first overlap a verified bilateral partial snapshot.
+        # A one-sided edit advances the cursor but cannot refresh the receipt.
+        anchor = self.books.get(asset)
+        linked = bool(previous and previous[2]) or (
+            anchor is not None and book["previous"] <= anchor <= version
+        )
+        self.deltas[asset] = version, stamp, linked
+        if (linked and version >= anchor and book["asks"] and book["bids"]
+                and stamp > self.depth_times[asset]):
+            self.depth_times[asset] = stamp
 
     def accept(self, channel, data, received, at):
         kind = data["e"]
         if not 0 <= at-received <= 2000 or not -1000 <= received-data["E"] <= 5000:
             raise ValueError("stale")
+        if channel == "diff" and kind == "depthUpdate":
+            self._delta(data, received)
+            return
         if channel == "public" and kind == "depthUpdate":
             asset, book = self.feed.normalize_depth(data)
             previous = self.books.get(asset)
@@ -41,7 +65,10 @@ class Continuity:
                     or (previous and (book["previous"] != previous or book["version"] <= previous))):
                 raise ValueError("book gap")
             self.books[asset] = book["version"]
-            self.depth_times[asset] = book["at"]
+            self.depth_times[asset] = max(self.depth_times.get(asset, 0), book["at"])
+            delta = self.deltas.get(asset)
+            if delta and delta[0] == book["version"]:
+                self.deltas[asset] = delta[0], delta[1], True
         elif channel == "market" and kind == "markPriceUpdate":
             asset, mark = self.feed.normalize_mark(data)
             if mark["at"] < self.marks.get(asset, 0):
@@ -85,6 +112,25 @@ def publish(data):
         Path(tmp).unlink(missing_ok=True)
 
 
+def read_frame(channel, frame):
+    """The two public streams share a socket but never a sequence cursor."""
+    data = frame["data"]
+    if channel == "public":
+        topic = frame["stream"]
+        symbol = data["s"].lower()
+        if topic == symbol + "@depth@100ms":
+            return "diff", data
+        if topic != symbol + "@depth5@100ms":
+            raise ValueError("unexpected depth stream")
+    return channel, data
+
+
+def subscribe_depth(stream, assets):
+    # Reuse the connected public WS; this process only witnesses continuity.
+    params = [a.lower() + "usdt@depth@100ms" for a in sorted(assets)]
+    stream.send(json.dumps(dict(method="SUBSCRIBE", params=params, id=1)))
+
+
 def serve(assets, feed):
     """On failure drop both generations. Old messages never enter the next warmup."""
     events = queue.Queue(maxsize=5000)
@@ -94,9 +140,16 @@ def serve(assets, feed):
         stream = None
         try:
             stream = feed.connect(assets,channel,timeout=5)
+            awaiting = channel == "public"
+            if awaiting:
+                subscribe_depth(stream, assets)
             while not stop.is_set():
-                data = json.loads(stream.recv())["data"]
-                events.put_nowait((channel,data,clock()))
+                frame = json.loads(stream.recv())
+                if awaiting and frame == {"id": 1, "result": None}:
+                    awaiting = False
+                    continue
+                route, data = read_frame(channel, frame)
+                events.put_nowait((route, data, clock()))
         finally:
             stop.set()
             if stream:
