@@ -143,3 +143,16 @@ def test_invalid_capture_or_failed_capture_does_not_modify_retained_input(monkey
     monkeypatch.setattr(gate, "open_archive", unavailable)
     assert gate.select(None,1,DAY,original,{"BINANCE_SPOT":object()})[0] == {}
     assert digest(original) == initial
+
+
+def test_activity_failure_does_not_suppress_independent_collection(monkeypatch, caplog):
+    from backend.services.portfolio_history import tiger_sec_close, wallet_close
+    one = Mock(side_effect=ValueError("redacted-route-sentinel"))
+    other = Mock(return_value="ALREADY_COVERED")
+    monkeypatch.setattr(wallet_close, "close_wallet", one)
+    monkeypatch.setattr(tiger_sec_close, "close_tiger", other)
+    job._collect_activity("isolated", "/local/settings/contract", 1, DAY, datetime.now(job.BJT))
+    assert one.call_count == other.call_count == 1
+    assert "WALLET_UNAVAILABLE_ValueError" in caplog.text
+    assert "SEC_ALREADY_COVERED" in caplog.text
+    assert "redacted-route-sentinel" not in caplog.text

@@ -230,13 +230,14 @@ def _audit(cutoff, local, action, *, source=None, target=None, version=None):
 
 def _collect_activity(database, contract, pid, cutoff, local):
     from ..portfolio_history.wallet_close import close_wallet
-    if not database:
-        return
-    try:
-        state = close_wallet(database, contract, Path(contract).parent, pid, cutoff)
-    except Exception as exc:
-        state = "UNAVAILABLE_" + type(exc).__name__
-    _audit(cutoff, local, "WALLET_" + state)
+    from ..portfolio_history.tiger_sec_close import close_tiger
+
+    for route, close in (("WALLET", close_wallet), ("SEC", close_tiger)):
+        try:
+            state = close(database, contract, Path(contract).parent, pid, cutoff)
+        except Exception as exc:
+            state = "UNAVAILABLE_" + type(exc).__name__
+        _audit(cutoff, local, route + "_" + state)
 
 
 def _weekly_check(database, contract, pid, cutoff, local, reader):
