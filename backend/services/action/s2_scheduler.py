@@ -5,6 +5,8 @@ and existing 4.0 health channel. A schedule is not authorization.
 """
 import logging
 
+from .s2_entry_recovery import NativeReadError
+
 from .s2_astar import HOUR, MANUAL_PREFUND
 from .s2_execution import FINAL, FLOW, ledger, observe_result
 from .s2_owner_inputs import FUNDING_WINDOW_MS
@@ -94,6 +96,8 @@ def run_cycle(factory, owner, venue, *, clock, enabled, input_at, restore, quali
     for row in unresolved:
         try:
             restore(row)
+        except NativeReadError as exc:
+            status("S2_LOOKUP_" + exc.reason)
         except (OSError, ValueError, TypeError, ArithmeticError, KeyError):
             status("QUERY_ONLY_ALERT")
     cash_samples = {row["intent"]["sample_id"] for row in unresolved if row["action"] in FLOW}
@@ -113,7 +117,7 @@ def run_cycle(factory, owner, venue, *, clock, enabled, input_at, restore, quali
         sample = row["intent"]["sample_id"]
         # Exchange order effects may have changed the position or its protection.
         if sample in order_samples:
-            if sample in blocked_protection:
+            if sample in blocked_protection and row["state"] != "CLAIMED":
                 status("S2_PROTECTION_RECONCILIATION_BLOCKED")
             continue
         try:
@@ -233,6 +237,12 @@ def report_state(state, health=None):
         "S2_HOST_BINDING_UNAVAILABLE": ("HOST_BINDING_UNAVAILABLE", "ERROR"),
         "S2_SOURCE_OR_LEDGER_UNAVAILABLE": ("QUALIFIED_INPUT_UNAVAILABLE", "WARNING"),
     }
+    if isinstance(state, str) and state.startswith("S2_LOOKUP_"):
+        from .s2_entry_recovery import QUERY_CODES
+        if state[10:] in QUERY_CODES:
+            alerts[state] = ("LOOKUP_"+state[10:], "ERROR")
+    if state == "S2_ENTRY_REJECTED":
+        alerts[state] = ("ENTRY_REJECTED","ERROR")
     if state in alerts:
         code, severity = alerts[state]
         logger.log(getattr(logging, severity), "component=s2_usdm code=%s", code)
@@ -272,9 +282,14 @@ def register_scheduler(scheduler, tick, *, enabled=False, health=None):
 
     def guarded_tick():
         try:
-            tick(status=status)
+            result = tick(status=status)
         except (OSError, ValueError, TypeError, ArithmeticError, KeyError):
-            status("S2_RUNTIME_BLOCKED_RECONCILIATION_REQUIRED")
+            result = status("S2_RUNTIME_BLOCKED_RECONCILIATION_REQUIRED")
+        if callable(getattr(health, "completed", None)):
+            try:
+                health.completed(result)
+            except Exception:
+                logger.error("S2_HEALTH_SNAPSHOT_UNAVAILABLE")
 
     scheduler.add_job(
         guarded_tick, "cron", id="s2_usdm_qualification", second="5,20,35,50", timezone="UTC",

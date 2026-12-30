@@ -47,8 +47,12 @@ def private_services(factory, owner, readers, *, clock, batch_read, position_rea
                 and release.connected(bound.copy(), at) is True)
 
     def can_enter(scope, at):
+        from .s2_private_evidence import ManualEvidence
         if getattr(release, "recovery_only", False) is not False:
-            return False
+            # Recovery has no trade capability. Only the next normal cycle
+            # may reacquire startup eligibility after a proven flat journal.
+            if not isinstance(release, ManualEvidence) or not release.resume_flat(scope, at):
+                return False
         try:
             auth = readers.authority_read(scope.copy(), at)
             _require_authority(bound, auth, at)
@@ -161,6 +165,8 @@ def install_private_host(app, factory, portfolio_id, *, enabled=False):
             if not release.approved(owner.copy(), METHOD, now):
                 raise ValueError("S2_STARTUP_CASE_UNQUALIFIED")
             release.check_startup()
+        from .s2_heartbeat import Heartbeat
+        services["health"] = Heartbeat(factory, owner.copy(), obs.milliseconds)
         return bind_quant_runtime(app, factory, owner.copy(), enabled=enabled, **services)
     except (AttributeError, LookupError, TypeError, OSError, ValueError, RuntimeError, ArithmeticError, SQLAlchemyError):
         report_state("S2_HOST_BINDING_UNAVAILABLE", local_health)

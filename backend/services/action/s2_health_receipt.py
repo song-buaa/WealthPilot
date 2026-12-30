@@ -2,6 +2,8 @@
 import logging
 from uuid import uuid4
 
+from .s2_entry_recovery import QUERY_CODES
+
 
 _ALLOWED = {
     "INFO": frozenset({"PAUSED"}),
@@ -11,6 +13,7 @@ _ALLOWED = {
         "PREFUND_WALLET_UNQUALIFIED", "QUALIFIED_INPUT_UNAVAILABLE",
     }),
     "ERROR": frozenset({
+        *("LOOKUP_"+v for v in QUERY_CODES), "ENTRY_REJECTED",
         "FACTS_UNQUALIFIED", "RESULT_UNKNOWN", "PROTECTION_RECONCILIATION_BLOCKED",
         "PROTECTION_RESIZE_REQUIRED", "RUNTIME_FAILURE", "PROTECTION_FAILURE",
         "CONNECTION_UNQUALIFIED", "HOST_BINDING_UNAVAILABLE",

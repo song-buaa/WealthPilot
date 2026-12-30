@@ -1,0 +1,183 @@
+"""Existing private scheduler -> redacted, durable health snapshot; no account transport."""
+import json
+import logging
+import os
+import tempfile
+from pathlib import Path
+from uuid import uuid4
+
+from app.shared_sqlite import private_file
+from . import s2_observation as obs
+from .s2_health_receipt import local_health, _project
+
+MINUTE = 60_000
+LOG = logging.getLogger("uvicorn.error.s2_health")
+BLOCKED = "ENTRY_UNRESOLVED"
+DANGER = "PROTECTION_UNKNOWN"
+
+
+def write_file(path, data):
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".s2-heart-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as dest:
+            json.dump(data, dest, separators=(",", ":"), allow_nan=False)
+            dest.flush()
+            os.fsync(dest.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _family(code):
+    if code.startswith("PROTECTION"):
+        return DANGER
+    if code.startswith("LOOKUP_") or code in ("RESULT_UNKNOWN", "RECONCILIATION_REQUIRED"):
+        return BLOCKED
+    return code
+
+
+def transition(data, faults, at, *, clear=()):
+    """One stable event per incident, one recovery, no synthetic catch-up burst."""
+    incidents = data.setdefault("incidents", {})
+    queue = data.setdefault("outbox", [])
+    for code in sorted(set(faults) | set(clear).intersection(incidents)):
+        stage = "OPEN"
+        if code not in faults:
+            incident = incidents.pop(code)
+            stage = "RECOVERED"
+        elif code not in incidents:
+            incident = incidents[code] = dict(ref=uuid4().hex, since=faults[code], due=at+5*MINUTE)
+        else:
+            incident = incidents[code]
+            incident["since"] = min(incident["since"], faults[code])
+            if at < incident["due"]:
+                continue
+            stage = "ESCALATED" if not incident.get("escalated") else "SUMMARY"
+            incident.update(escalated=True, due=at+30*MINUTE)
+        # One pending summary per incident. Failed delivery never discards the original.
+        if stage == "SUMMARY" and any(e["ref"] == incident["ref"] and e["stage"] == stage for e in queue):
+            continue
+        queue.append(dict(ref=incident["ref"], stage=stage, code=code, since=incident["since"], at=at,
+                          event_id=uuid4().hex, attempt=0, next_at=at))
+
+
+def message(event, data):
+    from datetime import datetime, timezone, timedelta
+    stamp = datetime.fromtimestamp(event["at"]/1000, timezone(timedelta(hours=8)))
+    return (f"北京时间{stamp:%Y-%m-%d %H:%M:%S} Astar 双顶做空策略 "
+            f"{event['stage']} {event['code']} 持续{(event['at']-event['since'])//1000}秒 "
+            f"范围 {data['affected']}；开仓 {data['admission']}；仓位及保护 {data['risk']}。"
+            "请核对异常，勿补单。" if event["stage"] != "RECOVERED" else
+            f"北京时间{stamp:%Y-%m-%d %H:%M:%S} Astar 双顶做空策略 {event['code']} 已解除，"
+            f"持续{(event['at']-event['since'])//1000}秒。当前开仓 {data['admission']}，请核对其他限制。")
+
+
+def deliver(data, at, receiver=None, fallback=None):
+    """An operator-approved sink must return a correlated durable receipt, not a status code."""
+    queue = data["outbox"]
+    for e in list(queue)[:5]:
+        if at < e["next_at"] or any(p["ref"] == e["ref"] for p in queue[:queue.index(e)]):
+            continue
+        e["attempt"] += 1
+        for name, send in (("primary", receiver), ("backup", fallback)):
+            if not callable(send):
+                continue
+            try:
+                ack = send(e["event_id"], message(e, data))
+                if (type(ack) is dict and ack.get("event_id") == e["event_id"]
+                        and ack.get("accepted") is True and ack.get("receipt")):
+                    data["last_ack"] = dict(id=e["event_id"], at=at, route=name)
+                    queue.remove(e)
+                    break
+            except Exception:
+                continue
+        else:
+            e["next_at"] = at + min(300_000, 15_000 * 2**min(5,e["attempt"]-1))
+            LOG.error("S2_DELIVERY_UNVERIFIED event=%s code=%s stage=%s",e["event_id"],e["code"],e["stage"])
+
+
+class Heartbeat:
+    """Side-effect free on construction; no inference from free-form exception messages."""
+    def __init__(self, factory, owner, clock, *, root=None, market=None, scan=None, receiver=None, fallback=None):
+        self.factory, self.owner, self.clock = factory, owner, clock
+        self.root = root
+        self.market, self.scan = market or obs.check_stream, scan or obs.read_current_hour
+        self.receiver, self.fallback = receiver, fallback
+        self.codes = set()
+
+    def __call__(self,event):
+        code, _ = _project(event)
+        self.codes.add(code)
+        local_health(event)
+
+    def completed(self, result):
+        from .s2_execution import ledger, FINAL
+        at = self.clock()
+        path = self.root or Path(os.environ["WEALTHPILOT_SQLITE_CONTRACT"]).parent
+        if not path.is_absolute() or path.resolve(strict=True) != path:
+            raise ValueError("S2_HEALTH_ROOT")
+        pulse = path / "s2-health.json"
+        journal = path / "s2-incidents.json"
+        if journal.exists() or journal.is_symlink():
+            data = json.loads(private_file(journal, 0o600).read_bytes())
+            if data["schema_version"] != 1 or data["observed_at"] > at:
+                raise ValueError("S2_INVALID_HEARTBEAT_CLOCK")
+        else:
+            data = dict(schema_version=1, last_scan_window=None,last_scan_completed_at=None)
+        codes, self.codes = self.codes, set()
+        faults = {_family(c):at for c in codes if c not in {"PAUSED","PREFUND_M6_MANUAL_REVIEW"}}
+        with self.factory() as db:
+            active = [r for r in ledger(db,self.owner).values() if r["state"] not in FINAL]
+        unresolved = [r for r in active if r["state"] == "CLAIMED"]
+        if unresolved:
+            faults[BLOCKED] = min(r["claimed_at"] for r in unresolved)
+            if any(r["action"] != "ENTRY" for r in unresolved):
+                faults[DANGER] = faults[BLOCKED]
+        if result == "PAUSED_RECOVERY_ONLY":
+            faults["PAUSED"] = at
+        window = at // obs.HOUR * obs.HOUR
+        healthy = False
+        try:
+            self.market(at)
+            healthy = True
+        except (ValueError, OSError, LookupError, TypeError, ArithmeticError, RuntimeError):
+            faults["STREAM_UNQUALIFIED"] = at
+        if window + 180_000 <= at < window+240_000 and data["last_scan_window"] != window:
+            try:
+                # Observe only. Never pass an observation to the execution path.
+                plans = self.scan(window, at)
+                end = self.clock()
+                if plans is None or not at <= end < window + 240_000:
+                    raise ValueError("S2_INCOMPLETE_SCAN")
+                data.update(last_scan_window=window,last_scan_completed_at=end,
+                            scan="CANDIDATE" if plans else "NO_SETUP", candidates=len(plans))
+            except (OSError, LookupError, TypeError, ValueError, ArithmeticError, RuntimeError):
+                faults["SCAN_INCOMPLETE"] = at
+        due = (at-240_000)//obs.HOUR*obs.HOUR
+        if data["last_scan_window"] is None or data["last_scan_window"] < due:
+            faults["SCAN_MISSING"] = due+240_000
+        clear = set(data.get("incidents", {}))
+        if "RUNTIME_FAILURE" in faults or "CONNECTION_UNQUALIFIED" in faults:
+            clear &= {"STREAM_UNQUALIFIED","SCAN_MISSING","SCAN_INCOMPLETE"}
+        if active:
+            clear.discard(BLOCKED)
+            if result not in {"OUTSIDE_ENTRY_WINDOW","NO_QUALIFIED_ENTRY"}:
+                clear.discard(DANGER)
+        if data["last_scan_window"] != window:
+            clear.discard("SCAN_INCOMPLETE")
+        assets = sorted({r["intent"]["asset"] for r in active})
+        from .s2_astar import POOL
+        at = self.clock()
+        data.update(observed_at=at, last_cycle_completed_at=at, stream_ready=healthy,
+                    affected=",".join(assets) if assets and set(assets)<=set(POOL) else "全池",
+                    admission="阻断" if faults or not healthy else "待下轮准入",
+                    risk="有未决，保护待核" if unresolved else "按原保护流程核查" if active else "本地无活动请求，交易所另核",
+                    codes=sorted(codes))
+        transition(data, faults, at, clear=clear)
+        write_file(journal,data)
+        deliver(data,at,self.receiver,self.fallback)
+        data["delivery_state"]="UNVERIFIED" if data["outbox"] else "DELIVERED" if data.get("last_ack") else "IDLE"
+        write_file(journal,data)
+        write_file(pulse,{k:v for k,v in data.items() if k not in {"outbox","incidents"}} |
+                   {"active_faults":sorted(data["incidents"]), "pending_notifications":len(data["outbox"])})
+
