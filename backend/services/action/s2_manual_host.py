@@ -83,7 +83,8 @@ def private_services(factory, owner, readers, *, clock, batch_read, position_rea
             return False
         try:
             if action == "ENTRY":
-                if not can_enter(scope, at):
+                from .quant_ops import accepts
+                if not accepts(scope[0], "astar_entry", intent=intent) or not can_enter(scope, at):
                     return False
                 doc = readers.authority_read(scope.copy(), at)
                 if (doc["authorization_ref"] != intent["authority"]
@@ -104,7 +105,8 @@ def private_services(factory, owner, readers, *, clock, batch_read, position_rea
                     or not connected(scope, end)):
                 return False
             if action == "ENTRY":
-                return (can_enter(scope,end) and end < min(intent["ready"]+60_000,intent["expiry"])
+                return (accepts(scope[0], "astar_entry", intent=intent)
+                        and can_enter(scope,end) and end < min(intent["ready"]+60_000,intent["expiry"])
                         and readers.authority_read(scope.copy(), end) == doc
                         and proof["funds_digest"] == intent["funds_digest"]
                         and proof["wallet_digest"] == intent["wallet_digest"]

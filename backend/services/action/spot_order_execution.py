@@ -470,6 +470,10 @@ def durable_claim_validator(factory, portfolio_id, *, policy_reader, clock, requ
                                               or not payload["intent"].get("strategy_budget_digest")
                                               or not payload["intent"].get("strategy_authorization_ref"))):
                     return False
+                if require_authority and claim.side == "BUY" and payload["intent"].get("strategy") == "M6":
+                    from .quant_ops import accepts
+                    if not accepts(portfolio_id, "m6_buy"):
+                        return False
                 if require_authority:
                     if not _confirmation_valid(tx, approval, reviewed, payload["intent"], now=clock()):
                         return False

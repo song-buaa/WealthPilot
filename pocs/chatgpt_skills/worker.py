@@ -303,6 +303,13 @@ def main():
                         else:
                             from backend.services.market_data.standalone import get_market_data
                             result = get_market_data(a, allow_network=allow_network)
+                    elif operation in {"get_strategy_status","preview_strategy_config","commit_strategy_config"}:
+                        if (not args.real_config or workflow or args.synthetic_input
+                                or config["portfolio_id"] != args.portfolio_id
+                                or os.environ.get("WEALTHPILOT_QUANT_CHAT") not in ("read","owner")):
+                            raise ValueError("QUANT_SCOPE_REQUIRED")
+                        from backend.services.action.quant_chat import handle
+                        result = handle(config,operation,a)
                     elif operation == 'get_investment_policy_context':
                         from backend.services.investment_policy.runtime import bind, context, current
                         portfolio_id = config['portfolio_id'] if config else args.portfolio_id

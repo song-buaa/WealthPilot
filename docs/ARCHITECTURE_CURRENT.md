@@ -1,5 +1,8 @@
 # WealthPilot 当前系统架构
 
+**候选合同 · 4.4** [量化运营受限增量](v4.4/QUANT_CHAT_R01.md) 由私有 MCP 原进程转业务 Worker，读原策略账、原 4.3/4.5 与受控运营版本。确认仅追加运营限制，由原执行入口逐次读取，手工提醒使用原调度和私人通知。默认关闭，4.4 负责业务，4.0 协调发现，PM 管串行发布。本文不作为线上启用证据。
+
+
 本文是 WealthPilot 产品模块、技术架构及数据权威的详细定义。任务入口见 [AGENTS](../AGENTS.md)，实现与验收索引见 [Registry](CAPABILITY_REGISTRY.md)，工程流程见[治理文档](PROJECT_GOVERNANCE.md)。
 
 ## 统一报告工作流 V2.0（#305）

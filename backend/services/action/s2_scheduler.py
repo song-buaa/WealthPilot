@@ -135,7 +135,9 @@ def run_cycle(factory, owner, venue, *, clock, enabled, input_at, restore, quali
         new_risk_blocked |= state not in {"PROTECTED", "WORKING"}
     if unresolved or new_risk_blocked:
         return status("RECONCILE_BEFORE_NEW_RISK")
-    if enabled is not True:
+    # Recovery, cancellation and protection above always precede the operational overlay.
+    from .quant_ops import accepts
+    if enabled is not True or not accepts(owner[0], "astar_entry"):
         return status("PAUSED_RECOVERY_ONLY")
     decision = now // HOUR * HOUR
     if not decision + 180_000 <= now < decision + 240_000:
