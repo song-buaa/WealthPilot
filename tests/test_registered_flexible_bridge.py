@@ -1,0 +1,113 @@
+"""The approved wallet mark and the signed native movement ledger must agree."""
+from datetime import date
+from decimal import Decimal as D
+from types import SimpleNamespace as NS
+import json
+
+import pytest
+
+from backend.services.portfolio_history import flexible_reference as bridge
+from backend.services.portfolio_history import decision_attribution
+from tests.test_spot_flexible_reference import reader, packet, SPAN, usdm_window
+
+
+def registered_input(point, *, day, equity, pnl="0"):
+    root = day.isoformat() + "T13:59:"
+    point["observed_at"] = root + "00+00:00"
+    point["prices_usdt"] = dict(BTC=point["btc_price_usdt"], USDT="1")
+    point["price_bases"] = {"BTC":"RUN_LAST_TRADE"}
+    point["price_clocks"] = {"BTC":root+"02+00:00"}
+    point["fx_basis"] = "SAME_RUN"
+    ledger = dict(wallet_balance=str(D(equity)-D(pnl)), unrealized_pnl=pnl, equity=equity,
+                  observed_at=root+"03+00:00", positions_open=bool(D(pnl)))
+    facts = dict(schema="wp.binance.valuation.v1", scope="REGISTERED_WALLETS",
+                 classification="UNKNOWN", status="RECONCILED", assets={},
+                 scope_completeness="REGISTERED_WALLETS_RECONCILED", attribution="UNKNOWN",
+                 positions_counted_once=True, receipt_basis="REFERENCE_ONLY", price_complete=True,
+                 active_wallets=["Spot","Earn","USDⓈ-M Futures"], zero_wallets=["Funding"],
+                 spot_opened_at=point["observed_at"], wallet_checked_at=root+"01+00:00",
+                 observed_at=root+"05+00:00")
+    for coin, inventory in point["inventory"].items():
+        amount = D(inventory) + (D(equity) if coin == "USDT" else D(0))
+        facts["assets"][coin] = dict(status="RECONCILED", quantity=str(amount),
+            source_status="RECONCILED", spot_quantity=point["spot"][coin], earn_quantity=point["earn"][coin],
+            quantity_asset=coin, price=point["prices_usdt"][coin], quote_asset="USDT",
+            price_as_of=point["price_clocks"].get(coin), observed_at=facts["observed_at"],
+            earn_observed_at=root+"01+00:00" if D(point["earn"][coin]) else None,
+            um_equity=equity if coin == "USDT" else "0")
+    return dict(binance_valuation=facts, complete=True, source="binance_spot_account", outside_scope=[],
+                um_observation=ledger, asset_price_times={"BTC:CRYPTO":dict(
+                    pair="BTCUSDT",price_as_of=point["price_clocks"]["BTC"],age_at_validation_ms=100)})
+
+
+def evaluate(monkeypatch, conflict=None):
+    ref = packet()
+    ref["closing"]["spot"]["USDT"]="1"
+    ref["closing"]["inventory"]["USDT"]="9.15"
+    metadata = [registered_input(ref["opening"], day=date(2026,4,30), equity="2"),
+                registered_input(ref["closing"], day=SPAN.start, equity="3.5",pnl=".5")]
+    closer = metadata[1]
+    if conflict == "legacy":
+        metadata[0] = {}
+    elif conflict == "bad_leg":
+        closer["um_observation"].update(wallet_balance="3.1", unrealized_pnl=".4")
+    elif conflict == "pnl":
+        closer["um_observation"]["unrealized_pnl"] = ".2"
+    elif conflict == "clock":
+        closer["um_observation"]["observed_at"] = "2026-05-01T16:01:13Z"
+    elif conflict == "missing":
+        del closer["um_observation"]
+    elif conflict == "wrong_component":
+        closer["binance_valuation"]["assets"]["BTC"]["spot_quantity"] = ".01"
+    elif conflict == "transit":
+        closer["outside_scope"] = ["FUNDING"]
+    elif conflict == "duplicate":
+        closer["binance_valuation"]["positions_counted_once"] = False
+    elif conflict == "price":
+        closer["asset_price_times"]["BTC:CRYPTO"]["age_at_validation_ms"] = 300001
+    if conflict == "partial":
+        closer["binance_valuation"]["status"] = "PARTIAL"
+    endpoints = {}
+    instruments = {}
+    for k, payload in enumerate(metadata, 1):
+        day = date(2026,4,30) if k==1 else SPAN.start
+        endpoints[k] = NS(id=k, portfolio_id=7, account_id="verified", broker="binance",
+                        sync_source="api", status="success", context_json=json.dumps(payload),
+                        finished_at=bridge._instant(day.isoformat()+"T13:59:09+00:00"))
+        instruments[k] = [NS(raw_symbol=coin, symbol=coin+":CRYPTO", currency="USDT",
+                              quantity=D(v["quantity"]),current_price=D(v["price"]))
+                          for coin,v in payload.get("binance_valuation",{}).get("assets",{}).items()]
+
+    class Reader:
+        def query(self,*args):
+            return self
+        def filter_by(self,**kw):
+            if "id" in kw:
+                assert kw==dict(id=kw["id"],portfolio_id=7,account_id="verified",broker="binance",
+                                sync_source="api",status="success")
+                return NS(one=lambda:endpoints[kw["id"]])
+            assert kw==dict(run_id=kw["run_id"],account_id="verified",broker="binance")
+            return instruments[kw["run_id"]]
+
+    monkeypatch.setattr(reader,"read_evidence",lambda *a,**kw:ref)
+    monkeypatch.setattr(bridge,"read_wallet_window",lambda *args:usdm_window())
+    return bridge.combined_reference(Reader(),7,"verified",NS(account_ref="opaque"),
+                                    SPAN,[],lambda _: (None,None,D("6.98")),None,(None,None))
+
+
+def test_registered_equity_once_matched_derivatives_are_not_new_principal(monkeypatch):
+    (row, first, last), result = evaluate(monkeypatch)
+    assert row.opening == D("224") and row.closing == D("7")*(D("1.001")*22 + D("12.65"))
+    assert row.flows == () and result["deposit_legs"]==[] and result["observed_deposits"]==0
+    assert result["registered_wallets_consumed"] and not row.principal_reconciled
+    assert not first.complete and not last.complete
+    assert D(result["account_gain"]) == D("7")*(D("1.001")*22-D("20")+D(".15")+D(".5"))
+    assert D(decision_attribution.aligned_attribution(
+        row,first,last,[],flexible=result)["unexplained_difference"]) == 0
+
+
+@pytest.mark.parametrize("bad",["legacy","bad_leg","pnl","clock","missing","wrong_component",
+                                 "transit","duplicate","price","partial"])
+def test_registered_pair_rejects_mixed_unbound_or_incomplete_scope(monkeypatch,bad):
+    row, ref = evaluate(monkeypatch,bad)
+    assert row is None and not ref.get("registered_wallets_consumed")

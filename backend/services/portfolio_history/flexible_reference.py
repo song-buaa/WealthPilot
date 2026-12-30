@@ -1,10 +1,12 @@
 """Bound Spot and Flexible inventory. A decision reference, never a wallet coverage certificate."""
+import json
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal as D
 
 from .daily_state import BJT, _instant, boundary
-from .weekly_assets import AssetMark, ComponentMark
-from .weekly_returns import DAY, INVALID, Row, _spot_funding_bridge
+from .weekly_assets import AssetMark, ComponentMark, _binance_mark
+from .weekly_returns import DAY, INVALID, Row, Run, _spot_funding_bridge
 from .spot_wallet_archive import read_reference_window as read_wallet_window, spot_account_funding
 
 SOURCE = "BINANCE_SPOT"
@@ -46,6 +48,103 @@ def _mark(endpoint, refs):
     return AssetMark(sum(categories.values(), ZERO), "现货与同户活期底层资产，剔除理财凭证；" + "，".join(details),
                      categories, complete=False, evidence_refs=refs, native_balances={"USDT": cash},
                      fx_rates={"USDT": fx}, instruments=instruments)
+
+
+def _registered_cut(session, pid, native, point, day):
+    """Reuse #286's mark from exactly the frozen Run. Never query the latest."""
+    run = session.query(Run).filter_by(id=point["run_id"], portfolio_id=pid, account_id=native,
+                                      broker="binance", sync_source="api", status="success").one()
+    meta = json.loads(run.context_json)
+    if "binance_valuation" not in meta:
+        return None
+    rate = D(point["fx_rate_cny_per_usdt"])
+    mark = _binance_mark(session, run, meta, day, rate, point["fx_basis"])
+    if mark is None or not mark.complete:
+        raise ValueError("BINANCE_WALLET_VALUATION_PARTIAL")
+    return _bound_wallet(point, meta, mark, day)
+
+
+def _bound_wallet(point, meta, mark, day):
+    proof = meta["binance_valuation"]
+    opened = _instant(proof["spot_opened_at"])
+    checked = _instant(proof["wallet_checked_at"])
+    closed = _instant(proof["observed_at"])
+    if (proof["scope_completeness"] != "REGISTERED_WALLETS_RECONCILED"
+            or proof["price_complete"] is not True or meta["outside_scope"]
+            or opened != _instant(point["observed_at"])
+            or not opened <= checked <= closed < boundary(day)
+            or closed-opened > DAY/1440 or proof["attribution"] != "UNKNOWN"):
+        raise ValueError("BINANCE_WALLET_SCOPE_OR_CLOCK")
+    active, empty = proof["active_wallets"], proof["zero_wallets"]
+    futures = "USDⓈ-M Futures"
+    if (not isinstance(active, list) or not isinstance(empty, list)
+            or "Spot" not in active or len(set(active)) != len(active)
+            or not {"Spot","Earn",futures} <= set(active) | set(empty)
+            or not set(active)-set(empty) <= {"Spot","Earn",futures}):
+        raise ValueError("BINANCE_WALLET_COVERAGE_UNKNOWN")
+    # Only the provider's same-cut directory can attest an inactive, empty
+    # wallet. Missing historical observations can never do so.
+    if futures in active:
+        um = meta["um_observation"]
+        equity, balance, pnl = (D(um[k]) for k in ("equity", "wallet_balance", "unrealized_pnl"))
+        when = _instant(um["observed_at"])
+        if (not checked <= when <= closed or not all(x.is_finite() for x in (equity, balance, pnl))
+                or min(equity,balance) < ZERO or balance+pnl != equity
+                or type(um["positions_open"]) is not bool or (not um["positions_open"] and pnl)):
+            raise ValueError("BINANCE_UM_EQUITY_UNVERIFIED")
+    elif futures in empty and "um_observation" not in meta:
+        equity = balance = pnl = ZERO
+        when = checked
+    else:
+        raise ValueError("BINANCE_UM_MISSING")
+    known = {a for a,qty in point["inventory"].items() if D(qty)}
+    rows = proof["assets"]
+    if known | ({"USDT"} if equity else set()) != {a for a,row in rows.items() if D(row["quantity"])}:
+        raise ValueError("BINANCE_WALLET_UNKNOWN_ASSET")
+    for asset in known | {"USDT"}:
+        row = rows[asset]
+        spot, earn = D(point["spot"][asset]), D(point["earn"][asset])
+        amount = D(point["inventory"][asset]) + (equity if asset == "USDT" else ZERO)
+        if (D(row["spot_quantity"]) != spot or D(row["earn_quantity"]) != earn
+                or D(row["um_equity"]) != (equity if asset == "USDT" else ZERO)
+                or D(row["quantity"]) != amount or _instant(row["observed_at"]) != closed
+                or earn and not opened <= _instant(row["earn_observed_at"]) <= closed):
+            raise ValueError("BINANCE_WALLET_QUANTITY_UNBOUND")
+        if amount:
+            component = mark.instruments[asset+":CRYPTO"]
+            if (component.quantity != amount or component.price != D(point["prices_usdt"][asset])
+                    or component.fx_rate != D(point["fx_rate_cny_per_usdt"])):
+                raise ValueError("BINANCE_WALLET_PRICE_CONFLICT")
+    return dict(observed_at=when.isoformat(), equity=str(equity), wallet_balance=str(balance),
+                unrealized_pnl=str(pnl), mark=mark)
+
+
+def _registered_marks(reference, endpoints, native_move, legs):
+    """Under one valuation scope, verified Spot/UM counterparties cancel exactly."""
+    if not any(endpoints):
+        return None
+    if not all(endpoints):
+        raise ValueError("BINANCE_REGISTERED_SPLIT_SCOPE")
+    opening, closing = endpoints
+    if D(closing["wallet_balance"]) - D(opening["wallet_balance"]) != -native_move:
+        # No claim on settled P&L, trading fees or residual capital without a
+        # native ledger. Unsettled exposure is already in provider net equity.
+        raise ValueError("BINANCE_UM_SETTLED_QUANTITY_UNRECONCILED")
+    for leg in legs:
+        if not _instant(opening["observed_at"]) < _instant(leg["time"]) <= _instant(closing["observed_at"]):
+            raise ValueError("BINANCE_UM_MOVEMENT_CLOCK")
+    marks = []
+    for side, entry in zip(("opening", "closing"), endpoints, strict=True):
+        point = reference[side]
+        original = _mark(point, ())
+        authority = entry["mark"]
+        usdt = D(entry["equity"])
+        amount = original.amount + usdt * D(point["fx_rate_cny_per_usdt"])
+        if amount != authority.amount:
+            raise ValueError("BINANCE_REGISTERED_MARK_MISMATCH")
+        point["registered_wallet"] = {k: v for k, v in entry.items() if k != "mark"}
+        marks.append(authority)
+    return marks
 
 
 def _scope_funding(window, start, end, ref):
@@ -223,16 +322,22 @@ def combined_reference(session, pid, native, book, period, events, rates, folder
                 "DISTINCT_PRODUCT_RIGHTS_AND_SETTLEMENT_UNVERIFIED",
                 "CONDITIONAL_ON_NO_UNOBSERVED_NET_FUNDING_FROM_OTHER_PRODUCTS"})
         legs = funding.get("wallet_legs", ())
+        registered = None
+        if session is not None:
+            cuts = [_registered_cut(session, pid, native, ref[side], day)
+                    for side, day in (("opening", period.start), ("closing", period.end))]
+            registered = _registered_marks(ref, cuts, sum((D(leg["native_amount"]) for leg in legs), ZERO), legs)
         scope_flows = []
         if legs:
-            # Reconcile the narrow subaccount on original quantities. Its UM
-            # counterleg is outside the mark and can never qualify portfolio cash.
+            # This leg closes the native Spot balance. Only the wider paired
+            # observation also marks its UM counterparty and eliminates the flow.
             amount, label = initial["USDT:CRYPTO"]
             adjustment = sum((D(leg["native_amount"]) for leg in legs), ZERO)
             initial["USDT:CRYPTO"] = amount + adjustment, label
-            for leg in legs:
-                day = date.fromisoformat(leg["date"])
-                scope_flows.append((day, D(leg["native_amount"]) * rates(day)[2]))
+            if not registered:
+                for leg in legs:
+                    day = date.fromisoformat(leg["date"])
+                    scope_flows.append((day, D(leg["native_amount"]) * rates(day)[2]))
         observed = _spot_funding_bridge(initial, final, funding, owned, rates, tolerance=ZERO)
         flows = tuple(sorted((*observed, *scope_flows)))
         for reviewed in getattr(book, "reviewed", ()):
@@ -247,7 +352,14 @@ def combined_reference(session, pid, native, book, period, events, rates, folder
             raise ValueError("SPOT_MISSING_PROVENANCE")
         if funding.get("evidence_sha256") and funding["evidence_sha256"] not in refs:
             refs += (funding["evidence_sha256"],)
-        before, after = (_mark(ref[k], refs) for k in ("opening", "closing"))
+        if registered:
+            before, after = (replace(point, evidence_refs=refs, complete=False,
+                                     native_balances={"USDT": D(ref[k]["inventory"]["USDT"])
+                                                       + D(ref[k]["registered_wallet"]["equity"])},
+                                     fx_rates={"USDT": D(ref[k]["fx_rate_cny_per_usdt"])})
+                             for point, k in zip(registered, ("opening","closing")))
+        else:
+            before, after = (_mark(ref[k], refs) for k in ("opening", "closing"))
         ref["quantity_bridge"] = "RECONCILED_CONDITIONAL_SCOPE"
         ref["observed_deposits"] = len(observed)
         ref["limits"] = sorted(set(ref["limits"]) | {"QUANTITY_CLOSURE_DOES_NOT_CERTIFY_ALL_TRANSFERS",
@@ -257,6 +369,8 @@ def combined_reference(session, pid, native, book, period, events, rates, folder
                                for f in funding["facts"]]
         if legs:
             ref["internal_wallet_legs"] = legs
+            ref["wallet_scope_status"] = ("REGISTERED_BOTH_ENDPOINTS" if registered
+                                          else "DERIVATIVE_EQUITY_NOT_OBSERVED_AT_BOTH_CUTS")
             ref["limits"].append("INTERNAL_WALLET_MOVES_NOT_PORTFOLIO_PRINCIPAL")
         ref["account_gain"] = str(after.amount-before.amount-sum((value for _,value in flows), ZERO))
         ref["currency"] = "CNY"
@@ -266,6 +380,15 @@ def combined_reference(session, pid, native, book, period, events, rates, folder
             caveat = "另有独立产品申购，实扣和权益未证；仅估现货及已核活期，假设其他产品无遗漏净本金。"
         if any(a.get("spot_dividends_paid") for a in ref["activity"].values()):
             caveat += "已证活动派付计一次，再申购不另计收益。"
+        if registered:
+            row = Row(SOURCE, before.amount, after.amount, flows,
+                      "两端同户登记钱包按原币底层计一次，现货与合约互划不计本金，合约按净权益；"
+                      "假设无遗漏净本金，无法据此证明区间外部资金覆盖。" + caveat,
+                      refs, (SCOPE, "REGISTERED_WALLETS_EQUITY_CONDITIONAL", "USDT_USD_PARITY_REFERENCE",
+                             "NO_OTHER_NET_PRINCIPAL_ASSUMED", "REWARD_ACCRUAL_CUTOFF_ESTIMATED"))
+            ref["registered_wallets_consumed"] = True
+            ref["scope"] = "REGISTERED_WALLETS"
+            return (row, before, after), ref
         if legs:
             caveat += "现货与同户合约钱包已证划转仅调整本范围，不是组合出入金；合约权益及损益未覆盖。"
         row = Row(SOURCE, before.amount, after.amount, flows,
@@ -277,6 +400,7 @@ def combined_reference(session, pid, native, book, period, events, rates, folder
     except INVALID + (IndexError,):
         if isinstance(ref, dict):
             ref["account_gain"] = None
+            ref.pop("registered_wallets_consumed", None)
             ref.pop("quantity_bridge", None)
             ref["bridge_issue"] = "SPOT_EARN_QUANTITY_OR_FUNDING_UNVERIFIED"
         return None, ref

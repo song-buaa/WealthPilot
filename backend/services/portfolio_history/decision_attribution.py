@@ -63,7 +63,9 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
     accrual = {}
     if (flexible and row.source == "BINANCE_SPOT"
             and flexible["quantity_bridge"] == "RECONCILED_CONDITIONAL_SCOPE"):
-        cash_legs = [*flexible["deposit_legs"], *flexible.get("internal_wallet_legs", ())]
+        cash_legs = list(flexible["deposit_legs"])
+        if not flexible.get("registered_wallets_consumed"):
+            cash_legs.extend(flexible.get("internal_wallet_legs", ()))
         if len(cash_legs) != len(row.flows):
             return {"quality": "UNKNOWN", "reason": "SPOT_FUNDING_NOT_ALIGNED"}
         accrual = {
@@ -201,6 +203,12 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
     categories = defaultdict(lambda: ZERO)
     if accrual:
         categories["CASH"] += accrual["USDT"]*closing.fx_rates["USDT"]
+        if flexible.get("registered_wallets_consumed"):
+            # Both margin endpoints are net of the internal principal leg;
+            # unresolved settled movements already deny this estimate.
+            margin = D(flexible["closing"]["registered_wallet"]["unrealized_pnl"])
+            margin -= D(flexible["opening"]["registered_wallet"]["unrealized_pnl"])
+            categories["OTHER"] += margin*closing.fx_rates["USDT"]
         # Separately receipted transfers across the Spot/Earn mark boundary
         # affect this scope's cash FX only. Earn subscriptions stay internal.
         cash_fx += sum((D(f["native_amount"])*closing.fx_rates["USDT"] for f in cash_legs), ZERO)
