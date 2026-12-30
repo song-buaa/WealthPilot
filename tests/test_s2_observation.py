@@ -200,3 +200,49 @@ def test_host_readers_remain_off_and_log_denial(feed, monkeypatch, caplog, reaso
         assert ("CASE_READ_ONLY" if reason=="ok" else "CASE_UNQUALIFIED") in caplog.text
         assert "execution=OFF" in caplog.text and "HOST_BINDING_UNAVAILABLE" not in caplog.text
     assert not hasattr(owner.state,"s2_private_runtime")
+
+
+@pytest.mark.parametrize("defect",["hole","truncated","stale","mixed","future","digest",None])
+def test_paper_stopped_only_current_full_natural_receipt_qualifies(feed,monkeypatch,defect):
+    """Two closed hours from the original observer. No back-dating or new client."""
+    from backend.services.action.s2_runtime import archived_delta
+    from backend.services.action.spot_sizing import fingerprint
+    capture,now,folder,hourly=feed
+    class Contract:
+        digest = staticmethod(fingerprint)
+
+        @staticmethod
+        def validate(rows,n):
+            assert n==len(rows)==721
+            assert all(y["t"]-x["t"]==HOUR for x,y in zip(rows,rows[1:]))
+
+        @staticmethod
+        def hour_bars(minutes):
+            return [{"t":v[0]} for v in minutes[::60]]
+
+    ticks=[]
+    def real_gate(detector, prior, receipt, *, asset, decision, clock):
+        after=archived_delta(Contract,prior,receipt,decision=decision,now=clock())
+        ticks.append((decision,after[-1]["t"]))
+    monkeypatch.setattr(frozen,"observe_live_prefix",real_gate)
+    for asset in obs.SCOPE:
+        window=25 if asset=="BTC" and defect=="stale" else 2
+        prefix=[dict(t=D-i*HOUR) for i in range(721+window,window,-1)]
+        save(hourly/f"{asset}.hours.json",prefix)
+        last=[[j,1,1,1,1,1,j+59999] for j in range(D-2*HOUR,D,60000)]
+        if asset=="BTC":
+            if defect=="hole":last[34]=last[33]
+            if defect=="truncated":last=last[60:]
+            if defect=="mixed":last[-1][-1]+=1
+            if defect=="future":last[-1][0]=D
+        save(hourly/f"{asset}-{D}.delta.json",dict(rows=last,sha256=("0"*64 if asset=="BTC" and defect=="digest" else fingerprint(last)),
+             observed=datetime.fromtimestamp((D+120_000)/1000, timezone.utc).isoformat()))
+    if defect:
+        with pytest.raises(ValueError):capture()
+        assert not list(folder.iterdir())
+    else:
+        result=capture()
+        assert len(ticks)==21 and set(ticks)=={(D,D-HOUR)}
+        assert result["decision"]==D
+        assert [f.name for f in folder.glob("*.json")]==[f"{D}.json"]
+        assert not (folder/f"{D-HOUR}.json").exists()
