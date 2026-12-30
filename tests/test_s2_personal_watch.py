@@ -41,7 +41,7 @@ def test_fold_backlog_after_reboot_and_separate_delivery(tmp_path,factory):
         return venue(*a,**kw)
     assert tg.notify(tmp_path,at[0],[],transport=route)=="API_ACCEPTED_OWNER_UNCONFIRMED"
     assert len(sent)==1 and "北京时间" in sent[0] and "策略" in sent[0]
-    assert previous["outbox"][0]["event_id"][:8] in sent[0] or "升级" in sent[0] or "摘要" in sent[0]
+    assert "订单" in sent[0] and previous["outbox"][0]["event_id"][:8] not in sent[0]
     assert tg.notify(tmp_path,at[0],[],transport=route)=="NO_CHANGE"
     assert len(sent)==1
     at[0]+=1
@@ -65,9 +65,9 @@ def test_independent_failure_and_restart_without_app(tmp_path):
         sent.append(kw["text"])
         return venue(*a,**kw)
     assert tg.notify(tmp_path,NOW+61000,["SCHEDULER_STALE"],transport=accept).startswith("API_ACCEPTED")
-    assert "轮询" in sent[-1] and "待核" in sent[-1]
+    assert "定时检查" in sent[-1] and "尚未核实" in sent[-1]
     assert tg.notify(tmp_path,NOW+310000,["SCHEDULER_STALE"],transport=accept).startswith("API_ACCEPTED")
-    assert "升级" in sent[-1]
+    assert "再次提醒" in sent[-1]
     assert tg.notify(tmp_path,NOW+311000,["SCHEDULER_STALE"],transport=accept)=="NO_CHANGE"
 
 
@@ -86,7 +86,7 @@ def test_normal_quiet_and_position_receipts(tmp_path,factory):
     assert tg.notify(tmp_path,t,[],transport=venue).startswith("API_ACCEPTED")
     heartbeat.completed("PROTECTED")
     assert tg.notify(tmp_path,t,[],transport=venue)=="NO_CHANGE"
-    assert "已对账平仓" in tg.summarize({"SHORT_OPEN_"+asset:[dict(journal["outbox"][0],stage="RECOVERED",view=tg.context({}))]},t,False)
+    assert "已核对并平仓" in tg.summarize({"SHORT_OPEN_"+asset:[dict(journal["outbox"][0],stage="RECOVERED",view=tg.context({}))]},t,False)
 
 
 @pytest.mark.parametrize("bad",["group","channel","wrong","forward","other","old","nonowner"])
@@ -180,3 +180,94 @@ def test_no_group_or_ordinary_signal_output(monkeypatch,tmp_path):
     callback=[]
     assert tg.notify(tmp_path,NOW,[],transport=lambda *q,**kw:callback.append(q))=="NO_CHANGE"
     assert not callback
+
+
+def test_one_owner_message_for_the_whole_entry_check(tmp_path, factory):
+    from backend.services.action.s2_execution import claim
+    from backend.services.action.s2_entry_recovery import finish
+    from tests.test_s2_entry_recovery import plan
+    tmp_path.chmod(0o700)
+    sender(tmp_path)
+    sent = []
+
+    def route(*args, **kwargs):
+        sent.append(kwargs["text"])
+        return venue(*args, **kwargs)
+
+    def tick(at, result):
+        heartbeat = Heartbeat(factory, OWNER, lambda:at, root=tmp_path,
+                              market=lambda _:True, scan=lambda *_:[1])
+        heartbeat.completed(result)
+        return tg.notify(tmp_path, at, [], transport=route)
+
+    assert tick(NOW+10000, "S2_SOURCE_OR_LEDGER_UNAVAILABLE") == "COLLECTING"
+    assert not sent and not (tmp_path / tg.ACK).exists()
+    row = claim(factory, OWNER, plan(), "ENTRY", now=NOW+23000, recheck=lambda:True, _fenced=True)
+    finish(factory, OWNER, row, "EXPIRED_UNSENT", {"cause":"LOCAL_VETO","at":NOW+23700})
+    assert tick(NOW+24000, "QUERY_ONLY_ALERT") == "COLLECTING"
+    assert tick(NOW+38000, "NO_QUALIFIED_ENTRY").startswith("API_ACCEPTED")
+    tick(NOW+61000, "OUTSIDE_ENTRY_WINDOW")
+    assert len(sent)==1
+    body, = sent
+    assert row["intent"]["asset"] in body and "未下单" in body and "没有发给币安" in body
+    assert "保证金" in body and "没有新增仓位" in body and "无需操作" in body
+    assert all(word not in body for word in ("全池", "解除", "首报", "秒", row["client_id"], "订单结果未确认"))
+    assert not tg.load(tmp_path/"s2-incidents.json")["outbox"]
+
+
+def test_unconfirmed_and_missing_protection_cannot_wait(tmp_path, factory):
+    tmp_path.chmod(0o700)
+    sender(tmp_path)
+    reserve(factory)
+    sent = []
+    def route(*a, **kw):
+        sent.append(kw["text"])
+        return venue(*a, **kw)
+    at = NOW+2000
+    heartbeat = Heartbeat(factory, OWNER, lambda:at, root=tmp_path, market=lambda _:True, scan=lambda *_:[1])
+    heartbeat.completed("QUERY_ONLY_ALERT")
+    assert tg.notify(tmp_path, at, [], transport=route).startswith("API_ACCEPTED")
+    assert "请立即" in sent[0] and "尚未核实" in sent[0] and "无需操作" not in sent[0]
+    assert "未下单" not in sent[0]
+    assert tg.notify(tmp_path, at+1000, ["PROTECTION_UNKNOWN"], transport=route).startswith("API_ACCEPTED")
+    assert "止损" in sent[-1] and "请立即" in sent[-1]
+
+
+@pytest.mark.parametrize("result,words", [("ZERO_FILL","成交量为零"), ("NATIVE_REJECTION","拒绝")])
+def test_sent_does_not_mean_filled(result, words):
+    asset = sorted(POOL)[0]
+    event = dict(stage="OPEN", at=NOW, outcome=result, view=tg.context({}))
+    msg = tg.summarize({"ENTRY_RESULT_"+asset:[event]}, NOW, False)
+    assert words in msg and "未下单" not in msg and "已向币安" in msg
+
+
+def test_old_unknown_and_untrusted_text_are_never_promoted():
+    event = dict(stage="RECOVERED", at=NOW, view=tg.context({"affected":"private-account-id"}))
+    msg = tg.summarize({"ENTRY_UNRESOLVED":[event]}, NOW, False)
+    assert "未下单" not in msg and "private-account-id" not in msg and "币安账户" in msg
+
+
+def test_no_false_reassurance_or_stale_summary_on_recovery():
+    asset = sorted(POOL)[0]
+    view = tg.context({"incidents":{"PROTECTION_UNKNOWN":{}}})
+    veto = dict(stage="OPEN", at=NOW, outcome="LOCAL_VETO", view=view)
+    text = tg.summarize({"ENTRY_RESULT_"+asset:[veto]}, NOW, False)
+    assert "立即" in text and "止损" in text and "无需操作" not in text
+    assert "尚未核实" in text and "没有发给币安" in text
+    stale = tg.summarize({"ENTRY_RESULT_"+asset:[veto | {"view":tg.context({})}]}, NOW, True)
+    assert "立即" in stale and "无需操作" not in stale
+
+
+def test_collection_expires_and_does_not_suppress_later_incidents(tmp_path):
+    tmp_path.chmod(0o700)
+    sender(tmp_path)
+    data = dict(schema_version=1)
+    path = tmp_path/"s2-incidents.json"
+    tg.transition(data, {"ENTRY_GATE_BLOCKED":NOW}, NOW)
+    write_file(path, data)
+    assert tg.notify(tmp_path,NOW,[],transport=venue)=="COLLECTING"
+    assert tg.notify(tmp_path,NOW+MINUTE,[],transport=venue).startswith("API_ACCEPTED")
+    assert tg.notify(tmp_path,NOW+2*MINUTE,[],transport=venue)=="NO_CHANGE"
+    tg.transition(data, {}, NOW+3*MINUTE, clear={"ENTRY_GATE_BLOCKED"})
+    write_file(path,data)
+    assert tg.notify(tmp_path,NOW+3*MINUTE,[],transport=venue).startswith("API_ACCEPTED")

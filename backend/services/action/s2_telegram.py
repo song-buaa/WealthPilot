@@ -14,7 +14,7 @@ from urllib.parse import urlencode, urlsplit
 from app.shared_sqlite import private_file
 from .s2_heartbeat import transition, write_file
 from .s2_health_receipt import _ALLOWED
-from .s2_astar import POOL
+from .s2_astar import HOUR, POOL
 from .s2_observation import check_dir
 
 ROUTE = "s2-telegram-private.json"
@@ -41,6 +41,7 @@ for items in _ALLOWED.values():
     for code in items:
         TITLES.setdefault(code,"准入或风险异常 "+code)
 for asset in POOL:
+    TITLES["ENTRY_RESULT_"+asset]="开仓检查结果"
     TITLES["SHORT_OPEN_"+asset]=asset+" 已确认开空"
 STAGES={"OPEN":"首报","ESCALATED":"升级","SUMMARY":"状态摘要","RECOVERED":"解除"}
 
@@ -159,34 +160,145 @@ def load(path, initial=None):
     return data
 
 
+# Only transient checks inside the one-minute decision window can wait.
+_CHECKS = {"ENTRY_GATE_BLOCKED", "QUALIFIED_INPUT_UNAVAILABLE", "SCAN_INCOMPLETE", "SCAN_MISSING"}
+_DOWN = {"SCHEDULER_STALE", "CLOCK_INVALID", "HEARTBEAT_INVALID", "HEARTBEAT_UNAVAILABLE",
+         "JOURNAL_UNKNOWN", "CONTRACT_UNAVAILABLE", "RUNTIME_FAILURE", "CONNECTION_UNQUALIFIED",
+         "HOST_BINDING_UNAVAILABLE"}
+_REVIEW = {"RESULT_UNKNOWN", "ENTRY_UNRESOLVED", "RECONCILIATION_REQUIRED", "FACTS_UNQUALIFIED"}
+_CASH = {"M6_PRIORITY", "PREFUND_M6_MANUAL_REVIEW", "PREFUND_M6_GAP_UNKNOWN",
+         "PREFUND_WALLET_UNQUALIFIED", "PREFUND_CLOSE_EVIDENCE_REQUIRED"}
+_RESULTS = {
+    "LOCAL_VETO": "下单前最后一次安全检查没通过，订单没有发给币安。",
+    "WINDOW_CLOSED": "下单时间已过，订单没有发给币安。",
+    "NEVER_DISPATCHED": "本轮结束前没有发出订单。",
+    "NATIVE_REJECTION": "已向币安提交订单，币安拒绝了这笔订单。",
+    "ZERO_FILL": "已向币安下单，订单已结束，成交量为零。",
+}
+
+
+def _combine(batch, now, current):
+    offset = now % HOUR
+    if not 180_000 <= offset < 240_000:
+        return False
+    active = set(current.get("incidents", {}))
+    if active - _CHECKS:
+        return False
+    for code, events in batch.items():
+        if code.startswith("ENTRY_RESULT_") and active:
+            # The local veto and its short-lived pause have one outcome.
+            if all(now-offset <= e["at"] <= now for e in events):
+                continue
+        if code not in _CHECKS:
+            return False
+        if any(e["stage"] != "RECOVERED" and not (
+                e["stage"] == "OPEN" and now-offset <= e["at"] <= now) for e in events):
+            return False
+    return True
+
+
 def summarize(batch, now, stale):
-    stamp=datetime.fromtimestamp(now/1000, timezone(timedelta(hours=8)))
-    lines=[f"北京时间 {stamp:%m月%d日 %H:%M:%S} · Astar 双顶做空策略"]
-    for code,items in sorted(batch.items()):
-        latest=items[-1]
-        label=TITLES[code]
-        stage=STAGES[latest["stage"]]
-        if code.startswith("SHORT_OPEN_") and stage=="解除":
-            label=code[11:]+" 空仓已对账平仓"
-        if code.startswith("SHORT_OPEN_") and latest["stage"] in {"ESCALATED","SUMMARY"}:
-            label=code[11:]+" 空头持仓仍在核对"
-            stage="持仓复核"
-        lines.append(f"{stage}｜{label} · 持续{max(0,(latest['at'] if stage=='解除' else now)-latest['since'])//1000}秒 · {latest['event_id'][:8]}")
-    main=next((items[-1]["view"] for items in batch.values()),{})
-    lines.append("开仓、持仓和保护待核，调度或心跳异常。" if stale else main["context"])
-    lines.append("如有异常请核对本人账户与保护，勿补单。")
-    return "\n".join(lines)
+    latest = {code:items[-1] for code,items in batch.items()}
+    view = max(latest.values(), key=lambda e:e["at"])["view"]
+    active = {code for code,e in latest.items() if e["stage"] != "RECOVERED"}
+    # Existing high-risk facts outrank routine news. A paper outage is separate.
+    active |= view["active"] - {"PAPER_FAULT"}
+    positions = {k.removeprefix("SHORT_OPEN_") for k in active if k.startswith("SHORT_OPEN_")}
+    closed = {k.removeprefix("SHORT_OPEN_") for k in latest if k.startswith("SHORT_OPEN_") and k not in active}
+    results = [(code.removeprefix("ENTRY_RESULT_"), e["outcome"])
+               for code,events in batch.items() if code.startswith("ENTRY_RESULT_")
+               for e in events if e.get("outcome") in _RESULTS]
+    uncertain = bool(active & _REVIEW or any(k.startswith("LOOKUP_") for k in active))
+    protection = any(k.startswith("PROTECTION_") for k in active)
+    down = stale or bool(active & _DOWN)
+    title = "本次异常已解除"
+    facts = []
+    order = "这次检查无法确认是否已下单。"
+    risk = "资金和持仓：尚未核实，请以币安账户为准。"
+    action = "无需操作，系统会继续检查。"
+    if results:
+        title = "发现做空机会，本次未成交"
+        if all(reason in {"LOCAL_VETO","WINDOW_CLOSED","NEVER_DISPATCHED"} for _,reason in results):
+            title = "发现做空机会，未下单"
+        order = " ".join(f"{asset}：{_RESULTS[reason]}" for asset,reason in results[:12])
+        if len(results) > 12:
+            order += f" 共{len(results)}笔，以上列出前12笔。"
+        risk = "资金和持仓：本次没有新增仓位，也没有因这笔交易多占用保证金。"
+        action = "你无需操作，请勿补单。系统会等待新的机会。"
+    if closed:
+        facts.append("、".join(sorted(closed))+" 的空头持仓已核对并平仓。")
+    if positions:
+        title = "已确认持有空头仓位"
+        facts.append("、".join(sorted(positions))+" 已做空，价格上涨会造成亏损。")
+        if not results:
+            order = "开仓单已成交。"
+        risk = "资金和持仓：已占用保证金，止损是否有效需另行确认。"
+        action = "请核对币安持仓和止损单，勿重复下单。"
+    elif closed and not results:
+        title = "平仓已确认"
+        order = "本次平仓已完成。"
+        risk = "资金和持仓：这笔空单已平仓，实际盈亏请看币安账单。"
+    if not results and not positions and not closed and active & {"SCAN_INCOMPLETE","SCAN_MISSING","SCAN_INVALID","STREAM_UNQUALIFIED","STARTUP_UNVERIFIED"}:
+        title = "行情或信号检查未完成"
+        facts.append("行情或信号数据不完整，系统会等待合格数据。")
+    if active & {"ENTRY_GATE_BLOCKED","QUALIFIED_INPUT_UNAVAILABLE","PAUSED","ENTRY_DISABLED","RULE_UNQUALIFIED"}:
+        if not results and not positions:
+            title = "暂时不能开新仓"
+        facts.append("开仓条件还没核实，系统已暂停新增仓位。")
+    if active & _CASH:
+        title = "开仓资金需要核对"
+        facts.append("本次可用资金仍需确认。")
+        action = "请核对可用余额及定投资金安排，先别补单或划款。"
+    if "ENTRY_REJECTED" in active and not results and not positions:
+        title = "交易所拒绝了开仓申请"
+        order = "该订单已被拒绝，没有成交。"
+        risk = "资金和持仓：该笔没有新增仓位。"
+    if active & {"TELEGRAM_FAILED","PAPER_FAULT"}:
+        if "PAPER_FAULT" in active:
+            facts.append("模拟盘记录异常，实盘单独检查。")
+        if "TELEGRAM_FAILED" in active:
+            facts.append("此前有提醒未能及时发出。")
+        if not results and not positions and not closed and active <= {"TELEGRAM_FAILED","PAPER_FAULT"}:
+            title = "模拟盘异常" if "PAPER_FAULT" in active else "通知延迟"
+            order = "这条提醒本身不涉及下单。"
+            risk = "资金和持仓：本次提醒不涉及资金变动。"
+    if set(latest) == {"TEST"} and not down and not view["pending"] and active <= {"TEST"}:
+        return "Astar 双顶做空策略｜收件测试。仅验证通知，不涉及下单和资金，无需操作。"
+    if not active and not results and not positions and not closed and set(latest) <= _CHECKS:
+        title = "策略检查已恢复"
+        order = "系统会继续寻找下一次机会，本次检查无法确认历史订单结果。"
+    if down or uncertain or protection or view["pending"]:
+        title = ("请立即检查持仓和止损" if protection else
+                 "策略暂停更新" if down else "订单结果未确认")
+        if down:
+            facts.append("策略的定时检查已中断或无法核实。")
+        if protection:
+            facts.append("持仓的止损可能未生效。")
+        order = (order+" 其他订单仍需核实。" if results or positions else "暂时无法确认订单是否已发出或成交。")
+        risk = "资金和持仓：保证金占用、持仓和止损状态尚未核实。"
+        action = "请立即查看币安合约的委托、持仓和止损单，切勿重复下单。"
+    elif not results and not positions and not closed and not facts and set(latest) - _CHECKS:
+        if active:
+            title = "策略仍有异常"
+            action = "请检查币安委托、持仓和止损单，勿补单。"
+        else:
+            order = "此前的提醒已解除，仍需以交易所记录确认是否成交。"
+    if any(e["stage"] in {"ESCALATED","SUMMARY"} for e in latest.values()):
+        title = "再次提醒，"+title
+    # A retry backlog may contain earlier decisions. Never attribute them to the latest hour.
+    times = [event["at"] for code, events in batch.items() if code.startswith("ENTRY_RESULT_")
+             for event in events]
+    if times and min(times)//HOUR != max(e["at"] for e in latest.values())//HOUR:
+        facts.insert(0, "包含之前延迟送达的交易结果。")
+    stamp = datetime.fromtimestamp(max(e["at"] for e in latest.values())/1000, timezone(timedelta(hours=8)))
+    return "\n".join([f"Astar 双顶做空策略｜{title}",f"北京时间 {stamp:%m月%d日 %H:%M}",
+                      *facts, "下单情况："+order, risk, "操作建议："+action])
 
 
 def context(data):
-    # Use fixed fields only; do not forward arbitrary raw notifications or account data.
-    assets=data.get("affected","全池")
-    if type(assets) is not str or not set(assets.split(","))<=set(POOL):
-        assets="全池"
-    admission = "阻断" if data.get("admission")=="阻断" else "仍须原准入"
-    risk=data.get("risk")
-    safe = risk if risk in {"有未决，保护待核","按原保护流程核查","本地无活动请求，交易所另核"} else "仓位保护待核"
-    return dict(context=f"范围 {assets}；开仓 {admission}；{safe}。")
+    # Never forward raw logs, exchange receipts, identifiers or account data.
+    return dict(active=set(data.get("incidents", {})) & TITLES.keys(),
+                pending="ENTRY_UNRESOLVED" in data.get("incidents", {}))
 
 
 def paper_unhealthy(now):
@@ -222,6 +334,7 @@ def notify(folder, now, codes, *, transport=api):
         if state.get("failed"):
             extra.add("TELEGRAM_FAILED")
         extra.intersection_update(TITLES)
+        extra = {code for code in extra if not code.startswith("ENTRY_RESULT_")}
         transition(state,{k:now for k in extra},now,clear=set(state.get("incidents",{})))
         write_file(folder/QUEUE,state)
         events=incoming+state["outbox"]
@@ -238,6 +351,9 @@ def notify(folder, now, codes, *, transport=api):
                 state.update(outbox=[],failed=False,retry_at=0)
                 write_file(folder/QUEUE,state)
             return "NO_CHANGE"
+        # Leave all keys unacknowledged during collection, including across restarts.
+        if not (extra - {"PAPER_FAULT"}) and _combine(grouped, now, current):
+            return "COLLECTING"
         if now < state.get("retry_at",0):
             return "RETRY_WAIT"
         try:

@@ -114,7 +114,7 @@ def owner_watch(args):
             codes.append("PAPER_FAULT")
         state=notify(root,now(),codes)
         print(json.dumps({"source":"s2_watch","at":now(),"faults":codes,"delivery":state}))
-        return 0 if state in {"API_ACCEPTED_OWNER_UNCONFIRMED","NO_CHANGE"} else 1
+        return 0 if state in {"API_ACCEPTED_OWNER_UNCONFIRMED","NO_CHANGE","COLLECTING"} else 1
     except Exception:
         print("S2_PRIVATE_WATCH_REFUSED")
         return 2
