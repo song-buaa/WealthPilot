@@ -219,7 +219,8 @@ def _identity_map(obs):
     return held
 
 
-def _reconcile_day(statement, row, prior_nav, positions, balances, facts, book, lines, period, names):
+def _reconcile_day(statement, row, prior_nav, positions, balances, facts, book, lines, period, names,
+                   *, confirmed_opening_deposits=None):
     """Reconcile gross native funding, each execution, and daily inventory, not just total NAV."""
     day = statement.get("toDate")
     nav, = statement.findall("ChangeInNAV")
@@ -236,7 +237,9 @@ def _reconcile_day(statement, row, prior_nav, positions, balances, facts, book, 
                 or D(number(line.get("amount"))) != row.flow):
             raise ValueError("IBKR_DEPOSIT_CONFLICT")
     opening = dict(balances)
-    deposits = defaultdict(D)
+    if confirmed_opening_deposits and prior_nav is not None:
+        raise ValueError("IBKR_DUPLICATE_DEPOSIT_LEG")
+    deposits = defaultdict(D, confirmed_opening_deposits or {})
     if prior_nav is not None:
         transactions, = statement.findall("CashTransactions")
         trades, = statement.findall("Trades")
@@ -419,7 +422,9 @@ def ibkr_activity_row(session, pid, folder, owner, period, first, last, events, 
         if end-start != DAY or len(rows) != sum(start <= x.day <= end for x in book.daily):
             return None
         closed_tail = end not in rows
-        if closed_tail and not events and not _closed_tail(end, last, start):
+        if not events and ((closed_tail and not _closed_tail(end, last, start))
+                           or (not closed_tail and
+                               (rows[end].flow > 0 or start in rows and rows[start].flow > 0))):
             return _pending_activity(session, pid, folder, owner, period, first, last, rows, start, end,
                                      activity, all_events, tiger_book, rates)
         anchor = None
@@ -469,7 +474,7 @@ def _pending_cash_runs(session, pid, native, period, first, last):
     import json
     from services.broker_sync.models import PositionSnapshotRun as Run
     from .decision_snapshot import _observe
-    if (not first.near_boundary or not first.cash or first.cash.keys() != last.cash.keys()
+    if (not first.near_boundary or not first.cash or not last.cash
             or first.positions != last.positions or first.mark.evidence_refs == last.mark.evidence_refs
             or first.run_id == last.run_id
             or not first.positions or _identity_map(first) != _identity_map(last)
@@ -512,8 +517,7 @@ def _pending_cash_runs(session, pid, native, period, first, last):
         proof = sha256(run.context_json.encode()).hexdigest()
         mid = _observe(session, "IBKR", run, period.end, proof, None, retained=False)
         if (not mid or not mid.net_value_certified or not utc(period.start) < run.finished_at < utc(period.end)
-                or _identity_map(mid) != _identity_map(first) or mid.cash not in (first.cash, last.cash)
-                or (marks and marks[-1].cash == last.cash and mid.cash != last.cash)):
+                or _identity_map(mid) != _identity_map(first)):
             return None
         marks.append(mid)
     return marks, endpoint_proofs
@@ -527,8 +531,10 @@ def _pending_activity(session, pid, folder, owner, period, first, last, rows, st
     independent same-account observations and reject any contrary statement.
     """
     from .ibkr_receipt import deposit_leg
+    from .ibkr_session_cash import session_cash, check_bookings
     native, book = owner
-    if end in rows or any(x.day >= end for x in book.daily):
+    confirmation = rows.get(end)
+    if not confirmation and any(x.day >= end for x in book.daily):
         return None
     observations = _pending_cash_runs(session, pid, native, period, first, last)
     if not observations:
@@ -536,31 +542,43 @@ def _pending_activity(session, pid, folder, owner, period, first, last, rows, st
     marks, endpoint_proofs = observations
     if not marks:
         return None
+    credits, support = [], set()
     if start in rows:
         prior = rows[start]
-        statement = _statement(folder, owner, prior)
-        positions, cash = _identity_map(first), dict(first.cash)
-        _reconcile_day(statement, prior, None, positions, cash, {}, book, [], None, {})
-        if set(cash) != set(first.cash) or any(abs(cash[k]-first.cash[k]) >= D(".005") for k in cash):
-            return None
-        # Reject off-boundary activities in the already published overlapping session.
-        if any(len(group) for tag in ("Trades", "CashTransactions") for group in statement.findall(tag)):
-            return None
-        if any(len(statement.findall(tag)) != 1 for tag in ("Trades", "CashTransactions")):
-            return None
+        statement = _statement(folder, owner, prior, span=True)
+        credits, support = session_cash(session, folder, owner, period, statement, prior, first, tiger_book, rates)
     else:
         bridge = _last_statement_before_gap(folder, owner, first, start, start, rows)
         if not bridge:
             return None
         prior, _ = bridge
-    changed = {c for c in first.cash if last.cash[c] != first.cash[c]}
+    # Download may omit a zero currency. Only the signed original report
+    # can attest a dropped line; no synthetic opening balance is injected.
+    if credits:
+        check_bookings(session, first, last, marks, credits)
+        changed = set()
+    else:
+        if (first.cash.keys() != last.cash.keys() or any(r.cash not in (first.cash, last.cash)
+                or (i and marks[i-1].cash == last.cash and r.cash != last.cash) for i, r in enumerate(marks))):
+            return None
+        changed = {c for c in first.cash if last.cash[c] != first.cash[c]}
     flows, principal_legs = (), []
-    proofs = {prior.sha, *endpoint_proofs, *first.mark.evidence_refs, *last.mark.evidence_refs,
+    proofs = {prior.sha, *support, *endpoint_proofs, *first.mark.evidence_refs, *last.mark.evidence_refs,
               *(ref for mark in marks for ref in mark.mark.evidence_refs)}
     flags = ("BROKER_NET_LIQUIDATION_BJT_OBSERVATION", "NEAR_BOUNDARY_OBSERVATION_NOT_EFFECTIVE_AT_CUTOFF",
              "NY_ACTIVITY_PENDING", "GATEWAY_VISIBLE_EXECUTIONS_ONLY",
              "UNOBSERVED_OFFSETTING_MOVEMENTS_NOT_CERTIFIED")
     label = "北京日界附近同户净值、日内及两端原币现金、证券数量及可见成交核对；纽约完整账单待核"
+    if confirmation and confirmation.flow == 0:
+        from .ibkr_session_cash import verify_released_tail
+        verify_released_tail(_statement(folder, owner, confirmation), period, last)
+        if changed or not support:
+            return None
+        proofs.add(confirmation.sha)
+        flags = tuple(x for x in flags if x != "NY_ACTIVITY_PENDING") + ("LATE_FLEX_OVERLAP_CONFIRMED",)
+        label = label.removesuffix("；纽约完整账单待核") + "；迟到纽约尾段按实际时钟复核，截点后流水未前移"
+    elif not changed and confirmation:
+        return None
     if not changed and all_events is not None:
         from .tiger_hsbc import _notices
         from .ibkr_hsbc import PAYEE
@@ -575,19 +593,30 @@ def _pending_activity(session, pid, folder, owner, period, first, last, rows, st
         stamp = datetime.fromisoformat(leg["observed_at"]).astimezone(timezone.utc).replace(tzinfo=None)
         if not any(datetime.fromisoformat(r.observed_at) >= stamp and r.cash == last.cash for r in marks):
             return None
+        if confirmation:
+            from .ibkr_session_cash import recheck_deposit
+            recheck_deposit(_statement(folder, owner, confirmation, span=True), confirmation, first, last, owner, leg)
+            proofs.add(confirmation.sha)
+            flags = tuple(x for x in flags if x != "NY_ACTIVITY_PENDING") + ("LATE_FLEX_NATIVE_DEPOSIT_VERIFIED",)
+            label = label.removesuffix("；纽约完整账单待核") + "；迟到纽约账单原币入金复核一致"
         leg["evidence_refs"] = sorted(proofs.union(leg["evidence_refs"]))
         proofs.update(leg["evidence_refs"])
         principal_legs.append(leg)
         flows = ((period.start, D(leg["amount_cny"])),)
         flags += ("DEPOSIT_DATE_ONLY_MIDPOINT_ESTIMATE", "MASKED_RECEIPT_UNIQUE_BANK_CASH_MATCH")
         label += "；同户券商可用通知、银行指定收款方及原币到账观察唯一相符，按日中估算，到账钟未证"
+    elif credits:
+        flags += ("FLEX_TIMED_CASH_AND_ACCRUAL_RELEASE",)
+        label += "；按账单实际时钟勾稽股息、扣税、原币余额和应计转现，不重复计收益"
     else:
         label += "；三次及以上原币现金和持仓一致，未见交易或净流，未认证抵消流水"
     refs = tuple(sorted(proofs))
     if activity is not None:
-        activity.update(entries=[dict(kind="DEPOSIT", **{k: item[k] for k in
+        activity.update(entries=credits+[dict(kind="DEPOSIT", **{k: item[k] for k in
             ("event_ref", "currency", "amount", "business_date", "event_at")}) for item in principal_legs],
                         principal=principal_legs, unresolved=[], evidence_refs=list(refs),
-                        qualification="VISIBLE_EXECUTIONS_AND_CASH_ONLY_PENDING_FLEX")
+                        qualification=("FLEX_NATIVE_OVERLAP_COUNTERCHECK" if confirmation and not changed else
+                                       "FLEX_DATE_ONLY_COUNTERCHECK" if confirmation else
+                                       "VISIBLE_EXECUTIONS_AND_CASH_ONLY_PENDING_FLEX"))
     return Row("IBKR", first.mark.amount, last.mark.amount, flows, label, refs, flags,
                principal_reconciled=False, midpoint_flow_indices=(0,) if flows else ())

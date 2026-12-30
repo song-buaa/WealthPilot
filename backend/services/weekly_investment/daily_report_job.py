@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import date, datetime, timedelta
 from html import escape
 from html.parser import HTMLParser
+import json
 import logging
 import re
 from pathlib import Path
@@ -205,7 +206,65 @@ def draft(service, kind, cutoff, source, *, slot=None):
         "SUPPLEMENTED" if parent else "CREATED")
 
 
-def run(database, contract, *, now=None):
+# Slots in minutes after the Beijing cutoff. The last attempts deliberately
+# allow time for readback, even when a prior worker has crashed or restarted.
+RECHECKS = (75, 135, 195, 255, 310, 330, 345, 352, 356, 357, 358, 359)
+DEGRADE_AT = 310
+DEADLINE = 360
+MISSED_CHECK = 365
+WALLET_CLOSE = (13, 75, 255)
+LATE_SLOTS = ((9, 35), (18, 25), (22, 50))
+
+
+def _audit(cutoff, local, action, *, source=None, target=None, version=None):
+    """The existing unattended log persists WARNING, but drops INFO in production."""
+    report = (source or {}).get("metrics", {}).get("report") or {}
+    ref = report.get("decision_reference") or {}
+    accounts = ref.get("accounts", [])
+    # Only controlled stage codes, source types, eligibility and digests.
+    receipt = dict(cutoff=str(cutoff), window=str(target or cutoff), slot=local.strftime("%H:%M"),
+                   observed=datetime.now(BJT).isoformat(), outcome=action, revision=version,
+                   digest=(source or {}).get("input_digest"), inputs=ref.get("account_selection"),
+                   ready={a["source"]: _account_ready(a) for a in accounts},
+                   activity=(report.get("trade_activity") or {}).get("status"))
+    LOG.warning("RETURN_CLOSURE %s", json.dumps(receipt, sort_keys=True, separators=(",", ":")))
+
+
+def _collect_activity(database, contract, pid, cutoff, local):
+    from ..portfolio_history.wallet_close import close_wallet
+    from ..portfolio_history.tiger_sec_close import close_tiger
+
+    for route, close in (("WALLET", close_wallet), ("SEC", close_tiger)):
+        try:
+            state = close(database, contract, Path(contract).parent, pid, cutoff)
+        except Exception as exc:
+            state = "UNAVAILABLE_" + type(exc).__name__
+        _audit(cutoff, local, route + "_" + state)
+
+
+def _weekly_check(database, contract, pid, cutoff, local, reader):
+    # Keep the original weekly publication slot and its immutable version rules.
+    # Sunday retries use that publisher, not a daily HTML template.
+    from ..portfolio_history import weekly_job
+    result = {}
+    try:
+        receipt = weekly_job.run(database, contract)
+        state = receipt["status"] if receipt else "DISABLED"
+        result["weekly"] = dict(action=state, revision=(receipt or {}).get("version"))
+        _audit(cutoff, local, "WEEKLY_" + state, version=(receipt or {}).get("version"))
+    except Exception as exc:
+        _audit(cutoff, local, "WEEKLY_" + type(exc).__name__)
+    try:
+        source = reader(database, pid, cutoff, database_contract=contract, html=False)
+        source_qualification("investment", pid, cutoff, source)
+        result["investment"] = {"action": "RECALCULATED", "digest": source["input_digest"]}
+        _audit(cutoff, local, "WEEKLY_INPUT", source=source)
+    except Exception as exc:
+        _audit(cutoff, local, "WEEKLY_INPUT_" + type(exc).__name__)
+    return result
+
+
+def run(database, contract, *, now=None, recovery=False):
     from app.shared_sqlite import load_contract
     from backend.services.daily_wealth.report_input import read_report_input
     from backend.services.portfolio_history.report_input import read_report_inputs
@@ -213,9 +272,14 @@ def run(database, contract, *, now=None):
     now = now or datetime.now(BJT)
     local = now.astimezone(BJT)
     cutoff = local.date()
-    scheduled = local.replace(hour=22, minute=50, second=0, microsecond=0)
-    late = scheduled <= local <= scheduled + timedelta(seconds=60)
-    if not late and (local.weekday() == 6 or local.hour != 0 or not 13 <= local.minute < 30):
+    late = any(timedelta() <= local - local.replace(hour=h, minute=m, second=0, microsecond=0)
+               <= timedelta(seconds=60) for h, m in LATE_SLOTS)
+    elapsed = local.hour * 60 + local.minute
+    early = local.hour == 0 and 13 <= local.minute < 30 and (local.weekday() != 6 or local.minute == 13)
+    # A delayed fire can land outside its original minute. Recovery only reads
+    # the current closed period and never retries a provider out of slot.
+    rescue = recovery or elapsed == MISSED_CHECK
+    if not late and not early and elapsed not in RECHECKS and not rescue:
         return {}
     folder = Path(contract).parent
     pid = load_contract(contract)["portfolio_id"]
@@ -226,30 +290,57 @@ def run(database, contract, *, now=None):
         return {}
     if late:
         return _late_windows(database, contract, pid, config, cutoff, read_report_inputs)
+    if rescue and elapsed >= DEADLINE and local.weekday() != 6:
+        with closing(ReportWorkflow(config["root"], pid, DEFAULT_QUOTA)) as service:
+            existing = service.latest("investment", cutoff)
+            if existing:
+                _audit(cutoff, local, "PRESENT_AFTER_DEADLINE", version=existing["revision"])
+                return {"investment": {"action": "PRESENT", "revision": existing["revision"]}}
+        _audit(cutoff, local, "MISSED_DEADLINE")
+    if elapsed in WALLET_CLOSE and not recovery:
+        _collect_activity(database, contract, pid, cutoff, local)
+        if config != read_config(folder, pid) or load_contract(contract)["portfolio_id"] != pid:
+            raise ValueError("DAILY_REPORT_SCOPE_CHANGED")
+    if local.weekday() == 6 and early:
+        return {}
+    if local.weekday() == 6:
+        return _weekly_check(database, contract, pid, cutoff, local, read_report_inputs)
     result = {}
     readers = {
         "wealth": lambda: read_report_input(folder, pid, cutoff, html=True),
         "investment": lambda: read_report_inputs(database, pid, cutoff, database_contract=contract, html=True),
     }
-    for kind in KINDS:
+    for kind in (KINDS if early else ("investment",)):
+        source = None
         try:
             source = readers[kind]()
             if config != read_config(folder, pid) or load_contract(contract)["portfolio_id"] != pid:
                 raise ValueError("DAILY_REPORT_SCOPE_CHANGED")
             with closing(ReportWorkflow(config["root"], pid, DEFAULT_QUOTA)) as service:
-                record, action = draft(service, kind, cutoff, source, slot=local.minute)
+                slot = local.minute
+                if kind == "investment" and (source["metrics"]["report"].get("decision_reference") or {}).get("account_selection"):
+                    # Preserve the immutable revision budget until economic
+                    # inputs close. Incomplete evidence never implies zero.
+                    slot = 21 if elapsed < DEGRADE_AT else 28
+                    if slot == 21 and service.latest(kind, cutoff):
+                        slot = 28
+                record, action = draft(service, kind, cutoff, source, slot=slot)
             result[kind] = {"action": action, "status": record["status"], "revision": record["revision"],
                             "fingerprint": record["fingerprint"], "sha256": record["document"]["html_artifact"]["sha256"]}
+            if kind == "investment":
+                _audit(cutoff, local, action, source=source, version=record["revision"])
             LOG.info("Daily HTML %s %s %s revision=%s sha256=%s at=%s", cutoff, kind, action,
                      record["revision"], result[kind]["sha256"], datetime.now(BJT).isoformat())
         except Exception as exc:
             # Do not let one unavailable source block the other report or the original B-1 job.
             reason = str(exc) if re.fullmatch(r"[A-Z][A-Z0-9_]{2,100}", str(exc)) else type(exc).__name__
             result[kind] = {"action": "NOT_READY", "error": reason}
+            if kind == "investment":
+                _audit(cutoff, local, reason, source=source)
             LOG.warning("Daily HTML %s %s unavailable (%s)", cutoff, kind, reason)
     # One bounded previous daily window. The regular 22:00 read can supply
     # yesterday's NY close. Sunday has no daily draft of its own.
-    if local.minute == 28:
+    if early and local.minute == 28:
         prior = cutoff - timedelta(days=2 if local.weekday() == 0 else 1)
         if prior >= date.fromisoformat(config["auto_daily_html_first_cutoff"]):
             try:
@@ -259,8 +350,9 @@ def run(database, contract, *, now=None):
                         if config != read_config(folder, pid) or load_contract(contract)["portfolio_id"] != pid:
                             raise ValueError("DAILY_REPORT_SCOPE_CHANGED")
                         record, action = draft(service, "investment", prior, source, slot=local.minute)
-                        LOG.info("Daily HTML previous %s %s revision=%s", prior, action, record["revision"])
+                        _audit(cutoff, local, "PRIOR_" + action, source=source, target=prior, version=record["revision"])
             except Exception as exc:
+                _audit(cutoff, local, "PRIOR_" + type(exc).__name__, target=prior)
                 LOG.warning("Daily HTML prior evidence check %s unavailable (%s)", prior, type(exc).__name__)
     return result
 
@@ -284,20 +376,20 @@ def _late_windows(database, contract, pid, config, cutoff, reader):
             if config != read_config(folder, pid) or load_contract(contract)["portfolio_id"] != pid:
                 raise ValueError("DAILY_REPORT_SCOPE_CHANGED")
             source_qualification("investment", pid, day, source)
-            day_report = source["metrics"]["report"]
-            benchmark = day_report.get("decision_reference") or {}
-            count = sum(_account_ready(account) for account in benchmark.get("accounts", ()))
+
             action = "RECALCULATED"
+            revision = None
             if is_daily:
                 with closing(ReportWorkflow(config["root"], pid, DEFAULT_QUOTA)) as service:
                     if service.natural_parent(day):
-                        _, action = draft(service, "investment", day, source, slot=28)
+                        entry, action = draft(service, "investment", day, source, slot=28)
+                        revision = entry["revision"]
+
             result[str(day)] = action
-            LOG.info("Investment late evidence %s %s accounts=%d digest=%s",
-                     day, action, count, source["input_digest"])
+            _audit(cutoff, datetime.now(BJT), "LATE_" + action, source=source, target=day, version=revision)
         except Exception as exc:
             result[str(day)] = "UNAVAILABLE"
-            LOG.warning("Investment late evidence %s unavailable (%s)", day, type(exc).__name__)
+            _audit(cutoff, datetime.now(BJT), "LATE_" + type(exc).__name__, target=day)
     return result
 
 
@@ -305,15 +397,28 @@ def register_scheduler(scheduler, database, contract):
     from apscheduler.triggers.cron import CronTrigger
     from apscheduler.triggers.combining import OrTrigger
 
+    def recovery_window(stamp):
+        minutes = stamp.hour * 60 + stamp.minute
+        return DEGRADE_AT <= minutes < LATE_SLOTS[0][0] * 60 + LATE_SLOTS[0][1]
+
     def execute():
+        now = datetime.now(BJT)
+        _audit(now.date(), now, "SCHEDULED")
         try:
-            run(database, contract)
-        except (OSError, ValueError, RuntimeError) as exc:
-            LOG.error("Daily HTML gate unavailable (%s)", type(exc).__name__)
+            outcome = run(database, contract, now=now, recovery=recovery_window(now))
+            _audit(now.date(), now, "FINISHED" if outcome else "DISABLED_OR_NOT_DUE")
+        except Exception as exc:
+            _audit(now.date(), now, "GATE_" + type(exc).__name__)
 
     trigger = OrTrigger([
         CronTrigger(day_of_week="mon-sat", hour=0, minute="13,17,21,25,28", timezone=BJT),
-        CronTrigger(hour=22, minute=50, timezone=BJT),
+        CronTrigger(day_of_week="sun", hour=0, minute=13, timezone=BJT),
+        *(CronTrigger(hour=m // 60, minute=m % 60, timezone=BJT) for m in (*RECHECKS, MISSED_CHECK)),
+        *(CronTrigger(hour=h, minute=m, timezone=BJT) for h, m in LATE_SLOTS),
     ])
-    scheduler.add_job(execute, trigger, id="daily_report_workflow_html", replace_existing=True, max_instances=1,
+    # APScheduler rebuilds the memory job store at boot. A boot between cron
+    # slots, even in the final minute, must check today's book immediately.
+    startup = datetime.now(BJT)
+    options = {"next_run_time": startup} if recovery_window(startup) else {}
+    scheduler.add_job(execute, trigger, **options, id="daily_report_workflow_html", replace_existing=True, max_instances=1,
                       coalesce=True, misfire_grace_time=60)

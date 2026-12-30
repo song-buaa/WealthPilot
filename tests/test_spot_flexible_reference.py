@@ -218,3 +218,47 @@ def test_zero_start_requires_native_proof_and_does_not_invent_a_price(monkeypatc
     assert D(split["unexplained_difference"]) == 0
     del ref["opening"]["inventory"]["FOO"]
     assert "FOO:CRYPTO" in aligned_attribution(row,a,b,[],flexible=ref)["uncovered_instruments"]
+
+
+def usdm_window():
+    from backend.services.portfolio_history.daily_state import boundary
+    from backend.services.portfolio_history.spot_wallet_archive import _routes
+    rows = {name: [] for name, _, _ in _routes()}
+    rows["MAIN_UMFUTURE"] = [dict(timestamp=int(boundary(SPAN.start).timestamp()+3600)*1000,
+                                  tranId=12345, type="MAIN_UMFUTURE", status="CONFIRMED", asset="USDT", amount="1")]
+    return dict(start=SPAN.start.isoformat(), end=SPAN.end.isoformat(), scope="SPOT_ALLOWED_ROUTES_ONLY",
+                rows=rows, evidence_sha256="f"*64)
+
+
+def test_observed_internal_wallet_leg_only_offsets_scoped_quantity_and_not_portfolio_principal(monkeypatch):
+    ref = packet()
+    ref["opening"]["observed_at"] = "2026-04-30T14:00:00Z"
+    ref["closing"]["spot"]["USDT"] = "1"
+    ref["closing"]["inventory"]["USDT"] = "9.15"
+    monkeypatch.setattr(reader, "read_evidence", lambda *a, **kw: ref)
+    window = usdm_window()
+    monkeypatch.setattr(bridge, "read_wallet_window", lambda *a: window)
+    (row, first, last), details = bridge.combined_reference(None, 1, "native", NS(account_ref="opaque"),
+        SPAN, [], lambda _: (None, None, D("6.9")), None, (None, None))
+    assert row.flows == ((SPAN.start, D("-6.9")),)
+    assert details["observed_deposits"] == 0 and not details["deposit_legs"]
+    internal, = details["internal_wallet_legs"]
+    assert internal["native_amount"] == "-1" and "tranId" not in internal
+    assert not row.principal_reconciled and _full_portfolio(SPAN,[row],object()) is None
+    assert D(aligned_attribution(row,first,last,[],flexible=details)["unexplained_difference"]) == 0
+    assert "f"*64 in row.evidence_refs
+
+
+@pytest.mark.parametrize("change", [dict(status="PENDING"), dict(type="UMFUTURE_MAIN"), dict(asset="BTC"),
+                                    dict(amount="0"), dict(amount="-1"), dict(amount="NaN"), dict(timestamp=1),
+                                    dict(tranId=True), dict(duplicate=True)])
+def test_scope_transfer_rejects_unverified_legs_and_replays(change):
+    ref, page = packet(), usdm_window()
+    ref["opening"]["observed_at"] = "2026-04-30T14:00:00Z"
+    item, = page["rows"]["MAIN_UMFUTURE"]
+    if change.get("duplicate"):
+        page["rows"]["MAIN_UMFUTURE"].append(dict(item))
+    else:
+        item.update(change)
+    with pytest.raises(ValueError):
+        bridge._scope_funding(page, SPAN.start, SPAN.end, ref)

@@ -458,3 +458,58 @@ def test_renewal_needs_fresh_auto_into_current_verified_product_and_recent_separ
     with pytest.raises(ValueError):
         api.get(HELD_CREDIT_PATH, scope)
     assert calls.count(HELD_CREDIT_PATH) == int(not change)
+
+
+def _mixed_credit_page():
+    packet, result, trial = held_activity()
+    pages = packet["endpoints"]
+    reward = pages["history/rewardsRecord"]["rows"][1]
+    native = dict(trial, enInfo="Flexible", tranId=2, divTime=NOW-11000, amount=reward["rewards"])
+    rows = pages["history/subscriptionRecord"]["rows"]
+    rows[0].update(time=NOW-7000, amount="12.03")
+    flexible_delivery(packet, [native, trial])
+    return packet, result, trial, native
+
+
+def test_one_auto_can_sweep_two_distinct_distributions_without_doubling_the_flexible_bonus():
+    from backend.services.broker_sync.binance.flexible_evidence import _spot_credits
+    packet, result, trial, native = _mixed_credit_page()
+    _spot_credits(result, packet, "XY7", NOW-70000, NOW)
+    observations = result["activity"]["XY7"]
+    distribution, = observations["spot_dividend_legs"]
+    bonus, = observations["spot_bonus_corroboration"]
+    assert distribution["auto_subscribed_at"] == bonus["auto_subscribed_at"]
+    assert distribution["reference"] != bonus["reference"]
+    assert observations["spot_dividends_paid"] == trial["amount"]
+    assert Decimal(bonus["quantity"]) == Decimal(native["amount"]) and not bonus["additional_inventory"]
+
+
+def test_shared_sweep_across_cutoffs_proves_only_the_in_window_distribution():
+    from backend.services.broker_sync.binance.flexible_evidence import _spot_credits
+    packet, result, trial, native = _mixed_credit_page()
+    _spot_credits(result, packet, "XY7", NOW-70000, native["divTime"])
+    assert result["activity"]["XY7"]["spot_dividends_paid"] == trial["amount"]
+    assert "spot_bonus_corroboration" not in result["activity"]["XY7"]
+    packet, other, *_ = _mixed_credit_page()
+    _spot_credits(other, packet, "XY7", native["divTime"], NOW)
+    assert "spot_dividends_paid" not in other["activity"]["XY7"]
+    assert len(other["activity"]["XY7"]["spot_bonus_corroboration"]) == 1
+
+
+@pytest.mark.parametrize("change", ["amount", "clock", "duplicate", "product", "wallet", "status", "unknown"])
+def test_auto_batch_cannot_close_on_conflicting_legs_or_a_profitable_residual(change):
+    from backend.services.broker_sync.binance.flexible_evidence import _spot_credits
+    packet, result, trial, native = _mixed_credit_page()
+    rows = packet["endpoints"]["history/subscriptionRecord"]["rows"]
+    if change == "unknown":
+        flexible_delivery(packet, [native, dict(trial, enInfo="unproven")])
+    elif change == "duplicate":
+        rows.append(dict(rows[0], purchaseId=7, time=NOW-3000))
+    else:
+        fields = {"amount": dict(amount="12.03000001"), "clock": dict(time=native["divTime"]),
+                  "product": dict(productId="unknown"), "wallet": dict(sourceAccount="FUNDING"),
+                  "status": dict(status="FAILED")}
+        rows[0].update(**fields[change])
+    with pytest.raises(ValueError):
+        _spot_credits(result, packet, "XY7", NOW-70000, NOW)
+    assert not result["activity"]["XY7"]

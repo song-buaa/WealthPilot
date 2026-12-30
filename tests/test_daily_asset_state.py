@@ -688,3 +688,31 @@ def test_wealth_hook_shares_frozen_database_without_changing_boundary(database, 
     daily.run_retention(db, contract, at=at, wealth_report_capture=catch_up)
     daily.run_retention(db, contract, at=at + timedelta(hours=1), wealth_report_capture=catch_up)
     assert calls.count("freeze") == 2
+
+
+def test_annual_retry_stays_in_shared_window_and_preserves_existing(monkeypatch):
+    from apscheduler.schedulers.background import BackgroundScheduler
+    from unittest.mock import Mock
+
+    clock = datetime(2027, 1, 1, 0, 10, tzinfo=daily.BJT)
+
+    class Local(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz)
+
+    monkeypatch.setattr(daily, "datetime", Local)
+    monkeypatch.setattr(daily, "enabled", lambda *_: True)
+    monkeypatch.setattr(daily, "read_latest", Mock(side_effect=[None, {"revision": 1}, {"revision": 1}]))
+    retention = Mock(side_effect=[RuntimeError("capture failed"), []])
+    monkeypatch.setattr(daily, "run_retention", retention)
+    scheduler = BackgroundScheduler()
+    daily.register_scheduler(scheduler, "fixture.db", "/tmp/unconfigured-contract.json")
+    task, = scheduler.get_jobs()
+    for minute in (10, 20, 40, 53):
+        clock = clock.replace(minute=minute)
+        assert task.trigger.get_next_fire_time(None, clock) == clock
+        assert daily.pending_window(clock.date(), clock)
+        task.func()
+    assert retention.call_count == 2
+    assert task.trigger.get_next_fire_time(clock, clock) == datetime(2027, 1, 2, 0, 10, tzinfo=daily.BJT)

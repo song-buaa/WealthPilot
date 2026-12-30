@@ -935,6 +935,7 @@ def register_scheduler(scheduler, database, contract_path, *, wealth_report_capt
     if not contract_path:
         return
     from apscheduler.triggers.cron import CronTrigger
+    from apscheduler.triggers.combining import OrTrigger
 
     def run():
         if recover := getattr(wealth_report_capture, "recover", None):
@@ -962,7 +963,25 @@ def register_scheduler(scheduler, database, contract_path, *, wealth_report_capt
                 LOG.error("Daily asset state attempt failed: %s", type(error).__name__)
                 return
 
-    scheduler.add_job(run, CronTrigger(hour=0, minute=10, timezone=BJT), id=JOB_ID,
+    def execute():
+        local = datetime.now(BJT)
+        if local.date() == ANNUAL_BOUNDARY_DAY and local.hour == 0 and local.minute > 10:
+            try:
+                if enabled(database, contract_path) and read_latest(database, contract_path, local.date()):
+                    return
+            except Exception as error:
+                LOG.warning("Annual presence check failed: %s", type(error).__name__)
+                return
+        run()
+
+    # Retry a failed shared annual capture in its original evidence window.
+    # No second job, extra version, or synthetic baseline after 01:00.
+    trigger = OrTrigger([
+        CronTrigger(hour=0, minute=10, timezone=BJT),
+        CronTrigger(year=ANNUAL_BOUNDARY_DAY.year, month=ANNUAL_BOUNDARY_DAY.month,
+                    day=ANNUAL_BOUNDARY_DAY.day, hour=0, minute="20,40,53", timezone=BJT),
+    ])
+    scheduler.add_job(execute, trigger, id=JOB_ID,
                       replace_existing=True, coalesce=True, max_instances=1, misfire_grace_time=2700)
     # Check recent missing days on an enabled Backend restart.
     if _gate_path(contract_path).exists():

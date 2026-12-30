@@ -63,7 +63,10 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
     accrual = {}
     if (flexible and row.source == "BINANCE_SPOT"
             and flexible["quantity_bridge"] == "RECONCILED_CONDITIONAL_SCOPE"):
-        if len(flexible["deposit_legs"]) != len(row.flows):
+        cash_legs = list(flexible["deposit_legs"])
+        if not flexible.get("registered_wallets_consumed"):
+            cash_legs.extend(flexible.get("internal_wallet_legs", ()))
+        if len(cash_legs) != len(row.flows):
             return {"quality": "UNKNOWN", "reason": "SPOT_FUNDING_NOT_ALIGNED"}
         accrual = {
             asset: sum((D(legs.get(key, "0")) for key in (
@@ -200,9 +203,15 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
     categories = defaultdict(lambda: ZERO)
     if accrual:
         categories["CASH"] += accrual["USDT"]*closing.fx_rates["USDT"]
-        # Only receipted deposits reach this account's row. Internal subscriptions
-        # and redemptions do not give rise to a CNY flow.
-        cash_fx += sum((D(f["native_amount"])*closing.fx_rates["USDT"] for f in flexible["deposit_legs"]), ZERO)
+        if flexible.get("registered_wallets_consumed"):
+            # Both margin endpoints are net of the internal principal leg;
+            # unresolved settled movements already deny this estimate.
+            margin = D(flexible["closing"]["registered_wallet"]["unrealized_pnl"])
+            margin -= D(flexible["opening"]["registered_wallet"]["unrealized_pnl"])
+            categories["OTHER"] += margin*closing.fx_rates["USDT"]
+        # Separately receipted transfers across the Spot/Earn mark boundary
+        # affect this scope's cash FX only. Earn subscriptions stay internal.
+        cash_fx += sum((D(f["native_amount"])*closing.fx_rates["USDT"] for f in cash_legs), ZERO)
         cash_fx -= sum((value for _, value in row.flows), ZERO)
     for item in parts:
         categories[item["category"]] += D(item["covered_contribution"])

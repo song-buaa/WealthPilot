@@ -1,5 +1,6 @@
 """Owner-bound native observations. No LD valuation, principal, or formal facts."""
 import base64
+from bisect import bisect_right
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
@@ -116,6 +117,37 @@ def _held_credit(folder, book, asset, opening_digest, start, end):
     return None
 
 
+def _credit_batches(rows, subscribed, asset, product, lower, upper, through):
+    """Spot can sweep several consecutive native credits in a single AUTO.
+
+    Group on the first following eligible Spot sweep, not provider row order,
+    equal amounts alone or a business date. A mixed/ambiguous group fails closed.
+    """
+    autos = sorted((v for v in subscribed if v["productId"] == product and v["asset"] == asset
+                    and v.get("type") == "AUTO" and v["sourceAccount"] == "SPOT"
+                    and v["status"] == "SUCCESS" and v["time"] <= through), key=lambda v: v["time"])
+    clocks = [v["time"] for v in autos]
+    groups = {}
+    for credit in sorted(rows, key=lambda v: v["divTime"]):
+        stamp = credit["divTime"]
+        index = bisect_right(clocks, stamp)
+        groups.setdefault(index, []).append(credit)
+    for index, group in groups.items():
+        if not any(lower <= row["divTime"] < upper for row in group):
+            continue
+        first, last = group[0]["divTime"], group[-1]["divTime"]
+        _require(index < len(autos) and clocks[index]-first < 86400000
+                 and (not index or clocks[index-1] < first)
+                 and all(v["enInfo"] in ("Savings Trial Fund", "Flexible") for v in group))
+        total = sum((_decimal(v["amount"]) for v in group), Decimal(0))
+        # An equally good second subscription before the next credit is ambiguous.
+        stop = min(first+86400000, min((v["divTime"] for v in rows if v["divTime"] > last),
+                                     default=through+1))
+        candidates = [v for v in autos[index:] if v["time"] < stop and _decimal(v["amount"]) == total]
+        _require(len(candidates) == 1 and candidates[0] is autos[index])
+        yield group, autos[index]
+
+
 def _spot_credits(result, observation, asset, lower, upper):
     """A timed native credit on Spot; a later subscription is an internal leg."""
     ref = observation.get("spot_credits")
@@ -140,7 +172,6 @@ def _spot_credits(result, observation, asset, lower, upper):
     earned = actual["history/rewardsRecord"]["rows"]
     ids, timestamps, claims = set(), set(), []
     aliases = {}
-    subscriptions = set()
     for row in receipt["rows"]:
         stamp = row["divTime"]
         ident = row["tranId"]
@@ -151,33 +182,30 @@ def _spot_credits(result, observation, asset, lower, upper):
                  and stamp not in timestamps)
         ids.add(ident)
         timestamps.add(stamp)
-        if not lower <= stamp < upper:
-            continue
-        _require(row["enInfo"] in ("Savings Trial Fund", "Flexible"))
-        match, = [v for v in subscribed if v["productId"] == position["productId"] and v["asset"] == asset
-                  and v.get("type") == "AUTO" and v["sourceAccount"] == "SPOT"
-                  and v["status"] == "SUCCESS" and 0 < v["time"]-stamp < 86400000
-                  and _decimal(v["amount"]) == amount]
-        _require(match["time"] not in subscriptions)
-        subscriptions.add(match["time"])
-        reference = sha256((ref["page_sha256"]+":"+str(ident)).encode()).hexdigest()
-        if row["enInfo"] == "Flexible":
-            # assetDividend reports the Spot delivery of the same tier reward.
-            # Require an unambiguous product reward before the credit and the
-            # corresponding Spot AUTO after it. Never issue a second reward.
-            reward, = [v for v in earned if v["type"] == "BONUS" and v["asset"] == asset
-                       and v["productId"] == position["productId"]
-                       and 0 <= stamp-v["time"] < 86400000 and _decimal(v["rewards"]) == amount]
-            _require(reward["time"] not in aliases)
-            aliases[reward["time"]] = dict(
-                time=_utc(stamp), bonus_at=_utc(reward["time"]), auto_subscribed_at=_utc(match["time"]),
-                reference=reference, asset=asset, quantity=str(amount), additional_inventory=False)
-            continue
-        _require(not any(v["time"] == stamp and _decimal(v["rewards"]) == amount for v in earned))
-        claims.append(dict(time=_utc(stamp), auto_subscribed_at=_utc(match["time"]),
-                           reference=reference,
-                           kind="OTHER_EARN_ACTIVITY_CREDIT", destination="SPOT", asset=asset,
-                           quantity=str(amount), principal=False, additional_inventory=False))
+    for group, match in _credit_batches(receipt["rows"], subscribed, asset, position["productId"],
+                                        lower, upper, through):
+        for row in group:
+            if not lower <= row["divTime"] < upper:
+                continue
+            stamp, ident, amount = row["divTime"], row["tranId"], _decimal(row["amount"])
+            reference = sha256((ref["page_sha256"]+":"+str(ident)).encode()).hexdigest()
+            if row["enInfo"] == "Flexible":
+                # assetDividend reports the Spot delivery of the same tier reward.
+                # Require an unambiguous product reward before the credit and the
+                # corresponding Spot AUTO after it. Never issue a second reward.
+                reward, = [v for v in earned if v["type"] == "BONUS" and v["asset"] == asset
+                           and v["productId"] == position["productId"]
+                           and 0 <= stamp-v["time"] < 86400000 and _decimal(v["rewards"]) == amount]
+                _require(reward["time"] not in aliases)
+                aliases[reward["time"]] = dict(
+                    time=_utc(stamp), bonus_at=_utc(reward["time"]), auto_subscribed_at=_utc(match["time"]),
+                    reference=reference, asset=asset, quantity=str(amount), additional_inventory=False)
+                continue
+            _require(not any(v["time"] == stamp and _decimal(v["rewards"]) == amount for v in earned))
+            claims.append(dict(time=_utc(stamp), auto_subscribed_at=_utc(match["time"]),
+                               reference=reference,
+                               kind="OTHER_EARN_ACTIVITY_CREDIT", destination="SPOT", asset=asset,
+                               quantity=str(amount), principal=False, additional_inventory=False))
     value = sum((_decimal(c["quantity"]) for c in claims), Decimal(0))
     if claims:
         result["activity"][asset].update(spot_dividends_paid=str(value), spot_dividend_legs=claims)

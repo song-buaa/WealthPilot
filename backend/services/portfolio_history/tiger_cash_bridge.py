@@ -43,6 +43,58 @@ def _stable(row):
                                     'currency', 'amount', 'updated_at', 'desc', 'contract_name', 'account', 'account_id')}
 
 
+def _coverage(folder, owner, native, required, closing_at, *, candidate=None):
+    """Reconcile the same complete SEC pages before and after a supplemental read."""
+    coverage, found, evidence = set(), {}, set()
+    pages = sorted(Path(folder).glob(f'tiger-sec-{owner}-*.json'))
+    pages += sorted(Path(folder).glob(f'tiger-sec-window-{owner}-*.json'))
+    pages += sorted(Path(folder).glob(f'tiger-sec-close-{owner}-*.json'))
+    verified = []
+    for path in pages:
+        data, digest = _receipt(path, owner)
+        fetched = datetime.fromisoformat(data['fetched_at'])
+        if fetched.utcoffset() is None:
+            raise ValueError('TIGER_CASH_FETCH_CLOCK_UNVERIFIED')
+        verified.append((fetched, path, data, digest))
+    if candidate:
+        path, data = candidate
+        data = json.loads(dumps(data), parse_float=Decimal)  # identical precision as the receipt reader
+        verified.append((datetime.fromisoformat(data["fetched_at"]), path, data, None))
+    for fetched, path, data, digest in sorted(verified, key=lambda entry: entry[0]):
+        last = date.fromisoformat(data['end'])
+        first = date.fromisoformat(data['start']) if 'start' in data else last-timedelta(days=13)
+        expected = (f'tiger-sec-window-{owner}-{first.isoformat()}-{last.isoformat()}.json' if 'start' in data
+                    else f'tiger-sec-{owner}-{last.isoformat()}.json')
+        if path.name.startswith("tiger-sec-close-"):
+            issued = datetime.fromisoformat(data["issued_at"])
+            expected = f'tiger-sec-close-{owner}-{(last+timedelta(days=1)).isoformat()}.json'
+            if (issued.utcoffset() is None or first > last
+                    or issued.astimezone(BJT).date() != last+timedelta(days=1)
+                    or not issued <= fetched < datetime.combine(last+timedelta(days=1), time(6), BJT)
+                    or any(_instant(r['updated_at'], milliseconds=True) > fetched for r in data['rows'])):
+                raise ValueError("TIGER_SEC_CLOSE_CLOCK_CONFLICT")
+        if path.name != expected or first > last or last-first > timedelta(days=13):
+            raise ValueError('TIGER_CASH_WINDOW_UNVERIFIED')
+        covered = {d for d in required if first <= d <= last and fetched >= min(
+            closing_at, datetime.combine(d + timedelta(days=1), time.min, NEW_YORK))}
+        if not covered:
+            continue
+        _validate_page(data['rows'], first, last)
+        rows = {row['id']: row for row in data['rows'] if _ledger_day(row['business_date']) in covered}
+        if any(str(row[k]) != native for row in data["rows"] for k in ('account','account_id') if k in row):
+            raise ValueError('TIGER_CASH_OWNER_UNVERIFIED')
+        # A later complete overlapping page cannot silently lose or alter a row.
+        if any(_ledger_day(row['business_date']) in covered and
+               (key not in rows or _stable(rows[key]) != _stable(row)) for key, (row, _) in found.items()):
+            raise ValueError('TIGER_CASH_PAGE_CONFLICT')
+        for key, row in rows.items():
+            if key in found and _stable(found[key][0]) != _stable(row):
+                raise ValueError('TIGER_CASH_PAGE_CONFLICT')
+            found.setdefault(key, (row, digest))
+        evidence.add(digest); coverage |= covered
+    return coverage, found, evidence
+
+
 def read_tiger_cash_bridge(folder, portfolio_id, account_ref, aliases, opening_at, closing_at):
     """Read reconciled private pages covering both possible source date labels.
 
@@ -58,41 +110,8 @@ def read_tiger_cash_bridge(folder, portfolio_id, account_ref, aliases, opening_a
     start = min(opening_at.astimezone(z).date() for z in (BJT, NEW_YORK))
     end = max(closing_at.astimezone(z).date() for z in (BJT, NEW_YORK))
     required = {start+timedelta(days=i) for i in range((end-start).days+1)}
-    coverage, found, evidence = set(), {}, set()
     try:
-        pages = sorted(Path(folder).glob(f'tiger-sec-{owner}-*.json'))
-        pages += sorted(Path(folder).glob(f'tiger-sec-window-{owner}-*.json'))
-        verified = []
-        for path in pages:
-            data, digest = _receipt(path, owner)
-            fetched = datetime.fromisoformat(data['fetched_at'])
-            if fetched.utcoffset() is None:
-                raise ValueError('TIGER_CASH_FETCH_CLOCK_UNVERIFIED')
-            verified.append((fetched, path, data, digest))
-        for fetched, path, data, digest in sorted(verified, key=lambda entry: entry[0]):
-            last = date.fromisoformat(data['end'])
-            first = date.fromisoformat(data['start']) if 'start' in data else last-timedelta(days=13)
-            expected = (f'tiger-sec-window-{owner}-{first.isoformat()}-{last.isoformat()}.json' if 'start' in data
-                        else f'tiger-sec-{owner}-{last.isoformat()}.json')
-            if path.name != expected or first > last or last-first > timedelta(days=13):
-                raise ValueError('TIGER_CASH_WINDOW_UNVERIFIED')
-            covered = {d for d in required if first <= d <= last and fetched >= min(
-                closing_at, datetime.combine(d + timedelta(days=1), time.min, NEW_YORK))}
-            if not covered:
-                continue
-            _validate_page(data['rows'], first, last)
-            rows = {row['id']: row for row in data['rows'] if _ledger_day(row['business_date']) in covered}
-            if any(str(row[k]) != native[0] for row in rows.values() for k in ('account','account_id') if k in row):
-                raise ValueError('TIGER_CASH_OWNER_UNVERIFIED')
-            # A later complete overlapping page cannot silently lose or alter a row.
-            if any(_ledger_day(row['business_date']) in covered and
-                   (key not in rows or _stable(rows[key]) != _stable(row)) for key, (row, _) in found.items()):
-                raise ValueError('TIGER_CASH_PAGE_CONFLICT')
-            for key, row in rows.items():
-                if key in found and _stable(found[key][0]) != _stable(row):
-                    raise ValueError('TIGER_CASH_PAGE_CONFLICT')
-                found.setdefault(key, (row, digest))
-            evidence.add(digest); coverage |= covered
+        coverage, found, evidence = _coverage(folder, owner, native[0], required, closing_at)
         if coverage != required:
             return None
         selected = []
