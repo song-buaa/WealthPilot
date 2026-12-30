@@ -26,7 +26,8 @@ QUERY_CODES = frozenset(ERRORS.values()) | {"BAD_RESPONSE", "DISPATCH_UNKNOWN",
 
 
 class NativeReadError(ConnectionError):
-    def __init__(self, reason):
+    def __init__(self, reason, *, cooldown=0):
+        self.cooldown = cooldown
         self.reason = reason
         super().__init__("S2_NATIVE_RESULT_UNKNOWN")
 
@@ -152,7 +153,8 @@ def negative_cut(client, owner, row):
         try:
             client._request("GET", ORDER, ref)
         except NativeReadError as err:
-            require(err.reason == "NOT_FOUND")
+            if err.reason != "NOT_FOUND":
+                raise
             return
         raise ValueError("S2_LATE_ORDER_RECEIPT")
 
@@ -225,7 +227,7 @@ def history(db, key):
             return data
 
 
-def record(factory, row, now, reason, evidence=None):
+def record(factory, row, now, reason, evidence=None, *, cooldown=0):
     with factory() as db:
         db.execute(text("BEGIN IMMEDIATE"))
         prior = history(db, row["key"]) or {}
@@ -235,6 +237,7 @@ def record(factory, row, now, reason, evidence=None):
             return
         attempt = prior.get("attempt", 0) + 1
         delay = min(300_000, 15_000 * 2**min(5,attempt-1))
+        delay = max(delay, cooldown)
         current = dict(key=row["key"], started=row["claimed_at"], at=now, reason=reason,
                        next_at=now+delay, attempt=attempt, cut=evidence)
         db.add(AuditLog(event_type=CHECK, payload=canonical(current)))
@@ -257,13 +260,13 @@ def reconcile(client, factory, owner, row):
         receipt = client.query(factory, owner, row["key"])
     except NativeReadError as exc:
         if exc.reason != "NOT_FOUND":
-            record(factory, row, now, exc.reason)
+            record(factory, row, client.clock(), exc.reason, cooldown=exc.cooldown)
             raise
         try:
             proof = negative_cut(client, owner, row)
         except (ValueError, TypeError, LookupError, OSError, ArithmeticError, AttributeError) as failure:
             code = getattr(failure, "reason", "EVIDENCE_INCOMPLETE")
-            record(factory, row, client.clock(), code)
+            record(factory, row, client.clock(), code, cooldown=getattr(failure, "cooldown", 0))
             raise NativeReadError(code) from None
         # Even independent empty histories cannot prove a rejected POST.
         # Keep looking for a late positive receipt; never infer an order ID.
@@ -291,7 +294,7 @@ def reconcile(client, factory, owner, row):
             proof = zero_fill(client, owner, row, receipt)
         except (ValueError, TypeError, LookupError, ArithmeticError, OSError, AttributeError) as exc:
             code = getattr(exc, "reason", "EVIDENCE_INCOMPLETE")
-            record(factory, row, client.clock(), code)
+            record(factory, row, client.clock(), code, cooldown=getattr(exc, "cooldown", 0))
             raise NativeReadError(code) from None
         finish(factory, owner, row, "ZERO_FILL", proof)
         return "ZERO_FILL"

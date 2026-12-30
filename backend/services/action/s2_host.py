@@ -30,12 +30,36 @@ def assemble_runtime(factory, owner, venue, *, clock, connection_ready, entries_
         allocation_read=allocation_read, signal_read=signal_read,
     )
 
+    from . import s2_incident as incident
+    from .s2_astar import MANUAL_PREFUND
+    from .s2_owner_inputs import _require_authority
+    from .s2_execution import ledger
+
+    def still_bound(row):
+        at = clock()
+        auth = authority_read(owner.copy(), at)
+        _require_authority(owner, auth, at)
+        return (connection_ready(owner, clock()) is True and auth["funding_mode"] == MANUAL_PREFUND
+                and auth["authorization_ref"] == row["intent"]["authority"])
+
     def restore(row):
         now = clock()
         if connection_ready(owner, now) is not True:
             raise ValueError("S2_HOST_CONNECTION_UNQUALIFIED")
         if row["state"] != "CLAIMED":
             return position_read(owner, row, now)
+        if incident.target(row):
+            with factory() as db:
+                ready = incident.due(db, row, now)
+            if ready:
+                from .s2_entry_recovery import record, NativeReadError
+                try:
+                    incident.retire(venue, factory, owner, row, lambda: still_bound(row))
+                except (OSError, ValueError, TypeError, ArithmeticError, LookupError, AttributeError, RuntimeError) as err:
+                    record(factory, row, clock(), getattr(err, "reason", "EVIDENCE_INCOMPLETE"),
+                           cooldown=getattr(err, "cooldown", 0))
+                    raise NativeReadError("EVIDENCE_INCOMPLETE") from None
+                return incident.RESULT
         if row["action"] not in FLOW:
             return venue.recover_claim(factory, owner, row["key"])
         if not callable(recover_cash):
@@ -45,12 +69,36 @@ def assemble_runtime(factory, owner, venue, *, clock, connection_ready, entries_
     def allowed(account_scope, intent, action, now):
         return connection_ready(account_scope, now) is True and qualify(account_scope, intent, action, now) is True
 
+    next_check = 0
+    monitor_ok = False
+
     def tick(*, status):
+        nonlocal next_check, monitor_ok
         now = clock()
         if connection_ready(owner, now) is not True:
             return status("S2_HOST_CONNECTION_UNQUALIFIED")
+        enabled = entries_enabled(owner, now) is True
+        with factory() as db:
+            watched = tuple(ledger(db, owner).values())
+        if any(r["state"] == incident.CONFLICT for r in watched):
+            status("QUERY_ONLY_ALERT")
+            enabled = False
+        resolved = [r for r in watched if r["state"] == incident.RESULT]
+        if resolved and now >= next_check:
+            try:
+                for item in resolved:
+                    incident.monitor(venue, factory, owner, item)
+                monitor_ok = True
+                next_check = clock() + 300_000
+            except (OSError, ValueError, TypeError, LookupError, ArithmeticError) as exc:
+                status("S2_LOOKUP_" + getattr(exc, "reason", "EVIDENCE_INCOMPLETE"))
+                monitor_ok = False
+                next_check = clock() + max(300_000, getattr(exc,"cooldown",0))
+        if resolved and not monitor_ok:
+            enabled = False
+            status("QUERY_ONLY_ALERT")
         return run_cycle(
-            factory, owner, venue, clock=clock, enabled=entries_enabled(owner, now) is True,
+            factory, owner, venue, clock=clock, enabled=enabled,
             input_at=input_at, restore=restore, qualify=allowed, status=status, wallet=wallet,
         )
 

@@ -1,5 +1,5 @@
 """Default-off hourly evidence on the existing scheduler, with no execution runtime."""
-from datetime import datetime
+from datetime import datetime, timezone
 from hashlib import sha256
 import importlib.util
 import json
@@ -16,6 +16,7 @@ from .s2_astar import DETECTOR, HOUR, PARAMETERS, POOL
 from .s2_signal_input import publish_frozen_input, read_frozen_input
 
 LOG = logging.getLogger('uvicorn.error.s2_observe')
+PUBLIC_FEED = "0e26768dac4169cb01f416492fd4bee48cbb4590dcfae42d9af3b9013704e321"
 SCOPE = POOL | {"BTC"}
 ROOT = Path.home() / "Library" / "WealthPilotS8"
 SOURCE = ROOT / "r36"
@@ -132,7 +133,19 @@ def produce():
 
 def check_stream(now):
     """Market continuity only. No paper equity, fees, orders or owner facts."""
-    health = json.loads(private_file(SOURCE / "state/live-health.json", 0o600).read_bytes())
+    # Selection is by installed source, never by picking the better result.
+    independent = FOLDER / "live-market.json"
+    if (FOLDER/".s2-feed.lock").exists() or independent.exists() or independent.is_symlink():
+        check_dir(FOLDER)
+        market = json.loads(private_file(independent, 0o600).read_bytes())
+        if (type(market) is not dict or market.get("version") != 1
+                or market.get("assets") != sorted(SCOPE) or market.get("feed") != PUBLIC_FEED
+                or type(market.get("observed")) is not int or type(market.get("healthy_since")) is not int
+                or market["healthy_since"] <= 0 or not 0 <= now-market["observed"] <= 5000):
+            raise ValueError("S2_OBSERVER_NOT_WARM")
+        health = market | {"observed": datetime.fromtimestamp(market["observed"]/1000, tz=timezone.utc).isoformat()}
+    else:
+        health = json.loads(private_file(SOURCE / "state/live-health.json", 0o600).read_bytes())
     if not isinstance(health, dict):
         raise ValueError("S2_OBSERVER_FAULT")
     stamp = datetime.fromisoformat(health["observed"])
