@@ -1,4 +1,4 @@
-"""One read-only check for a process outside the S2 scheduler. No trading or transport.
+"""Independent watchdog. Default is strictly read-only. Optional private owner delivery.
 
 The scheduler owns incident IDs, delivery retries and acknowledgements. A missing
 snapshot means unknown execution state, never recovery. Exit zero is probe-only.
@@ -82,7 +82,9 @@ def probe(path, clock, market=check_stream):
     return sorted(faults)
 
 
-def main():
+def main(args=()):
+    if args:
+        return owner_watch(args)
     now = time.time_ns() // 1_000_000
     contract = os.environ.get("WEALTHPILOT_SQLITE_CONTRACT")
     if contract and Path(contract).is_absolute():
@@ -96,5 +98,28 @@ def main():
     return 1 if codes else 0
 
 
+def owner_watch(args):
+    from backend.services.action.s2_telegram import notify, enroll, paper_unhealthy
+    # Do not import the application, credentials or provider clients in the probe.
+    root = Path.home()/"Library/Application Support/WealthPilotProd/config"
+    now = lambda: time.time_ns()//1_000_000
+    try:
+        if list(args)==["--pair"]:
+            enroll(root)
+            return 0
+        if list(args)!=["--notify"]:
+            raise ValueError("unsupported")
+        codes=probe(root/"s2-health.json",now)
+        if paper_unhealthy(now()):
+            codes.append("PAPER_FAULT")
+        state=notify(root,now(),codes)
+        print(json.dumps({"source":"s2_watch","at":now(),"faults":codes,"delivery":state}))
+        return 0 if state in {"API_ACCEPTED_OWNER_UNCONFIRMED","NO_CHANGE"} else 1
+    except Exception:
+        print("S2_PRIVATE_WATCH_REFUSED")
+        return 2
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    import sys
+    raise SystemExit(main(sys.argv[1:]))
