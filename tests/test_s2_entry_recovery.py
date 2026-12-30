@@ -175,3 +175,20 @@ def test_positive_zero_fill_requires_complete_correlated_terminal(factory,defect
         with pytest.raises((ConnectionError,ValueError)):tape.query(factory,row)
         assert latest(factory)==row
     assert all(m=="GET" for m,_ in tape.calls)
+
+
+@pytest.mark.parametrize("conflict", [None,"canTrade", "multiAssetsMargin", "sparse"])
+def test_actual_v3_exposure_schema_never_changes_authority(factory,conflict):
+    row=reserve(factory)
+    tape=Tape()
+    snapshot=tape.snapshots[ACCOUNT]
+    snapshot.pop("canTrade",None)
+    snapshot.pop("multiAssetsMargin",None)
+    if conflict=="sparse":
+        del snapshot["totalInitialMargin"]
+    elif conflict:
+        snapshot[conflict]=conflict=="multiAssetsMargin"
+    with pytest.raises(NativeReadError) as err:
+        tape.query(factory,row)
+    assert err.value.reason == ("EVIDENCE_INCOMPLETE" if conflict else "DISPATCH_UNKNOWN")
+    assert latest(factory)==row

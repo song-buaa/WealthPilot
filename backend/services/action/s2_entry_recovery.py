@@ -100,7 +100,12 @@ def _phase(factory, owner, row, stamp):
 
 def dispatch(factory, owner, row, clock, authorize, dispatch_time):
     # The second permission check can change after the claim commits.
-    if authorize() is not True:
+    try:
+        permitted = authorize() is True
+    except (OSError, TypeError, ValueError, ArithmeticError, LookupError, RuntimeError):
+        # Transport has not been invoked. A later retry can only GET.
+        permitted = False
+    if not permitted:
         finish(factory, owner, row, "EXPIRED_UNSENT", {"cause":"LOCAL_VETO", "at":clock()})
         return False
     at = clock()
@@ -162,9 +167,11 @@ def negative_cut(client, owner, row):
     for route in (REGULAR, CONDITIONAL):
         require(not _page(client, route, {}))
     require(client._request("GET", MODE, {}).get("dualSidePosition") is True)
+    # /v3/account provides exposure and margins, not API permission or asset-mode approval.
+    # Never promote a cut to entry eligibility. Those gates stay with preflight.
     account = client._request("GET", ACCOUNT, {})
-    require(type(account.get("positions")) is list and account.get("canTrade") is True
-            and account.get("multiAssetsMargin") is False
+    require(type(account.get("positions")) is list and ("canTrade" not in account or account["canTrade"] is True)
+            and ("multiAssetsMargin" not in account or account["multiAssetsMargin"] is False)
             and all(number(z["positionAmt"]) == 0 for z in account["positions"])
             and all(number(account[k]) == 0 for k in (
                 "totalOpenOrderInitialMargin","totalPositionInitialMargin","totalInitialMargin")))
@@ -199,8 +206,8 @@ def zero_fill(client, owner, row, order):
             and not _page(client, REGULAR, {}) and not _page(client, CONDITIONAL, {}))
     require(client._request("GET", MODE, {}).get("dualSidePosition") is True)
     snapshot = client._request("GET", ACCOUNT, {})
-    require(type(snapshot["positions"]) is list and snapshot.get("canTrade") is True
-            and snapshot.get("multiAssetsMargin") is False
+    require(type(snapshot["positions"]) is list and ("canTrade" not in snapshot or snapshot["canTrade"] is True)
+            and ("multiAssetsMargin" not in snapshot or snapshot["multiAssetsMargin"] is False)
             and all(number(z["positionAmt"]) == 0 for z in snapshot["positions"])
             and all(number(snapshot[k]) == 0 for k in (
                 "totalOpenOrderInitialMargin", "totalPositionInitialMargin", "totalInitialMargin"))
