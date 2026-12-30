@@ -96,6 +96,36 @@ def deliver(data, at, receiver=None, fallback=None):
             LOG.error("S2_DELIVERY_UNVERIFIED event=%s code=%s stage=%s",e["event_id"],e["code"],e["stage"])
 
 
+def _entry_outcomes(data, book, at):
+    """One durable result per asset and decision. Never export client IDs or amounts."""
+    from .s2_astar import POOL
+    window = data.get("last_scan_window")
+    if type(window) is not int or not window <= at < window + obs.HOUR:
+        return
+    if data.get("entry_window") != window:
+        data.update(entry_window=window, entry_results={})
+    for row in book.values():
+        if row["action"] != "ENTRY" or row["intent"].get("ready") != window + 180_000:
+            continue
+        asset = row["intent"]["asset"]
+        if asset not in POOL or asset in data["entry_results"]:
+            continue
+        state = row["state"]
+        if state == "EXPIRED_UNSENT" and row.get("dispatch") == "RESERVED":
+            cause = row.get("disposition", {}).get("cause")
+            if cause not in {"LOCAL_VETO", "WINDOW_CLOSED", "NEVER_DISPATCHED"}:
+                continue
+            result = cause
+        elif state in {"NATIVE_REJECTION", "ZERO_FILL"}:
+            result = state
+        else:
+            continue
+        data["entry_results"][asset] = result
+        data.setdefault("outbox", []).append(dict(
+            ref=uuid4().hex, stage="OPEN", code="ENTRY_RESULT_"+asset, outcome=result,
+            event_id=uuid4().hex, since=row["claimed_at"], at=at, attempt=0, next_at=at))
+
+
 class Heartbeat:
     """Side-effect free on construction; no inference from free-form exception messages."""
     def __init__(self, factory, owner, clock, *, root=None, market=None, scan=None, receiver=None, fallback=None):
@@ -230,6 +260,7 @@ class Heartbeat:
                     admission="阻断" if faults or not healthy else "首窗待核" if pending else "待下轮准入",
                     risk="有未决，保护待核" if unresolved else "按原保护流程核查" if active else "本地无活动请求，交易所另核",
                     codes=sorted(codes))
+        _entry_outcomes(data, book, at)
         transition(data, faults, at, clear=clear)
         write_file(journal,data)
         deliver(data,at,self.receiver,self.fallback)
