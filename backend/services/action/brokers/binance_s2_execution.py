@@ -37,8 +37,23 @@ class S2NativeExecution:
         if authorize is not None and not authorize():
             raise ValueError("S2_EXECUTION_REVOKED")
         try:
-            status, _, payload = self.transport(self.config, method, path, query, headers)
+            status, response_headers, payload = self.transport(self.config, method, path, query, headers)
+            if method == "GET" and status in (418, 429):
+                # A throttled read is not negative evidence, even with an empty body.
+                delay = 0
+                from email.utils import parsedate_to_datetime
+                for key, value in (response_headers or {}).items():
+                    if key.lower() == "retry-after":
+                        try:
+                            raw = str(value).strip()
+                            delay = (int(raw)*1000 if raw.isascii() and raw.isdecimal() else
+                                     int(parsedate_to_datetime(raw).timestamp()*1000)-self.clock())
+                        except (TypeError, ValueError, OverflowError, AttributeError, OSError):
+                            delay = 0
+                raise NativeReadError("THROTTLED",cooldown=max(300_000,delay+1000))
             result = json.loads(payload)
+        except NativeReadError:
+            raise
         except (OSError, ValueError, TypeError):
             raise NativeReadError("TRANSPORT") from None
         if (status == 400 and path == ORDER and type(result) is dict
