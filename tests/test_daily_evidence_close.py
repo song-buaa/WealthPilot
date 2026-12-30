@@ -156,3 +156,48 @@ def test_activity_failure_does_not_suppress_independent_collection(monkeypatch, 
     assert "WALLET_UNAVAILABLE_ValueError" in caplog.text
     assert "SEC_ALREADY_COVERED" in caplog.text
     assert "redacted-route-sentinel" not in caplog.text
+
+
+@pytest.mark.parametrize("hour,minute", [(5, 57), (5, 58), (5, 59), (6, 5)])
+def test_restart_closes_only_current_draft_and_preserves_deadline(monkeypatch, tmp_path, caplog, hour, minute):
+    from apscheduler.schedulers.background import BackgroundScheduler
+    import app.shared_sqlite as shared
+    import backend.services.portfolio_history.report_input as reader
+
+    stamp = datetime(2027, 1, 1, hour, minute, 15, tzinfo=job.BJT)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return stamp.astimezone(tz)
+
+    root = tmp_path / "reports"
+    root.mkdir(mode=0o700)
+    config = dict(root=str(root), enable_writes=True, auto_daily_html_first_cutoff="2026-12-25")
+    monkeypatch.setattr(job, "datetime", Clock)
+    monkeypatch.setattr("backend.services.weekly_investment.report_workflow.datetime", Clock)
+    monkeypatch.setattr(job, "read_config", lambda *_: config)
+    monkeypatch.setattr(shared, "load_contract", lambda _: {"portfolio_id": 1})
+    fetch = Mock(side_effect=AssertionError("provider activity outside original slot"))
+    monkeypatch.setattr(job, "_collect_activity", fetch)
+    read = Mock(return_value=source("investment", stamp.date()))
+    read.side_effect = [TimeoutError(), read.return_value]
+    monkeypatch.setattr(reader, "read_report_inputs", read)
+    scheduler = BackgroundScheduler()
+    job.register_scheduler(scheduler, None, tmp_path / "contract")
+    task, = scheduler.get_jobs()
+    assert task.next_run_time == stamp
+    assert task.coalesce and task.max_instances == 1
+    task.func()
+    assert "TimeoutError" in caplog.text
+    task.func()
+    if hour < 6:
+        read.side_effect = None
+    task.func()
+    assert ("MISSED_DEADLINE" in caplog.text) == (hour >= 6)
+    assert read.call_count == (2 if hour >= 6 else 3)
+    fetch.assert_not_called()
+    with closing(ReportWorkflow(root, 1)) as service:
+        assert service.latest("investment", stamp.date())["revision"] == 1
+        assert not service.latest("investment", stamp.date(), formal_only=True)
+        assert not service.latest("wealth", stamp.date())

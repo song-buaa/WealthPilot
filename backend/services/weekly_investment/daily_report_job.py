@@ -208,8 +208,10 @@ def draft(service, kind, cutoff, source, *, slot=None):
 
 # Slots in minutes after the Beijing cutoff. The last attempts deliberately
 # allow time for readback, even when a prior worker has crashed or restarted.
-RECHECKS = (75, 135, 195, 255, 310, 330, 345, 352, 356)
+RECHECKS = (75, 135, 195, 255, 310, 330, 345, 352, 356, 357, 358, 359)
 DEGRADE_AT = 310
+DEADLINE = 360
+MISSED_CHECK = 365
 WALLET_CLOSE = (13, 75, 255)
 LATE_SLOTS = ((9, 35), (18, 25), (22, 50))
 
@@ -262,7 +264,7 @@ def _weekly_check(database, contract, pid, cutoff, local, reader):
     return result
 
 
-def run(database, contract, *, now=None):
+def run(database, contract, *, now=None, recovery=False):
     from app.shared_sqlite import load_contract
     from backend.services.daily_wealth.report_input import read_report_input
     from backend.services.portfolio_history.report_input import read_report_inputs
@@ -274,7 +276,10 @@ def run(database, contract, *, now=None):
                <= timedelta(seconds=60) for h, m in LATE_SLOTS)
     elapsed = local.hour * 60 + local.minute
     early = local.hour == 0 and 13 <= local.minute < 30 and (local.weekday() != 6 or local.minute == 13)
-    if not late and not early and elapsed not in RECHECKS:
+    # A delayed fire can land outside its original minute. Recovery only reads
+    # the current closed period and never retries a provider out of slot.
+    rescue = recovery or elapsed == MISSED_CHECK
+    if not late and not early and elapsed not in RECHECKS and not rescue:
         return {}
     folder = Path(contract).parent
     pid = load_contract(contract)["portfolio_id"]
@@ -285,7 +290,14 @@ def run(database, contract, *, now=None):
         return {}
     if late:
         return _late_windows(database, contract, pid, config, cutoff, read_report_inputs)
-    if elapsed in WALLET_CLOSE:
+    if rescue and elapsed >= DEADLINE and local.weekday() != 6:
+        with closing(ReportWorkflow(config["root"], pid, DEFAULT_QUOTA)) as service:
+            existing = service.latest("investment", cutoff)
+            if existing:
+                _audit(cutoff, local, "PRESENT_AFTER_DEADLINE", version=existing["revision"])
+                return {"investment": {"action": "PRESENT", "revision": existing["revision"]}}
+        _audit(cutoff, local, "MISSED_DEADLINE")
+    if elapsed in WALLET_CLOSE and not recovery:
         _collect_activity(database, contract, pid, cutoff, local)
         if config != read_config(folder, pid) or load_contract(contract)["portfolio_id"] != pid:
             raise ValueError("DAILY_REPORT_SCOPE_CHANGED")
@@ -385,11 +397,15 @@ def register_scheduler(scheduler, database, contract):
     from apscheduler.triggers.cron import CronTrigger
     from apscheduler.triggers.combining import OrTrigger
 
+    def recovery_window(stamp):
+        minutes = stamp.hour * 60 + stamp.minute
+        return DEGRADE_AT <= minutes < LATE_SLOTS[0][0] * 60 + LATE_SLOTS[0][1]
+
     def execute():
         now = datetime.now(BJT)
         _audit(now.date(), now, "SCHEDULED")
         try:
-            outcome = run(database, contract, now=now)
+            outcome = run(database, contract, now=now, recovery=recovery_window(now))
             _audit(now.date(), now, "FINISHED" if outcome else "DISABLED_OR_NOT_DUE")
         except Exception as exc:
             _audit(now.date(), now, "GATE_" + type(exc).__name__)
@@ -397,8 +413,12 @@ def register_scheduler(scheduler, database, contract):
     trigger = OrTrigger([
         CronTrigger(day_of_week="mon-sat", hour=0, minute="13,17,21,25,28", timezone=BJT),
         CronTrigger(day_of_week="sun", hour=0, minute=13, timezone=BJT),
-        *(CronTrigger(hour=m // 60, minute=m % 60, timezone=BJT) for m in RECHECKS),
+        *(CronTrigger(hour=m // 60, minute=m % 60, timezone=BJT) for m in (*RECHECKS, MISSED_CHECK)),
         *(CronTrigger(hour=h, minute=m, timezone=BJT) for h, m in LATE_SLOTS),
     ])
-    scheduler.add_job(execute, trigger, id="daily_report_workflow_html", replace_existing=True, max_instances=1,
+    # APScheduler rebuilds the memory job store at boot. A boot between cron
+    # slots, even in the final minute, must check today's book immediately.
+    startup = datetime.now(BJT)
+    options = {"next_run_time": startup} if recovery_window(startup) else {}
+    scheduler.add_job(execute, trigger, **options, id="daily_report_workflow_html", replace_existing=True, max_instances=1,
                       coalesce=True, misfire_grace_time=60)
