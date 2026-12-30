@@ -140,7 +140,8 @@ def test_only_local_or_definite_failure_is_terminal(factory,fail):
             tape.client.execute_once(factory,OWNER,i,"ENTRY",qualify=qualify)
         with factory() as db:assert not ledger(db,OWNER)
         return
-    tape.client.execute_once(factory,OWNER,i,"ENTRY",qualify=qualify)
+    verdict = tape.client.execute_once(factory,OWNER,i,"ENTRY",qualify=qualify)
+    assert verdict == ("S2_ENTRY_REJECTED" if fail in {"veto", "definite"} else "QUERY_ONLY_ALERT")
     assert latest(factory)["state"]=={"veto":"EXPIRED_UNSENT","definite":"NATIVE_REJECTION"}.get(fail,"CLAIMED")
     assert len([p for m,p in tape.calls if m=="POST"])==int(fail!="veto")
 
@@ -192,3 +193,18 @@ def test_actual_v3_exposure_schema_never_changes_authority(factory,conflict):
         tape.query(factory,row)
     assert err.value.reason == ("EVIDENCE_INCOMPLETE" if conflict else "DISPATCH_UNKNOWN")
     assert latest(factory)==row
+
+
+@pytest.mark.parametrize("jump", [-1, 60_000, True])
+def test_reservation_clock_cannot_regress_or_extend_window(factory, jump):
+    tape = Tape()
+    tape.now = NOW
+    def slow(*args):
+        tape.now = True if jump is True else NOW + jump
+        return True
+
+    with pytest.raises(ValueError, match="S2_RESERVATION_CLOCK_UNQUALIFIED"):
+        tape.client.execute_once(factory, OWNER, plan(), "ENTRY", qualify=slow)
+    assert tape.calls == [("GET", TIME)]
+    with factory() as db:
+        assert not ledger(db, OWNER)

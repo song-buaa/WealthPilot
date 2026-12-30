@@ -39,7 +39,7 @@ def cash_blocked(session, portfolio_id, account):
                for row in ledger(session, [portfolio_id, account]).values())
 
 
-def claim(factory, owner, intent, action, *, now, recheck, _fenced=False):
+def claim(factory, owner, intent, action, *, now, recheck, _fenced=False, reservation_clock=None):
     """Commit before any transport. An ambiguous return is always query-only."""
     if (action not in OPS or intent["asset"] not in POOL or intent["method"] != METHOD
             or not intent["sample_id"] or intent["owner"] != owner or not intent["authority"]):
@@ -98,6 +98,15 @@ def claim(factory, owner, intent, action, *, now, recheck, _fenced=False):
                       if row["action"]=="ENTRY" and row["state"] not in FINAL}
             if intent["asset"] in active or len(active)>=4:
                 raise ValueError("S2_CONCURRENT_SLOT_CONFLICT")
+        # The lock wait and owner proof take time. Stamp the reservation
+        # after that proof, without extending the original placement window.
+        if reservation_clock is not None:
+            committed_at = reservation_clock()
+            if (not _fenced or action != "ENTRY" or mode != MANUAL_PREFUND
+                    or type(committed_at) is not int or not now <= committed_at
+                    < min(intent["expiry"], intent["ready"] + 60_000)):
+                raise ValueError("S2_RESERVATION_CLOCK_UNQUALIFIED")
+            now = committed_at
         row = dict(owner=owner, key=key, action=action, intent=intent,
                    client_id="s2-"+key[:29], state="CLAIMED", claimed_at=now)
         if action == "ENTRY" and _fenced:
