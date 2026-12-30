@@ -40,12 +40,28 @@ def _check_cycle(data, now):
     due = (now - 240_000) // HOUR * HOUR
     window, completed = data["last_scan_window"], data["last_scan_completed_at"]
     if window is None and completed is None:
-        faults.add("SCAN_MISSING")
+        first, observed_since = data.get("first_due"), data.get("first_observation")
+        if (data.get("scan_pending") is True and type(observed_since) is int
+                and 0 < observed_since <= cycle and type(first) is int
+                and first == ((observed_since-180_000+HOUR-1)//HOUR)*HOUR and due < first
+                and not {"SCAN_MISSING","SCAN_INCOMPLETE"}.intersection(data.get("active_faults",()))):
+            faults.add("STARTUP_UNVERIFIED")
+        else:
+            faults.add("SCAN_MISSING")
     elif (type(window) is not int or type(completed) is not int or window % HOUR
           or not window + 180_000 <= completed < window + 240_000 or completed > cycle):
         faults.add("SCAN_INVALID")
     elif window < due:
         faults.add("SCAN_MISSING")
+    # User-controlled or damaged strings never become probe output.
+    active = data.get("active_faults", [])
+    if type(active) is not list or any(type(code) is not str for code in active):
+        faults.add("HEARTBEAT_INVALID")
+    else:
+        faults.update(set(active).intersection({
+            "ENTRY_UNRESOLVED", "PROTECTION_UNKNOWN", "STREAM_UNQUALIFIED",
+            "SCAN_INCOMPLETE", "SCAN_MISSING", "RUNTIME_FAILURE", "CONNECTION_UNQUALIFIED",
+        }))
     if data.get("delivery_state") not in ("IDLE", "DELIVERED"):
         faults.add("DELIVERY_UNVERIFIED")
     return faults

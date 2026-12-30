@@ -34,7 +34,7 @@ def test_durable_alert_while_qualification_blocked(tmp_path, factory):
     assert sent[0][0]==sent[1][0]
     assert len(data["outbox"])==1
     assert (tmp_path/"s2-health.json").stat().st_mode & 0o777 == 0o600
-    assert probe(tmp_path/"s2-health.json",lambda:clock[0], lambda _:None)==["DELIVERY_UNVERIFIED"]
+    assert probe(tmp_path/"s2-health.json",lambda:clock[0], lambda _:None)==["DELIVERY_UNVERIFIED",BLOCKED]
     assert "SCHEDULER_STALE" in probe(tmp_path/"s2-health.json",lambda:clock[0]+30000, lambda _:None)
 
 
@@ -77,3 +77,60 @@ def test_healthy_empty_never_alerts(tmp_path,factory):
     assert state["delivery_state"]=="IDLE" and not state["active_faults"]
     assert state["scan"]=="NO_SETUP"
     assert not probe(tmp_path/"s2-health.json",lambda:at, lambda _:None)
+
+def test_only_first_unseen_full_window_is_pending_across_restart(tmp_path,factory):
+    start=NOW//HOUR*HOUR+610000
+    clock=[start]
+    def cycle():
+        beat=Heartbeat(factory,OWNER,lambda:clock[0],root=tmp_path,market=lambda _:None,scan=lambda *_:[])
+        beat.completed("OUTSIDE_ENTRY_WINDOW")
+        return json.loads((tmp_path/"s2-health.json").read_bytes())
+    pulse=cycle()
+    assert pulse["scan_pending"] is True and pulse["last_scan_window"] is None
+    assert not pulse["active_faults"]
+    assert probe(tmp_path/"s2-health.json",lambda:clock[0], lambda _:None)==["STARTUP_UNVERIFIED"]
+    clock[0]=pulse["first_due"]+240_000
+    data=cycle()
+    assert "SCAN_MISSING" in data["active_faults"] and data["scan_pending"] is False
+    clock[0]+=2000
+    assert "SCAN_MISSING" in cycle()["active_faults"]
+    clock[0]=pulse["first_due"]+HOUR+182000
+    data=cycle()
+    assert "SCAN_MISSING" not in data["active_faults"] and data["scan_pending"] is False
+    assert data["last_scan_window"]==pulse["first_due"]+HOUR
+    clock[0]+=1000
+    assert cycle()["last_scan_completed_at"]==clock[0]-1000
+
+
+def test_prior_missing_is_not_erased_by_upgrade(tmp_path,factory):
+    now=NOW//HOUR*HOUR+608000
+    older=dict(schema_version=1,observed_at=now-120000,last_scan_window=None,last_scan_completed_at=None)
+    transition(older,{"SCAN_MISSING":now-120000},now-120000)
+    j=tmp_path/"s2-incidents.json"
+    j.write_text(json.dumps(older)); j.chmod(0o600)
+    saved=older["incidents"]["SCAN_MISSING"]["ref"]
+    monitor=Heartbeat(factory,OWNER,lambda:now,root=tmp_path,market=lambda _:None,scan=lambda *_:[])
+    monitor.completed("OUTSIDE_ENTRY_WINDOW")
+    state=json.loads(j.read_bytes())
+    assert state["incidents"]["SCAN_MISSING"]["ref"]==saved and state["scan_pending"] is False
+    assert len(state["outbox"])==1
+
+def test_no_false_success_after_first_failed_window(tmp_path,factory):
+    t=NOW//HOUR*HOUR+181000
+    def fail(*_):raise ValueError
+    obj=Heartbeat(factory,OWNER,lambda:t,root=tmp_path,market=fail,scan=fail)
+    obj.completed("PAUSED_RECOVERY_ONLY")
+    root=tmp_path/"s2-health.json"
+    result=probe(root,lambda:t,lambda _:None)
+    assert "STARTUP_UNVERIFIED" not in result
+    assert {"SCAN_INCOMPLETE","SCAN_MISSING","STREAM_UNQUALIFIED"}<=set(result)
+
+
+def test_writer_missed_previously_qualified_window(tmp_path,factory):
+    first=NOW//HOUR*HOUR+181000
+    for clock in (first,first+HOUR+60_000):
+        watch=Heartbeat(factory,OWNER,lambda:clock,root=tmp_path,market=lambda _:None,scan=lambda *_:[])
+        watch.completed("OUTSIDE_ENTRY_WINDOW")
+    data=json.loads((tmp_path/"s2-health.json").read_bytes())
+    assert data["last_scan_completed_at"]==first and not data["scan_pending"]
+    assert "SCAN_MISSING" in data["active_faults"]

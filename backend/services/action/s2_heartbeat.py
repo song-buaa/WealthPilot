@@ -122,8 +122,17 @@ class Heartbeat:
             data = json.loads(private_file(journal, 0o600).read_bytes())
             if data["schema_version"] != 1 or data["observed_at"] > at:
                 raise ValueError("S2_INVALID_HEARTBEAT_CLOCK")
+            # #370 had no start marker. Its existing alert remains open until a
+            # qualified window, even across repeated restarts or late installation.
+            if "first_due" not in data and data["last_scan_window"] is None:
+                started = data["observed_at"]
+                data.update(first_observation=started,
+                            first_due=((started-180_000+obs.HOUR-1)//obs.HOUR)*obs.HOUR)
         else:
-            data = dict(schema_version=1, last_scan_window=None,last_scan_completed_at=None)
+            # The first complete observation must start after this writer exists.
+            first = ((at-180_000+obs.HOUR-1)//obs.HOUR)*obs.HOUR
+            data = dict(schema_version=1, last_scan_window=None, last_scan_completed_at=None,
+                        first_due=first, first_observation=at)
         codes, self.codes = self.codes, set()
         faults = {_family(c):at for c in codes if c not in {"PAUSED","PREFUND_M6_MANUAL_REVIEW"}}
         with self.factory() as db:
@@ -154,11 +163,17 @@ class Heartbeat:
             except (OSError, LookupError, TypeError, ValueError, ArithmeticError, RuntimeError):
                 faults["SCAN_INCOMPLETE"] = at
         due = (at-240_000)//obs.HOUR*obs.HOUR
-        if data["last_scan_window"] is None or data["last_scan_window"] < due:
+        pending = (data["last_scan_window"] is None and "first_observation" in data
+                   and due < data["first_due"] and not any(
+                       c in data.get("incidents",{}) or c in faults for c in ("SCAN_INCOMPLETE","SCAN_MISSING")))
+        data["scan_pending"] = pending
+        if not pending and (data["last_scan_window"] is None or data["last_scan_window"] < due):
             faults["SCAN_MISSING"] = due+240_000
         clear = set(data.get("incidents", {}))
         if "RUNTIME_FAILURE" in faults or "CONNECTION_UNQUALIFIED" in faults:
             clear &= {"STREAM_UNQUALIFIED","SCAN_MISSING","SCAN_INCOMPLETE"}
+        if pending:
+            clear.discard("SCAN_MISSING")
         if active:
             clear.discard(BLOCKED)
             if result not in {"OUTSIDE_ENTRY_WINDOW","NO_QUALIFIED_ENTRY"}:
@@ -170,7 +185,7 @@ class Heartbeat:
         at = self.clock()
         data.update(observed_at=at, last_cycle_completed_at=at, stream_ready=healthy,
                     affected=",".join(assets) if assets and set(assets)<=set(POOL) else "全池",
-                    admission="阻断" if faults or not healthy else "待下轮准入",
+                    admission="阻断" if faults or not healthy else "首窗待核" if pending else "待下轮准入",
                     risk="有未决，保护待核" if unresolved else "按原保护流程核查" if active else "本地无活动请求，交易所另核",
                     codes=sorted(codes))
         transition(data, faults, at, clear=clear)
