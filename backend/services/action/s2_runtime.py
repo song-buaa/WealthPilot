@@ -8,7 +8,7 @@ from pathlib import Path
 import os
 
 from .s2_astar import MANUAL_PREFUND, MANUAL_PREFUND_CAP, METHOD, POOL, case_authority, eligibility, select
-from .s2_execution import claim, observe_result
+from .s2_execution import FINAL, claim, observe_result
 from .spot_sizing import fingerprint, number
 
 
@@ -102,12 +102,12 @@ def prepare_batch(factory, owner, plans, *, now, authority, venue, occupied, pri
             return "RECONCILE_FIRST", []
         existing=ledger(db,owner)
         active={row["intent"]["asset"] for row in existing.values()
-                if row["action"]=="ENTRY" and row["state"]!="RECONCILED"}
+                if row["action"]=="ENTRY" and row["state"] not in FINAL}
         if (not active<=set(occupied) or any(row["state"]=="CLAIMED" for row in existing.values())):
             return "RECONCILE_FIRST", []
         used={row["intent"]["sample_id"] for row in existing.values() if row["action"]=="ENTRY"}
     if any(key not in occupied or number(occupied[key]) < number(row["intent"]["reserve"])
-           for row in existing.values() if row["action"]=="ENTRY" and row["state"]!="RECONCILED"
+           for row in existing.values() if row["action"]=="ENTRY" and row["state"] not in FINAL
            for key in (row["intent"]["asset"],)):
         return "RECONCILE_FIRST", []
     plans=list(plans)

@@ -5,6 +5,7 @@ import json
 from urllib.parse import urlencode
 
 from backend.services.broker_sync.binance.client import connect_usdm_transport
+from ..s2_entry_recovery import ERRORS, REFUSED, NativeReadError, dispatch, reconcile, finish
 from ..s2_execution import TERMINAL, claim, ledger, observe_result
 from ..s2_runtime import command
 from ..spot_sizing import number
@@ -39,9 +40,17 @@ class S2NativeExecution:
             status, _, payload = self.transport(self.config, method, path, query, headers)
             result = json.loads(payload)
         except (OSError, ValueError, TypeError):
-            raise ConnectionError("S2_NATIVE_RESULT_UNKNOWN") from None
+            raise NativeReadError("TRANSPORT") from None
+        if (status == 400 and path == ORDER and type(result) is dict
+                and type(result.get("code")) is int):
+            error = result["code"]
+            if method == "GET" and error in ERRORS:
+                raise NativeReadError(ERRORS[error])
+            if method == "POST" and error in REFUSED and "orderId" not in result:
+                raise NativeReadError("VALIDATION_" + str(-error))
         if status != 200 or not isinstance(result, result_type):
-            raise ConnectionError("S2_NATIVE_RESULT_UNKNOWN")
+            reason = "THROTTLED" if status in (418,429) else "PERMISSION" if status in (401,403) else "BAD_RESPONSE"
+            raise NativeReadError(reason)
         return result
 
     def query(self, factory, owner, key):
@@ -102,7 +111,12 @@ class S2NativeExecution:
         with factory() as session:
             row = ledger(session, owner).get(key)
         self._scope(owner, row)
-        receipt = self.query(factory, owner, key)
+        if row["state"] == "CLAIMED" and row["action"] == "ENTRY" and row.get("intent",{}).get("funding_mode") == "MANUAL_PREFUND":
+            receipt = reconcile(self, factory, owner, row)
+            if type(receipt) is str:
+                return receipt
+        else:
+            receipt = self.query(factory, owner, key)
         if row["state"] == "CLAIMED":
             _, path, _ = command(row)
             if (row["action"] == "CANCEL_ENTRY" and receipt.get("status") not in TERMINAL
@@ -172,13 +186,27 @@ class S2NativeExecution:
                 owner, intent, action, now,
             ) is True
 
-        row = claim(factory, owner, intent, action, now=self.clock(), recheck=authorize)
+        fenced = action == "ENTRY" and intent.get("funding_mode") == "MANUAL_PREFUND"
+        row = claim(factory, owner, intent, action, now=self.clock(), recheck=authorize, _fenced=fenced)
         if row is None:
             return "QUERY_ONLY"
         method, path, params = command(row)
         try:
-            receipt = self._request(method, path, params, authorize=authorize)
+            dispatch_time = []
+            def handoff():
+                if not fenced:
+                    return authorize()
+                # Never invoke transport on an unqualified second check.
+                return dispatch(factory, owner, row, self.clock, authorize, dispatch_time)
+
+            receipt = self._request(method, path, params, authorize=handoff)
             native_id = self._match(row, receipt, path)
+        except NativeReadError as err:
+            if fenced and err.reason.startswith("VALIDATION_"):
+                finish(factory, owner, row | dict(dispatch="IN_FLIGHT",dispatch_at=dispatch_time[0]),
+                       "NATIVE_REJECTION", dict(reason=err.reason, at=self.clock()))
+                return "S2_ENTRY_REJECTED"
+            return "QUERY_ONLY_ALERT"
         except (ConnectionError, ValueError):
             return "QUERY_ONLY_ALERT"
         observe_result(

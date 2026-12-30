@@ -65,10 +65,13 @@ class ManualEvidence:
         active = [r for r in rows.values() if r["state"] not in FINAL]
         if not active:
             return False
+        self._entry_recovery = {r["key"] for r in active if r["action"] == "ENTRY" and r["state"] == "CLAIMED"}
+        if len(self._entry_recovery) != len(active):
+            self._entry_recovery.clear()
         self.recovery_only = True
         # Unknown results go to the venue's original query-only recovery.
         # No trade is authorized by registration. New risk stays latched off
-        # even after the last old leg settles, until a new flat startup.
+        # until another independent flat startup passes in full.
         for row in active:
             intent = row["intent"]
             key = fingerprint([self.owner, METHOD, intent["sample_id"], row["action"], intent["sequence"]])
@@ -80,6 +83,29 @@ class ManualEvidence:
                     or row["action"] not in {"ENTRY","STOP","TAKE","EXIT","CANCEL_ENTRY","CANCEL_PROTECTION"}):
                 raise ValueError("S2_RESTART_SCOPE_UNVERIFIED")
         return True
+
+    def resume_flat(self, scope, at):
+        # A new natural cycle after restart must pass the original flat-host
+        # startup checks. Never promote an unresolved or servicing account.
+        if not self.recovery_only or scope != self.owner or not self.connected(scope, at):
+            return not self.recovery_only
+        with self.factory() as db:
+            rows = ledger(db, scope)
+            recovering = getattr(self, "_entry_recovery", set())
+            if (not recovering or not recovering <= rows.keys()
+                    or any(r["state"] not in FINAL for r in rows.values())
+                    or any(rows[k]["state"] == "RECONCILED" for k in recovering)):
+                return False
+        self.recovery_only = False
+        try:
+            if not self.approved(scope, METHOD, at):
+                self.recovery_only = True
+                return False
+            self.check_startup()
+            return True
+        except Exception:
+            self.recovery_only = True
+            raise
 
     def original_entry(self, owner, entry, at):
         """Correlate only the original accepted entry. Never return an entry mandate."""

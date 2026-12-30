@@ -21,7 +21,7 @@ CLOSE = ("STOP", "TAKE", "EXIT")
 OPS = {*FLOW, *CLOSE, "ENTRY", "CANCEL_ENTRY", "CANCEL_PROTECTION"}
 TERMINAL = {"FILLED", "CANCELED", "EXPIRED", "REJECTED"}
 OPEN = {"NEW", "PARTIALLY_FILLED"}
-FINAL = {"RECONCILED", "EXPIRED_UNSENT"}
+FINAL = {"RECONCILED", "EXPIRED_UNSENT", "NATIVE_REJECTION", "ZERO_FILL"}
 
 
 def ledger(session, owner):
@@ -39,7 +39,7 @@ def cash_blocked(session, portfolio_id, account):
                for row in ledger(session, [portfolio_id, account]).values())
 
 
-def claim(factory, owner, intent, action, *, now, recheck):
+def claim(factory, owner, intent, action, *, now, recheck, _fenced=False):
     """Commit before any transport. An ambiguous return is always query-only."""
     if (action not in OPS or intent["asset"] not in POOL or intent["method"] != METHOD
             or not intent["sample_id"] or intent["owner"] != owner or not intent["authority"]):
@@ -100,6 +100,8 @@ def claim(factory, owner, intent, action, *, now, recheck):
                 raise ValueError("S2_CONCURRENT_SLOT_CONFLICT")
         row = dict(owner=owner, key=key, action=action, intent=intent,
                    client_id="s2-"+key[:29], state="CLAIMED", claimed_at=now)
+        if action == "ENTRY" and _fenced:
+            row["dispatch"] = "RESERVED"
         session.add(AuditLog(event_type=EVENT,payload=canonical(row)))
         session.commit()
         return row
