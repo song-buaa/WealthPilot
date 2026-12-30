@@ -154,3 +154,29 @@ def test_paper_alert_not_a_stream_or_trading_decision(tmp_path,monkeypatch):
     assert tg.paper_unhealthy(NOW)
     assert "模拟" in tg.TITLES["PAPER_FAULT"]
     assert "SHORT_OPEN_" not in tg.TITLES
+
+@pytest.mark.parametrize("url",["http://another:80","https://127.0.0.1:80","http://localhost",
+                                "http://user:secret@localhost:80","http://127.0.0.1:80/foo"])
+def test_only_existing_local_public_route(monkeypatch,url):
+    import urllib.request
+    monkeypatch.setattr(urllib.request,"getproxies",lambda:{"https":url})
+    with pytest.raises(ValueError):
+        tg.tunnel()
+
+
+def test_fixed_host_under_connect_and_tls(monkeypatch):
+    import urllib.request,ssl
+    monkeypatch.setattr(urllib.request,"getproxies",lambda:{"https":"http://127.0.0.1:4444"})
+    conn=tg.tunnel()
+    assert conn._tunnel_host=="api.telegram.org" and conn._tunnel_port==443
+    assert conn._context.check_hostname and conn._context.verify_mode==ssl.CERT_REQUIRED
+    conn.close()
+
+
+def test_no_group_or_ordinary_signal_output(monkeypatch,tmp_path):
+    tmp_path.chmod(0o700)
+    write_file(tmp_path/"s2-incidents.json",dict(schema_version=1,incidents={},outbox=[]))
+    sender(tmp_path)
+    callback=[]
+    assert tg.notify(tmp_path,NOW,[],transport=lambda *q,**kw:callback.append(q))=="NO_CHANGE"
+    assert not callback

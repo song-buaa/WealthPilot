@@ -9,7 +9,7 @@ import secrets
 from datetime import datetime, timezone, timedelta
 import ssl
 import time
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from app.shared_sqlite import private_file
 from .s2_heartbeat import transition, write_file
@@ -50,9 +50,24 @@ def require(ok):
         raise ValueError("S2_TELEGRAM_REFUSED")
 
 
+def tunnel():
+    """Use only the approved local CONNECT route. TLS ends at the official Bot host."""
+    import urllib.request as request
+    url = request.getproxies().get("https")
+    if not url:
+        return http.client.HTTPSConnection("api.telegram.org",443,timeout=5,context=ssl.create_default_context())
+    parts = urlsplit(url)
+    require(parts.scheme=="http" and parts.hostname in ("127.0.0.1","localhost","::1") and parts.port
+            and parts.username is None and parts.password is None and not parts.query
+            and parts.path in ("","/") and not parts.fragment)
+    connection=http.client.HTTPSConnection(parts.hostname,parts.port,timeout=5,context=ssl.create_default_context())
+    connection.set_tunnel("api.telegram.org",443)
+    return connection
+
+
 def api(token, op, **fields):
     require(op in {"getMe","getUpdates","sendMessage","getWebhookInfo"} and PATTERN.fullmatch(token))
-    conn=http.client.HTTPSConnection("api.telegram.org",443,timeout=5,context=ssl.create_default_context())
+    conn=tunnel()
     try:
         conn.request("POST","/bot"+token+"/"+op,urlencode(fields),
                      {"Content-Type":"application/x-www-form-urlencoded"})
