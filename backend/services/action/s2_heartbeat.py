@@ -104,6 +104,12 @@ class Heartbeat:
         self.market, self.scan = market or obs.check_stream, scan or obs.read_current_hour
         self.receiver, self.fallback = receiver, fallback
         self.codes = set()
+        self.seen_fill = set()
+
+    def confirmed_position(self, asset):
+        from .s2_astar import POOL
+        if asset in POOL:
+            self.seen_fill.add(asset)
 
     def __call__(self,event):
         code, _ = _project(event)
@@ -133,10 +139,42 @@ class Heartbeat:
             first = ((at-180_000+obs.HOUR-1)//obs.HOUR)*obs.HOUR
             data = dict(schema_version=1, last_scan_window=None, last_scan_completed_at=None,
                         first_due=first, first_observation=at)
+        # Consume only correlated durable API acceptances from the independent watcher.
+        if data.get("outbox"):
+            try:
+                receipts = json.loads(private_file(path/"s2-watch-acks.json",0o600).read_bytes())
+                for event in list(data["outbox"]):
+                    receipt = receipts.get(event["event_id"])
+                    if (type(receipt) is dict and receipt.get("accepted") is True
+                            and receipt.get("event_id") == event["event_id"]
+                            and type(receipt.get("at")) is int and event["at"] <= receipt["at"] <= at
+                            and type(receipt.get("receipt")) is int and receipt["receipt"]>0):
+                        data["last_ack"]=dict(id=event["event_id"], at=receipt["at"], route="telegram_api")
+                        data["outbox"].remove(event)
+            except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+                pass
         codes, self.codes = self.codes, set()
         faults = {_family(c):at for c in codes if c not in {"PAUSED","PREFUND_M6_MANUAL_REVIEW"}}
         with self.factory() as db:
-            active = [r for r in ledger(db,self.owner).values() if r["state"] not in FINAL]
+            book = ledger(db,self.owner)
+            active = [r for r in book.values() if r["state"] not in FINAL]
+        from .s2_astar import POOL
+        # An accepted order is not a fill. Record only confirmed position facts.
+        positions = set(data.get("live_positions", [])) & POOL
+        for asset in sorted(POOL):
+            event = "SHORT_OPEN_"+asset
+            entries = [r for r in book.values() if r["action"]=="ENTRY" and r["intent"]["asset"]==asset]
+            if asset in self.seen_fill and asset not in positions:
+                transition(data, {event:at}, at)
+                positions.add(asset)
+            elif (asset in positions and entries and all(r["state"] in FINAL for r in entries)
+                  and any(r["state"]=="RECONCILED" for r in entries)):
+                transition(data, {}, at, clear={event})
+                positions.discard(asset)
+        self.seen_fill.clear()
+        data["live_positions"] = sorted(positions)
+        if any(r["state"]=="R05_LATE_EVIDENCE" for r in active):
+            faults[DANGER]=at
         unresolved = [r for r in active if r["state"] == "CLAIMED"]
         if unresolved:
             faults[BLOCKED] = min(r["claimed_at"] for r in unresolved)
@@ -144,6 +182,10 @@ class Heartbeat:
                 faults[DANGER] = faults[BLOCKED]
         if result == "PAUSED_RECOVERY_ONLY":
             faults["PAUSED"] = at
+        if result in {"M6_PRIORITY","M6_BLOCKED","RISK_PAUSE","QUERY_ONLY_ALERT",
+                      "S2_CLOCK_MISMATCH","S2_WALLET_OWNER_UNAVAILABLE","S2_FUNDING_OR_EXECUTION_UNQUALIFIED",
+                      "S2_SOURCE_OR_LEDGER_UNAVAILABLE"}:
+            faults["ENTRY_GATE_BLOCKED"] = at
         window = at // obs.HOUR * obs.HOUR
         healthy = False
         try:
@@ -169,7 +211,7 @@ class Heartbeat:
         data["scan_pending"] = pending
         if not pending and (data["last_scan_window"] is None or data["last_scan_window"] < due):
             faults["SCAN_MISSING"] = due+240_000
-        clear = set(data.get("incidents", {}))
+        clear = {k for k in data.get("incidents", {}) if not k.startswith("SHORT_OPEN_")}
         if "RUNTIME_FAILURE" in faults or "CONNECTION_UNQUALIFIED" in faults:
             clear &= {"STREAM_UNQUALIFIED","SCAN_MISSING","SCAN_INCOMPLETE"}
         if pending:

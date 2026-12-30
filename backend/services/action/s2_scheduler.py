@@ -122,6 +122,9 @@ def run_cycle(factory, owner, venue, *, clock, enabled, input_at, restore, quali
             continue
         try:
             facts = restore(row)
+            if (callable(getattr(status, "confirmed_position", None))
+                    and number(facts["position"]["position"]) > 0):
+                status.confirmed_position(row["intent"]["asset"])
             state = service_existing(
                 factory, owner, row, venue, facts, now=clock(), entries_enabled=enabled,
                 qualify=qualify, wallet=wallet, status=status, protection_only=sample in cash_samples,
@@ -279,6 +282,9 @@ def register_scheduler(scheduler, tick, *, enabled=False, health=None):
 
             return report_state(state, accepted if health is not None else None)
         return report_state(state, health)
+
+    if callable(getattr(health,"confirmed_position",None)):
+        status.confirmed_position = health.confirmed_position
 
     def guarded_tick():
         try:
