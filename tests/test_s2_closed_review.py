@@ -644,6 +644,25 @@ def test_local_manual_readers_share_the_original_cut_only(factory, dynamic_case,
     with factory() as db:
         assert not s2_execution.ledger(db,OWNER)
 
+    # Both checks run in one process but not necessarily in one millisecond.
+    from tests.test_s2_entry_recovery import Tape, latest
+    stamp[0] = NOW
+    tape = Tape()
+    tape.now = NOW
+    tape.client.clock = clock
+    checks = []
+    def advancing(scope, payload, action, at):
+        checks.append(at)
+        stamp[0] += 2
+        return services["qualify"](scope, payload, action, stamp[0])
+    tape.response = (400, dict(code=-1111))
+    result = tape.client.execute_once(factory, OWNER, complete, "ENTRY", qualify=advancing)
+    assert len(checks) == 2
+    assert result == "S2_ENTRY_REJECTED"
+    assert latest(factory)["claimed_at"] >= checks[0] + 2
+    assert sum(method == "POST" for method, _ in tape.calls) == 1
+
+
 
 @pytest.mark.parametrize("condition",["accepted","unresolved","unrelated","flat","off"])
 def test_original_restart_never_admits_entries_on_recovery(factory, dynamic_case, monkeypatch, condition):

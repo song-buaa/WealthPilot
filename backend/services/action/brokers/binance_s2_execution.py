@@ -202,17 +202,23 @@ class S2NativeExecution:
             ) is True
 
         fenced = action == "ENTRY" and intent.get("funding_mode") == "MANUAL_PREFUND"
-        row = claim(factory, owner, intent, action, now=self.clock(), recheck=authorize, _fenced=fenced)
+        row = claim(factory, owner, intent, action, now=self.clock(), recheck=authorize,
+                    _fenced=fenced, reservation_clock=self.clock if fenced else None)
         if row is None:
             return "QUERY_ONLY"
         method, path, params = command(row)
         try:
             dispatch_time = []
+            local_veto = False
             def handoff():
+                nonlocal local_veto
                 if not fenced:
                     return authorize()
                 # Never invoke transport on an unqualified second check.
-                return dispatch(factory, owner, row, self.clock, authorize, dispatch_time)
+                permitted = dispatch(factory, owner, row, self.clock, authorize, dispatch_time)
+                # False is returned only after durable EXPIRED_UNSENT.
+                local_veto = permitted is False
+                return permitted
 
             receipt = self._request(method, path, params, authorize=handoff)
             native_id = self._match(row, receipt, path)
@@ -223,7 +229,7 @@ class S2NativeExecution:
                 return "S2_ENTRY_REJECTED"
             return "QUERY_ONLY_ALERT"
         except (ConnectionError, ValueError):
-            return "QUERY_ONLY_ALERT"
+            return "S2_ENTRY_REJECTED" if local_veto else "QUERY_ONLY_ALERT"
         observe_result(
             factory, owner, row["key"], client_id=row["client_id"], state="ACCEPTED",
             native_ref=native_id, proof={"native_ref": native_id, "client_id": row["client_id"], "receipt": receipt},
