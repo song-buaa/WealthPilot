@@ -173,3 +173,94 @@ def test_missing_underlying_quote_preserves_gap_once(context):
         assert gap["asset"] == "USDC" and gap["last_good_retained"]
         assert Decimal(gap["quantity"]) == 5 and gap["market_value_cny"] is None
         assert not db.query(PositionSnapshot).filter_by(run_id=run, symbol="USDC:CRYPTO").count()
+
+
+@pytest.mark.parametrize("wallet_total,profit", [("9","-1"), ("11","1"), ("10","1"), ("10","0")])
+def test_margin_summary_never_adds_pnl_twice_or_to_free_cash(context, wallet_total, profit):
+    source = Account()
+    source.wallets[2]["assetBalances"][0]["free"] = wallet_total
+    equity = str(Decimal("10") + Decimal(profit))
+    source.margin.update(totalMarginBalance=equity, totalUnrealizedProfit=profit)
+    source.margin["assets"][0].update(marginBalance=equity, unrealizedProfit=profit)
+    with context.sessions() as db:
+        run_id = source.run(db)
+        meta = json.loads(db.get(PositionSnapshotRun, run_id).context_json)
+        row = meta["binance_valuation"]["assets"]["USDT"]
+        assert Decimal(row["quantity"]) == Decimal(127) + Decimal(equity)
+        assert Decimal(row["um_equity"]) == Decimal(equity)
+        assert Decimal(row["spot_free"]) == Decimal("100")
+        assert meta["um_observation"]["directory_basis"] == (
+            "MARGIN_BALANCE" if wallet_total != "10" else "WALLET_BALANCE")
+        assert meta["um_observation"]["directory_value"] == wallet_total
+        assert sum(path == WALLET_DETAILS for path, _ in source.calls) == 1
+
+
+def test_adjacent_directory_requires_exact_mark_and_unchanged_other_wallets(context):
+    source = Account()
+    original = source.transport
+    def next_tick(path, query, headers):
+        if path == WALLET_DETAILS:
+            source.wallets[2]["assetBalances"][0]["free"] = "9" if any(
+                p == UM_ACCOUNT for p, _ in source.calls) else "9.001"
+        return original(path,query,headers)
+    source.transport = next_tick
+    with context.sessions() as db:
+        run = source.run(db)
+        fact = json.loads(db.get(PositionSnapshotRun, run).context_json)
+        assert fact["um_directory_rechecked_at"] >= fact["um_observation"]["observed_at"]
+        assert fact["um_observation"]["directory_value"] == "9"
+        assert sum(p == WALLET_DETAILS for p, _ in source.calls) == 2
+        assert sum(p == UM_ACCOUNT for p, _ in source.calls) == 1
+
+
+def test_real_conflict_cannot_silently_publish_or_collapse_to_generic(context):
+    source = Account()
+    with context.sessions() as db:
+        old = source.run(db)
+        source.counter = 0
+        source.wallets[2]["assetBalances"][0]["free"] = "9.00000001"
+        with pytest.raises(ValueError, match="^BINANCE_UM_DIRECTORY_CONFLICT$"):
+            source.run(db)
+        saved = db.query(PositionSnapshotRun).filter_by(broker="binance").order_by(PositionSnapshotRun.id.desc()).first()
+        assert saved.error_message == "BINANCE_UM_DIRECTORY_CONFLICT"
+        assert saved.status == "failed"
+        assert db.query(PositionSnapshot).filter_by(run_id=saved.id).count() == 0
+        assert db.query(PositionSnapshot).filter_by(run_id=old).count() == 3
+
+
+@pytest.mark.parametrize("fault", ["total", "pnl", "idle", "other", "not_decimal"])
+def test_matching_mark_never_overrides_invalid_margin_evidence(fault):
+    from backend.services.broker_sync.binance.wallet_valuation import _um_equity
+    raw = Account().margin
+    if fault == "total":
+        raw["totalMarginBalance"]="10"
+    if fault == "pnl":
+        raw["assets"][0]["unrealizedProfit"] = "1"
+    if fault == "idle":
+        raw["positions"]=[]
+    if fault == "other":
+        raw["assets"].append(dict(asset="BTC",walletBalance="1",marginBalance="0"))
+    if fault == "not_decimal":
+        raw["assets"][0]["walletBalance"]="NaN"
+    with pytest.raises(ValueError):
+        _um_equity(raw,{"USDT": Decimal("9")})
+
+
+def test_directory_recheck_cannot_hide_wallet_cash_drift(context):
+    src = Account()
+    original = src.transport
+
+    def moved(path, query, headers):
+        if path == WALLET_DETAILS:
+            if any(k == UM_ACCOUNT for k, _ in src.calls):
+                src.wallets[0]["assetBalances"][1]["free"] = "99"
+                src.wallets[2]["assetBalances"][0]["free"] = "9"
+            else:
+                src.wallets[2]["assetBalances"][0]["free"] = "9.01"
+        return original(path, query, headers)
+
+    src.transport = moved
+    with context.sessions() as db:
+        with pytest.raises(ValueError, match="^BINANCE_WALLET_CLOCK_OR_MOVEMENT$"):
+            src.run(db)
+        assert not db.query(PositionSnapshot).filter_by(broker="binance").count()
