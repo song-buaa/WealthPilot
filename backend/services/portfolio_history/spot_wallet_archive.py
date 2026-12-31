@@ -208,28 +208,70 @@ def read_wallet_window(folder, book, start, end):
     return None
 
 
-def read_reference_window(folder, book, start, end):
-    """Accept a previously covered page set followed by a strictly adjacent empty tail.
+def _activity_index(window):
+    """Index only qualified, time-bound routes. Never coalesce conflicting versions."""
+    entries = {}
+    lo, hi = (int(boundary(date.fromisoformat(window[key])).timestamp())*1000 for key in ("start", "end"))
+    for route, rows in window["rows"].items():
+        if rows and route not in {"deposit", "MAIN_UMFUTURE", "UMFUTURE_MAIN"}:
+            raise ValueError("SPOT_ACTIVITY_ROUTE_UNVERIFIED")
+        for row in rows:
+            if route == "deposit":
+                ident, clock = row["id"], row["insertTime"]
+                if (not isinstance(ident, str) or not ident or type(row.get("completeTime")) is not int
+                        or not clock <= row["completeTime"] < hi):
+                    raise ValueError("SPOT_ACTIVITY_DEPOSIT_PENDING")
+            else:
+                ident, clock = row["tranId"], row["timestamp"]
+                if type(ident) is not int or ident <= 0 or row.get("type") != route:
+                    raise ValueError("SPOT_ACTIVITY_DIRECTION")
+            if type(clock) is not int or not lo <= clock < hi or (route, ident) in entries:
+                raise ValueError("SPOT_ACTIVITY_CLOCK_OR_DUPLICATE")
+            entries[route, ident] = (clock, row)
+    return entries
 
-    Only the conditional inventory reader uses this. Avoid combining overlapping
-    pages, replaying deposits, or broadening the original route set.
-    """
+
+def _join_pages(head, tail):
+    """Reuse pinned pages only when the entire overlap agrees, including the empty case."""
+    if not head["start"] < tail["start"] <= head["end"] < tail["end"]:
+        return None
+    if head["end"] == tail["start"] and not any(tail["rows"].values()):
+        rows = head["rows"]
+    else:
+        if any(w.get("scope") != "SPOT_ALLOWED_ROUTES_ONLY" or not w.get("fetched_at")
+               for w in (head, tail)):
+            return None
+        prior, later = _activity_index(head), _activity_index(tail)
+        low = int(boundary(date.fromisoformat(tail["start"])).timestamp())*1000
+        high = int(boundary(date.fromisoformat(head["end"])).timestamp())*1000
+        if ({k:v for k,v in prior.items() if v[0] >= low} != {k:v for k,v in later.items() if v[0] < high}
+                or any(prior[k] != later[k] for k in prior.keys() & later.keys())):
+            raise ValueError("SPOT_ROLLING_ACTIVITY_CONFLICT")
+        rows = {key: [] for key in head["rows"]}
+        for (key, _), (_, row) in (prior | later).items():
+            rows[key].append(row)
+    refs = [head["evidence_sha256"], tail["evidence_sha256"]]
+    return dict(start=head["start"], end=tail["end"], rows=rows,
+                evidence_sha256=sha256(dumps(refs).encode()).hexdigest(), segment_refs=refs,
+                scope="SPOT_ALLOWED_ROUTES_ONLY", coverage="REFERENCE_PARTIAL")
+
+
+def read_reference_window(folder, book, start, end):
+    """Use the bound rolling originals, never extrapolate a terminal page."""
     complete = read_wallet_window(folder, book, start, end)
     if complete or not folder or end <= start + timedelta(days=1):
         return complete
-    suffix = read_wallet_window(folder, book, end-timedelta(days=1), end)
-    if not suffix or not suffix.get("start") or any(suffix["rows"].values()):
+    right = read_wallet_window(folder, book, end-timedelta(days=1), end)
+    if not right or not right.get("start") or right["end"] != end.isoformat():
         return None
-    split = date.fromisoformat(suffix["start"])
+    split = date.fromisoformat(right["start"])
     if not start < split < end:
         return None
-    prefix = read_wallet_window(folder, book, start, split)
-    if not prefix or prefix["end"] != suffix["start"]:
-        return None
-    refs = [prefix["evidence_sha256"], suffix["evidence_sha256"]]
-    return dict(start=prefix["start"], end=suffix["end"], rows=prefix["rows"],
-                evidence_sha256=sha256(dumps(refs).encode()).hexdigest(), segment_refs=refs,
-                scope="SPOT_ALLOWED_ROUTES_ONLY", coverage="REFERENCE_PARTIAL")
+    left = read_wallet_window(folder, book, start, split)
+    if left and left["end"] == right["start"]:
+        if any(right["rows"].values()):
+            return None  # adjacent active segments use the existing per-segment funding check
+    return _join_pages(left, right) if left else None
 
 
 def spot_account_funding(window, start, end):

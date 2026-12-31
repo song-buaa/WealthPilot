@@ -213,7 +213,7 @@ DEGRADE_AT = 310
 DEADLINE = 360
 MISSED_CHECK = 365
 WALLET_CLOSE = (13, 75, 255)
-LATE_SLOTS = ((9, 35), (18, 25), (22, 50))
+LATE_SLOTS = ((9, 35), (18, 25), (22, 50), (23, 35))
 
 
 def _audit(cutoff, local, action, *, source=None, target=None, version=None):
@@ -227,6 +227,23 @@ def _audit(cutoff, local, action, *, source=None, target=None, version=None):
                    digest=(source or {}).get("input_digest"), inputs=ref.get("account_selection"),
                    ready={a["source"]: _account_ready(a) for a in accounts},
                    activity=(report.get("trade_activity") or {}).get("status"))
+    if accounts:
+        receipt["qualification"] = {}
+        for item in accounts:
+            estimate = item.get("conditional_estimate") or {}
+            wallet = item.get("flexible_reference") or {}
+            receipt["qualification"][item["source"]] = {
+                "marks": [(item.get(k) or {}).get("status") for k in ("opening", "closing")],
+                "basis": (item.get("scope_limitation") or "ACCOUNT_REFERENCE") if estimate else "MISSING",
+                "routes": wallet.get("wallet_coverage"),
+                "scope": wallet.get("scope"),
+                "wallet_runs": [(wallet.get(k) or {}).get("run_id") for k in ("opening", "closing")],
+                "rejection": wallet.get("bridge_issue"),
+                "pending_ny": "NY_ACTIVITY_PENDING" in (estimate.get("assumptions") or []),
+            }
+        if not all(receipt["ready"].values()) and local.hour >= 5 and not target:
+            LOG.error("RETURN_CLOSURE_INCOMPLETE cutoff=%s window=%s action=%s missing=%s", cutoff,
+                      target or cutoff, action, sorted(k for k, v in receipt["ready"].items() if not v))
     LOG.warning("RETURN_CLOSURE %s", json.dumps(receipt, sort_keys=True, separators=(",", ":")))
 
 
@@ -288,7 +305,10 @@ def run(database, contract, *, now=None, recovery=False):
         return {}
     if cutoff < date.fromisoformat(config["auto_daily_html_first_cutoff"]):
         return {}
-    if late:
+    if late or (recovery and elapsed > MISSED_CHECK):
+        # A restart after the deadline re-reads local evidence through the
+        # original parent/coverage gate. Never collect, fabricate a missed
+        # first edition, or publish an extra weekly book on this path.
         return _late_windows(database, contract, pid, config, cutoff, read_report_inputs)
     if rescue and elapsed >= DEADLINE and local.weekday() != 6:
         with closing(ReportWorkflow(config["root"], pid, DEFAULT_QUOTA)) as service:
@@ -399,7 +419,7 @@ def register_scheduler(scheduler, database, contract):
 
     def recovery_window(stamp):
         minutes = stamp.hour * 60 + stamp.minute
-        return DEGRADE_AT <= minutes < LATE_SLOTS[0][0] * 60 + LATE_SLOTS[0][1]
+        return minutes >= DEGRADE_AT
 
     def execute():
         now = datetime.now(BJT)
