@@ -201,3 +201,32 @@ def test_restart_closes_only_current_draft_and_preserves_deadline(monkeypatch, t
         assert service.latest("investment", stamp.date())["revision"] == 1
         assert not service.latest("investment", stamp.date(), formal_only=True)
         assert not service.latest("wealth", stamp.date())
+
+
+def test_after_deadline_boot_uses_only_existing_late_reader(monkeypatch, tmp_path):
+    from apscheduler.schedulers.background import BackgroundScheduler
+    import app.shared_sqlite as shared
+
+    startup = datetime(2027, 1, 1, 8, 45, tzinfo=job.BJT)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return startup.astimezone(tz)
+
+    monkeypatch.setattr(job, "datetime", Clock)
+    monkeypatch.setattr(shared, "load_contract", lambda _: {"portfolio_id":1})
+    monkeypatch.setattr(job, "read_config", lambda *_: dict(root=str(tmp_path), enable_writes=True,
+                                                            auto_daily_html_first_cutoff="2026-12-01"))
+    collect, late = Mock(), Mock(return_value={"day":"REUSED"})
+    monkeypatch.setattr(job, "_collect_activity", collect)
+    monkeypatch.setattr(job, "_late_windows", late)
+    scheduler = BackgroundScheduler()
+    job.register_scheduler(scheduler, None, tmp_path / "contract")
+    task, = scheduler.get_jobs()
+    assert task.next_run_time == startup
+    task.func()
+    late.assert_called_once()
+    assert late.call_args.args[4] == startup.date()
+    collect.assert_not_called()
+    slot = startup.replace(hour=23, minute=35)
+    assert task.trigger.get_next_fire_time(None, slot-timedelta(seconds=1)) == slot

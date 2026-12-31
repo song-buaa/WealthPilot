@@ -190,7 +190,7 @@ def _scope_funding(window, start, end, ref):
 
 def _terminal_segment(folder, book, period):
     # A one-day page set may be adjacent to yesterday's rolling file. Never
-    # concatenate overlaps, carry deposits forward or merge other route types.
+    # merge active adjacent pages without a per-segment funding check.
     if not folder or period.start >= period.end-DAY:
         return None
     from .spot_wallet_archive import read_wallet_window as read_span
@@ -212,6 +212,13 @@ def _funding(folder, book, period, reference):
     window = read_wallet_window(folder, book, period.start, period.end)
     if window:
         return _scope_funding(window, period.start, period.end, reference)
+    # A rolling 29-day page can drop the first day of a still-active month.
+    # Require the original owner-bound pages, not the digest alone.
+    if folder and reference.get("wallet_coverage") == "ALLOWED_ROUTES_COMPLETE_WINDOW_ONLY":
+        from .spot_wallet_archive import read_reference_window
+        joined = read_reference_window(folder, book, period.start, period.end)
+        if joined and joined.get("segment_refs"):
+            return _scope_funding(joined, period.start, period.end, reference)
     segments = _terminal_segment(folder, book, period)
     if segments:
         head, tail, split = segments
@@ -326,7 +333,22 @@ def combined_reference(session, pid, native, book, period, events, rates, folder
         if session is not None:
             cuts = [_registered_cut(session, pid, native, ref[side], day)
                     for side, day in (("opening", period.start), ("closing", period.end))]
-            registered = _registered_marks(ref, cuts, sum((D(leg["native_amount"]) for leg in legs), ZERO), legs)
+            # Both signed runs still contain independently priced Spot/Earn
+            # units across a wallet-directory upgrade. A partial scope needs
+            # full route pages and the same exact native bridge on both cuts.
+            if (any(cuts) and not all(cuts) and ref.get("wallet_coverage") == "ALLOWED_ROUTES_COMPLETE_WINDOW_ONLY"
+                    and funding.get("evidence_sha256") in ref["evidence_refs"]
+                    and all(ref[side].get("wallet_cut", {}).get("scope") ==
+                            ("REGISTERED_WALLETS" if cut else "SPOT_FLEXIBLE_ONLY")
+                            for side, cut in zip(("opening", "closing"), cuts, strict=True))):
+                ref["scope"] = "SPOT_AND_BOUND_FLEXIBLE_ONLY"
+                ref["wallet_scope_status"] = "DERIVATIVE_EQUITY_UNOBSERVED_AT_ONE_CUT"
+                ref["limits"] = sorted(set(ref["limits"]) | {
+                    "REGISTERED_SCOPE_CHANGED", "UM_NET_EQUITY_OUTSIDE_COMMON_SCOPE"})
+                ref["registered_observation_sides"] = [
+                    side for side, cut in zip(("opening", "closing"), cuts, strict=True) if cut is not None]
+            else:
+                registered = _registered_marks(ref, cuts, sum((D(leg["native_amount"]) for leg in legs), ZERO), legs)
         scope_flows = []
         if legs:
             # This leg closes the native Spot balance. Only the wider paired
@@ -380,6 +402,8 @@ def combined_reference(session, pid, native, book, period, events, rates, folder
             caveat = "另有独立产品申购，实扣和权益未证；仅估现货及已核活期，假设其他产品无遗漏净本金。"
         if any(a.get("spot_dividends_paid") for a in ref["activity"].values()):
             caveat += "已证活动派付计一次，再申购不另计收益。"
+        if ref.get("registered_observation_sides"):
+            caveat += "登记范围跨端变化，仅比较两端共同现货和已核活期，合约钱包及其损益待核。"
         if registered:
             row = Row(SOURCE, before.amount, after.amount, flows,
                       "两端同户登记钱包按原币底层计一次，现货与合约互划不计本金，合约按净权益；"

@@ -397,7 +397,8 @@ def _legs(events, lower, upper):
 
 
 def _position(session, pid, native, book, doc, day, candles):
-    ref, meta = _reference(session, pid, native, book, doc, day)
+    from .wallet_cut import wallet_cut
+    ref, meta, cut = wallet_cut(session, pid, native, book, doc, day, _reference)
     clock = _instant(ref["observed_at"])
     inventory = _inventory(meta)
     held = {receipt_candidate(key) for key, qty in inventory.items() if qty and key.startswith("LD")}
@@ -430,6 +431,8 @@ def _position(session, pid, native, book, doc, day, candles):
                   btc_price_usdt=price, price_as_of=stamp, price_basis=basis, fx_rate_cny_per_usdt=str(fx["rate"]),
                   fx_basis=ref["fx_basis"], receipts_excluded=True, execution_status=history.get("status"),
                   terminal_page=history.get("terminal_page") is True)
+    if cut:
+        result["wallet_cut"] = cut
     # If _reference selected the Cron corroboration, it already checked same
     # Spot inventory within one hour. Use its distinct observation timestamp.
     _require(set(ref.get("unpriced_receipts", {})) == {"LD"+asset for asset in held})
@@ -667,7 +670,9 @@ def read_evidence(session, pid, native, book, period, *, folder, boundaries=None
     try:
         return _evidence(session, pid, native, book, period, folder, boundaries)
     except _INVALID as exc:
-        reason = str(exc) if str(exc) in {"BINANCE_FLEXIBLE_POSITION_HISTORY_NOT_COVERED"} else (
+        reason = str(exc) if str(exc) in {
+            "BINANCE_FLEXIBLE_POSITION_HISTORY_NOT_COVERED", "BINANCE_WALLET_CUT_UNVERIFIED",
+            "BINANCE_FLEXIBLE_BOUNDARY_OBSERVATION_MISSING", "BINANCE_BOUNDARY_ACCOUNT_UNVERIFIED"} else (
             "ENDPOINT_CLOCK_OWNER_PRODUCT_OR_LEDGER_UNVERIFIED")
         return dict(qualification="PARTIAL", principal_qualified=False, account_gain=None,
                     limits=[reason])
