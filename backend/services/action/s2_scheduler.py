@@ -134,6 +134,10 @@ def run_cycle(factory, owner, venue, *, clock, enabled, input_at, restore, quali
             )
         except (OSError, ValueError, TypeError, ArithmeticError, KeyError):
             state = "QUERY_ONLY_ALERT"
+        if (state in {"QUERY_ONLY_ALERT","RECONCILE_ALERT"}
+                and any(r["action"] in {"STOP","TAKE"} and r["intent"]["sample_id"] == sample
+                        and r["state"] not in FINAL for r in existing)):
+            status("S2_PROTECTION_RECONCILIATION_BLOCKED")
         status(state)
         new_risk_blocked |= state not in {"PROTECTED", "WORKING"}
     # Service other owned positions before supplementary account reads.

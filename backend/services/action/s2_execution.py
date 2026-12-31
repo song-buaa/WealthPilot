@@ -21,7 +21,7 @@ CLOSE = ("STOP", "TAKE", "EXIT")
 OPS = {*FLOW, *CLOSE, "ENTRY", "CANCEL_ENTRY", "CANCEL_PROTECTION"}
 TERMINAL = {"FILLED", "CANCELED", "EXPIRED", "REJECTED"}
 OPEN = {"NEW", "PARTIALLY_FILLED"}
-FINAL = {"RECONCILED", "EXPIRED_UNSENT", "NATIVE_REJECTION", "ZERO_FILL", "R05_LOCAL_RISK_RETIRED"}
+FINAL = {"RECONCILED", "EXPIRED_UNSENT", "NATIVE_REJECTION", "ZERO_FILL", "R05_LOCAL_RISK_RETIRED", "R07_RISK_ONLY"}
 
 
 def ledger(session, owner):
@@ -30,6 +30,10 @@ def ledger(session, owner):
         row = json.loads(log.payload)
         if row["owner"] == owner:
             rows[row["key"]] = row
+    if any(row["state"]=="R07_RISK_ONLY" for row in rows.values()) and not any(
+            row["state"]=="R07_LATE_EVIDENCE" for row in rows.values()):
+        from .s2_protection_case import validate_pair
+        validate_pair(rows, owner)
     return rows
 
 
@@ -62,6 +66,8 @@ def claim(factory, owner, intent, action, *, now, recheck, _fenced=False, reserv
     with factory() as session:
         session.execute(text("BEGIN IMMEDIATE"))
         prior = ledger(session, owner)
+        if action == "ENTRY" and any(item["state"]== "R07_LATE_EVIDENCE" for item in prior.values()):
+            raise ValueError("S2_LATE_PARENT_REVIEW_REQUIRED")
         if key in prior:
             if prior[key]["intent"] != intent:
                 raise ValueError("S2_INTENT_CONFLICT")

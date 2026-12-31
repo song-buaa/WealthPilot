@@ -204,7 +204,7 @@ class Heartbeat:
                 transition(data, {event:at}, at)
                 positions.add(asset)
             elif (asset in positions and entries and all(r["state"] in FINAL for r in entries)
-                  and any(r["state"]=="RECONCILED" for r in entries)):
+                  and any(r["state"] in {"RECONCILED","R07_RISK_ONLY"} for r in entries)):
                 transition(data, {}, at, clear={event})
                 positions.discard(asset)
         observations, self.protection_checks = self.protection_checks, {}
@@ -234,8 +234,15 @@ class Heartbeat:
                 positions.discard(asset)
         data["protection_observations"]=notes
         self.seen_fill.clear()
+        # A local slot release is never a native rejection or a strategy stop.
+        verified_exit = [r for r in book.values() if r["action"]=="STOP"
+                         and r["state"]=="R07_RISK_ONLY"]
+        if verified_exit:
+            review = verified_exit[0]["review"]
+            data["external_exit_review"] = dict(at=review["recorded_at"], original_dispatch="UNKNOWN",
+                                                native_terminal="UNKNOWN", local_risk="RETIRED")
         data["live_positions"] = sorted(positions)
-        if any(r["state"]=="R05_LATE_EVIDENCE" for r in active):
+        if any(r["state"] in {"R05_LATE_EVIDENCE","R07_LATE_EVIDENCE"} for r in active):
             faults[DANGER]=at
         unresolved = [r for r in active if r["state"] == "CLAIMED"]
         # Preserve the original UNKNOWN and budget lock. A protection request

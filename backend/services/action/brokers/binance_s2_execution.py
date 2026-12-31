@@ -25,13 +25,15 @@ class S2NativeExecution:
         self.transport = transport
         self._next_proof = 0
 
-    def _request(self, method, path, params, *, authorize=None, result_type=dict):
+    def _request(self, method, path, params, *, authorize=None, result_type=dict, _stage=None):
         if not self.config.https_connect_port:
             raise ValueError("S2_NO_APPROVED_EGRESS")
         # Do not spend the signed request lifetime on the independent
         # on-host proof. Never modify the original 2s evidence deadline.
         protected = method == "POST" and path == ALGO
         if protected:
+            if _stage is not None:
+                _stage[:] = ["LOCAL_PROOF"]
             started = self.clock()
             try:
                 permitted = authorize is not None and authorize() is True
@@ -56,6 +58,8 @@ class S2NativeExecution:
         if not protected and authorize is not None and not authorize():
             raise ValueError("S2_EXECUTION_REVOKED")
         try:
+            if protected and _stage is not None:
+                _stage[:] = ["TRANSPORT_UNKNOWN"]
             status, response_headers, payload = self.transport(self.config, method, path, query, headers)
             if method == "GET" and status in (418, 429):
                 # A throttled read is not negative evidence, even with an empty body.
@@ -83,6 +87,9 @@ class S2NativeExecution:
             code = result.get("code") if isinstance(result,dict) else None
             category = {-1021:"CLOCK", -2021:"TRIGGER", -1111:"PRECISION",
                         -4061:"MODE", -2015:"PERMISSION", -4130:"CONFLICT"}.get(code,"UNKNOWN") if type(code) is int else "UNKNOWN"
+            if (_stage is not None and category != "UNKNOWN" and status in (400,401,403)
+                    and "algoId" not in result and "clientAlgoId" not in result):
+                _stage[:] = ["NATIVE_ERROR_"+category]
             LOG.error("component=s2_wire code=PROTECTION_SUBMISSION_%s",category)
         if (status == 400 and path == ALGO and method == "GET" and type(result) is dict
                 and type(result.get("code")) is int and result["code"] == -2013
@@ -268,6 +275,14 @@ class S2NativeExecution:
         if row is None:
             return "QUERY_ONLY"
         method, path, params = command(row)
+        # A diagnostic is not a venue terminal state. Never discard an ambiguous claim.
+        stage = ["LOCAL_BEFORE_WIRE"]
+        def note():
+            if action not in {"STOP","TAKE"}:
+                return
+            from ..s2_protection_case import record_wire
+            record_wire(factory,owner,row,stage[0],self.clock())
+
         try:
             dispatch_time = []
             local_veto = False
@@ -281,12 +296,15 @@ class S2NativeExecution:
                 local_veto = permitted is False
                 return permitted
 
-            receipt = self._request(method, path, params, authorize=handoff)
+            options = {"_stage":stage} if action in {"STOP","TAKE"} else {}
+            receipt = self._request(method, path, params, authorize=handoff, **options)
+            stage[:] = ["RECEIPT_UNVERIFIED"]
             native_id = self._match(row, receipt, path)
             if action in {"STOP","TAKE"}:
                 from ..s2_protection_review import check_parent
                 check_parent(row, receipt)
         except NativeReadError as err:
+            note()
             if fenced and err.reason.startswith("VALIDATION_"):
                 finish(factory, owner, row | dict(dispatch="IN_FLIGHT",dispatch_at=dispatch_time[0]),
                        "NATIVE_REJECTION", dict(reason=err.reason, at=self.clock()))
@@ -294,6 +312,7 @@ class S2NativeExecution:
             return "QUERY_ONLY_ALERT"
         except (ConnectionError, ValueError, TypeError, ArithmeticError, LookupError):
             if action in {"STOP","TAKE"}:
+                note()
                 LOG.error("component=s2_wire code=PROTECTION_RECEIPT_UNVERIFIED")
             return "S2_ENTRY_REJECTED" if local_veto else "QUERY_ONLY_ALERT"
         observe_result(

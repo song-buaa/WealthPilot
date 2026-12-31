@@ -290,6 +290,12 @@ def summarize(batch, now, stale):
         order = "开仓已有成交证据，止损仍在只读查证。" if positions & set(view["stops"]) else "保护结果待核，持仓以交易所为准。"
         risk = "新增风险已阻断，未确认的止损不能作为有效保护。"
         action = "请本人立即核对币安合约持仓、条件委托及止损；系统不会重发未决请求。"
+    if protection and not view.get("stops") and positions:
+        title = "保护复核失败，新增已暂停"
+        facts.append("、".join(sorted(positions))+" 上次已证空头，当前止损或止盈覆盖不足或结果未确认。")
+        order = "请按风险未受控处理。原请求只核查，不重复下单。"
+        risk = "浮亏可能继续扩大，禁止增加仓位。"
+        action = "请立即处理已告警的风险；系统继续只读核对未决，勿重复下单。"
     if protection and view.get("exposed"):
         title="紧急：空头持仓未见有效保护"
         facts=["、".join(view["exposed"])+" 交易所仍有做空持仓，未见有效止损委托。"]

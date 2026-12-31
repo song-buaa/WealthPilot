@@ -65,8 +65,12 @@ def private_services(factory, owner, readers, *, clock, batch_read, position_rea
     def restore(scope, row, at):
         if scope != bound or row["owner"] != bound or row["intent"].get("funding_mode") != MANUAL_PREFUND:
             raise ValueError("S2_SCOPE_MISMATCH")
-        snap = position_read(scope.copy(), row["key"])
-        lot = release.contract_step(scope.copy(), row["intent"]["asset"], at)
+        from concurrent.futures import ThreadPoolExecutor
+        # Public grid and attributed observations are independent read-only inputs.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            rule = pool.submit(release.contract_step, scope.copy(), row["intent"]["asset"], at)
+            snap = position_read(scope.copy(), row["key"])
+            lot = rule.result()
         if (lot["owner"] != bound or lot["asset"] != row["intent"]["asset"]
                 or lot["method"] != METHOD or lot["complete"] is not True
                 or type(lot["observed_at"]) is not int or not 0 <= clock()-lot["observed_at"] <= 2000):
