@@ -119,7 +119,7 @@ def _last_statement_before_gap(folder, owner, first, start, end, rows):
     return anchor, statement
 
 
-def _bridge(period, first, last, events, book, statements, closed_tail):
+def _bridge(period, first, last, events, book, statements, closed_tail, *, matched_executions=False):
     # Book dates are NY labels. Only event clocks can assign a leg to the BJT day.
     opened = datetime.fromisoformat(first.observed_at).replace(tzinfo=timezone.utc)
     closed = datetime.fromisoformat(last.observed_at).replace(tzinfo=timezone.utc)
@@ -138,9 +138,16 @@ def _bridge(period, first, last, events, book, statements, closed_tail):
         return None
     positions, cash, entries, seen = dict(first.positions), defaultdict(D, first.cash), [], set()
     earlier, later = first.mark.instruments, last.mark.instruments
-    if (not earlier or not later or set(earlier) != set(later) or set(earlier) != set(positions)
+    if (not earlier or not later or set(earlier) != set(positions)
+            or (not matched_executions and set(earlier) != set(later))
+            or set(later) != set(last.positions)
             or any((earlier[k].identity, earlier[k].currency) != (later[k].identity, later[k].currency)
-                   for k in earlier)):
+                   for k in earlier if k in later)):
+        return None
+    # Only signed, individually verified executions may change the universe.
+    identities = {k: v.identity for k, v in {**earlier, **later}.items()}
+    if (matched_executions and (len(set(identities.values())) != len(identities) or not all(identities.values())
+            or not (set(earlier) ^ set(later)) <= {e.instrument_ref for e in events})):
         return None
     for statement in statements:
         for tag, detail in (("Trades", "Trade"), ("CashTransactions", "CashTransaction")):
@@ -163,9 +170,9 @@ def _bridge(period, first, last, events, book, statements, closed_tail):
                     ref = _opaque("IBKR", book.account_ref, item.get("ibExecID"))
                     e = executions.pop(ref, None)
                     if (not item.get("ibExecID") or not e or e.event_at != stamp or e.currency != ccy or
-                            e.business_date != stamp.astimezone(BJT).date() or e.instrument_ref not in earlier
-                            or earlier[e.instrument_ref].identity != item.get("conid")
-                            or earlier[e.instrument_ref].currency != ccy or e.direction not in ("BUY", "SELL")
+                            e.business_date != stamp.astimezone(BJT).date() or e.instrument_ref not in identities
+                            or identities[e.instrument_ref] != item.get("conid")
+                            or (earlier.get(e.instrument_ref) or later[e.instrument_ref]).currency != ccy or e.direction not in ("BUY", "SELL")
                             or item.get("buySell") != e.direction or item.get("levelOfDetail") != "EXECUTION"
                             or item.get("assetCategory") != "STK" or item.get("transactionType") != "ExchTrade"
                             or item.get("origTradeID") not in ("", "0", None)
@@ -177,11 +184,16 @@ def _bridge(period, first, last, events, book, statements, closed_tail):
                     fee = D(number(item.get("ibCommission")))
                     if (not qty or abs(qty) != e.quantity or (qty > 0) != (e.direction == "BUY")
                             or -qty*D(number(item.get("tradePrice"), positive=True)) != gross
-                            or abs(gross) != e.native_amount or fee > 0 or -fee != e.commission
+                            or fee > 0 or -fee != e.commission
+                            or (gross if matched_executions else abs(gross)) != e.native_amount
                             or e.taxes != 0 or D(number(item.get("taxes"))) != 0
                             or gross+fee != D(number(item.get("netCash")))):
                         return None
-                    positions[e.instrument_ref] += qty
+                    positions[e.instrument_ref] = positions.get(e.instrument_ref, D(0)) + qty
+                    if matched_executions and positions[e.instrument_ref] < 0:
+                        return None
+                    if matched_executions and not positions[e.instrument_ref]:
+                        del positions[e.instrument_ref]
                     amounts = [("SALE_CREDIT" if gross > 0 else "BUY_DEBIT", gross), ("FEE", fee)]
                 else:
                     kind = {"Dividends": "DIVIDEND", "Withholding Tax": "TAX"}.get(item.get("type"))
@@ -422,6 +434,11 @@ def ibkr_activity_row(session, pid, folder, owner, period, first, last, events, 
         if end-start != DAY or len(rows) != sum(start <= x.day <= end for x in book.daily):
             return None
         closed_tail = end not in rows
+        if events and closed_tail and start in rows and not _closed_tail(end, last, start):
+            if any(x.day >= end for x in book.daily):
+                return None
+            from .ibkr_execution_tail import session_executions
+            return session_executions(session, pid, folder, owner, period, first, last, rows[start], events, activity)
         if not events and ((closed_tail and not _closed_tail(end, last, start))
                            or (not closed_tail and
                                (rows[end].flow > 0 or start in rows and rows[start].flow > 0))):
@@ -445,7 +462,8 @@ def ibkr_activity_row(session, pid, folder, owner, period, first, last, events, 
         reports.extend(_statement(folder, owner, rows[day]) for day in sorted(rows))
         if anchor:
             rows[anchor.day] = anchor
-        lines = _bridge(period, first, last, events, book, reports, closed_tail)
+        lines = _bridge(period, first, last, events, book, reports, closed_tail,
+                        matched_executions=bool(events and not closed_tail and set(first.positions) != set(last.positions)))
         if lines is None:
             return None
         flags = ("BROKER_NET_LIQUIDATION_BJT_OBSERVATION", "NEAR_BOUNDARY_OBSERVATION_NOT_EFFECTIVE_AT_CUTOFF",
@@ -469,15 +487,15 @@ def ibkr_activity_row(session, pid, folder, owner, period, first, last, events, 
         return None
 
 
-def _pending_cash_runs(session, pid, native, period, first, last):
+def _pending_cash_runs(session, pid, native, period, first, last, *, executions=(), book=None):
     """Read already retained API evidence only. The Gateway scope is narrower than Flex."""
     import json
     from services.broker_sync.models import PositionSnapshotRun as Run
     from .decision_snapshot import _observe
     if (not first.near_boundary or not first.cash or not last.cash
-            or first.positions != last.positions or first.mark.evidence_refs == last.mark.evidence_refs
+            or (not executions and first.positions != last.positions) or first.mark.evidence_refs == last.mark.evidence_refs
             or first.run_id == last.run_id
-            or not first.positions or _identity_map(first) != _identity_map(last)
+            or not first.positions or (not executions and _identity_map(first) != _identity_map(last))
             or not utc(period.start) <= datetime.fromisoformat(first.observed_at)
             or datetime.fromisoformat(last.observed_at) < utc(period.end)):
         return None
@@ -490,9 +508,17 @@ def _pending_cash_runs(session, pid, native, period, first, last):
     from services.broker_sync.snowball.midnight import PUBLICATION_WINDOW
     endpoint_proofs = set()
     marks = []
+    pending = {e.source_event_id: e for e in executions}
     for run in runs:
-        query = json.loads(run.context_json)["history_query"]
-        if (query["status"] != "completed_empty" or query["scope"] != "current_gateway_visible_executions"
+        metadata = json.loads(run.context_json)
+        query = metadata["history_query"]
+        if query["status"] == "completed_with_events" and pending:
+            from .ibkr_execution_tail import consumes_history
+            batch = metadata.get("history_import_id")
+            if (not isinstance(batch, str) or not batch.strip() or batch != query.get("import_id")
+                    or not consumes_history(session, query, pending, run, book)):
+                return None
+        elif (query["status"] != "completed_empty" or query["scope"] != "current_gateway_visible_executions"
                 or query["exec_details_end"] is not True or query["persistence_status"] != "no_events"
                 or any(query[k] != 0 for k in ("queried_count", "excluded_fx_count", "unprocessed_count",
                                                "failed_or_conflict_count"))):
@@ -517,9 +543,11 @@ def _pending_cash_runs(session, pid, native, period, first, last):
         proof = sha256(run.context_json.encode()).hexdigest()
         mid = _observe(session, "IBKR", run, period.end, proof, None, retained=False)
         if (not mid or not mid.net_value_certified or not utc(period.start) < run.finished_at < utc(period.end)
-                or _identity_map(mid) != _identity_map(first)):
+                or (not executions and _identity_map(mid) != _identity_map(first))):
             return None
         marks.append(mid)
+    if pending:
+        return None
     return marks, endpoint_proofs
 
 
