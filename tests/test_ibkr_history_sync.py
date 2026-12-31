@@ -402,7 +402,7 @@ def test_confirmation_missing_kind_scope_or_valid_execution_never_becomes_empty(
 @pytest.mark.parametrize("scenario", [
     "no_gap", "gateway_explains", "durable_explains", "ambiguous_edge", "different_dates", "activity_covers",
     "corporate_action", "confirmed", "rate_limit", "pending", "network", "conflict", "retry",
-    "old_baseline", "malformed_baseline", "preview_conflict",
+    "old_baseline", "malformed_baseline", "preview_conflict", "opening_gap", "opening_exact", "no_opening_proof",
 ])
 def test_confirmation_is_bounded_and_optional_in_normal_account_sync(sync, monkeypatch, tmp_path, scenario):
     from datetime import date, datetime, timezone
@@ -471,10 +471,17 @@ def test_confirmation_is_bounded_and_optional_in_normal_account_sync(sync, monke
             old = next(row for row in db.get(PositionSnapshotRun, before).snapshots if row.symbol == "NVDA:US")
             old.raw_data_json = "{"
             db.commit()
+    if scenario in {"opening_gap", "opening_exact", "no_opening_proof"}:
+        with sync.db() as session:
+            original = session.get(PositionSnapshotRun, before)
+            session.delete(next(row for row in original.snapshots if row.symbol == "NVDA:US"))
+            session.commit()
     if scenario != "no_gap":
         sync.state.quantity = 5
-    if scenario in {"gateway_explains", "durable_explains", "ambiguous_edge", "conflict", "retry", "preview_conflict"}:
+    if scenario in {"gateway_explains", "durable_explains", "ambiguous_edge", "conflict", "retry", "preview_conflict", "opening_gap", "opening_exact"}:
         shares = 3 if scenario in {"gateway_explains", "durable_explains", "ambiguous_edge", "preview_conflict"} else 1
+        if scenario == "opening_exact":
+            shares = 5
         hour_minute = "09:00:00" if scenario == "ambiguous_edge" else "10:30:00"
         h, m, _ = hour_minute.split(":")
         sync.state.fills = [fill("same-day.01", shares=shares, price=11,
@@ -526,7 +533,7 @@ def test_confirmation_is_bounded_and_optional_in_normal_account_sync(sync, monke
         proof = json.loads(run.context_json)["trade_confirmation_query"]
         assert run.status == "success"
         assert db.query(Position).filter_by(symbol="NVDA:US").one().quantity == sync.state.quantity
-        needs_request = scenario in {"confirmed", "rate_limit", "pending", "network", "conflict", "retry"}
+        needs_request = scenario in {"opening_gap", "confirmed", "rate_limit", "pending", "network", "conflict", "retry"}
         assert [c[0] for c in calls].count("102") == int(needs_request)
         assert proof["attempted"] == needs_request
         if scenario in {"confirmed", "retry"}:

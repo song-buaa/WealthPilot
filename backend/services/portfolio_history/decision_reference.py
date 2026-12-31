@@ -252,20 +252,23 @@ def _portfolio_reference(accounts, period, rows, raw, *, scenario_rates=None):
         estimate = account.get("conditional_estimate")
         gain = (estimate or {}).get("performance", {}).get("net_investment_gain", {})
         if (estimate and estimate["source_coverage"] == "BOUND_ACCOUNT"
+                and not (account.get("flexible_reference") or {}).get("registered_observation_sides")
                 and gain.get("value") is not None and gain.get("status") == "ESTIMATED"):
             included.append({"source": source, "value": gain["value"], "qualification": "CONDITIONAL_ESTIMATE"})
         elif source == "CMB_CHAOCHAOBAO" and account.get("bank_approximation") and not account.get("scope_limitation"):
             included.append({"source": source, "value": "0", "qualification": "PO_APPROVED_ZERO_RETURN_APPROXIMATION"})
         else:
             excluded.append({"source": source, "reason": account.get("reason") or "CNY_RETURN_OR_PRINCIPAL_UNPROVEN"})
-    full = _full_portfolio(period, rows, raw)
+    partial_wallet = any((account.get("flexible_reference") or {}).get("registered_observation_sides")
+                         for account in accounts)
+    full = None if partial_wallet else _full_portfolio(period, rows, raw)
     has_measured_estimate = any(row["qualification"] == "CONDITIONAL_ESTIMATE" for row in included)
     all_account_estimates = (len(included) == len(SOURCES)
                              and all(row['qualification'] == 'CONDITIONAL_ESTIMATE' for row in included))
     account_sum = sum((Decimal(row['value']) for row in included), Decimal(0)) if all_account_estimates else None
     portfolio_gain = full.net_investment_gain.value if full else None
     scenario = None
-    if full is None and scenario_rates is not None and not any(NATIVE_BRIDGE in row.assumptions for row in rows):
+    if full is None and not partial_wallet and scenario_rates is not None and not any(NATIVE_BRIDGE in row.assumptions for row in rows):
         try:
             if not any(NATIVE_BRIDGE in row.assumptions for row in rows):
                 scenario = external_flow_scenario(period, rows, raw, scenario_rates)
@@ -587,6 +590,7 @@ def project(session, pid, folder, result):
                 session, pid, *owners['BINANCE_SPOT'], period, raw.events, rates, folder,
                 (spot_start, spot_end))
             if (bridge_row and (flexible or {}).get("registered_wallets_consumed") is not True
+                    and not (flexible or {}).get("registered_observation_sides")
                     and any(wallet.get(side, {}).get("registered_wallets_observed")
                             for side in ("opening", "closing"))):
                 # Keep the observation as evidence; do not substitute the

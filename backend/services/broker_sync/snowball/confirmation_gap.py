@@ -81,12 +81,15 @@ def confirmation_gap(session, baseline, positions, gateway, flex, zone):
     if not before < after or upper - lower > timedelta(hours=36):
         return None, "IBKR_CONFIRMATION_WINDOW_UNKNOWN"
 
-    # A new/removed instrument or a changed listing can reflect transfers, splits
-    # or identity changes. Restrict triggers to a continuing stable listing.
+    # Continuing instruments require stable listing identity. New listings
+    # also need an independently observed buy before looking for a shortfall.
     changes = {key: new[key][3] - old[key][3] for key in old.keys() & new.keys()
                if old[key][:3] == new[key][:3] and old[key][3] != new[key][3]}
     unknown_inventory = old.keys() != new.keys() or any(old[k][:3] != new[k][:3] for k in old.keys() & new.keys())
-    if not changes:
+    # An additional listing alone proves nothing. Include it in the
+    # same-account read only to check a visible, independently timed fill.
+    additions = new.keys() - old.keys()
+    if not changes and not additions:
         reason = "IBKR_CONFIRMATION_INVENTORY_CHANGE_UNKNOWN" if unknown_inventory else "IBKR_CONFIRMATION_NO_QUANTITY_CHANGE"
         return None, reason
     correction = "HISTORY_CORRECTION_REQUIRES_REVIEW"
@@ -95,12 +98,23 @@ def confirmation_gap(session, baseline, positions, gateway, flex, zone):
         return None, "IBKR_CONFIRMATION_NON_TRADE_CHANGE_UNKNOWN"
     durable = session.query(HistoryEvent.payload_json).filter_by(portfolio_id=baseline.portfolio_id,
         broker="ibkr", account_id=baseline.account_id, kind="EXECUTION").filter(
-        HistoryEvent.instrument_key.in_(changes),
+        HistoryEvent.instrument_key.in_(changes.keys() | additions),
         HistoryEvent.executed_at >= lower.isoformat(), HistoryEvent.executed_at <= upper.isoformat()
     ).limit(MAX_EVENTS + 1).all()
     if len(durable) > MAX_EVENTS:
         return None, "IBKR_CONFIRMATION_HISTORY_LIMIT"
     events = [json.loads(row[0]) for row in durable] + gateway.events + flex.events
+    for key in additions:
+        if (new[key][3] <= 0 or any(old[k][0] == new[key][0] for k in old)
+                or any(new[k][0] == new[key][0] for k in new if k != key)):
+            continue
+        if any(e.get("instrument_key") == key and e.get("kind") == "EXECUTION"
+               and e.get("side") == "BUY" and e.get("symbol") == new[key][0]
+               and before < datetime.fromisoformat(e["executed_at"]) < after
+               for e in events):
+            changes[key] = new[key][3]
+    if not changes:
+        return None, "IBKR_CONFIRMATION_INVENTORY_CHANGE_UNKNOWN"
     # A mismatched source currency cannot explain a quantity change.
     inconsistent = {e["instrument_key"] for e in events if e["instrument_key"] in changes
                     and e["currency"] != new[e["instrument_key"]][1]}
