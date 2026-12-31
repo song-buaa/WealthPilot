@@ -99,4 +99,9 @@ def exposure(client, book, owner, stop):
     require(len(seen)==len(trades) and max(x["time"] for x in trades if x["side"]=="SELL")
             < min(x["time"] for x in trades if x["side"]=="BUY"))
     require(cut()==0 and 0<=client.clock()-start<=10_000)
+    # Project the two already matched fills only after the second zero-risk cut.
+    # No extra requests. No promotion to a native stop execution.
+    from .s2_owner_notice import capture
+    for ticket,kind in ((entry,"ENTRY"),(close,"EXTERNAL")):
+        capture(root["intent"]["asset"],kind,ticket,[t for t in trades if t["orderId"]==ticket["orderId"]])
     return "EXTERNAL_FLAT"

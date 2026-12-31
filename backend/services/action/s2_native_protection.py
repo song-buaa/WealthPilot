@@ -20,12 +20,17 @@ def _read_leg(client, factory, owner, leg):
         if (order["type"] != "LIMIT" or order["timeInForce"] != "GTC"
                 or number(order["price"]) != number(leg["intent"]["entry"])):
             raise ValueError("S2_FOREIGN_LIMIT")
+        from .s2_owner_notice import capture
+        capture(data["asset"], action, order, fills)
         return data | dict(side="SELL", state=order["status"], filled=order["executedQty"],
                            limit_price=leg["intent"]["entry"], quantity=order["origQty"],
                            first_fill=min((f["time"] for f in fills), default=None))
     if action not in {"STOP", "TAKE"}:
         raise ValueError("S2_RESTORE_NEEDS_EXIT_HISTORY")
     parent, child, fills = client.protection_trades(factory, owner, key)
+    if child is not None and fills:
+        from .s2_owner_notice import capture
+        capture(data["asset"], action, child, fills)
     if child is not None or fills or parent["algoStatus"] != "NEW":
         raise ValueError("S2_RESTORE_PROTECTION_TRIGGERED")
     if (parent.get("closePosition") is not False or parent.get("priceProtect") is not False
