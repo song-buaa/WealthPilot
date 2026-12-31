@@ -162,7 +162,7 @@ def test_verified_native_activity_is_not_an_external_deposit(monkeypatch, error)
                              unrealized_pnl="0", observed_at=v["observed_at"]))
     movement = {"type":"MAIN_FUNDING"}
     monkeypatch.setattr(bridge, "read_wallet_window", lambda *a: dict(evidence_sha256="a"*64,
-        rows=dict(MAIN_FUNDING=[movement], deposit=[1] if error=="extra" else [])))
+        rows=dict(MAIN_FUNDING=[movement], deposit=[dict(id="old",insertTime=0,completeTime=1)] if error=="extra" else [])))
     def material(*args):
         if error in ("owner","absent"):
             return None
@@ -181,3 +181,27 @@ def test_verified_native_activity_is_not_an_external_deposit(monkeypatch, error)
         assert estimate.flows == () and end.amount-start.amount == D(info["account_gain"])
         assert not estimate.principal_reconciled and info["registered_wallets_consumed"]
         assert decision_attribution.aligned_attribution(estimate,start,end,(),flexible=info)["quality"] == "UNKNOWN"
+
+def test_prior_sealed_routes_are_checked_but_only_same_window_activity_is_consumed():
+    lower = int(bridge.boundary(SPAN.start).timestamp())*1000
+    points = dict(opening=dict(observed_at=(bridge.boundary(SPAN.start)-bridge.DAY/24).isoformat()),
+                  closing=dict(observed_at=(bridge.boundary(SPAN.end)-bridge.DAY/24).isoformat()))
+    funding = dict(timestamp=lower+1000)
+    earlier = dict(tranId=11, timestamp=lower-7200000, type="MAIN_UMFUTURE")
+    rows = dict(MAIN_FUNDING=[funding], MAIN_UMFUTURE=[earlier],
+                deposit=[dict(id="x", insertTime=lower-7500000, completeTime=lower-7200000)])
+    archive = dict(start=(SPAN.start-bridge.DAY).isoformat(), end=SPAN.end.isoformat(), rows=rows)
+    assert bridge._window_routes(archive, points, SPAN) == [funding]
+    assert len(rows) == 3
+    for stamp in (lower-3600000, lower-1, lower, lower+1):
+        earlier["timestamp"] = stamp
+        with pytest.raises(ValueError):
+            bridge._window_routes(archive, points, SPAN)
+    earlier["timestamp"] = lower-7200000
+    rows["deposit"][0]["completeTime"] = lower
+    with pytest.raises(ValueError):
+        bridge._window_routes(archive, points, SPAN)
+    rows["deposit"] = []
+    rows["MAIN_UMFUTURE"].append(earlier.copy())
+    with pytest.raises(ValueError):
+        bridge._window_routes(archive, points, SPAN)

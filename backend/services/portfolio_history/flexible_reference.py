@@ -339,12 +339,29 @@ def _observed_ledger(session, pid, native, book, period, folder, boundaries):
                 external_flows=[]), facts
 
 
+def _window_routes(window, ref, period):
+    """Use verified terminal pages. An earlier, settled leg is outside both clocks."""
+    from .spot_wallet_archive import _activity_index
+
+    routes = dict(window["rows"])
+    funding = routes.pop("MAIN_FUNDING")
+    if any(routes.values()):
+        first = min(boundary(period.start), _instant(ref["opening"]["observed_at"]))
+        last = max(boundary(period.end), _instant(ref["closing"]["observed_at"]))
+        lower, upper = (int(t.timestamp() * 1000) for t in (first, last))
+        # The ordinary activity index excludes unknown routes, bad IDs, duplicate
+        # rows, pending deposits and contradictory clocks across the whole archive.
+        for at, row in _activity_index(dict(window, rows=routes)).values():
+            if row.get("completeTime", at) >= lower and at <= upper:
+                raise ValueError("SPOT_ACTIVITY_ROUTE_CONFLICT")
+    return funding
+
+
 def _closed_activity(ref, facts, folder, book, period):
     """Reject unaccounted routes, unknown principal or unmatched native units."""
     window = read_wallet_window(folder, book, period.start-DAY, period.end)
     if not (window and window["evidence_sha256"] in ref["evidence_refs"]
-            and window["rows"]["MAIN_FUNDING"] == [facts["funding_leg"]]
-            and all(not entries for route, entries in window["rows"].items() if route != "MAIN_FUNDING")):
+            and _window_routes(window, ref, period) == [facts["funding_leg"]]):
         raise ValueError("SPOT_ACTIVITY_ROUTE_CONFLICT")
     for field, key in (("spot", "spot_delta"), ("earn", "flexible_delta")):
         if set(facts[key]) != set(ref["assets"]):
