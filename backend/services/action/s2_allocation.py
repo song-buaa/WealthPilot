@@ -376,7 +376,7 @@ def _dynamic_facts(owner, native, batch, opening, history, inventory, view, proo
     source = batch["history"]
     if (fingerprint(source) != native["history_digest"] or source["owner"] != owner
             or source["start"] != opening["event"]["effective_at"] or source["end"] != at
-            or not 0 < at - source["start"] <= m6_capital.MAX_CHUNK_MS
+            or not m6_capital.verify_history(source["start"], at, source["pages"], source.get("segments"))
             or source["complete"] is not True or source["um_exclusive"] is not True):
         raise ValueError("S2_DYNAMIC_HISTORY_UNQUALIFIED")
     if set(source["pages"]) != {key for key, _, _ in m6_capital._routes()}:

@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 from backend.services.broker_sync.binance.client import (
     BinanceReadonlyClient, connect_spot_transport, connect_usdm_transport, verify_spot_identity,
 )
-from .m6_capital import MAX_CHUNK_MS, collect_interval
+from .m6_capital import collect_history
 from .s2_native_reader import _ROUTES, _require, _project
 from .s2_owner_inputs import FUNDING_WINDOW_MS, _bind, _require_authority
 from .s2_astar import MANUAL_PREFUND, MANUAL_PREFUND_SOURCE, ORDER_OPERATIONS
@@ -39,7 +39,7 @@ def _capture(config, name, clock, start, owner, batch_id, *, window_ms=FUNDING_W
                 unfiltered=True, path=route, sha256=sha256(raw).hexdigest(), body_b64=b64encode(raw).decode())
 
 
-def _history(client, account, opening_at, cut, clock, pool):
+def _history(client, account, opening_at, cut, clock, pool, *, with_segments=False):
     """Authenticate and sync the clock once before the twelve independent GET routes."""
     _require(client.attempts == 1 and client.retry_after is None and 0 <= clock() - cut < FUNDING_WINDOW_MS)
     verify_spot_identity(client.get("/api/v3/account", {"omitZeroBalances":"true"}), account)
@@ -59,7 +59,8 @@ def _history(client, account, opening_at, cut, clock, pool):
                     raise
 
     # No speculative pages, route substitution, retries or cross-cut reuse.
-    return collect_interval(Window(), opening_at, cut, executor=pool)
+    pages, segments = collect_history(Window(), opening_at, cut, executor=pool)
+    return (pages, segments) if with_segments else pages
 
 
 def bind_read_once(owner, *, clock, authority_read, opening_at, history_client,
@@ -90,7 +91,7 @@ def bind_read_once(owner, *, clock, authority_read, opening_at, history_client,
             _require_authority(scope, auth, cut)
             _require(auth["funding_mode"] == MANUAL_PREFUND and auth["source"] == MANUAL_PREFUND_SOURCE
                      and auth["operations"] == list(ORDER_OPERATIONS)
-                     and 0 < cut - opening_at <= MAX_CHUNK_MS)
+                     and 0 < opening_at < cut)
             config = quant_read()
             _require(config.account_id == scope[1] == history_client.config.account_id
                      and config.https_connect_port
@@ -105,9 +106,12 @@ def bind_read_once(owner, *, clock, authority_read, opening_at, history_client,
                 jobs = {key: pool.submit(_capture, config, key, clock, cut, scope, batch_id) for key in _ROUTES}
                 # The caller verifies UID while native GETs run. Reuse the same
                 # bounded pool for history without blocking a worker on its own jobs.
-                pages = _history(history_client, scope[1], opening_at, cut, clock, pool)
+                pages, segments = _history(history_client, scope[1], opening_at, cut, clock, pool,
+                                           with_segments=True)
                 receipts = {key: job.result() for key, job in jobs.items()}
                 source = dict(owner=scope, start=opening_at, end=cut, pages=pages)
+                if segments is not None:
+                    source["segments"] = segments
                 if pages.get("MAIN_FUNDING", [{}])[0].get("rows"):
                     from .s2_personal_flow import capture
                     from .s2_native_reader import _check_body

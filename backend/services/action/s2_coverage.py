@@ -177,7 +177,8 @@ def _start(factory, bound, region_read, scope, cut):
         _require(history["end"] == cut and _private_legs(bound) == (proofs, reds)
                  and snapshot == s2_allocation._ledger(factory, bound, flat=True))
         opening, chain, inventory, view, claimed = snapshot
-        _require(0 < cut - history["start"] <= m6_capital.MAX_CHUNK_MS)
+        _require(history["owner"] == bound and history["start"] == opening["event"]["effective_at"])
+        _require(m6_capital.verify_history(history["start"], cut, history["pages"], history.get("segments")))
         _require(set(receipts) == set(_ROUTES))
         batch_id = fingerprint([bound, cut, auth["policy_ref"], auth["authorization_ref"]])
         _require(all(r["owner"] == bound and r["method"] == "GET" and r["batch_id"] == batch_id
