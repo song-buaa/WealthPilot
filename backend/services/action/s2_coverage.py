@@ -100,9 +100,12 @@ def _movement(owner, opening, chain, view, claimed, proofs, reds, history, data,
         if route in PREFUND_ROUTES:
             _require(all(r["type"] == route for r in rows))
             transfers.extend(rows)
-        elif route == "MAIN_FUNDING" and rows:
+        elif route in {"MAIN_FUNDING", "FUNDING_MAIN"} and rows:
+            _require(m6_capital._rows(pages["MAIN_FUNDING"], True))
+            if route == "FUNDING_MAIN":
+                continue  # verified together in the paired route, in both readers
             from .s2_personal_convert import exclusion
-            _require(exclusion(owner, history, proofs, view, _wallets(data)[0]["spot"], data["earn"]["rows"][0]) > 0)
+            _require(exclusion(owner, history, proofs, view, _wallets(data)[0]["spot"], data["earn"]["rows"][0]) >= 0)
         elif route == "deposit":
             for row in rows:
                 ref = "binance:deposit:" + str(row["id"])

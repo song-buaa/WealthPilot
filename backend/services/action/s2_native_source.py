@@ -108,6 +108,11 @@ def bind_read_once(owner, *, clock, authority_read, opening_at, history_client,
                 pages = _history(history_client, scope[1], opening_at, cut, clock, pool)
                 receipts = {key: job.result() for key, job in jobs.items()}
                 source = dict(owner=scope, start=opening_at, end=cut, pages=pages)
+                if pages.get("MAIN_FUNDING", [{}])[0].get("rows"):
+                    from .s2_personal_flow import capture
+                    from .s2_native_reader import _check_body
+                    product, = _check_body(receipts["earn"], _ROUTES["earn"])["rows"]
+                    source["personal"] = capture(history_client, pages, cut, pool, product)
             proof = deepcopy(finish(deepcopy(auth), deepcopy(receipts), deepcopy(source)))
             _bind(proof, "4.1", scope, clock(), auth["policy_ref"], auth["authorization_ref"])
             _require(proof["observed_at"] == cut and proof["um_exclusive"] is True

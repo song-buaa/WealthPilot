@@ -397,7 +397,11 @@ def _dynamic_facts(owner, native, batch, opening, history, inventory, view, proo
                         or not source["start"] <= row["insertTime"] <= row["completeTime"] < history[0]):
                     raise ValueError("S2_DEPOSIT_UNVERIFIED")
                 deposits[ref] = (row["completeTime"], number(row["amount"], positive=True))
-        elif label == "MAIN_FUNDING" and rows:
+        elif label in {"MAIN_FUNDING", "FUNDING_MAIN"} and rows:
+            if not m6_capital._rows(source["pages"]["MAIN_FUNDING"], True):
+                raise ValueError("S2_UNCLASSIFIED_FLOW")
+            if label == "FUNDING_MAIN":
+                continue  # its complete page set is checked in MAIN_FUNDING
             # Recheck the sealed flow independently of native coverage.
             from .s2_personal_convert import exclusion
             earn, = _check_body(batch["receipts"]["earn"], _ROUTES["earn"])["rows"]

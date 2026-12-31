@@ -91,5 +91,9 @@ def _verify(doc, owner, start, end, pages, proofs, view, observed, product):
 
 def exclusion(owner, history, proofs, view, observed, product):
     """Only the authenticated manual batch, never the monthly ledger or AUTO."""
-    return _verify(_receipt(), owner, history["start"], history["end"], history["pages"],
+    doc = _receipt()
+    if "personal" in history:
+        from .s2_personal_flow import replay
+        return replay(doc, owner, history, proofs, view, observed, product).personal_spot
+    return _verify(doc, owner, history["start"], history["end"], history["pages"],
                    proofs, view, observed, product)

@@ -160,6 +160,7 @@ def _connect_transport(config, host, method, path, query, headers, timeout):
         conn.close()
 
 
+CONVERT_HISTORY = "/sapi/v1/convert/tradeFlow"
 WALLET_DETAILS = "/sapi/v1/asset/wallet/balance"
 UM_ACCOUNT = "/fapi/v3/account"
 
@@ -167,7 +168,7 @@ UM_ACCOUNT = "/fapi/v3/account"
 class BinanceReadonlyClient:
     HOST = "https://api.binance.com"
     PUBLIC = {"/api/v3/time", "/api/v3/ticker/price", "/api/v3/aggTrades", "/api/v3/ticker/24hr", "/api/v3/klines", "/api/v3/ticker/bookTicker", "/api/v3/exchangeInfo"}
-    SIGNED = {"/api/v3/account", "/api/v3/account/commission", "/api/v3/myTrades", "/api/v3/openOrders"} | HISTORY_PARAMS.keys() | EARN_PARAMS.keys() | {HELD_CREDIT_PATH, WALLET_DETAILS, UM_ACCOUNT}
+    SIGNED = {"/api/v3/account", "/api/v3/account/commission", "/api/v3/myTrades", "/api/v3/openOrders"} | HISTORY_PARAMS.keys() | EARN_PARAMS.keys() | {HELD_CREDIT_PATH, WALLET_DETAILS, UM_ACCOUNT, CONVERT_HISTORY}
 
     def __init__(self, config, *, transport=None, clock=time.time, sleep=time.sleep, timeout=6, attempts=2):
         self.config = config
@@ -293,10 +294,17 @@ class BinanceReadonlyClient:
             "/api/v3/exchangeInfo": {"symbol"},
             "/api/v3/klines": {"symbol", "interval", "limit", "startTime", "endTime"},
             WALLET_DETAILS: {"needBalanceDetail"}, UM_ACCOUNT: set(),
+            CONVERT_HISTORY: {"startTime", "endTime", "limit"},
             HELD_CREDIT_PATH: {"asset", "startTime", "endTime", "limit"},
             **HISTORY_PARAMS,
             **EARN_PARAMS,
         }[path]
+        if path == CONVERT_HISTORY and not (
+                self.owner_verified and set(params) == allowed
+                and all(type(v) is int for v in params.values()) and params["limit"] == 1000
+                and 0 < params["startTime"] <= params["endTime"] < params["startTime"] + 30*86400000
+                and params["endTime"] < self.exchange_time_ms()):
+            raise ValueError("BINANCE_PARAMETER_REJECTED")
         if path in {WALLET_DETAILS, UM_ACCOUNT} and (
                 not self.owner_verified or params != ({"needBalanceDetail":"true"} if path == WALLET_DETAILS else {})):
             raise ValueError("BINANCE_PARAMETER_REJECTED")

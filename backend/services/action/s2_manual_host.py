@@ -4,6 +4,7 @@ This module never approves an account or creates a risk verdict. Missing
 independent transaction receipts keep the execution schedule unbound.
 """
 from types import SimpleNamespace
+from contextvars import ContextVar
 
 from .s2_astar import METHOD, MANUAL_PREFUND, MANUAL_PREFUND_CAP
 from .s2_execution import ledger
@@ -12,6 +13,9 @@ from .s2_owner_inputs import FUNDING_WINDOW_MS, _require_authority
 from .s2_protection_read import project_position
 from .s2_runtime import m6_priority
 from .spot_sizing import fingerprint, number
+
+
+_BOOTSTRAP_RETRY = ContextVar("s2_bootstrap_retry", default=None)
 
 
 def restore_owned(factory, owner, row, snapshot, now):
@@ -180,13 +184,72 @@ def install_private_host(app, factory, portfolio_id, *, enabled=False):
             raise ValueError("S2_STARTUP_OWNER_UNQUALIFIED")
         # No mutable app.state release object, no independent writer switch.
         # Discard this snapshot before any later scheduled natural decision.
-        if not release.has_own_risk(now):
+        if release.has_own_risk(now):
+            attempt = _BOOTSTRAP_RETRY.get()
+            if attempt is not None and attempt.retry:
+                raise ValueError("S2_RECHECK_REQUIRES_FLAT_HOST")
+        else:
             if not release.approved(owner.copy(), METHOD, now):
                 raise ValueError("S2_STARTUP_CASE_UNQUALIFIED")
-            release.check_startup()
+            try:
+                release.check_startup()
+            except ValueError as error:
+                # Only flat, already-approved snapshots ever reach here. An
+                # unavailable cut cannot bind the runtime or reserve a signal.
+                pending = _BOOTSTRAP_RETRY.get()
+                if pending is not None and error.args == ("S2_NATIVE_SOURCE_UNVERIFIED",):
+                    pending.retry_scope = (owner.copy(), fingerprint(trusted.authority_read(owner.copy(), now)))
+                raise
         from .s2_heartbeat import Heartbeat
         services["health"] = Heartbeat(factory, owner.copy(), obs.milliseconds)
         return bind_quant_runtime(app, factory, owner.copy(), enabled=enabled, **services)
     except (AttributeError, LookupError, TypeError, OSError, ValueError, RuntimeError, ArithmeticError, SQLAlchemyError):
         report_state("S2_HOST_BINDING_UNAVAILABLE", local_health)
         return False
+
+
+def register_private_service(app, scheduler, factory, portfolio_id):
+    """Retry only a flat startup read. No parallel scheduler or missed-hour replay."""
+    import os
+    from .s2_observation import register_observation, milliseconds
+    from .s2_scheduler import register_host_scheduler
+    if os.environ.get("WEALTHPILOT_S2_SCHEDULER_ENABLED") != "1":
+        return False
+
+    def register(*, retry=False):
+        attempt = SimpleNamespace(retry=retry, retry_scope=None)
+        handle = _BOOTSTRAP_RETRY.set(attempt)
+        try:
+            installed = install_private_host(app, factory, portfolio_id, enabled=True)
+        finally:
+            _BOOTSTRAP_RETRY.reset(handle)
+        if installed:
+            register_observation(scheduler, inspect=None)
+        runtime = getattr(app.state, "s2_private_runtime", None)
+        return register_host_scheduler(scheduler, runtime), attempt.retry_scope
+
+    ok, pending = register()
+    if ok or not pending:
+        return ok
+    owner, mandate = pending
+
+    def recheck():
+        # No change to the original switch, case, identity, policy or risk path.
+        # Even after success, only a *subsequent* natural job can use fresh data.
+        if getattr(app.state, "s2_private_runtime", None) is not None:
+            scheduler.remove_job("s2_private_startup_read")
+            return
+        try:
+            identity_ok = (os.environ.get("WEALTHPILOT_S2_SCHEDULER_ENABLED") == "1"
+                           and os.environ.get("BINANCE_UID", "").strip() == owner[1]
+                           and fingerprint(app.state.s2_observation_readers.authority_read(
+                               owner.copy(), milliseconds())) == mandate)
+        except (OSError, LookupError, ValueError, TypeError, AttributeError, RuntimeError, ArithmeticError):
+            identity_ok = False
+        if not identity_ok or register(retry=True) != (False, pending):
+            scheduler.remove_job("s2_private_startup_read")
+
+    scheduler.add_job(recheck, "cron", minute="7,22,37,52", second=40, timezone="UTC",
+                      id="s2_private_startup_read", max_instances=1, coalesce=True,
+                      misfire_grace_time=3, replace_existing=True)
+    return False
