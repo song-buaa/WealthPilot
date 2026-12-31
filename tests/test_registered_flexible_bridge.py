@@ -47,7 +47,18 @@ def evaluate(monkeypatch, conflict=None):
     metadata = [registered_input(ref["opening"], day=date(2026,4,30), equity="2"),
                 registered_input(ref["closing"], day=SPAN.start, equity="3.5",pnl=".5")]
     closer = metadata[1]
-    if conflict == "legacy":
+    if conflict in {"upgrade", "unbound_upgrade", "uncovered_upgrade", "broken_upgrade"}:
+        metadata[0] = {}
+        ref["wallet_coverage"] = "ALLOWED_ROUTES_COMPLETE_WINDOW_ONLY"
+        ref["opening"]["wallet_cut"] = dict(scope="SPOT_FLEXIBLE_ONLY")
+        ref["closing"]["wallet_cut"] = dict(scope="REGISTERED_WALLETS")
+        if conflict != "unbound_upgrade":
+            ref["evidence_refs"].append(usdm_window()["evidence_sha256"])
+        if conflict == "uncovered_upgrade":
+            ref["wallet_coverage"] = "PARTIAL_HASH_ONLY_NO_RAW_BYTES"
+        if conflict == "broken_upgrade":
+            closer["um_observation"]["unrealized_pnl"] = "0"
+    elif conflict == "legacy":
         metadata[0] = {}
     elif conflict == "bad_leg":
         closer["um_observation"].update(wallet_balance="3.1", unrealized_pnl=".4")
@@ -111,3 +122,15 @@ def test_registered_equity_once_matched_derivatives_are_not_new_principal(monkey
 def test_registered_pair_rejects_mixed_unbound_or_incomplete_scope(monkeypatch,bad):
     row, ref = evaluate(monkeypatch,bad)
     assert row is None and not ref.get("registered_wallets_consumed")
+
+
+def test_scope_transition_reprices_both_sides_and_never_counts_missing_um_as_zero(monkeypatch):
+    (row, first, last), ref = evaluate(monkeypatch, "upgrade")
+    assert ref["registered_observation_sides"] == ["closing"]
+    assert ref["scope"] == "SPOT_AND_BOUND_FLEXIBLE_ONLY"
+    assert not ref.get("registered_wallets_consumed") and not row.principal_reconciled
+    assert row.opening == D(210) and row.closing == D(7)*(D('1.001')*22 + D('9.15'))
+    assert not first.complete and not last.complete
+    assert not any("registered_wallet" in ref[key] for key in ("opening","closing"))
+    for name in ("unbound_upgrade", "uncovered_upgrade", "broken_upgrade"):
+        assert evaluate(monkeypatch, name)[0] is None
