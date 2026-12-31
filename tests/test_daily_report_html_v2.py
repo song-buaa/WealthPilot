@@ -144,7 +144,8 @@ def test_incomplete_endpoints_are_reference_subtotals_and_unknown_principal():
     assert '期初同范围参考资产' in html and '期末同范围参考资产' in html
     assert '期末全部已覆盖参考资产（2/6）' in html
     assert '共同估值范围 1/6' in html and '差额不等于收益' in html
-    assert '已覆盖账户条件净收益小计（1/6）' in html and '条件净收益小计（1/6）' in html
+    # The old fixture has only an opaque strict subtotal and no eligible detail.
+    assert '账户条件净收益小计' in html and '金额覆盖 0/6' in html and '金额覆盖 1/6' not in html
     assert '资金归属待核' in html and '已反映于账户期末观察' in html
     assert '组合净收益 = 期末组合估值' not in html and '当日期间收益缺证：IBKR' in html
 
@@ -202,9 +203,9 @@ def test_ibkr_discloses_only_the_valuation_proxy_used(account_proxy, portfolio_p
 
 
 def test_cumulative_cash_approximation_is_not_a_rate_or_a_zero_combination():
-    from backend.services.weekly_investment.daily_html_v2 import _coverage_note
-    included = [{"source":"IBKR","qualification":"CONDITIONAL_ESTIMATE"},
-                {"source":"CMB_CHAOCHAOBAO","qualification":"PO_APPROVED_ZERO_RETURN_APPROXIMATION"}]
-    metrics = dict(conditional_estimate={"performance":{"modified_dietz":{"value":"0.00"}}})
-    note = _coverage_note({"included":included},[dict(source="IBKR", **metrics)])
-    assert "1/6" in note and "金额" in note
+    from backend.services.weekly_investment.account_summary import project
+    d = {"accounts":[dict(source="CMB_CHAOCHAOBAO",bank_approximation=True)],
+         "decision_portfolio":{"covered_gain_subtotal":{"included":[
+         {"source":"CMB_CHAOCHAOBAO","qualification":"PO_APPROVED_ZERO_RETURN_APPROXIMATION"}]}}}
+    row = project({"decision_reference":d},{})
+    assert row.paired == row.amounts == 0 and row.subtotal is None
