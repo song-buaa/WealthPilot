@@ -107,6 +107,90 @@ def _allowed_movement(event):
     )
 
 
+def _segments(start, end):
+    if type(start) is not int or type(end) is not int or not 0 < start < end:
+        raise ValueError("M6_CAPITAL_WINDOW_INVALID")
+    while start < end:
+        stop = min(start + MAX_CHUNK_MS, end)
+        yield start, stop
+        start = stop
+
+
+def _fold_history(start, end, segments):
+    """Bind each terminal page set to its own range, then replay in route order."""
+    routes = tuple(_routes())
+    merged = {label: {} for label, _, _ in routes}
+    proved, directions = set(), {}
+    for (lo, hi), segment in zip(_segments(start, end), segments, strict=True):
+        if not isinstance(segment, dict) or set(segment) != {"start", "end", "pages", "sha256"}:
+            raise ValueError("M6_HISTORY_SEGMENT_INVALID")
+        raw = segment["pages"]
+        if (not isinstance(raw, dict) or set(raw) != set(merged) or type(segment["start"]) is not int or type(segment["end"]) is not int
+                or segment["start"] != lo or segment["end"] != hi
+                or segment["sha256"] != fingerprint([lo, hi, raw])):
+            raise ValueError("M6_HISTORY_SEGMENT_INVALID")
+        for label, _, transfer in routes:
+            for row in _rows(raw[label], transfer):
+                if transfer and row.get("type") != label:
+                    raise ValueError("M6_HISTORY_ROUTE_CONFLICT")
+                key = row.get("tranId" if transfer else "id")
+                if (type(key) not in (int, str) or not str(key).strip()
+                        or transfer and type(key) is not int):
+                    raise ValueError("M6_HISTORY_ID_INVALID")
+                ref = str(key)
+                if transfer and directions.setdefault(ref, label) != label:
+                    raise ValueError("M6_HISTORY_ROUTE_CONFLICT")
+                prior = merged[label].setdefault(ref, row)
+                if canonical(prior) != canonical(row):
+                    raise ValueError("M6_CAPITAL_EVENT_CONFLICT")
+                # A boundary echo must have an identical witness in its own window.
+                # Withdrawals remain in the payload for mandatory downstream rejection.
+                clock = row.get("timestamp" if transfer else "insertTime")
+                if label == "withdraw" or type(clock) is int and lo <= clock < hi:
+                    proved.add((label, ref))
+    output = {}
+    for label, _, transfer in routes:
+        items = [dict(row) for row in merged[label].values()]
+        if any((label, k) not in proved for k in merged[label]):
+            raise ValueError("M6_HISTORY_CLOCK_INVALID")
+        if transfer:
+            pages = [dict(total=len(items), rows=items[i:i+100]) for i in range(0, len(items), 100)]
+            if not pages:
+                pages = segments[0]["pages"][label]
+        else:
+            # An exact multiple still needs a final empty page.
+            pages = [items[i:i+1000] for i in range(0, len(items)+1, 1000)]
+        _rows(pages, transfer)
+        output[label] = pages
+    return output
+
+
+def collect_history(client, start, end, *, executor=None):
+    """Identity and deadline belong to the caller. Reuse its bounded GET executor."""
+    segments = []
+    for lo, hi in _segments(start, end):
+        raw = (collect_interval(client, lo, hi) if executor is None else
+               collect_interval(client, lo, hi, executor=executor))
+        segments.append(dict(start=lo, end=hi, pages=raw, sha256=fingerprint([lo, hi, raw])))
+    if len(segments) == 1:
+        return segments[0]["pages"], None
+    return _fold_history(start, end, segments), segments
+
+
+def verify_history(start, end, pages, segments=None):
+    """Validate the frozen batch locally. Never accept a long unsegmented receipt."""
+    if not isinstance(pages, dict):
+        raise ValueError("M6_HISTORY_SEGMENT_INVALID")
+    if next(_segments(start, end))[1] == end:
+        if segments is not None or set(pages) != {k for k, _, _ in _routes()}:
+            raise ValueError("M6_HISTORY_SEGMENT_INVALID")
+        for label, _, transfer in _routes():
+            _rows(pages[label], transfer)
+    elif not isinstance(segments, list) or canonical(_fold_history(start, end, segments)) != canonical(pages):
+        raise ValueError("M6_HISTORY_REPLAY_CONFLICT")
+    return True
+
+
 def settled_deposits(client, account, lower, upper, *, portfolio_id=None, prefund_proofs=()):
     """Read qualified deposits and separately attributed S2 legs.
 
@@ -118,40 +202,35 @@ def settled_deposits(client, account, lower, upper, *, portfolio_id=None, prefun
         raise ValueError("M6_CAPITAL_WINDOW_INVALID")
     verify_spot_identity(client.get("/api/v3/account", {"omitZeroBalances":"true"}), account)
     found = {}
-    evidence = []
-    start = lower
-    while start < upper:
-        end = min(start + MAX_CHUNK_MS, upper)
-        pages = collect_interval(client, start, end)
-        evidence.append(fingerprint([start, end, pages]))
-        for label, _, transfer in _routes():
-            rows = _rows(pages[label], transfer)
-            if label in PREFUND_ROUTES and rows and prefund_proofs:
-                for raw in rows:
-                    event = _prefund_event(label, raw, prefund_proofs,
-                                           [portfolio_id, account] if portfolio_id is not None else None,
-                                           start, end)
-                    if event.event_ref in found and found[event.event_ref] != event:
-                        raise ValueError("M6_CAPITAL_EVENT_CONFLICT")
-                    found[event.event_ref] = event
-                continue
-            if label != "deposit" and rows:
-                raise ValueError("M6_CAPITAL_UNCLASSIFIED_MOVEMENT")
-            for raw in rows if label == "deposit" else ():
-                ref = str(raw.get("id") or "")
-                settled = raw.get("completeTime")
-                inserted = raw.get("insertTime")
-                if (not re.fullmatch(r"[0-9]{1,30}", ref) or raw.get("coin") != "USDT"
-                        or raw.get("walletType") != 0 or raw.get("transferType") != 0
-                        or raw.get("status") != 1 or type(settled) is not int or type(inserted) is not int
-                        or not 0 < inserted <= settled or not lower <= settled < upper):
-                    raise ValueError("M6_CAPITAL_DEPOSIT_UNQUALIFIED")
-                event = CapitalMovement("binance:deposit:"+ref,"EXTERNAL_DEPOSIT",
-                                        str(number(raw["amount"], positive=True)),settled,True)
+    pages, segments = collect_history(client, lower, upper)
+    evidence = ([seg["sha256"] for seg in segments] if segments else [fingerprint([lower, upper, pages])])
+    for label, _, transfer in _routes():
+        rows = _rows(pages[label], transfer)
+        if label in PREFUND_ROUTES and rows and prefund_proofs:
+            for raw in rows:
+                event = _prefund_event(label, raw, prefund_proofs,
+                                       [portfolio_id, account] if portfolio_id is not None else None,
+                                       lower, upper)
                 if event.event_ref in found and found[event.event_ref] != event:
                     raise ValueError("M6_CAPITAL_EVENT_CONFLICT")
                 found[event.event_ref] = event
-        start = end
+            continue
+        if label != "deposit" and rows:
+            raise ValueError("M6_CAPITAL_UNCLASSIFIED_MOVEMENT")
+        for raw in rows if label == "deposit" else ():
+            ref = str(raw.get("id") or "")
+            settled = raw.get("completeTime")
+            inserted = raw.get("insertTime")
+            if (not re.fullmatch(r"[0-9]{1,30}", ref) or raw.get("coin") != "USDT"
+                    or raw.get("walletType") != 0 or raw.get("transferType") != 0
+                    or raw.get("status") != 1 or type(settled) is not int or type(inserted) is not int
+                    or not 0 < inserted <= settled or not lower <= settled < upper):
+                raise ValueError("M6_CAPITAL_DEPOSIT_UNQUALIFIED")
+            event = CapitalMovement("binance:deposit:"+ref,"EXTERNAL_DEPOSIT",
+                                    str(number(raw["amount"], positive=True)),settled,True)
+            if event.event_ref in found and found[event.event_ref] != event:
+                raise ValueError("M6_CAPITAL_EVENT_CONFLICT")
+            found[event.event_ref] = event
     events = tuple(sorted(found.values(), key=lambda row: (row.effective_at, row.event_ref)))
     return events, fingerprint([evidence, prefund_proofs] if prefund_proofs else evidence)
 
