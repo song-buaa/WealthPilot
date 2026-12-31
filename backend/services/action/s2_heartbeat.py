@@ -132,7 +132,7 @@ class Heartbeat:
         self.factory, self.owner, self.clock = factory, owner, clock
         self.root = root
         self.market = market or (lambda at: obs.check_stream(at, read_clock=self.clock))
-        self.scan = scan or (lambda window, at: obs.read_current_hour(window, at, read_clock=self.clock))
+        self.scan = scan
         self.receiver, self.fallback = receiver, fallback
         self.codes = set()
         self.seen_fill = set()
@@ -261,8 +261,12 @@ class Heartbeat:
             faults["ENTRY_GATE_BLOCKED"] = at
         window = at // obs.HOUR * obs.HOUR
         healthy = False
+        data["market_exclusions"] = None
         try:
-            self.market(at)
+            exclusions = self.market(at)
+            data["market_exclusions"] = exclusions if isinstance(exclusions,dict) else {}
+            if (positions | {row["intent"]["asset"] for row in active}) & data["market_exclusions"].keys():
+                raise ValueError("S2_OCCUPIED_FEED_LOST")
             healthy = True
         except (ValueError, OSError, LookupError, TypeError, ArithmeticError, RuntimeError):
             faults["STREAM_UNQUALIFIED"] = at
@@ -272,7 +276,11 @@ class Heartbeat:
                 started = self.clock()
                 if not at <= started < window+240_000:
                     raise ValueError("S2_INCOMPLETE_SCAN")
-                plans = self.scan(window, started)
+                if self.scan is None:
+                    plans, blocked = obs._hour_evidence(window, started, self.clock)
+                    data["last_scan_excluded"] = sorted(p.asset for p in plans if p.asset in blocked)
+                else:
+                    plans = self.scan(window, started)
                 end = self.clock()
                 if plans is None or not started <= end < window + 240_000:
                     raise ValueError("S2_INCOMPLETE_SCAN")
