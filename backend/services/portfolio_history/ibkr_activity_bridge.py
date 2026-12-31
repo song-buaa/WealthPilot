@@ -510,10 +510,13 @@ def _pending_cash_runs(session, pid, native, period, first, last, *, executions=
     marks = []
     pending = {e.source_event_id: e for e in executions}
     for run in runs:
-        query = json.loads(run.context_json)["history_query"]
+        metadata = json.loads(run.context_json)
+        query = metadata["history_query"]
         if query["status"] == "completed_with_events" and pending:
             from .ibkr_execution_tail import consumes_history
-            if not consumes_history(session, query, pending, run, book):
+            batch = metadata.get("history_import_id")
+            if (not isinstance(batch, str) or not batch.strip() or batch != query.get("import_id")
+                    or not consumes_history(session, query, pending, run, book)):
                 return None
         elif (query["status"] != "completed_empty" or query["scope"] != "current_gateway_visible_executions"
                 or query["exec_details_end"] is not True or query["persistence_status"] != "no_events"

@@ -95,3 +95,28 @@ def test_cross_scope_partial_never_in_totals_even_if_principal_qualified(monkeyp
                                         [], None, scenario_rates=lambda *_: D(1))
     assert res["full_six_source_net_gain"]["value"] is None
     assert res["full_six_source_modified_dietz"]["value"] is None
+
+
+@pytest.mark.parametrize("run_ref,query_ref,eligible", [
+    ("a", "b", False), ("a", None, False), (None, "a", False), ("", "", False),
+    (1, 1, False), ("  ", "  ", False), ("same", "same", True),
+])
+def test_visible_activity_must_belong_to_this_specific_run(monkeypatch, run_ref, query_ref, eligible):
+    """Run scope must be checked before a valid-looking import can explain a new holding."""
+    first, last = obs(23, 1, 2), obs(24, 1, 2)
+    period = Period(start=DAY-bridge.DAY, end=DAY)
+    first.mark.evidence_refs, last.mark.evidence_refs = ("Run 23",), ("Run 24",)
+    class Query:
+        def filter_by(self, **_): return self
+        def filter(self,*_): return self
+        def order_by(self,*_): return self
+        def limit(self,*_): return self
+        def all(self):
+            proof = dict(history_import_id=run_ref,history_query=dict(
+                status="completed_with_events", import_id=query_ref))
+            return [N(id=n, context_json=json.dumps(proof)) for n in (23, 111, 24)]
+    calls = []
+    monkeypatch.setattr(tail, "consumes_history", lambda *_: calls.append(True) or False)
+    assert bridge._pending_cash_runs(N(query=lambda *_: Query()),1,OWNER[0],period,first,last,
+        executions=[N(source_event_id="test")],book=OWNER[1]) is None
+    assert bool(calls) == eligible
