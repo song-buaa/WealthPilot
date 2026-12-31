@@ -50,6 +50,10 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
     if (opening is None or closing is None or not row.evidence_refs
             or not set(opening.evidence_refs+closing.evidence_refs).issubset(row.evidence_refs)):
         return {"quality": "UNKNOWN", "reason": "RETURN_ENDPOINT_EVIDENCE_NOT_BOUND"}
+    if flexible and row.source == "BINANCE_SPOT" and flexible.get("bound_activity"):
+        # The conversion is already in the account endpoints, not a listed
+        # execution. Never allocate its residual to a market price change.
+        return {"quality": "UNKNOWN", "reason": "NATIVE_CONVERSION_ATTRIBUTION_UNVERIFIED"}
     # A documented late bank correction may change only the reference opening.
     corrected = (bank_detail or {}).get("corrected_opening_reference")
     if row.opening != (opening.amount if corrected is None else D(corrected)) or row.closing != closing.amount:
