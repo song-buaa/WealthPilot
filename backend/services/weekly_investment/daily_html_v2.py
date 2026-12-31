@@ -2,6 +2,7 @@
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
+from .account_summary import project
 from .daily_html import (ACCOUNTS, CSS, INVESTMENT_SECTIONS, WEALTH_SECTIONS,
                          amount, e, hero, money, native_number, number, table, tone)
 
@@ -221,26 +222,14 @@ def wealth(document, cutoff):
     return [overview,asset,liability,pension_html,history,milestones,evaluation,coverage]
 
 
-def _coverage_note(subtotal, accounts):
-    # A native bank approximation is not a comparable account return.
-    included = subtotal.get("included") or []
-    approximated = [ACCOUNTS.get(r["source"],"账户待核") for r in included
-                    if r.get("qualification") == "PO_APPROVED_ZERO_RETURN_APPROXIMATION"]
-    if not approximated:
-        return ""
-    with_rate = {
-        r["source"] for r in accounts
-        if number((r.get("conditional_estimate") or {}).get("performance", {}).get(
-            "modified_dietz", {}).get("value")) is not None
-    }
-    count = sum(r["source"] in with_rate and r.get("qualification") == "CONDITIONAL_ESTIMATE"
-                for r in included)
-    return (f"具备人民币条件收益及收益率 {count}/{len(ACCOUNTS)}，"
-             + "、".join(approximated) + "按零收益近似，仅列入金额小计。")
-
-
 def investment(document, cutoff):
-    data=document["metrics"];r=data.get("report",{});d=r.get("decision_reference",{});dp=d.get("decision_portfolio",{})
+    from .report_workflow import investment_windows
+    _, starts = investment_windows(cutoff, html=True)
+    data = document["metrics"]
+    summaries = {key: project(data.get(key) or {}, {"start": start.isoformat(), "end": cutoff.isoformat()})
+                 for key, start in starts.items()}
+    summary = summaries["report"]
+    r=data.get("report",{});d=r.get("decision_reference",{});dp=d.get("decision_portfolio",{})
     est=dp.get("conditional_six_source") or {}; formal=r.get("portfolio") or {}; use_formal=number(formal.get("net_investment_gain")) is not None
     p=formal if use_formal else est.get("performance",{});gain=number(p.get("net_investment_gain"))
     basis="正式" if use_formal else "条件估算" if gain is not None else "待核"
@@ -250,22 +239,15 @@ def investment(document, cutoff):
     endpoint_sources={side:{key for key,row in ac.items() if number((row.get(side) or {}).get("value")) is not None} for side in ("opening","closing")}
     comparable=endpoint_sources["opening"] & endpoint_sources["closing"]
     qualified=gain is not None and all(number(p.get(key)) is not None for key in ("opening_value","closing_value","net_external_flow"))
-    subtotal=dp.get("covered_gain_subtotal") or {}
-    has_subtotal=subtotal.get("status") in {"PARTIAL","ESTIMATED"} and bool(subtotal.get("included")) and number(subtotal.get("value")) is not None
     if qualified:
         endpoints=(("期初组合估值",p.get("opening_value"),False),("期末组合估值",p.get("closing_value"),False))
         overview+='<div class="summary-grid">'+''.join(f'<div class="kpi"><span>{e(name)}</span><strong>{e(money(value,signed=sign))}</strong></div>' for name,value,sign in (*endpoints,("净入金（估算）" if not use_formal else "净入金",p.get("net_external_flow"),True)))+'</div>'
         overview+='<p class="note">组合净收益 = 期末组合估值 − 期初组合估值 − 净入金。<br>Modified Dietz 收益率 = 组合净收益 ÷（期初组合估值 + 按时间加权的净入金）。</p>'
     else:
-        # Covered gain stays a subtotal; never label it the full portfolio.
-        if has_subtotal:
-            count=len(subtotal["included"])
-            overview=hero(f"已覆盖账户条件净收益小计（{count}/{len(ACCOUNTS)}）",money(subtotal["value"],signed=True),value_class=tone(subtotal["value"]))
-        else:
-            overview=''
+        overview = hero(summary.label(), money(summary.subtotal, signed=True) if summary.amounts else "待核",
+                        value_class=tone(summary.subtotal))
         overview+='<p class="note">六账户组合：净收益、净入金、Modified Dietz 收益率均待核。</p>' if all(number(p.get(k)) is None for k in ("net_investment_gain","net_external_flow","modified_dietz")) else '<p class="note">'+e("组合净收益 "+money(gain,signed=True)+"；净入金 "+money(p.get("net_external_flow"),signed=True)+"；Modified Dietz "+pct(p.get("modified_dietz"))+"。")+'</p>'
-        if has_subtotal and (note := _coverage_note(subtotal, ac.values())):
-            overview += '<p class="note">'+note+'</p>'
+        overview += '<p class="note">'+e(summary.note())+'按账户估算金额相加，不代表组合净收益。</p>'
         if comparable:
             totals=[sum((number(ac[key][side]["value"]) for key in comparable),Decimal(0)) for side in ("opening","closing")]
             overview+='<div class="summary-grid">'+''.join(f'<div class="kpi"><span>{e(label)}同范围参考资产</span><strong>{e(money(value))}</strong></div>' for label,value in zip(("期初","期末"),totals))+'<div class="kpi"><span>期末全部已覆盖参考资产（'+str(len(endpoint_sources["closing"]))+'/'+str(len(ACCOUNTS))+'）</span><strong>'+e(money(refs.get("closing")))+'</strong></div></div>'
@@ -278,18 +260,23 @@ def investment(document, cutoff):
             if names:missing.append(label+"缺"+"、".join(names))
         if missing:overview+='<p class="note">'+e("；".join(missing)+"。")+'</p>'
 
-    rows=[]
-    for key,name in ACCOUNTS.items():
-        f=src.get(key,{}).get("performance") or {}
-        selected=f if number(f.get("net_investment_gain")) is not None else (ac.get(key,{}).get("conditional_estimate") or {}).get("performance",{})
-        rows.append((name,money(selected.get("net_investment_gain"),signed=True),pct(selected.get("modified_dietz"))))
+    rows = []
+    by_source = {line.source: line for line in summary.lines}
+    for key, name in ACCOUNTS.items():
+        line = by_source.get(key)
+        if line:
+            rows.append((name, money(line.gain, signed=True), pct(line.rate)))
+        else:
+            formal = src.get(key, {}).get("performance") or {}
+            rows.append((name, money(formal.get("net_investment_gain"), signed=True),
+                         pct(formal.get("modified_dietz"))))
     a=d.get("aligned_attribution") or {}
     account=table(("账户","净收益","Modified Dietz 收益率"),rows,cls="account-table")
     if account.startswith('<div class="tablewrap">'):account=account[len('<div class="tablewrap">'):-len("</div>")]
     if qualified:
         account+='<p class="note">账户净收益与 Modified Dietz 收益率'+("均为条件估算。" if all((ac.get(k,{}).get("conditional_estimate") or {}).get("performance",{}).get("net_investment_gain",{}).get("status")=="ESTIMATED" for k in ACCOUNTS) else "按各账户已核资格展示。")+'六账户净收益合计 '+e(money(a.get("account_gain_sum"),signed=True))+'，组合层配对内部调拨后的人民币折算口径差为 '+e(money(a.get("account_to_portfolio_translation_difference"),signed=True))+'。</p>'
     else:
-        account+='<p class="note">有数账户按各自条件估算展示；缺证账户不计零收益。六账户合计与组合折算差待核。</p>'
+        account+='<p class="note">小计按同窗条件金额相加。缺证保留待核。账户收益率不相加、不平均。</p>'
 
     if not a:
         attribution='<p class="note">缺少对齐端点归因证据，暂不能展示贡献及对账，不使用其他归因口径替代。</p>'
@@ -370,31 +357,34 @@ def investment(document, cutoff):
         try: sd=date.fromisoformat(start); end=cutoff-timedelta(days=1); label=f"{sd.month}/{sd.day}–{end.month}/{end.day}"
         except (ValueError,TypeError):label="日期待核"
         if key=="week_to_date":week=selected
-        covered=((window.get("decision_reference") or {}).get("decision_portfolio") or {}).get("covered_gain_subtotal") or {}
+        figures = summaries[key]
         value=number(selected.get("net_investment_gain"))
         if value is not None:
             card= f'<strong class="{tone(value)}">{e(money(value,signed=True))}</strong><span class="sub">Modified Dietz {e(pct(selected.get("modified_dietz")))}</span>'
-        elif covered.get("status") in {"PARTIAL","ESTIMATED"} and covered.get("included") and number(covered.get("value")) is not None:
-            count=len(covered["included"])
-            card=f'<strong class="{tone(covered["value"])}">{e(money(covered["value"],signed=True))}</strong><span class="sub">条件净收益小计（{count}/{len(ACCOUNTS)}）</span><span class="sub">组合收益及收益率待核</span>'
+        elif figures.subtotal is not None:
+            card = (f'<strong class="{tone(figures.subtotal)}">{e(money(figures.subtotal,signed=True))}</strong>'
+                    f'<span class="sub">{e(figures.label())}</span><span class="sub">{e(figures.note())}</span>'
+                    '<span class="sub">组合净收益和收益率待核</span>')
         else:
             card='<strong class="neutral">待核</strong><span class="sub">组合收益及收益率缺证</span>'
         other+=f'<div class="kpi"><span>{name} {e(label)}</span>{card}</div>'
-        scope_note = _coverage_note(covered, (window.get("decision_reference") or {}).get("accounts", []))
-        if value is None and scope_note:
-            missing_rows.append((name,scope_note))
         if value is None:
-            groups={}
-            for row in covered.get("excluded",[]):
-                reason=str(row.get("reason") or "")
-                label_reason=("券商日结未覆盖" if "日结仅至" in reason else "估值或本金缺证" if "券商日结" in reason or "估值" in reason else "库存或钱包本金缺证" if "库存" in reason else "原币收益或本金缺证" if reason=="CNY_RETURN_OR_PRINCIPAL_UNPROVEN" else "期间证据不足")
-                groups.setdefault(label_reason,[]).append(ACCOUNTS.get(row.get("source"),"账户待核"))
+            groups = {}
+            included = {line.source for line in figures.lines if line.gain is not None}
+            for row in (window.get("decision_reference") or {}).get("accounts", []):
+                if row["source"] in included:
+                    continue
+                reason = str(row.get("reason") or "")
+                label_reason = ("券商日结未覆盖" if "日结仅至" in reason else
+                                "估值或本金缺证" if "券商日结" in reason or "估值" in reason else
+                                "库存或钱包本金缺证" if "库存" in reason else "条件金额待核")
+                groups.setdefault(label_reason, []).append(ACCOUNTS[row["source"]])
             missing="；".join("、".join(names)+"（"+reason+"）" for reason,names in groups.items())
             if missing:missing_rows.append((name,missing))
     other+='</div>'
     if missing_rows:
         other+='<details><summary>查看各周期缺证账户</summary>'+''.join(f'<p class="note"><strong>{e(name)}</strong>：{e(missing)}</p>' for name,missing in missing_rows)+'</details>'
-    other+='<p class="note">小计仅含具备期间收益证据的账户，不是组合收益；缺少完整本金或估值时保留待核。</p>' if missing_rows else '<p class="note">周期数值依后端资格展示。</p>'
+    other+='<p class="note">按各期间独立汇总账户条件值。缺证不补零，银行近似收益不计作独立收益证据。</p>' if missing_rows else '<p class="note">周期数值依后端资格展示。</p>'
     if qualified:
         findings=[f"当日组合净收益 {money(gain,signed=True)}，Modified Dietz 收益率 {pct(p.get('modified_dietz'))}，{basis}。"]
     else:
@@ -418,6 +408,8 @@ def investment(document, cutoff):
                          "份额与价格取样时间有差异，假设无遗漏净本金；独立合约账户未纳入。")
         flexible = spot["flexible_reference"]
         quality_note += " USDT 采用美元平价参考，其他底层资产使用独立交易对报价。"
+        if spot.get("scope_limitation") == "SPOT_AND_BOUND_FLEXIBLE_ONLY":
+            quality_note += " 仅两端共同范围，非完整钱包收益。"
         if flexible.get("wallet_coverage") == "ALLOWED_ROUTES_COMPLETE_WINDOW_ONLY":
             quality_note += " 已核可查钱包路径，无法排除其他路径的对冲划转。"
         else:
