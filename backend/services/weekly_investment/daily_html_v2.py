@@ -223,8 +223,8 @@ def wealth(document, cutoff):
 
 
 def investment(document, cutoff):
-    from backend.services.portfolio_history.report_input import windows
-    _, starts = windows(cutoff, html=True)
+    from .report_workflow import investment_windows
+    _, starts = investment_windows(cutoff, html=True)
     data = document["metrics"]
     summaries = {key: project(data.get(key) or {}, {"start": start.isoformat(), "end": cutoff.isoformat()})
                  for key, start in starts.items()}

@@ -7,7 +7,7 @@ from contextlib import closing
 from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
 
-from backend.services.weekly_investment.report_workflow import digest, period
+from backend.services.weekly_investment.report_workflow import digest, investment_windows as windows
 from .daily_state import BJT, BROKERS
 from .period_performance import query_performance
 from .period_performance_contracts import PerformanceRequest, PeriodInputsV1
@@ -17,26 +17,6 @@ from .broker_reference import load_broker_reference
 from .weekly_returns import DAY, boundary
 
 SCHEMA = "wealthpilot.investment-report-input.v2"
-
-
-def windows(cutoff, *, html=False):
-    """Use the last included Beijing day to select calendar month and year."""
-    target = period("investment", cutoff)
-    last = cutoff - DAY
-    starts = {
-        "report": date.fromisoformat(target["start"]),
-        "month_to_date": last.replace(day=1),
-        "year_to_date": last.replace(month=1, day=1),
-        **({"last_30_days": cutoff - 30 * DAY,
-            "last_365_days": cutoff - 365 * DAY} if target["frequency"] == "weekly" else {}),
-    }
-    if html and target["frequency"] != "daily":
-        raise ValueError("REPORT_HTML_TEMPLATE_INVALID")
-    if html:
-        starts.update(week_to_date=last - timedelta(days=last.weekday()),
-                      quarter_to_date=last.replace(month=1 + 3 * ((last.month - 1) // 3), day=1),
-                      half_year_to_date=last.replace(month=1 if last.month <= 6 else 7, day=1))
-    return target, starts
 
 
 def _performance(session, pid, folder, start, cutoff, at, *, detailed):
