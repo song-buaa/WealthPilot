@@ -131,10 +131,16 @@ class Heartbeat:
     def __init__(self, factory, owner, clock, *, root=None, market=None, scan=None, receiver=None, fallback=None):
         self.factory, self.owner, self.clock = factory, owner, clock
         self.root = root
-        self.market, self.scan = market or obs.check_stream, scan or obs.read_current_hour
+        self.market = market or (lambda at: obs.check_stream(at, read_clock=self.clock))
+        self.scan = scan or (lambda window, at: obs.read_current_hour(window, at, read_clock=self.clock))
         self.receiver, self.fallback = receiver, fallback
         self.codes = set()
         self.seen_fill = set()
+        self.protection_checks = {}
+
+    def exposure_receipt(self, key, result):
+        # One cycle only. Receipts never feed the trading gate or release capital.
+        self.protection_checks[key] = result
 
     def confirmed_position(self, asset):
         from .s2_astar import POOL
@@ -198,14 +204,51 @@ class Heartbeat:
                 transition(data, {event:at}, at)
                 positions.add(asset)
             elif (asset in positions and entries and all(r["state"] in FINAL for r in entries)
-                  and any(r["state"]=="RECONCILED" for r in entries)):
+                  and any(r["state"] in {"RECONCILED","R07_RISK_ONLY"} for r in entries)):
                 transition(data, {}, at, clear={event})
                 positions.discard(asset)
+        observations, self.protection_checks = self.protection_checks, {}
+        # Promote an external exit to a notification fact, never to local
+        # settlement. Do not infer that a missing claim is terminal.
+        states = {"EXPOSED":"UNGUARDED", "EXTERNAL_FLAT":"FLAT_HELD"}
+        notes = {}
+        for item in active:
+            if item["action"] != "STOP" or item["state"] != "CLAIMED":
+                continue
+            asset = item["intent"]["asset"]
+            if asset not in POOL:
+                continue
+            readings = data.get("protection_observations")
+            recent = readings.get(asset) if isinstance(readings,dict) else None
+            if type(recent) is not dict:
+                recent = {}
+            if item["key"] in observations:
+                recent = dict(at=at, value=observations[item["key"]], claimed=item["claimed_at"])
+            if (recent.get("value") in states and recent.get("claimed")==item["claimed_at"]
+                    and type(recent.get("at")) is int and 0 <= at-recent["at"] < 90_000):
+                notes[asset] = recent
+                faults[states[recent["value"]]] = recent["at"]
+        for asset, reading in notes.items():
+            if reading["value"] == "EXTERNAL_FLAT" and asset in positions:
+                transition(data, {}, at, clear={"SHORT_OPEN_"+asset})
+                positions.discard(asset)
+        data["protection_observations"]=notes
         self.seen_fill.clear()
+        # A local slot release is never a native rejection or a strategy stop.
+        verified_exit = [r for r in book.values() if r["action"]=="STOP"
+                         and r["state"]=="R07_RISK_ONLY"]
+        if verified_exit:
+            review = verified_exit[0]["review"]
+            data["external_exit_review"] = dict(at=review["recorded_at"], original_dispatch="UNKNOWN",
+                                                native_terminal="UNKNOWN", local_risk="RETIRED")
         data["live_positions"] = sorted(positions)
-        if any(r["state"]=="R05_LATE_EVIDENCE" for r in active):
+        if any(r["state"] in {"R05_LATE_EVIDENCE","R07_LATE_EVIDENCE"} for r in active):
             faults[DANGER]=at
         unresolved = [r for r in active if r["state"] == "CLAIMED"]
+        # Preserve the original UNKNOWN and budget lock. A protection request
+        # cannot be described as an unfilled entry, even after a restart.
+        data["pending_stops"]=sorted({r["intent"]["asset"] for r in unresolved
+                                      if r["action"]=="STOP" and r["intent"]["asset"] in POOL})
         if unresolved:
             faults[BLOCKED] = min(r["claimed_at"] for r in unresolved)
             if any(r["action"] != "ENTRY" for r in unresolved):
@@ -226,13 +269,25 @@ class Heartbeat:
         if window + 180_000 <= at < window+240_000 and data["last_scan_window"] != window:
             try:
                 # Observe only. Never pass an observation to the execution path.
-                plans = self.scan(window, at)
+                started = self.clock()
+                if not at <= started < window+240_000:
+                    raise ValueError("S2_INCOMPLETE_SCAN")
+                plans = self.scan(window, started)
                 end = self.clock()
-                if plans is None or not at <= end < window + 240_000:
+                if plans is None or not started <= end < window + 240_000:
                     raise ValueError("S2_INCOMPLETE_SCAN")
                 data.update(last_scan_window=window,last_scan_completed_at=end,
-                            scan="CANDIDATE" if plans else "NO_SETUP", candidates=len(plans))
-            except (OSError, LookupError, TypeError, ValueError, ArithmeticError, RuntimeError):
+                            scan_failure=None,scan="CANDIDATE" if plans else "NO_SETUP", candidates=len(plans))
+            except (OSError, LookupError, TypeError, ValueError, ArithmeticError, RuntimeError) as exc:
+                code = exc.args[0] if type(exc) is ValueError and len(exc.args)==1 and type(exc.args[0]) is str else ""
+                issue = ("NO_RECEIPT" if isinstance(exc,FileNotFoundError) else
+                         "STREAM_AT_READ" if code in {"S2_OBSERVER_FAULT","S2_OBSERVER_NOT_WARM"} else
+                         "CLOCK" if code in {"S2_INCOMPLETE_SCAN","S2_OBSERVER_INCOMPLETE"} else
+                         "RECEIPT" if code.startswith("S2_SIGNAL_") else "UNVERIFIED")
+                previous = data.get("scan_failure")
+                if type(previous) is not dict or previous.get("window") != window or previous.get("reason") != issue:
+                    LOG.warning("component=s2_health decision=%d code=SCAN_%s",window,issue)
+                data["scan_failure"]=dict(window=window,at=at,reason=issue)
                 faults["SCAN_INCOMPLETE"] = at
         due = (at-240_000)//obs.HOUR*obs.HOUR
         pending = (data["last_scan_window"] is None and "first_observation" in data
@@ -253,7 +308,6 @@ class Heartbeat:
         if data["last_scan_window"] != window:
             clear.discard("SCAN_INCOMPLETE")
         assets = sorted({r["intent"]["asset"] for r in active})
-        from .s2_astar import POOL
         at = self.clock()
         data.update(observed_at=at, last_cycle_completed_at=at, stream_ready=healthy,
                     affected=",".join(assets) if assets and set(assets)<=set(POOL) else "全池",

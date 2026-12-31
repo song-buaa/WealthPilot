@@ -37,6 +37,7 @@ TITLES = {
 TITLES.update(LOOKUP_THROTTLED="交易所限频，等待原定退避",PREFUND_M6_GAP_UNKNOWN="优先资金未核",
               PREFUND_M6_MANUAL_REVIEW="资金优先级待本人核对",QUALIFIED_INPUT_UNAVAILABLE="开仓证据不齐",
               PROTECTION_RECONCILIATION_BLOCKED="保护对账受阻",PROTECTION_RESIZE_REQUIRED="保护覆盖待核")
+TITLES.update(UNGUARDED="持仓缺少保护", FLAT_HELD="外部平仓已核，原单待查")
 for items in _ALLOWED.values():
     for code in items:
         TITLES.setdefault(code,"准入或风险异常 "+code)
@@ -283,6 +284,30 @@ def summarize(batch, now, stale):
             action = "请检查币安委托、持仓和止损单，勿补单。"
         else:
             order = "此前的提醒已解除，仍需以交易所记录确认是否成交。"
+    if protection and view.get("stops"):
+        title = "请立即核查止损，禁止重复下单"
+        facts.append("、".join(view["stops"])+" 的止损请求结果未确认，止损可能尚未生效。")
+        order = "开仓已有成交证据，止损仍在只读查证。" if positions & set(view["stops"]) else "保护结果待核，持仓以交易所为准。"
+        risk = "新增风险已阻断，未确认的止损不能作为有效保护。"
+        action = "请本人立即核对币安合约持仓、条件委托及止损；系统不会重发未决请求。"
+    if protection and not view.get("stops") and positions:
+        title = "保护复核失败，新增已暂停"
+        facts.append("、".join(sorted(positions))+" 上次已证空头，当前止损或止盈覆盖不足或结果未确认。")
+        order = "请按风险未受控处理。原请求只核查，不重复下单。"
+        risk = "浮亏可能继续扩大，禁止增加仓位。"
+        action = "请立即处理已告警的风险；系统继续只读核对未决，勿重复下单。"
+    if protection and view.get("exposed"):
+        title="紧急：空头持仓未见有效保护"
+        facts=["、".join(view["exposed"])+" 交易所仍有做空持仓，未见有效止损委托。"]
+        order="开仓已成交，保护未确认；系统只查询，不补发。"
+        risk="价格上涨仍会扩大亏损；新增风险已阻断。"
+        action="请本人立即处理该笔持仓风险，勿重复下单。"
+    elif protection and view.get("flat") and set(view["flat"])==set(view.get("stops",())) and positions <= set(view["flat"]):
+        title="外部平空成交已核，保护原请求仍待对账"
+        facts=["、".join(view["flat"])+" 原空头已由外部成交抵清，最新核查未见持仓及挂单。"]
+        order="本次平仓不计为策略止损或止盈。原止损请求仍未确认。"
+        risk="原请求和预算锁保留，未恢复新增。"
+        action="已平仓请勿再次下单。系统继续只读对账。"
     if any(e["stage"] in {"ESCALATED","SUMMARY"} for e in latest.values()):
         title = "再次提醒，"+title
     # A retry backlog may contain earlier decisions. Never attribute them to the latest hour.
@@ -297,7 +322,17 @@ def summarize(batch, now, stale):
 
 def context(data):
     # Never forward raw logs, exchange receipts, identifiers or account data.
-    return dict(active=set(data.get("incidents", {})) & TITLES.keys(),
+    from .s2_astar import POOL
+    names=data.get("pending_stops")
+    stops=sorted(set(names) & POOL) if type(names) is list and all(type(k) is str for k in names) else []
+    readings=data.get("protection_observations")
+    def assets(value):
+        if type(readings) is not dict:
+            return []
+        return [name for name in stops if type(readings.get(name)) is dict
+                and readings[name].get("value")==value]
+    return dict(exposed=assets("EXPOSED"),flat=assets("EXTERNAL_FLAT"),
+                active=set(data.get("incidents", {})) & TITLES.keys(),stops=stops,
                 pending="ENTRY_UNRESOLVED" in data.get("incidents", {}))
 
 

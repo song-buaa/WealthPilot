@@ -107,6 +107,15 @@ def test_historical_gap_does_not_supply_or_deny_live_evidence(tmp_path,monkeypat
     tick(NOW,1)
     with pytest.raises(ValueError):obs.check_stream(NOW)
     warm=tick(NOW+60000,2)
+    # The atomic publisher can win the clock/read race. Never extrapolate
+    # a future quote or relax either boundary of the qualification window.
+    at = NOW+60000
+    with pytest.raises(ValueError):
+        obs.check_stream(at-1)
+    obs.check_stream(at-1, read_clock=lambda:at)
+    for bound in (at-2,at-1,at+5001):
+        with pytest.raises(ValueError):
+            obs.check_stream(at-1, read_clock=lambda:bound)
     obs.check_stream(NOW+60001)
     with pytest.raises(ValueError):obs.check_stream(NOW+66000)
     with pytest.raises(ValueError):tick(NOW+61000,4)
