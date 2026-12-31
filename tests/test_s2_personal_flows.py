@@ -356,3 +356,27 @@ def test_bad_flow_before_bonus_never_relabels_earn(fresh):
     payments["total"]=1
     with pytest.raises(ValueError):
         replay(fresh)
+
+
+def test_frontier_adjacent_after_prior_year():
+    for days in (1,28,29,30,58,60,367,407,730):
+        doc = dict(cut=7000)
+        top = doc["cut"]+1+days*flow.DAY
+        spans = list(reversed(list(flow.periods(doc,top))))
+        assert spans[0][0] == doc["cut"]+1 and spans[-1][1] == top
+        assert sum(y-x for x,y in spans)==days*flow.DAY
+        assert all(0 < b-a <= flow.MAX_CHUNK_MS for a,b in spans)
+        assert all(l[1]==h[0] for l,h in zip(spans,spans[1:]))
+
+def test_paid_reward_api_queried_on_both_increasing_and_flat_spot(fresh):
+    event(fresh)
+    args, doc, native = fresh
+    proof, history = args[2][0], args[1]
+    owner, product = args[0],args[-1]
+    assert replay(fresh)[0]==D("5.99")
+    facts=history["personal"]
+    assert "paid" in facts and "trades" in facts
+    with pytest.raises(ValueError):
+        flow.projection([2,owner[1]],history,[proof],args[3],args[4],product,settled_strategy_spot=0)
+    with pytest.raises(ValueError):
+        flow.projection(owner,history,[proof],args[3],args[4],product,settled_strategy_spot="-1")

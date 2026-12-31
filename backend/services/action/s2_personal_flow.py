@@ -22,7 +22,7 @@ class Projection(NamedTuple):
 def periods(doc, end):
     """Adjacent native history queries, upper-exclusive, newest first."""
     low = doc["cut"] + 1
-    _require(type(end) is int and 0 < low < end <= low + 14 * MAX_CHUNK_MS)
+    _require(type(end) is int and type(doc["cut"]) is int and 0 < low < end)
     while end > low:
         begin = max(low, end - MAX_CHUNK_MS)
         yield begin, end
@@ -67,7 +67,6 @@ def _amount(snapshot, asset):
 
 
 def _bonus(appendix, doc, product, end):
-    start = doc["cut"]
     before = number(doc["product"]["cumulativeBonusRewards"])
     after = number(product["cumulativeBonusRewards"])
     if before == after and "paid" not in appendix:
