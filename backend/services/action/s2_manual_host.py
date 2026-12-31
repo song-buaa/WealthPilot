@@ -32,6 +32,20 @@ def restore_owned(factory, owner, row, snapshot, now):
                 quantity_step=str(step))
 
 
+def _with_entry_feed(private_check, obs):
+    """Recheck only a new opening; never intercept a cancel, protection or exit."""
+    def qualify(scope, intent, action, at):
+        if private_check(scope, intent, action, at) is not True:
+            return False
+        if action == "ENTRY":
+            try:
+                obs.require_entry_market(intent["asset"], obs.milliseconds())
+            except (OSError, LookupError, ValueError, TypeError, ArithmeticError, RuntimeError):
+                return False
+        return True
+    return qualify
+
+
 def private_services(factory, owner, readers, *, clock, batch_read, position_read, release):
     """Recheck independent host facts at claim and immediately before transport."""
     from .s2_allocation import bind_dynamic_readers
@@ -160,6 +174,7 @@ def install_private_host(app, factory, portfolio_id, *, enabled=False):
                                  snapshot=read_once, positions=exposure)
         services = private_services(factory, owner, trusted, clock=obs.milliseconds,
                                     batch_read=release.batch, position_read=exposure, release=release)
+        services["qualify"] = _with_entry_feed(services["qualify"], obs)
         now = obs.milliseconds()
         if not services["connection_ready"](owner, now):
             raise ValueError("S2_STARTUP_OWNER_UNQUALIFIED")
