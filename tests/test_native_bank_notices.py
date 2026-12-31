@@ -208,3 +208,21 @@ def test_cmb_verified_wechat_and_insurer_cash_debit_only():
                       insurer.replace("太平人寿保险有限公司", "其他保险公司"),
                       insurer.replace("1234", "9999"), insurer.replace("2026", "2027")):
         assert parse_cmb_cash(malformed, when(21, 17), "x", "cash", "1234") is None
+
+
+def test_cmb_remittance_only_counts_the_debited_leg_after_the_confirmed_basis():
+    body = "【招商银行】您账户1234于12月18日08:31转账汇款人民币27.55，余额0.00，收款人：测试甲，请以收款人实际入账为准"
+    def parse(value):
+        return parse_cmb_cash(value, when(18), "source", "cash", "1234")
+
+    fact = parse(body)
+    assert fact.business_at == when(18, 8, 31) and fact.balance_after == 0
+    assert fact.kind == "EXTERNAL_OUT" and fact.amount == Decimal("27.55")
+    redemption = Notice("INTERNAL", fact.amount, when(18, 8, 30), "fund", "cash")
+    for cutoff, total in [(when(17), "72.45"), (when(18), "100")]:
+        result = project_amount(Decimal("100"), cutoff, [fact, redemption, fact], liability=False)
+        assert result["amount"] == Decimal(total)
+    for before, after in [("1234", "4321"), ("余额0.00，", ""), ("测试甲", ""),
+                          ("08:31", "15:10"), ("27.55", "0"), ("转账汇款", "预约转账汇款")]:
+        assert parse(body.replace(before, after)) is None
+    assert parse(body + "，已撤销") is None

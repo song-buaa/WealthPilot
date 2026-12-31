@@ -41,6 +41,8 @@ WP-286 R03 修订同一入口的[钱包估值口径](BINANCE_SPOT.md#登记钱�
 
 [日状态服务](../backend/services/portfolio_history/daily_state.py)在原 Backend APScheduler 00:10 BJT 对 00:00 BJT 边界留存六个已登记来源，原持仓、现金及手工事实经既有 U1 只读投影提取。附加表 `portfolio_daily_asset_states` 按组合、业务日期及修订保留原时钟和证据。共享库显式迁移、原 #100 初始记录及部署验证后再启用写入。六组缺一仍留原因。B-1 不新增 MCP 入口或收益计算。 [主要证券账户收益证据](B2_IMPLEMENTATION.md#期间收益证据)复用原 Flex 下载及国金原生明细，账户、日期、原币和净值分别校验，不从空段推断覆盖。 B-2 在原表读事务内将 2027-01-01 BJT 日界同时解析为 12 月期末与 2027 年期初。历史结果可按原修订读取。年切后可通过原 `manage_daily_asset_state.py revise-annual` 命令预检已存 U1 的 ID 和 SHA-256；预检需期望修订号，正式追加还需显式 `--apply`。确切已存原件可更正既有 COMPLETE；新修订按自身证据标记质量，原修订永久保留。自然留存仍不会改写 COMPLETE。 #227 在同一年度边界保留完整财富 U1，独立展示登记金额和截止资格。新绑定上的仅非投资订正沿原命令、精确源指纹和修订闸门追加，12 月期末和 2027 年期初读取同一新版本，4.7 投资证明继续复用已验证的原边界。没有确认的结算、融资或在途金额保持未知。 原固定财富 Web 与 MCP 在提供年度 U1 时附回同一年度版本、原观察总额、截止登记分项与已核小计；正式核心净资产在覆盖不完整时仍未知。晚到的人民币原件可沿原命令提交经复核、与精确 U1 绑定的清单与原件；投资修订需显式走原 B-2 投资检查。参见[生产迁移指南](B0_PRODUCTION_RUNBOOK.md)。
 
+#227 只在原年度首次留存中引用同组合前一业务日内先于截点的完整普通 U1。无时区手工登记须逐项身份、业务日、核验及金额原事实一致才可按先前观察给条件估值，保留原时钟、引用及原文摘要。已校准多币种存款仅按各腿原币及截止前可核汇率勾稽，同账户一次汇总。保障型养老累计保费只作登记参考。未证的行情、资金及净值仍受原资格约束。
+
 ## MCP 工具清单
 
 历史首次盘点以主线 `5237a890768be24f0d52d3ce5464e1f7e15e4356` 的注册代码为准。生产启用状态来自 2026-12-01 #170 生产读回与私有 ChatGPT 工具发现，共确认 29 项。2026-12-02 的 #181 发布读回为 35 项；行情与消费已进入生产注册清单，实际业务与定时运行资格按交付收据判定。数量用于追溯读回。公开 Schema、描述、参数、注解及错误码以代码为唯一权威。下表保留原技术 Owner；括号内为正式业务归属。
@@ -478,5 +480,7 @@ Mini 部署与共享库迁移的技术 Owner 为项目管理与共享库 Owner�
 商业养老险明确归属缴费使用同一 [原生审计回执](../backend/services/portfolio_history/native_bank_binding.py) 的 PENSION_PREMIUM 确认锚点；现金须已有唯一合格原事实并有明确归属确认，退款绑定原缴费及剩余金额，原GUID幂等。现有资产明细与养老概览共享累计实缴保费参考，不新增MCP，现金价值/正式估值仍UNKNOWN；通用保险商户无保单身份时不自动归属。
 
 复用现有短信采集主体和五分钟调度。候选只读导出经私有配置限定的银行短信，后端按账户绑定将确认基准及事实留存在现有财富审计回执中。合计资金及本金参考值由事件重放得出；总扣款、提醒、内部转入及旧事实不能误作本金变动。恒生既有维护逻辑负责跨邮件和短信的业务去重。普通信用卡仅保留待对账观察。候选默认禁用，尚待正式采集主体权限、生产绑定、消费投影及业务验收。
+
+招行绑定账户转账汇款通知须同时匹配扣款、余额和收款回执提示，作为付款账户的单腿事实沿原幂等及校准日切处理。消费用途、受益人到账和理财赎回分别取证。
 
 - S8 USDT Flexible policy compatibility (repository candidate): `investment_policy/strategy_earn.py` defines the bounded Binance Simple Earn USDT Flexible scope for independently approved idle strategy budgets; original generic stablecoin yield remains denied. External content uses the exact standalone L3 transition; historical serialization and original L1 inheritance are retained. The policy itself grants no execution authorization. The separately approved, default-disabled [M6 Earn runtime](../backend/services/action/m6_earn_runtime.py) binds the active policy and dedicated account, keeps a distinct internal principal and checks actual Spot credit before the original order window can rebuild a BUY. TRIAL permits one manually advanced Earn round trip; AUTO admits the existing backend schedule. Cash, permission and natural-run acceptance require production evidence.

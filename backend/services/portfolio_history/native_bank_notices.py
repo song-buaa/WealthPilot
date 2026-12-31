@@ -46,6 +46,15 @@ def parse_cmb_cash(body, received, source_ref, account_ref, suffix):
         if at > received or Decimal(m[7]) <= 0:
             return None
         return Notice("EXTERNAL_OUT", Decimal(m[7]), at, source_ref, account_ref, Decimal(m[8]))
+    # A completed payer debit is one cash leg. The beneficiary's receipt,
+    # purpose and any automatic redemption require independent evidence.
+    transfer = (rf"转账汇款人民币{_MONEY}，余额{_MONEY}，收款人：[^，。；：\r\n]{{1,64}}，"
+                r"请以收款人实际入账为准")
+    if m := re.fullmatch(prefix + transfer, body):
+        at = _day_clock(*m.groups()[:4], received)
+        if at > received or Decimal(m[5]) <= 0:
+            return None
+        return Notice("EXTERNAL_OUT", Decimal(m[5]), at, source_ref, account_ref, Decimal(m[6]))
     # The balance is optional in older debit messages. A merchant remark may
     # contain nested full-width parentheses, but must still be one balanced
     # outer remark without unrelated trailing text.
