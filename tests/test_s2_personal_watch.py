@@ -66,9 +66,9 @@ def test_independent_failure_and_restart_without_app(tmp_path):
         return venue(*a,**kw)
     assert tg.notify(tmp_path,NOW+61000,["SCHEDULER_STALE"],transport=accept).startswith("API_ACCEPTED")
     assert "定时检查" in sent[-1] and "尚未核实" in sent[-1]
-    assert tg.notify(tmp_path,NOW+310000,["SCHEDULER_STALE"],transport=accept).startswith("API_ACCEPTED")
+    assert tg.notify(tmp_path,NOW+361000,["SCHEDULER_STALE"],transport=accept).startswith("API_ACCEPTED")
     assert "再次提醒" in sent[-1]
-    assert tg.notify(tmp_path,NOW+311000,["SCHEDULER_STALE"],transport=accept)=="NO_CHANGE"
+    assert tg.notify(tmp_path,NOW+362000,["SCHEDULER_STALE"],transport=accept)=="NO_CHANGE"
 
 
 def test_normal_quiet_and_position_receipts(tmp_path,factory):
@@ -182,7 +182,7 @@ def test_no_group_or_ordinary_signal_output(monkeypatch,tmp_path):
     assert not callback
 
 
-def test_one_owner_message_for_the_whole_entry_check(tmp_path, factory):
+def test_r07_routine_veto_quiet_and_locally_consumed(tmp_path, factory):
     from backend.services.action.s2_execution import claim
     from backend.services.action.s2_entry_recovery import finish
     from tests.test_s2_entry_recovery import plan
@@ -200,18 +200,15 @@ def test_one_owner_message_for_the_whole_entry_check(tmp_path, factory):
         heartbeat.completed(result)
         return tg.notify(tmp_path, at, [], transport=route)
 
-    assert tick(NOW+10000, "S2_SOURCE_OR_LEDGER_UNAVAILABLE") == "COLLECTING"
-    assert not sent and not (tmp_path / tg.ACK).exists()
+    assert tick(NOW+10000, "S2_SOURCE_OR_LEDGER_UNAVAILABLE") == "NO_CHANGE"
+    assert not sent
     row = claim(factory, OWNER, plan(), "ENTRY", now=NOW+23000, recheck=lambda:True, _fenced=True)
     finish(factory, OWNER, row, "EXPIRED_UNSENT", {"cause":"LOCAL_VETO","at":NOW+23700})
-    assert tick(NOW+24000, "QUERY_ONLY_ALERT") == "COLLECTING"
-    assert tick(NOW+38000, "NO_QUALIFIED_ENTRY").startswith("API_ACCEPTED")
+    assert tick(NOW+24000, "QUERY_ONLY_ALERT") == "NO_CHANGE"
+    assert tick(NOW+38000, "NO_QUALIFIED_ENTRY")=="NO_CHANGE"
     tick(NOW+61000, "OUTSIDE_ENTRY_WINDOW")
-    assert len(sent)==1
-    body, = sent
-    assert row["intent"]["asset"] in body and "未下单" in body and "没有发给币安" in body
-    assert "保证金" in body and "没有新增仓位" in body and "无需操作" in body
-    assert all(word not in body for word in ("全池", "解除", "首报", "秒", row["client_id"], "订单结果未确认"))
+    assert not sent
+    assert not any("accepted" in r for r in tg.load(tmp_path/tg.ACK,{}).values())
     assert not tg.load(tmp_path/"s2-incidents.json")["outbox"]
 
 
@@ -258,16 +255,19 @@ def test_no_false_reassurance_or_stale_summary_on_recovery():
     assert "立即" in stale and "无需操作" not in stale
 
 
-def test_collection_expires_and_does_not_suppress_later_incidents(tmp_path):
+def test_old_pending_obeys_complete_fifteen_minutes_and_one_clear(tmp_path):
     tmp_path.chmod(0o700)
     sender(tmp_path)
     data = dict(schema_version=1)
     path = tmp_path/"s2-incidents.json"
     tg.transition(data, {"ENTRY_GATE_BLOCKED":NOW}, NOW)
     write_file(path, data)
-    assert tg.notify(tmp_path,NOW,[],transport=venue)=="COLLECTING"
-    assert tg.notify(tmp_path,NOW+MINUTE,[],transport=venue).startswith("API_ACCEPTED")
-    assert tg.notify(tmp_path,NOW+2*MINUTE,[],transport=venue)=="NO_CHANGE"
-    tg.transition(data, {}, NOW+3*MINUTE, clear={"ENTRY_GATE_BLOCKED"})
+    assert tg.notify(tmp_path,NOW,[],transport=venue)=="NO_CHANGE"
+    assert tg.notify(tmp_path,NOW+15*MINUTE,[],transport=venue)=="NO_CHANGE"
+    assert tg.notify(tmp_path,NOW+16*MINUTE,[],transport=venue).startswith("API_ACCEPTED")
+    assert tg.notify(tmp_path,NOW+18*MINUTE,[],transport=venue)=="NO_CHANGE"
+    tg.transition(data, {}, NOW+19*MINUTE, clear={"ENTRY_GATE_BLOCKED"})
     write_file(path,data)
-    assert tg.notify(tmp_path,NOW+3*MINUTE,[],transport=venue).startswith("API_ACCEPTED")
+    assert tg.notify(tmp_path,NOW+19*MINUTE,[],transport=venue)=="NO_CHANGE"
+    assert tg.notify(tmp_path,NOW+20*MINUTE,[],transport=venue).startswith("API_ACCEPTED")
+    assert tg.notify(tmp_path,NOW+22*MINUTE,[],transport=venue)=="NO_CHANGE"

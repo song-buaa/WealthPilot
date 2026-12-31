@@ -134,6 +134,8 @@ def run_cycle(factory, owner, venue, *, clock, enabled, input_at, restore, quali
             )
         except (OSError, ValueError, TypeError, ArithmeticError, KeyError):
             state = "QUERY_ONLY_ALERT"
+        if state == "PROTECTED" and callable(getattr(status, "covered", None)):
+            status.covered(row["intent"]["asset"])
         if (state in {"QUERY_ONLY_ALERT","RECONCILE_ALERT"}
                 and any(r["action"] in {"STOP","TAKE"} and r["intent"]["sample_id"] == sample
                         and r["state"] not in FINAL for r in existing)):
@@ -305,14 +307,20 @@ def register_scheduler(scheduler, tick, *, enabled=False, health=None):
     if callable(getattr(health,"confirmed_position",None)):
         status.confirmed_position = health.confirmed_position
 
+    if callable(getattr(health,"covered",None)):
+        status.covered = health.covered
     if callable(getattr(health,"exposure_receipt",None)):
         status.exposure_receipt = health.exposure_receipt
 
     def guarded_tick():
+        from .s2_owner_notice import CHANNEL
+        handle = CHANNEL.set(getattr(health,"fill_notes",None))
         try:
             result = tick(status=status)
         except (OSError, ValueError, TypeError, ArithmeticError, KeyError):
             result = status("S2_RUNTIME_BLOCKED_RECONCILIATION_REQUIRED")
+        finally:
+            CHANNEL.reset(handle)
         if callable(getattr(health, "completed", None)):
             try:
                 health.completed(result)

@@ -178,26 +178,6 @@ _RESULTS = {
 }
 
 
-def _combine(batch, now, current):
-    offset = now % HOUR
-    if not 180_000 <= offset < 240_000:
-        return False
-    active = set(current.get("incidents", {}))
-    if active - _CHECKS:
-        return False
-    for code, events in batch.items():
-        if code.startswith("ENTRY_RESULT_") and active:
-            # The local veto and its short-lived pause have one outcome.
-            if all(now-offset <= e["at"] <= now for e in events):
-                continue
-        if code not in _CHECKS:
-            return False
-        if any(e["stage"] != "RECOVERED" and not (
-                e["stage"] == "OPEN" and now-offset <= e["at"] <= now) for e in events):
-            return False
-    return True
-
-
 def summarize(batch, now, stale):
     latest = {code:items[-1] for code,items in batch.items()}
     view = max(latest.values(), key=lambda e:e["at"])["view"]
@@ -348,6 +328,81 @@ def paper_unhealthy(now):
         return True
 
 
+def _business(folder, now, extra, current, incoming, state, path, receipts, transport):
+    """One private sender. Timer state is independent of the scheduler's audit queue."""
+    from copy import deepcopy
+    from .s2_owner_notice import daily, digest_date, plan, LOCAL
+    # A damaged source is not a healthy, empty account. Keep previous exposure open.
+    if current:
+        state["last_view"] = {k:current[k] for k in (
+            "live_positions","pending_stops","watch_facts","observed_at","incidents") if k in current}
+    else:
+        current=state.get("last_view",{})
+    work=deepcopy(state)
+    lines=plan(work,current,extra,now)
+    due=digest_date(now)
+    day=due and due!=state.get("digest_reserved") and due!=state.get("digest_accepted")
+    urgent=any(s.startswith("紧急") or "成交" in s or "外部平仓" in s for s in lines)
+    if not lines and day:
+        try:
+            lines=[daily(current,now)]
+        except (ValueError,ArithmeticError,LookupError,TypeError,OSError,OverflowError):
+            lines=[daily({},now)]
+    else:
+        day=False
+
+    ids={e["event_id"] for e in incoming}
+    acks={k:v for k,v in receipts.items() if k in ids}
+
+    def consume(sent=None):
+        for key in ids-acks.keys():
+            ack=dict(event_id=key,at=now)
+            if sent is None:
+                ack.update(handled=True)
+            else:
+                ack.update(accepted=True,receipt=sent)
+            acks[key]=ack
+        if acks!=receipts:
+            write_file(path,acks)
+
+    # Carry no payload or unverified position assertions from the legacy writer.
+    work.update(outbox=[],incidents={})
+    if not lines:
+        if work!=state or not (folder/QUEUE).exists():
+            write_file(folder/QUEUE,work)
+        consume()
+        return "NO_CHANGE"
+    # Apply backoff only to previously attempted notifications. Always re-plan
+    # against current evidence: no retry of stale stops or an earlier healthy digest.
+    if now < state.get("retry_at",0) and (not urgent or state.get("retry_kind")==lines):
+        return "RETRY_WAIT"
+    try:
+        doc=verified(load(folder/ROUTE))
+    except (OSError,LookupError,ValueError,TypeError,RecursionError,RuntimeError):
+        return "OWNER_UNBOUND"
+    if day:
+        # A network timeout cannot tell us if Telegram accepted the brief.
+        # Reserve one daily attempt before I/O. No second digest on ambiguous send.
+        state["digest_reserved"]=work["digest_reserved"]=due
+        write_file(folder/QUEUE,state)
+    try:
+        stamp=datetime.fromtimestamp(now/1000,LOCAL)
+        body="\n".join(lines) if day else f"Astar 双顶做空策略｜北京时间 {stamp:%m月%d日 %H:%M}\n"+"\n".join(lines)
+        message_id=post(doc,body,transport)
+    except (OSError,LookupError,ValueError,TypeError,RuntimeError,ArithmeticError):
+        state.update(failed=True,retry_at=now+min(300000,15000*2**min(5,state.get("misses",0))),
+                     misses=state.get("misses",0)+1,retry_kind=lines)
+        write_file(folder/QUEUE,state)
+        return "FAILED_RETRY"
+    if day:
+        work["digest_accepted"]=due
+    work.pop("retry_kind",None)
+    work.update(last_api_acceptance=now,failed=False,retry_at=0,misses=0)
+    write_file(folder/QUEUE,work)
+    consume(message_id if not day else None)
+    return "API_ACCEPTED_OWNER_UNCONFIRMED"
+
+
 def notify(folder, now, codes, *, transport=api):
     """Independent launchd single writer. Network operations never hold the trading mutex."""
     check_dir(folder)
@@ -366,48 +421,6 @@ def notify(folder, now, codes, *, transport=api):
         except (OSError,KeyError,ValueError,TypeError,RuntimeError,RecursionError):
             current,incoming={},[]
             extra.add("JOURNAL_UNKNOWN")
-        if state.get("failed"):
-            extra.add("TELEGRAM_FAILED")
         extra.intersection_update(TITLES)
         extra = {code for code in extra if not code.startswith("ENTRY_RESULT_")}
-        transition(state,{k:now for k in extra},now,clear=set(state.get("incidents",{})))
-        write_file(folder/QUEUE,state)
-        events=incoming+state["outbox"]
-        grouped={}
-        keys=set()
-        for e in sorted(events,key=lambda x:x["at"]):
-            if e["event_id"] in receipts:
-                continue
-            require(e["code"] in TITLES and e["stage"] in STAGES and re.fullmatch("[a-f0-9]{32}",e["event_id"]))
-            grouped.setdefault(e["code"],[]).append(e|dict(view=context(current)))
-            keys.add(e["event_id"])
-        if not grouped:
-            if state.get("outbox"):
-                state.update(outbox=[],failed=False,retry_at=0)
-                write_file(folder/QUEUE,state)
-            return "NO_CHANGE"
-        # Leave all keys unacknowledged during collection, including across restarts.
-        if not (extra - {"PAPER_FAULT"}) and _combine(grouped, now, current):
-            return "COLLECTING"
-        if now < state.get("retry_at",0):
-            return "RETRY_WAIT"
-        try:
-            doc=verified(load(folder/ROUTE))
-        except (OSError,LookupError,ValueError,TypeError,RecursionError,RuntimeError):
-            return "OWNER_UNBOUND"
-        try:
-            # Deliver a single current-state digest, retaining all prior correlation keys.
-            body=summarize(grouped,now,bool(extra-{"TELEGRAM_FAILED","PAPER_FAULT"}))
-            receipt=post(doc,body,transport)
-        except (OSError,LookupError,ValueError,TypeError,RuntimeError,ArithmeticError):
-            state.update(failed=True,retry_at=now+min(300000,15000*2**min(5,state.get("misses",0))),misses=state.get("misses",0)+1)
-            write_file(folder/QUEUE,state)
-            return "FAILED_RETRY"
-        # API acceptance is distinct from owner receipt. Never persist body, token or chat identity.
-        pending={e["event_id"] for e in incoming}
-        receipts={k:v for k,v in receipts.items() if k in pending}
-        receipts.update({k:dict(event_id=k,at=now,accepted=True,receipt=receipt) for k in keys})
-        write_file(path,receipts)
-        state.update(last_api_acceptance=now,failed=False,retry_at=0,misses=0,outbox=[])
-        write_file(folder/QUEUE,state)
-        return "API_ACCEPTED_OWNER_UNCONFIRMED"
+        return _business(folder,now,extra,current,incoming,state,path,receipts,transport)
