@@ -91,6 +91,17 @@ def _observe(archive, day, *, html=False):
                     for row in retirement.get("pillars", [])]),
             ],
         }
+        if view.get("annual_report_scope") is not None:
+            presentation = observation["html_presentation"]
+            scope = view["annual_report_scope"]
+            presentation["boundary_items"] = render.boundary_rows(manual, scope)
+            presentation["denominator_gap"] = scope.get("gap")
+            presentation["annual_revision"] = scope.get("revision")
+            presentation["denominator_issues"] = scope.get("issues", [])
+            presentation["bank_fx"] = render.bank_rates(manual)
+            presentation["liability_groups"] = render.liability_groups(
+                [row for row in manual if row.get("kind", "").lower() == "liability"],
+                summary.get("liabilities_cny_minor"))
     return observation
 
 

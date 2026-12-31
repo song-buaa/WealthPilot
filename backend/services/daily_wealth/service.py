@@ -12,11 +12,12 @@ import logging
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 
 from app.asset_views import MAX_PAYLOAD
 from app.shared_sqlite import load_contract, private_file
-from backend.services.portfolio_history.daily_state import BJT, boundary, pending_window
+from backend.services.portfolio_history.daily_state import ANNUAL_BOUNDARY_DAY, BJT, boundary, pending_window
 from backend.services.weekly_investment.archive import Archive, ReportFiles
 from pocs.chatgpt_skills.position_store import PositionStore, StoreError
 
@@ -302,6 +303,62 @@ def query(folder, portfolio_id, *, date=None, start_date=None, end_date=None, re
         raise ReportError("DAILY_WEALTH_ARCHIVE_UNAVAILABLE") from None
 
 
+def _annual_report_scope(database, contract, pid, day, view):
+    """Consume only the verified first U1 from this exact shared observation."""
+    from app import asset_views
+    from backend.services.portfolio_history import daily_state
+    from backend.services.investable_assets import project_investable_assets
+    from backend.services.investment_policy.contracts import REGISTERED_LIQUID_ASSETS, digest
+    from backend.services.investment_policy.runtime import resolve
+
+    from .render import minor
+
+    link = view["daily_wealth_annual_u1"]
+    with daily_state._reader(database, contract) as (conn, owner):
+        annual = daily_state.read_boundary(conn, pid, day, revision=1) if owner == pid else None
+        if not annual:
+            raise ValueError("WEALTH_REPORT_ANCHOR_MISSING")
+        reference = annual["payload"]["reference"]
+        if (reference.get("wealth_binding") != daily_state.ANNUAL_BINDING
+                or link != {k: reference[k] for k in ("u1_ref", "u1_payload_sha256")}):
+            raise ValueError("WEALTH_REPORT_ANCHOR_INVALID")
+        raw, = conn.execute(
+            "SELECT payload_json FROM wealth_snapshots WHERE id=? AND portfolio_id=?",
+            (asset_views.snapshot_number(link["u1_ref"]), pid)).fetchone()
+    frozen = asset_views.decode(raw)
+    registered = frozen["annual_registered_wealth"]["items"]
+    if (frozen["captured_at"] != view["captured_at"] or frozen["totals"] != view["totals"]
+            or frozen["views"] != {k: v for k, v in view["views"].items() if k != "get_retirement_overview"}):
+        raise ValueError("WEALTH_REPORT_OBSERVATION_MISMATCH")
+    scope = dict(denominator=REGISTERED_LIQUID_ASSETS, amount_cny_minor=None, qualified=False,
+                 revision=annual["revision"], evidence_sha256=annual["evidence_sha256"],
+                 boundary_items=[{k: row[k] for k in ("source_ref", "boundary_cny_amount", "boundary_quality", "effective_at")}
+                                 for row in registered])
+    # Resolve the policy at the cutoff once. Subsequent reads use only the archived receipt.
+    try:
+        policy = resolve(pid, as_of=boundary(day).isoformat())
+        if (policy.get("status") != "ACTIVE"
+                or policy["snapshot"]["allocation"]["denominator"] != REGISTERED_LIQUID_ASSETS):
+            return {**scope, "gap": "日界生效政策或登记流动资产口径未核实"}
+        scope["policy_sha256"] = policy["policy_reference"]["bundle_sha256"]
+        projection = project_investable_assets(
+            frozen, portfolio_id=pid, snapshot_id=link["u1_ref"], snapshot_sha256=digest(frozen),
+            at=datetime.fromisoformat(frozen["captured_at"]), denominator_basis=REGISTERED_LIQUID_ASSETS)
+        assets = projection.policy_assets
+        if (projection.status == "QUALIFIED" and assets.denominator_qualified and assets.denominator_cny is not None
+                and assets.denominator_basis == REGISTERED_LIQUID_ASSETS and assets.pension_exclusion_verified
+                and assets.deduplication_verified and assets.fx_qualified and assets.complete_inventory):
+            scope.update(qualified=True, amount_cny_minor=minor(assets.denominator_cny))
+        else:
+            scope["gap"] = "同次冻结的资产范围、持仓去重或估值资格待核"
+            scope["issues"] = sorted({code.rsplit(":", 1)[-1] for code in assets.issues})
+            if "GUOJIN_CASH_BALANCE_UNKNOWN" in scope["issues"]:
+                scope["gap"] = "国金现金缺证，普通可投资资产分母待核"
+    except (ValueError, KeyError, TypeError, OSError, ArithmeticError, sqlite3.Error):
+        scope["gap"] = "同次冻结的政策或专业投影不可用"
+    return scope
+
+
 def retain_observation(database, contract, day, view):
     pid = load_contract(contract)["portfolio_id"]
     folder = Path(contract).parent
@@ -311,6 +368,12 @@ def retain_observation(database, contract, day, view):
     key = day.isoformat() if isinstance(day, Date) else day
     if key < c["first_business_date"]:
         return None
+    if key == ANNUAL_BOUNDARY_DAY.isoformat():
+        try:
+            scope = _annual_report_scope(database, contract, pid, day_value(key), view)
+        except (ValueError, KeyError, TypeError, OSError, ArithmeticError, sqlite3.Error):
+            scope = {"qualified": False, "amount_cny_minor": None, "gap": "年度首版冻结绑定未核实"}
+        view = {**view, "annual_report_scope": scope}
     with closing(open_archive(folder, pid)) as archive:
         archive.capture(key, view)
         for attempt in range(2):

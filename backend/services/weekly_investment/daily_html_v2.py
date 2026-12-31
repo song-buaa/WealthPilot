@@ -168,8 +168,36 @@ def wealth(document, cutoff):
     asset+='<p>以上为原始证券估值，非账户净值；不可用此表汇总核心投资资产。逐账户财富净值及正式普通可投资资产分母仍以权威数据为准。</p>'
     loans=sorted([(short(r.get("label")),r.get("value")) for r in chart_rows(p,"负债结构")],key=lambda r:(number(r[1]) is None,-(number(r[1]) or 0)))
     liability=hero("已登记负债",money(debt,minor=True),"较上期不变" if number(delta.get(fields[1][0]))==0 else money(delta.get(fields[1][0]),minor=True,signed=True)).replace('class="hero"','class="hero compact"')
-    liability+=fig("已登记负债结构",donut(loans,debt))+table(("贷款","本金或参考余额"),[(k,money(v,minor=True)) for k,v in [*loans,("合计",debt)]])
-    if not any("信用卡" in label for label,_ in loans):liability+='<aside>普通信用卡欠款尚未登记，不能视为零。</aside>'
+    heading = "负债项目" if "liability_groups" in p else "贷款"
+    liability+=fig("已登记负债结构",donut(loans,debt))+table((heading,"本金或参考余额"),[(k,money(v,minor=True)) for k,v in [*loans,("合计",debt)]])
+    if "liability_groups" in p:
+        groups = p["liability_groups"]
+        liability += table(("负债类别", "笔数", "登记余额"), [
+            (label, count, money(value, minor=True)) for label, count, value in groups])
+        liability += '<p>本金估算只作参考。应还提醒和额度占用不另加。</p>'
+        if not any(label == "信用卡" for label, _, _ in groups):
+            liability += '<aside>普通信用卡欠款尚未登记，不能视为零。</aside>'
+        if not any(label == "登记合计" for label, _, _ in groups):
+            liability += '<aside>登记明细与汇总未勾稽，缺项不能按零处理。</aside>'
+        ordinary = c.get("ordinary_investable_cny_minor")
+        basis = "登记流动资产按同次冻结政策投影，排除住房公积金和独立养老。" if ordinary is not None else (p.get("denominator_gap") or "同次冻结的范围、持仓去重或估值证据待核。")
+        asset += '<h3>普通可投资资产</h3><p>' + e(money(ordinary, minor=True) if ordinary is not None else "UNKNOWN") + ' · ' + e(basis) + '</p>'
+        if ordinary is None and p.get("denominator_issues"):
+            asset += '<p>资格提示：' + e("、".join(p["denominator_issues"])) + '</p>'
+        overview += '<p>扩展净资产参考按核心净资产加独立养老保障权益计算。金额为冻结观察值，日界资格依年度证据核定。</p>'
+        overview += table(("登记项目", "类别", "数据日期", "冻结观察（人民币）", "日界估计（人民币）"), [
+            (short(label), category, when or "UNKNOWN", money(value, minor=True),
+             money(bound, minor=True) if bound is not None else "UNKNOWN")
+            for label, category, when, value, bound in p["boundary_items"]])
+        if p.get("bank_fx"):
+            asset += table(("原币", "余额", "兑人民币汇率", "汇率日期", "取价时间"), [
+                (currency, value, rate or "UNKNOWN", day or "UNKNOWN", fetched or "UNKNOWN")
+                for currency, value, rate, day, fetched in p["bank_fx"]])
+        if p.get("annual_revision") == 1:
+            overview += '<p>年度首版 U1 · 修订 ' + e(p["annual_revision"]) + ' · 日界估计仅供核验，缺证保留 UNKNOWN。</p>'
+        else:
+            overview += '<aside>年度首版绑定缺证，日界金额与普通可投资分母保留 UNKNOWN。</aside>'
+    elif not any("信用卡" in label for label,_ in loans):liability+='<aside>普通信用卡欠款尚未登记，不能视为零。</aside>'
     liability+='<p>实际利率、利息成本及期间实付偿债金额需以有证记录为准；负债余额不变不代表没有还款。</p>'
     pension=p.get("pension",[]); pension_total=p.get("pension_registered")
     def pillar_label(row):
@@ -190,6 +218,8 @@ def wealth(document, cutoff):
         pr.extend(f'<tr class="child"><td>{e(label)}</td><td>{e(money(value,minor=True))}</td></tr>' for label,value in items)
     pr.append(f'<tr class="total"><td>三支柱合计</td><td>{e(money(pension_total,minor=True))}</td></tr>')
     pension_html+='<div class="tablewrap"><table class="pension-table"><thead><tr><th>支柱及项目</th><th>登记金额</th></tr></thead><tbody>'+''.join(pr)+'</tbody></table></div><p>养老登记权益独立列示，不计入核心净资产或普通可投资资产；累计保费不等于保单现金价值。</p>'
+    if "boundary_items" in p:
+        pension_html += '<p>基本养老按原历史登记日期列示。三支柱登记金额只供核对，扩展参考仅加独立养老权益一次。</p>'
     points=chart_rows(p,"核心净资产观察趋势") or chart_rows(p,"净资产趋势")
     history=fig("核心净资产观察趋势",trend(points))+table(("业务日","核心净资产"),[(md(r.get("date")),("归档缺失" if r.get("value") is None else money(r.get("value"),minor=True))) for r in points])
     history+='<p>历史点来自已核验冻结或归档；历史缺口不连线。7日、30日变化无核验结果时不估算。</p>'
@@ -219,6 +249,8 @@ def wealth(document, cutoff):
         if codes & issues:descriptions.append(label)
     if descriptions:coverage=coverage[:-4]+"；".join(descriptions)+"。</p>"
     coverage+='<p>养老账户覆盖、企业年金归属和保险现金价值按来源资格保留。普通信用卡欠款与完整负债须核实；期间收入、支出、偿债额与投资收益在缺证时保留未知。正式普通可投资资产分母及目标进度须有独立证据。</p><p>冻结时间不等于所有数据的实际有效时点。权威结构化指标与原始证据按来源原样保留。</p>'
+    if "liability_groups" in p:
+        coverage = coverage.replace("普通信用卡欠款与完整负债须核实", "负债覆盖以本期登记和对账证据为准")
     return [overview,asset,liability,pension_html,history,milestones,evaluation,coverage]
 
 
