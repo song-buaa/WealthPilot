@@ -13,7 +13,13 @@ def _manual(view):
 
 def _facts(row):
     # Freshness/age may change at midnight even if the registered facts did not.
-    return {key: value for key, value in row.items() if key not in {"age_days", "freshness", "review_required"}}
+    facts = {key: value for key, value in row.items() if key not in {"age_days", "freshness", "review_required"}}
+    bank = facts.get("bank_balance") or {}
+    if bank.get("scope") == "CMB_COMBINED":
+        # A delayed pre-calibration receipt increments the audit counter only.
+        # Keep the binding, registered value, reference value and quality in equality.
+        facts["bank_balance"] = {k: v for k, v in bank.items() if k != "observation_count"}
+    return facts
 
 
 def bind_registration_observation(conn, view, day):

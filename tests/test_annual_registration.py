@@ -154,3 +154,17 @@ def test_premium_is_never_a_surrender_value():
     assert row["amount_semantics"] == "cumulative_paid_premium"
     assert row["boundary_cny_amount"] == "2" and not row["included_in_core_wealth"]
     assert "INSURANCE_CASH_VALUE_UNKNOWN" in row["issues"]
+
+
+def test_delayed_receipt_count_is_not_a_change_of_confirmed_cash_basis():
+    old, new = pair()
+    for view, observations in [(old, 1), (new, 2)]:
+        item(view).update(kind="asset", item_type="bank_cash", id=6, stored_current_value="12.35",
+                          bank_balance=dict(scope="CMB_COMBINED", observation_count=observations,
+                                            audit_ref="same", reference_amount="12.35"))
+    field, = daily._annual_registered_wealth(bind(old, new), DAY)["items"]
+    assert field["boundary_cny_amount"] == "12.35"
+    for key, changed in (("audit_ref", "other"), ("reference_amount", "12.36")):
+        edited = deepcopy(new)
+        item(edited)["bank_balance"][key] = changed
+        assert reg.registration_clock(bind(old, edited), item(edited), CUT) is None
