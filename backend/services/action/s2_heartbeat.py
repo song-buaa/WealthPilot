@@ -136,6 +136,11 @@ class Heartbeat:
         self.receiver, self.fallback = receiver, fallback
         self.codes = set()
         self.seen_fill = set()
+        self.protection_checks = {}
+
+    def exposure_receipt(self, key, result):
+        # One cycle only. Receipts never feed the trading gate or release capital.
+        self.protection_checks[key] = result
 
     def confirmed_position(self, asset):
         from .s2_astar import POOL
@@ -202,6 +207,32 @@ class Heartbeat:
                   and any(r["state"]=="RECONCILED" for r in entries)):
                 transition(data, {}, at, clear={event})
                 positions.discard(asset)
+        observations, self.protection_checks = self.protection_checks, {}
+        # Promote an external exit to a notification fact, never to local
+        # settlement. Do not infer that a missing claim is terminal.
+        states = {"EXPOSED":"UNGUARDED", "EXTERNAL_FLAT":"FLAT_HELD"}
+        notes = {}
+        for item in active:
+            if item["action"] != "STOP" or item["state"] != "CLAIMED":
+                continue
+            asset = item["intent"]["asset"]
+            if asset not in POOL:
+                continue
+            readings = data.get("protection_observations")
+            recent = readings.get(asset) if isinstance(readings,dict) else None
+            if type(recent) is not dict:
+                recent = {}
+            if item["key"] in observations:
+                recent = dict(at=at, value=observations[item["key"]], claimed=item["claimed_at"])
+            if (recent.get("value") in states and recent.get("claimed")==item["claimed_at"]
+                    and type(recent.get("at")) is int and 0 <= at-recent["at"] < 90_000):
+                notes[asset] = recent
+                faults[states[recent["value"]]] = recent["at"]
+        for asset, reading in notes.items():
+            if reading["value"] == "EXTERNAL_FLAT" and asset in positions:
+                transition(data, {}, at, clear={"SHORT_OPEN_"+asset})
+                positions.discard(asset)
+        data["protection_observations"]=notes
         self.seen_fill.clear()
         data["live_positions"] = sorted(positions)
         if any(r["state"]=="R05_LATE_EVIDENCE" for r in active):

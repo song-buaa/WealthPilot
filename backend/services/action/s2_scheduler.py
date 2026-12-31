@@ -93,11 +93,14 @@ def run_cycle(factory, owner, venue, *, clock, enabled, input_at, restore, quali
     with factory() as db:
         existing = tuple(ledger(db, owner).values())
     unresolved = [row for row in existing if row["state"] == "CLAIMED"]
+    missing = []
     for row in unresolved:
         try:
             restore(row)
         except NativeReadError as exc:
             status("S2_LOOKUP_" + exc.reason)
+            if row["action"]=="STOP" and exc.reason=="ALGO_ABSENT":
+                missing.append(row)
         except (OSError, ValueError, TypeError, ArithmeticError, KeyError):
             status("QUERY_ONLY_ALERT")
     cash_samples = {row["intent"]["sample_id"] for row in unresolved if row["action"] in FLOW}
@@ -133,6 +136,18 @@ def run_cycle(factory, owner, venue, *, clock, enabled, input_at, restore, quali
             state = "QUERY_ONLY_ALERT"
         status(state)
         new_risk_blocked |= state not in {"PROTECTED", "WORKING"}
+    # Service other owned positions before supplementary account reads.
+    for row in missing:
+        if (callable(getattr(venue,"protection_review",None))
+                and callable(getattr(status,"exposure_receipt",None))):
+            try:
+                cut = venue.protection_review(factory, owner, row)
+                if cut is not None:
+                    status.exposure_receipt(row["key"],cut)
+            except NativeReadError as error:
+                status("S2_LOOKUP_"+error.reason)
+            except (OSError, ArithmeticError, ValueError, TypeError, LookupError, RuntimeError):
+                status("QUERY_ONLY_ALERT")
     if unresolved or new_risk_blocked:
         return status("RECONCILE_BEFORE_NEW_RISK")
     if enabled is not True:
@@ -285,6 +300,9 @@ def register_scheduler(scheduler, tick, *, enabled=False, health=None):
 
     if callable(getattr(health,"confirmed_position",None)):
         status.confirmed_position = health.confirmed_position
+
+    if callable(getattr(health,"exposure_receipt",None)):
+        status.exposure_receipt = health.exposure_receipt
 
     def guarded_tick():
         try:

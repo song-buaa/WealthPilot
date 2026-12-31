@@ -23,11 +23,28 @@ class S2NativeExecution:
         self.config = config
         self.clock = clock
         self.transport = transport
+        self._next_proof = 0
 
     def _request(self, method, path, params, *, authorize=None, result_type=dict):
         if not self.config.https_connect_port:
             raise ValueError("S2_NO_APPROVED_EGRESS")
+        # Do not spend the signed request lifetime on the independent
+        # on-host proof. Never modify the original 2s evidence deadline.
+        protected = method == "POST" and path == ALGO
+        if protected:
+            started = self.clock()
+            try:
+                permitted = authorize is not None and authorize() is True
+            except Exception:
+                LOG.error("component=s2_wire code=PROTECTION_LOCAL_CHECK_FAILED")
+                raise
+            if not permitted:
+                LOG.error("component=s2_wire code=PROTECTION_LOCAL_VETO")
+                raise ValueError("S2_EXECUTION_REVOKED")
         stamp = self.clock()
+        if protected and not 0 <= stamp - started <= 2000:
+            LOG.error("component=s2_wire code=PROTECTION_PROOF_EXPIRED")
+            raise ValueError("S2_EXECUTION_REVOKED")
         params = dict(params)
         headers = {"Accept": "application/json"}
         if path != "/fapi/v1/time":
@@ -36,9 +53,7 @@ class S2NativeExecution:
         query = urlencode(params)
         if path != "/fapi/v1/time":
             query += "&signature=" + hmac.new(self.config.api_secret.encode(), query.encode(), sha256).hexdigest()
-        if authorize is not None and not authorize():
-            if method == "POST" and path == ALGO:
-                LOG.error("component=s2_wire code=PROTECTION_LOCAL_VETO")
+        if not protected and authorize is not None and not authorize():
             raise ValueError("S2_EXECUTION_REVOKED")
         try:
             status, response_headers, payload = self.transport(self.config, method, path, query, headers)
@@ -69,6 +84,11 @@ class S2NativeExecution:
             category = {-1021:"CLOCK", -2021:"TRIGGER", -1111:"PRECISION",
                         -4061:"MODE", -2015:"PERMISSION", -4130:"CONFLICT"}.get(code,"UNKNOWN") if type(code) is int else "UNKNOWN"
             LOG.error("component=s2_wire code=PROTECTION_SUBMISSION_%s",category)
+        if (status == 400 and path == ALGO and method == "GET" and type(result) is dict
+                and type(result.get("code")) is int and result["code"] == -2013
+                and "algoId" not in result and "clientAlgoId" not in result):
+            # An Algo miss must never enter the flat ENTRY release algorithm.
+            raise NativeReadError("ALGO_ABSENT")
         if (status == 400 and path == ORDER and type(result) is dict
                 and type(result.get("code")) is int):
             error = result["code"]
@@ -115,6 +135,9 @@ class S2NativeExecution:
         if row["action"] not in {"STOP", "TAKE"}:
             raise ValueError("S2_PROTECTION_REQUIRED")
         protection = self.query(factory, owner, key)
+        if protection.get("algoStatus") == "NEW":
+            from ..s2_protection_review import check_parent
+            check_parent(row,protection)
         symbol = row["intent"]["asset"] + "USDT"
         expected_type = "STOP_MARKET" if row["action"] == "STOP" else "TAKE_PROFIT_MARKET"
         if (protection.get("algoType") != "CONDITIONAL" or protection.get("orderType") != expected_type
@@ -134,6 +157,27 @@ class S2NativeExecution:
             raise ConnectionError("S2_PROTECTION_CHILD_UNBOUND")
         return protection, child, self._trades(child)
 
+    def protection_review(self, factory, owner, stop):
+        """Separate signed GETs after a client-id miss; no authority to mutate."""
+        from ..s2_protection_review import exposure
+        self._scope(owner,stop)
+        def current():
+            with factory() as db:
+                return ledger(db,owner)
+        at=self.clock()
+        if at < self._next_proof:
+            return None
+        self._next_proof=at+60_000
+        before=current()
+        try:
+            result=exposure(self,before,owner,stop)
+        except NativeReadError as exc:
+            self._next_proof=max(self._next_proof,self.clock()+exc.cooldown)
+            raise
+        if before != current():
+            raise ValueError("S2_PROOF_CHANGED")
+        return result
+
     def recover_claim(self, factory, owner, key):
         """Lost response recovery is GET only and never releases a reserved slot."""
         with factory() as session:
@@ -151,6 +195,10 @@ class S2NativeExecution:
                     or row["action"] == "CANCEL_PROTECTION" and receipt.get("algoStatus") not in {"CANCELED", "FINISHED", "EXPIRED", "REJECTED"}):
                 raise ConnectionError("S2_CANCEL_RESULT_UNKNOWN")
             native_id = self._match(row, receipt, path)
+            if row["action"] in {"STOP","TAKE"} and (receipt.get("algoStatus") == "NEW"
+                    or row["intent"].get("funding_mode") == "MANUAL_PREFUND"):
+                from ..s2_protection_review import check_parent
+                check_parent(row, receipt)
             observe_result(
                 factory, owner, key, client_id=row["client_id"], state="ACCEPTED",
                 native_ref=native_id, proof={"native_ref": native_id, "client_id": row["client_id"], "receipt": receipt},
@@ -235,16 +283,32 @@ class S2NativeExecution:
 
             receipt = self._request(method, path, params, authorize=handoff)
             native_id = self._match(row, receipt, path)
+            if action in {"STOP","TAKE"}:
+                from ..s2_protection_review import check_parent
+                check_parent(row, receipt)
         except NativeReadError as err:
             if fenced and err.reason.startswith("VALIDATION_"):
                 finish(factory, owner, row | dict(dispatch="IN_FLIGHT",dispatch_at=dispatch_time[0]),
                        "NATIVE_REJECTION", dict(reason=err.reason, at=self.clock()))
                 return "S2_ENTRY_REJECTED"
             return "QUERY_ONLY_ALERT"
-        except (ConnectionError, ValueError):
+        except (ConnectionError, ValueError, TypeError, ArithmeticError, LookupError):
+            if action in {"STOP","TAKE"}:
+                LOG.error("component=s2_wire code=PROTECTION_RECEIPT_UNVERIFIED")
             return "S2_ENTRY_REJECTED" if local_veto else "QUERY_ONLY_ALERT"
         observe_result(
             factory, owner, row["key"], client_id=row["client_id"], state="ACCEPTED",
             native_ref=native_id, proof={"native_ref": native_id, "client_id": row["client_id"], "receipt": receipt},
         )
+        if action in {"STOP","TAKE"}:
+            # Acknowledgement is not protection. Re-read by the original
+            # reference without a second dispatch, even on immediate fills.
+            try:
+                from ..s2_protection_review import check_parent
+                parent = self.query(factory, owner, row["key"])
+                check_parent(row, parent)
+                if parent["algoStatus"]!="NEW":
+                    return "S2_PROTECTION_RECONCILIATION_BLOCKED"
+            except (OSError, ValueError, TypeError, ArithmeticError, LookupError):
+                return "S2_PROTECTION_RECONCILIATION_BLOCKED"
         return "ACCEPTED_VERIFY"
