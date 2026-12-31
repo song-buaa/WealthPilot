@@ -100,9 +100,12 @@ def _movement(owner, opening, chain, view, claimed, proofs, reds, history, data,
         if route in PREFUND_ROUTES:
             _require(all(r["type"] == route for r in rows))
             transfers.extend(rows)
-        elif route == "MAIN_FUNDING" and rows:
+        elif route in {"MAIN_FUNDING", "FUNDING_MAIN"} and rows:
+            _require(m6_capital._rows(pages["MAIN_FUNDING"], True))
+            if route == "FUNDING_MAIN":
+                continue  # verified together in the paired route, in both readers
             from .s2_personal_convert import exclusion
-            _require(exclusion(owner, history, proofs, view, _wallets(data)[0]["spot"], data["earn"]["rows"][0]) > 0)
+            _require(exclusion(owner, history, proofs, view, _wallets(data)[0]["spot"], data["earn"]["rows"][0]) >= 0)
         elif route == "deposit":
             for row in rows:
                 ref = "binance:deposit:" + str(row["id"])
@@ -174,7 +177,8 @@ def _start(factory, bound, region_read, scope, cut):
         _require(history["end"] == cut and _private_legs(bound) == (proofs, reds)
                  and snapshot == s2_allocation._ledger(factory, bound, flat=True))
         opening, chain, inventory, view, claimed = snapshot
-        _require(0 < cut - history["start"] <= m6_capital.MAX_CHUNK_MS)
+        _require(history["owner"] == bound and history["start"] == opening["event"]["effective_at"])
+        _require(m6_capital.verify_history(history["start"], cut, history["pages"], history.get("segments")))
         _require(set(receipts) == set(_ROUTES))
         batch_id = fingerprint([bound, cut, auth["policy_ref"], auth["authorization_ref"]])
         _require(all(r["owner"] == bound and r["method"] == "GET" and r["batch_id"] == batch_id

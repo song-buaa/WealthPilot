@@ -86,3 +86,37 @@ def test_manual_prefund_remains_exact_without_r07_or_before_second_cut(example,f
     assert project(12,{})==Decimal(10)
     with pytest.raises(ValueError):project(11,{})
     with pytest.raises(ValueError):project(12,dict(r07_close={}))
+
+
+@pytest.mark.parametrize("days", [29, 30, 91])
+def test_income_window_continuity_and_replay(cut, factory, monkeypatch, days):
+    read, original, _, live, _ = cut
+    before = live()
+    start = original["start"]
+    end = start + days*86400_000
+    seen = []
+
+    def page(client, route, params):
+        if route == HISTORY:
+            return original["orders"]
+        if route == TRADES:
+            return original["trades"]
+        assert route == case.INCOME
+        lo, hi = params["startTime"], params["endTime"]
+        assert lo == (seen[-1]+1 if seen else start)
+        assert 0 <= hi-lo < 7*86400_000
+        seen.append(hi)
+        return [p for p in original["events"] if lo <= p["time"] <= hi]
+
+    monkeypatch.setattr(bridge, "_page", page)
+    entry = bridge.released_entry(factory, OWNER)
+    proof = bridge.read_settlement(OWNER, entry, start, end)
+    assert seen[-1] == end
+    assert read(through=end, history={"r07_close":proof}) == Decimal("99.88")
+    if days > 29:
+        for broken in (proof["income_pages"][:-1], proof["income_pages"][::-1], []):
+            with pytest.raises(ValueError):
+                read(through=end, history={"r07_close":proof | {"income_pages":broken}})
+        with pytest.raises(ValueError):
+            read(through=end+1, history={"r07_close":proof | {"end":end+1}})
+    assert live() == before

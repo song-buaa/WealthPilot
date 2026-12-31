@@ -376,7 +376,7 @@ def _dynamic_facts(owner, native, batch, opening, history, inventory, view, proo
     source = batch["history"]
     if (fingerprint(source) != native["history_digest"] or source["owner"] != owner
             or source["start"] != opening["event"]["effective_at"] or source["end"] != at
-            or not 0 < at - source["start"] <= m6_capital.MAX_CHUNK_MS
+            or not m6_capital.verify_history(source["start"], at, source["pages"], source.get("segments"))
             or source["complete"] is not True or source["um_exclusive"] is not True):
         raise ValueError("S2_DYNAMIC_HISTORY_UNQUALIFIED")
     if set(source["pages"]) != {key for key, _, _ in m6_capital._routes()}:
@@ -397,7 +397,11 @@ def _dynamic_facts(owner, native, batch, opening, history, inventory, view, proo
                         or not source["start"] <= row["insertTime"] <= row["completeTime"] < history[0]):
                     raise ValueError("S2_DEPOSIT_UNVERIFIED")
                 deposits[ref] = (row["completeTime"], number(row["amount"], positive=True))
-        elif label == "MAIN_FUNDING" and rows:
+        elif label in {"MAIN_FUNDING", "FUNDING_MAIN"} and rows:
+            if not m6_capital._rows(source["pages"]["MAIN_FUNDING"], True):
+                raise ValueError("S2_UNCLASSIFIED_FLOW")
+            if label == "FUNDING_MAIN":
+                continue  # its complete page set is checked in MAIN_FUNDING
             # Recheck the sealed flow independently of native coverage.
             from .s2_personal_convert import exclusion
             earn, = _check_body(batch["receipts"]["earn"], _ROUTES["earn"])["rows"]

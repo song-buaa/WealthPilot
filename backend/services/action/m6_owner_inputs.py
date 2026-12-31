@@ -262,3 +262,10 @@ def read_capital(factory, portfolio_id, account, service, receipt, authority, in
     proof=dict(opening_receipt=saved,start=start,end=cutoff,previous=previous,deposits=deposits,source_digest=digest,
                earn_principal=earn_principal,earn_spot_rewards=spot_rewards)
     return receipt, available+earn_principal, events, proof
+
+
+def read_capital_valuation(factory, portfolio_id, account, *, batch, authority, now):
+    """Passive private 4.1 replay only. The executable read_capital still rejects pending Earn."""
+    from .m6_valuation import _qualified
+
+    return _qualified(factory, portfolio_id, account, batch=batch, authority=authority, now=now)
