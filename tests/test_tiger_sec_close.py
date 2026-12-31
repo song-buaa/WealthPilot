@@ -149,3 +149,38 @@ def test_bound_two_marks_unique_owner_window_and_late_coverage(tmp_path, monkeyp
     assert not read()
     observations[LAST]=OPEN
     assert not read()
+
+
+def test_quiet_opening_day_reuses_the_nearest_verified_row_without_counting_it(tmp_path):
+    day = DAY - 3 * close.DAY
+    prior = line("ref", OPEN - 2 * close.DAY, day=day)
+    store(tmp_path, day, OPEN, [prior])
+    store(tmp_path, day + close.DAY, OPEN, [line("other", OPEN - close.DAY, day=day + close.DAY)])
+    # A complete window over a quiet day still has an earlier transaction.
+    other = line("other", OPEN - close.DAY, day=day + close.DAY)
+    page = dict(owner=BOOK.owner_digest, start=str(day + close.DAY), end=str(PREV),
+                fetched_at=CLOSE.isoformat(), rows=[other])
+    raw = dumps(page)
+    _replace(tmp_path / f"tiger-sec-window-{BOOK.owner_digest}-{day + close.DAY}-{PREV}.json",
+             dumps(dict(payload=raw, sha256=sha256(raw.encode()).hexdigest())))
+    api, run = collect(tmp_path, [other])
+    assert run() == "CLOSED"
+    assert api.get_fund_details.call_args.kwargs["start_date"] == str(day + close.DAY)
+    assert read(tmp_path)["cash_changes"] == {}
+    assert run() == "ALREADY_COVERED" and api.get_fund_details.call_count == 1
+
+
+def test_quiet_opening_day_rejects_replaced_anchor_and_missing_intermediate_day(tmp_path):
+    day = DAY - 2 * close.DAY
+    prior = line("ref", OPEN-close.DAY, day=day)
+    store(tmp_path, day, OPEN, [prior])
+    api, run = collect(tmp_path, [prior])
+    assert run() == "NO_BOUND_PRIOR_ACTIVITY" and not api.method_calls
+    raw = dumps(dict(owner=BOOK.owner_digest, start=str(day), end=str(PREV),
+                     fetched_at=CLOSE.isoformat(), rows=[prior]))
+    _replace(tmp_path / f"tiger-sec-window-{BOOK.owner_digest}-{day}-{PREV}.json",
+             dumps(dict(payload=raw, sha256=sha256(raw.encode()).hexdigest())))
+    api, run = collect(tmp_path, [dict(prior, id="other")])
+    with pytest.raises(ValueError, match="TIGER_CASH_PAGE_CONFLICT"):
+        run()
+    assert not read(tmp_path) and not list(tmp_path.glob("tiger-sec-close-*.json"))
