@@ -134,3 +134,74 @@ def test_scope_transition_reprices_both_sides_and_never_counts_missing_um_as_zer
     assert not any("registered_wallet" in ref[key] for key in ("opening","closing"))
     for name in ("unbound_upgrade", "uncovered_upgrade", "broken_upgrade"):
         assert evaluate(monkeypatch, name)[0] is None
+
+
+@pytest.mark.parametrize("error", [None, "extra", "residual", "owner", "authority", "principal", "absent", "wrong_order"])
+def test_verified_native_activity_is_not_an_external_deposit(monkeypatch, error):
+    from backend.services.portfolio_history import registered_activity as source
+    from backend.services.broker_sync.binance import flexible_evidence
+    from types import SimpleNamespace as Stub
+
+    ref = packet()
+    pair = ref["opening"], ref["closing"]
+    nodes = []
+    for i, pt in enumerate(pair):
+        pt["prices_usdt"] = dict(BTC=pt["btc_price_usdt"], USDT="1")
+        pt["price_clocks"] = {"BTC": pt["observed_at"]}
+        pt["price_bases"] = {"BTC":"RUN_LAST_TRADE"}
+        pt.update(wallet_cut=dict(scope="REGISTERED_WALLETS", requires_history=[], products=dict(BTC={},USDT={})),
+                  terminal_page=True, execution_status="completed_empty")
+        positions = {a:dict(rows=[dict(totalAmount=v)]) for a,v in pt["earn"].items()}
+        nodes.append((pt, dict(wallet_flexible_positions=positions), pt["spot"]))
+    ref.update(qualification="PARTIAL", limits=["FLEXIBLE_BOUND_PRODUCT_OR_HISTORY_MISSING"])
+    monkeypatch.setattr(reader, "read_evidence", lambda *a, **k: ref)
+    monkeypatch.setattr(flexible_evidence, "_position", lambda *a: nodes[a[4]-1])
+    monkeypatch.setattr(bridge, "_registered_cut", lambda s,p,n,v,d:
+                        None if error=="authority" and v is pair[1] else
+                        dict(mark=bridge._mark(v, ()), wallet_balance="0", equity="0",
+                             unrealized_pnl="0", observed_at=v["observed_at"]))
+    movement = {"type":"MAIN_FUNDING"}
+    monkeypatch.setattr(bridge, "read_wallet_window", lambda *a: dict(evidence_sha256="a"*64,
+        rows=dict(MAIN_FUNDING=[movement], deposit=[dict(id="old",insertTime=0,completeTime=1)] if error=="extra" else [])))
+    def material(*args):
+        if error in ("owner","absent"):
+            return None
+        return dict(spot_delta=dict(BTC=D("-1"),USDT=D("-8")),
+                    flexible_delta=dict(BTC=D("1.001"),USDT=D("8.15")),
+                    um_native_change=D("1" if error=="residual" else "0"), limits=[],
+                    evidence_refs=["a"*64], funding_leg={} if error=="wrong_order" else movement)
+    monkeypatch.setattr(source, "read_registered_activity", material)
+    events = [Stub(account_ref="account")] if error=="principal" else []
+    marks, info = bridge.combined_reference(object(),1,"holder",Stub(account_ref="account"),SPAN,events,
+                                            None,"test",(1,2))
+    if error:
+        assert marks is None and info.get("account_gain") is None
+    else:
+        estimate, start, end = marks
+        assert estimate.flows == () and end.amount-start.amount == D(info["account_gain"])
+        assert not estimate.principal_reconciled and info["registered_wallets_consumed"]
+        assert decision_attribution.aligned_attribution(estimate,start,end,(),flexible=info)["quality"] == "UNKNOWN"
+
+def test_prior_sealed_routes_are_checked_but_only_same_window_activity_is_consumed():
+    lower = int(bridge.boundary(SPAN.start).timestamp())*1000
+    points = dict(opening=dict(observed_at=(bridge.boundary(SPAN.start)-bridge.DAY/24).isoformat()),
+                  closing=dict(observed_at=(bridge.boundary(SPAN.end)-bridge.DAY/24).isoformat()))
+    funding = dict(timestamp=lower+1000)
+    earlier = dict(tranId=11, timestamp=lower-7200000, type="MAIN_UMFUTURE")
+    rows = dict(MAIN_FUNDING=[funding], MAIN_UMFUTURE=[earlier],
+                deposit=[dict(id="x", insertTime=lower-7500000, completeTime=lower-7200000)])
+    archive = dict(start=(SPAN.start-bridge.DAY).isoformat(), end=SPAN.end.isoformat(), rows=rows)
+    assert bridge._window_routes(archive, points, SPAN) == [funding]
+    assert len(rows) == 3
+    for stamp in (lower-3600000, lower-1, lower, lower+1):
+        earlier["timestamp"] = stamp
+        with pytest.raises(ValueError):
+            bridge._window_routes(archive, points, SPAN)
+    earlier["timestamp"] = lower-7200000
+    rows["deposit"][0]["completeTime"] = lower
+    with pytest.raises(ValueError):
+        bridge._window_routes(archive, points, SPAN)
+    rows["deposit"] = []
+    rows["MAIN_UMFUTURE"].append(earlier.copy())
+    with pytest.raises(ValueError):
+        bridge._window_routes(archive, points, SPAN)

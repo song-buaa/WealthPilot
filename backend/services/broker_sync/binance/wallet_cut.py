@@ -27,17 +27,22 @@ def _products(meta, opened, finished):
     proofs, missing = {}, []
     for coin in sorted(coins):
         key = coin.lower()+"_flexible_observation"
-        if key not in meta:
-            # Legacy evidence still needs the original, dated history bridge.
-            # The absence of a product page never proves an empty product.
+        if key in meta:
+            obs = meta[key]
+            _check(obs["scope"] == coin+"_FLEXIBLE_ONLY" and obs["qualification"] == "OBSERVATION_ONLY"
+                   and not obs.get("rate_limited"))
+            page = obs["endpoints"]["position"]
+        elif "binance_valuation" in meta and "usdt_flexible_observation" not in meta:
+            # A registered inventory-only Run has a terminal position, not a
+            # transaction ledger. Never copy an adjacent Run's activity clock.
+            _check(coin in meta.get("wallet_flexible_positions", {}))
+            page = meta["wallet_flexible_positions"][coin]
+        else:
             missing.append(coin)
             continue
-        obs = meta[key]
-        page = obs["endpoints"]["position"]
         row, = page["rows"]
         stamp = _instant(page["observed_at"])
-        _check(obs["scope"] == coin+"_FLEXIBLE_ONLY" and obs["qualification"] == "OBSERVATION_ONLY"
-               and not obs.get("rate_limited") and page["status"] == "OBSERVED"
+        _check(page["status"] == "OBSERVED"
                and type(page["total"]) is int and page["total"] == 1
                and page["identity_coverage"] == "UNIQUE_OBSERVED" and row["asset"] == coin
                and isinstance(row["productId"], str) and row["productId"].strip()
@@ -89,6 +94,12 @@ def wallet_cut(session, pid, native, book, document, day, reference):
             _check(supplement and supplement[1] and supplement[1].get("usdt_flexible_observation"))
             ref, meta = supplement
             row = newer
+    if ("binance_valuation" in frozen_meta and "usdt_flexible_observation" not in frozen_meta
+            and "wallet_flexible_positions" in frozen_meta):
+        # The activity reader can return earlier corroboration or None.
+        # Keep the frozen Spot ref and use only its own checked inventory.
+        ref = {k: v for k, v in ref.items() if k != "prior_earn_observation"}
+        meta = frozen_meta
     if not meta:
         raise ValueError("BINANCE_FLEXIBLE_BOUNDARY_OBSERVATION_MISSING")
     raw = frozen_meta if original == row[0] else json.loads(row[2])
@@ -125,7 +136,8 @@ def wallet_cut(session, pid, native, book, document, day, reference):
         for coin in products:
             item = proof["assets"][coin]
             page = raw["wallet_flexible_positions"][coin]
-            _check(page == raw[coin.lower()+"_flexible_observation"]["endpoints"]["position"]
+            _check((coin.lower()+"_flexible_observation" not in raw or
+                    page == raw[coin.lower()+"_flexible_observation"]["endpoints"]["position"])
                    and _decimal(item["earn_quantity"]) == _decimal(page["rows"][0]["totalAmount"])
                    and _instant(item["earn_observed_at"]) == _instant(page["observed_at"]))
     evidence = dict(schema="wp.binance.wallet-cut.v1", date=day.isoformat(),
