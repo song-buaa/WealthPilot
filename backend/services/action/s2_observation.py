@@ -134,13 +134,20 @@ def produce():
         LOG.warning("component=s2_observe decision=%d code=PUBLICATION_UNKNOWN", decision)
 
 
-def check_stream(now):
+def check_stream(now, *, read_clock=None):
     """Market continuity only. No paper equity, fees, orders or owner facts."""
     # Selection is by installed source, never by picking the better result.
     independent = FOLDER / "live-market.json"
     if (FOLDER/".s2-feed.lock").exists() or independent.exists() or independent.is_symlink():
         check_dir(FOLDER)
         market = json.loads(private_file(independent, 0o600).read_bytes())
+        # A producer can atomically replace the receipt between clock() and
+        # read_bytes(). Validate against actual completion, never a grace offset.
+        if read_clock is not None:
+            end = read_clock()
+            if type(end) is not int or end < now or end//HOUR != now//HOUR:
+                raise ValueError("S2_OBSERVER_INCOMPLETE")
+            now = end
         if (type(market) is not dict or market.get("version") != 1
                 or market.get("assets") != sorted(SCOPE) or market.get("feed") != PUBLIC_FEED
                 or type(market.get("observed")) is not int or type(market.get("healthy_since")) is not int
@@ -165,11 +172,11 @@ def check_stream(now):
         raise ValueError("S2_OBSERVER_NOT_WARM")
 
 
-def read_current_hour(decision, now):
+def read_current_hour(decision, now, *, read_clock=None):
     """Shared signal_read boundary. No missing evidence can become an empty plan."""
     plans = read_frozen_input(FOLDER, decision, now, require_full=True)
     at = milliseconds()
-    check_stream(at)
+    check_stream(at, read_clock=read_clock)
     if not now <= at <= milliseconds() < decision + 240_000:
         raise ValueError("S2_OBSERVER_INCOMPLETE")
     return plans

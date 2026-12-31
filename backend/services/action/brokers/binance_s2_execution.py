@@ -1,4 +1,5 @@
 """S2 USD-M native boundary. No startup registration or credential loader."""
+import logging
 from hashlib import sha256
 import hmac
 import json
@@ -10,6 +11,7 @@ from ..s2_execution import TERMINAL, claim, ledger, observe_result
 from ..s2_runtime import command
 from ..spot_sizing import number
 
+LOG = logging.getLogger("uvicorn.error.s2_wire")
 ORDER = "/fapi/v1/order"
 ALGO = "/fapi/v1/algoOrder"
 ORDER_ACTIONS = {"ENTRY", "STOP", "TAKE", "EXIT", "CANCEL_ENTRY", "CANCEL_PROTECTION"}
@@ -35,6 +37,8 @@ class S2NativeExecution:
         if path != "/fapi/v1/time":
             query += "&signature=" + hmac.new(self.config.api_secret.encode(), query.encode(), sha256).hexdigest()
         if authorize is not None and not authorize():
+            if method == "POST" and path == ALGO:
+                LOG.error("component=s2_wire code=PROTECTION_LOCAL_VETO")
             raise ValueError("S2_EXECUTION_REVOKED")
         try:
             status, response_headers, payload = self.transport(self.config, method, path, query, headers)
@@ -55,7 +59,16 @@ class S2NativeExecution:
         except NativeReadError:
             raise
         except (OSError, ValueError, TypeError):
+            if method == "POST" and path == ALGO:
+                LOG.error("component=s2_wire code=PROTECTION_RESPONSE_UNKNOWN")
             raise NativeReadError("TRANSPORT") from None
+        if status != 200 and path == ALGO and method == "POST":
+            # Native categories are diagnostic facts, never authority to
+            # terminalize or retry an ambiguous protection request.
+            code = result.get("code") if isinstance(result,dict) else None
+            category = {-1021:"CLOCK", -2021:"TRIGGER", -1111:"PRECISION",
+                        -4061:"MODE", -2015:"PERMISSION", -4130:"CONFLICT"}.get(code,"UNKNOWN") if type(code) is int else "UNKNOWN"
+            LOG.error("component=s2_wire code=PROTECTION_SUBMISSION_%s",category)
         if (status == 400 and path == ORDER and type(result) is dict
                 and type(result.get("code")) is int):
             error = result["code"]

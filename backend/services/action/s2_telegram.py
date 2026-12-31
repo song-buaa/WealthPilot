@@ -283,6 +283,12 @@ def summarize(batch, now, stale):
             action = "请检查币安委托、持仓和止损单，勿补单。"
         else:
             order = "此前的提醒已解除，仍需以交易所记录确认是否成交。"
+    if protection and view.get("stops"):
+        title = "请立即核查止损，禁止重复下单"
+        facts.append("、".join(view["stops"])+" 的止损请求结果未确认，止损可能尚未生效。")
+        order = "开仓已有成交证据，止损仍在只读查证。" if positions & set(view["stops"]) else "保护结果待核，持仓以交易所为准。"
+        risk = "新增风险已阻断，未确认的止损不能作为有效保护。"
+        action = "请本人立即核对币安合约持仓、条件委托及止损；系统不会重发未决请求。"
     if any(e["stage"] in {"ESCALATED","SUMMARY"} for e in latest.values()):
         title = "再次提醒，"+title
     # A retry backlog may contain earlier decisions. Never attribute them to the latest hour.
@@ -297,7 +303,10 @@ def summarize(batch, now, stale):
 
 def context(data):
     # Never forward raw logs, exchange receipts, identifiers or account data.
-    return dict(active=set(data.get("incidents", {})) & TITLES.keys(),
+    from .s2_astar import POOL
+    names=data.get("pending_stops")
+    stops=sorted(set(names) & POOL) if type(names) is list and all(type(k) is str for k in names) else []
+    return dict(active=set(data.get("incidents", {})) & TITLES.keys(),stops=stops,
                 pending="ENTRY_UNRESOLVED" in data.get("incidents", {}))
 
 
