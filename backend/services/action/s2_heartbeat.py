@@ -137,6 +137,11 @@ class Heartbeat:
         self.codes = set()
         self.seen_fill = set()
         self.protection_checks = {}
+        self.fill_notes = {}
+        self.protected = set()
+
+    def covered(self, asset):
+        self.protected.add(asset)
 
     def exposure_receipt(self, key, result):
         # One cycle only. Receipts never feed the trading gate or release capital.
@@ -181,6 +186,11 @@ class Heartbeat:
                 receipts = json.loads(private_file(path/"s2-watch-acks.json",0o600).read_bytes())
                 for event in list(data["outbox"]):
                     receipt = receipts.get(event["event_id"])
+                    if (type(receipt) is dict and receipt.get("handled") is True
+                            and receipt.get("event_id")==event["event_id"] and type(receipt.get("at")) is int
+                            and event["at"]<=receipt["at"]<=at):
+                        data["outbox"].remove(event)
+                        continue
                     if (type(receipt) is dict and receipt.get("accepted") is True
                             and receipt.get("event_id") == event["event_id"]
                             and type(receipt.get("at")) is int and event["at"] <= receipt["at"] <= at
@@ -194,6 +204,15 @@ class Heartbeat:
         with self.factory() as db:
             book = ledger(db,self.owner)
             active = [r for r in book.values() if r["state"] not in FINAL]
+            from .s2_owner_notice import digest_date, business_summary
+            day = digest_date(at)
+            if day and day!=data.get("business_day"):
+                try:
+                    data["business"] = business_summary(db,self.owner,at)
+                    data["business_day"] = day
+                except Exception:
+                    # No dependency on a sibling's readiness for risk or strategy execution.
+                    data["business"] = {}
         from .s2_astar import POOL
         # An accepted order is not a fill. Record only confirmed position facts.
         positions = set(data.get("live_positions", [])) & POOL
@@ -242,11 +261,35 @@ class Heartbeat:
             data["external_exit_review"] = dict(at=review["recorded_at"], original_dispatch="UNKNOWN",
                                                 native_terminal="UNKNOWN", local_risk="RETIRED")
         data["live_positions"] = sorted(positions)
-        if any(r["state"] in {"R05_LATE_EVIDENCE","R07_LATE_EVIDENCE"} for r in active):
+        # Persist only cumulative facts returned by already-qualified native GETs.
+        notes = data.setdefault("fill_notes",{})
+        for key, detail in self.fill_notes.items():
+            if key not in notes or detail["qty"]!=notes[key]["qty"]:
+                notes[key]=detail | {"at":detail.get("native_at") or at}
+        self.fill_notes.clear()
+        data["fill_notes"] = dict(list(notes.items())[-64:])
+        data["watch_facts"] = {}
+        data["retired_scopes"] = {r["intent"]["asset"]:r["key"] for r in book.values()
+                                   if r["state"]=="R07_RISK_ONLY" and r["action"]=="ENTRY"}
+        data["retired_assets"] = sorted({r["intent"]["asset"] for r in book.values()
+                                         if r["state"] == "R07_RISK_ONLY"})
+        for leg in active:
+            if leg["action"]=="ENTRY":
+                name = leg["intent"]["asset"]
+                data["watch_facts"][name]=dict(scope=leg["key"],protected=name in self.protected)
+        self.protected.clear()
+        for leg in active:
+            if leg["action"]=="STOP" and leg["state"]=="CLAIMED":
+                data["watch_facts"].get(leg["intent"]["asset"],{})["stop_at"]=leg["claimed_at"]
+        data["late_conflict"]=any(r["state"] in {"R05_LATE_EVIDENCE","R07_LATE_EVIDENCE"} for r in active)
+        if data["late_conflict"]:
             faults[DANGER]=at
         unresolved = [r for r in active if r["state"] == "CLAIMED"]
         # Preserve the original UNKNOWN and budget lock. A protection request
         # cannot be described as an unfilled entry, even after a restart.
+        data["uncertain_entries"]=any(r["action"]=="ENTRY" for r in unresolved)
+        data["manual_review"]= "PREFUND_M6_MANUAL_REVIEW" in codes
+        data["scope_changed"]=bool(set(data["retired_assets"]) & set(data["watch_facts"]))
         data["pending_stops"]=sorted({r["intent"]["asset"] for r in unresolved
                                       if r["action"]=="STOP" and r["intent"]["asset"] in POOL})
         if unresolved:
@@ -328,5 +371,5 @@ class Heartbeat:
         deliver(data,at,self.receiver,self.fallback)
         data["delivery_state"]="UNVERIFIED" if data["outbox"] else "DELIVERED" if data.get("last_ack") else "IDLE"
         write_file(journal,data)
-        write_file(pulse,{k:v for k,v in data.items() if k not in {"outbox","incidents"}} |
+        write_file(pulse,{k:v for k,v in data.items() if k not in {"outbox","incidents","fill_notes","watch_facts","business","retired_scopes"}} |
                    {"active_faults":sorted(data["incidents"]), "pending_notifications":len(data["outbox"])})
