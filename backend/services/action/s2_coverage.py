@@ -100,6 +100,9 @@ def _movement(owner, opening, chain, view, claimed, proofs, reds, history, data,
         if route in PREFUND_ROUTES:
             _require(all(r["type"] == route for r in rows))
             transfers.extend(rows)
+        elif route == "MAIN_FUNDING" and rows:
+            from .s2_personal_convert import exclusion
+            _require(exclusion(owner, history, proofs, view, _wallets(data)[0]["spot"], data["earn"]["rows"][0]) > 0)
         elif route == "deposit":
             for row in rows:
                 ref = "binance:deposit:" + str(row["id"])
