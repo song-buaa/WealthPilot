@@ -68,6 +68,9 @@ class ManualEvidence:
         self._entry_recovery = {r["key"] for r in active if r["action"] == "ENTRY" and r["state"] == "CLAIMED"}
         if len(self._entry_recovery) != len(active):
             self._entry_recovery.clear()
+        from .s2_protection_case import pair
+        if pair(rows) and len(active) == 2:
+            self._entry_recovery = {r["key"] for r in active}
         self.recovery_only = True
         # Unknown results go to the venue's original query-only recovery.
         # No trade is authorized by registration. New risk stays latched off
@@ -96,6 +99,11 @@ class ManualEvidence:
                     or any(r["state"] not in FINAL for r in rows.values())
                     or any(rows[k]["state"] == "RECONCILED" for k in recovering)):
                 return False
+            if any(rows[k]["state"]=="R07_RISK_ONLY" for k in recovering):
+                from .s2_protection_case import validate_pair
+                validate_pair(rows, scope)
+                if recovering != {r["key"] for r in rows.values() if r["state"]=="R07_RISK_ONLY"}:
+                    return False
         self.recovery_only = False
         try:
             if not self.approved(scope, METHOD, at):
@@ -267,8 +275,19 @@ class ManualEvidence:
                 continue
             if self.original_entry(owner, entry, at) != leg["authority"]:
                 continue
-            snapshot = self.positions(owner.copy(), entry["key"])
-            step = self.contract_step(owner.copy(), leg["asset"], self.clock())["step"]
+            # Overlap the independent public LOT_SIZE GET with the native cut.
+            # Only this thread touches the ledger, claims, approval or transport for orders.
+            from concurrent.futures import ThreadPoolExecutor
+            start = self.clock()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(self.contract_step, owner.copy(), leg["asset"], start)
+                snapshot = self.positions(owner.copy(), entry["key"])
+                lot = future.result()
+            if (lot["owner"] != owner or lot["asset"] != leg["asset"] or lot["method"] != METHOD
+                    or lot["complete"] is not True or type(lot["observed_at"]) is not int or not 0<=start-lot["observed_at"]<=2000
+                    or not 0 <= self.clock()-start <= 2000):
+                raise ValueError("S2_RECOVERY_CUT_EXPIRED")
+            step = lot["step"]
             facts = restore_owned(self.factory, owner, entry, snapshot | {"quantity_step":step}, self.clock())
             fact = facts["position"]
             tick = service_tick(leg, fact, now=self.clock(), paused=True, m6_gap="0",
@@ -286,7 +305,7 @@ class ManualEvidence:
             else:
                 continue
             if fingerprint(scoped)==digest:
-                proof = dict(authority=leg["authority"], observed_at=fact["at"], recovery_only=True, root_key=entry["key"])
-                self._pending = self.recheck(rows,owner,digest,action,at,fact["at"],None), proof.copy()
+                proof = dict(authority=leg["authority"], observed_at=min(lot["observed_at"],start,fact["at"]), recovery_only=True, root_key=entry["key"])
+                self._pending = self.recheck(rows,owner,digest,action,at,proof["observed_at"],None), proof.copy()
                 return proof
         raise ValueError("S2_RECOVERY_UNVERIFIED")
