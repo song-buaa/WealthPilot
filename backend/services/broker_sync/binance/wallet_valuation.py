@@ -60,16 +60,25 @@ def _um_equity(doc, summary):
     rows = {r["asset"]:r for r in doc["assets"]}
     _require(len(rows) == len(doc["assets"]) and "USDT" in rows)
     for asset, row in rows.items():
-        _require(_value(row["walletBalance"], signed=True) == summary.get(asset, 0)
-                 and (asset == "USDT" or not _value(row["marginBalance"], signed=True)))
+        if asset != "USDT":
+            _require(not _value(row["walletBalance"], signed=True)
+                     and not _value(row["marginBalance"], signed=True)
+                     and not _value(row["unrealizedProfit"], signed=True))
     row = rows["USDT"]
     equity = _value(row["marginBalance"])
+    balance = _value(row["walletBalance"])
     pnl = _value(row["unrealizedProfit"], signed=True)
-    _require(equity == _value(row["walletBalance"]) + pnl
-             and equity == _value(doc["totalMarginBalance"])
-             and _value(doc["totalWalletBalance"]) == _value(row["walletBalance"])
+    open_position = any(_value(p["positionAmt"], signed=True) for p in doc["positions"])
+    _require(equity == balance + pnl == _value(doc["totalMarginBalance"])
+             and _value(doc["totalWalletBalance"]) == balance
              and _value(doc["totalUnrealizedProfit"], signed=True) == pnl
+             and (open_position or not pnl)
              and set(summary) <= {"USDT"}, "BINANCE_UM_EQUITY_CONFLICT")
+    # The directory may mark an open leg including PnL. It is a cross-check,
+    # never another balance. Only an exact native witness may supply equity.
+    amount = summary.get("USDT", Decimal(0))
+    _require(amount == balance or (open_position and amount == equity),
+             "BINANCE_UM_DIRECTORY_CONFLICT")
     return equity
 
 
@@ -103,6 +112,33 @@ def inventory(client, balances, received, meta):
              and {"LD"+a for a in earn} == held, "BINANCE_EARN_SCOPE_CONFLICT")
     _require(wallets["Spot"] == {k:v for k,v in native.items() if k not in held},
              "BINANCE_SPOT_WALLET_CONFLICT")
+    um = Decimal(0)
+    if "USDⓈ-M Futures" in active:
+        future = client.get(UM_ACCOUNT)
+        observed = now()
+        directory = wallets["USDⓈ-M Futures"]
+        try:
+            um = _um_equity(future, directory)
+        except ValueError as error:
+            if str(error) != "BINANCE_UM_DIRECTORY_CONFLICT":
+                raise
+            # A moving price can change the mark across two signed GETs.
+            # Recheck only that mark, once. No tolerance or other wallet drift.
+            _require(any(_value(p["positionAmt"], signed=True) for p in future["positions"]),
+                     "BINANCE_UM_DIRECTORY_CONFLICT")
+            closing, enabled = _wallets(client.get(WALLET_DETAILS, {"needBalanceDetail":"true"}))
+            _require(set(enabled) == set(active) and closing.keys() == wallets.keys()
+                     and all(closing[k] == wallets[k] for k in wallets if k != "USDⓈ-M Futures"),
+                     "BINANCE_WALLET_CLOCK_OR_MOVEMENT")
+            directory = closing["USDⓈ-M Futures"]
+            um = _um_equity(future, directory)
+            meta["um_directory_rechecked_at"] = now().isoformat()
+        meta["um_observation"] = dict(wallet_balance=future["totalWalletBalance"],
+            unrealized_pnl=future["totalUnrealizedProfit"], equity=str(um), observed_at=observed.isoformat(),
+            directory_value=str(directory.get("USDT", 0)),
+            directory_basis="WALLET_BALANCE" if _value(future["totalWalletBalance"]) == directory.get("USDT", 0)
+                            else "MARGIN_BALANCE",
+            positions_open=any(_value(p["positionAmt"],signed=True) for p in future["positions"]))
     positions = {}
     for asset, summary in sorted(earn.items()):
         obs = meta.get(asset.lower()+"_flexible_observation")
@@ -118,13 +154,6 @@ def inventory(client, balances, received, meta):
                      "BINANCE_EARN_PRODUCT_UNBOUND")
         positions[asset] = _flexible(asset, page, summary)
         meta.setdefault("wallet_flexible_positions", {})[asset] = page
-    um = Decimal(0)
-    if "USDⓈ-M Futures" in active:
-        future = client.get(UM_ACCOUNT)
-        um = _um_equity(future, wallets["USDⓈ-M Futures"])
-        meta["um_observation"] = dict(wallet_balance=future["totalWalletBalance"],
-            unrealized_pnl=future["totalUnrealizedProfit"], equity=str(um), observed_at=now().isoformat(),
-            positions_open=any(_value(p["positionAmt"],signed=True) for p in future["positions"]))
     closing = client.get("/api/v3/account", {"omitZeroBalances":"false"})
     verify_spot_identity(closing, client.config.account_id)
     done = now()
