@@ -321,9 +321,9 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
                              or owned != number(first["amount"], positive=True)
                              or native["non_s2_um_positions"] != []):
                 raise ValueError("S2_UNATTRIBUTED_UM")
-            if (number(wallet["um"]) != excluded + owned
-                    or number(native["um_available"]) != excluded + owned):
-                raise ValueError("S2_UNATTRIBUTED_UM")
+            from .s2_realized_bridge import project
+            owned = project(factory, owner, proofs, at, owned, excluded,
+                            number(wallet["um"]), number(native["um_available"]), _batch["history"])
             facts["s2_um_owned"] = str(owned)
         um = number(facts["s2_um_owned"])
         if um > prefunded_cash(events, as_of=at) or (_batch is None and number(native["um_available"]) > um):

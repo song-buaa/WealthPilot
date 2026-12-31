@@ -88,7 +88,7 @@ def _region(read, owner, cut):
     return sha256(original).hexdigest()
 
 
-def _movement(owner, opening, chain, view, claimed, proofs, reds, history, data):
+def _movement(owner, opening, chain, view, claimed, proofs, reds, history, data, *, factory):
     """Replay both native wallet changes, settlement windows and actual transfer IDs."""
     start, end = opening["event"]["effective_at"], history["end"]
     _require(start == history["start"] and history["owner"] == owner and history["manual_redemptions"] == reds)
@@ -127,14 +127,17 @@ def _movement(owner, opening, chain, view, claimed, proofs, reds, history, data)
     if excluded_um:
         _require(len(proofs) == 1 and first["operation"] == "SPOT_TO_UM"
                  and paid == number(first["amount"], positive=True) and data["um"]["positions"] == [])
-    _require(excluded_um + paid == number(wallets["um"]) == number(available))
+    from .s2_realized_bridge import project
+    eligible = project(factory, owner, proofs, end, paid, excluded_um,
+                       number(wallets["um"]), number(available), history)
     rows = data["earn"]["rows"]
     excluded = number(rows[0]["cumulativeRealTimeRewards"]) if rows else number(0)
     if rows:
         _require(rows[0]["productId"] == view.product)
     _require(view.principal >= debited and view.principal - debited + excluded == number(wallets["earn"]))
     _require(number(max(proofs, key=lambda row: row["closing_at"])["after"]["um"]) == excluded_um + paid)
-    return fingerprint([proofs, reds, transfers, str(paid), str(excluded_um), view.evidence])
+    return fingerprint([proofs, reds, transfers, str(paid), str(excluded_um), view.evidence]
+                       + ([str(eligible), fingerprint(history["r07_close"])] if "r07_close" in history else []))
 
 
 class OwnerCoverage:
@@ -197,8 +200,16 @@ def _start(factory, bound, region_read, scope, cut):
         # account, mode, lock, page completeness and exact permissions.
         _require(_region(region_read, bound, cut) == region)
         history = history | {"manual_redemptions": deepcopy(reds)}
-        legs = _movement(bound, opening, chain, view, claimed, proofs, reds, history, data)
-        return dict(schema=SCHEMA, issuer="4.1", method=METHOD, owner=bound.copy(),
+        from .s2_realized_bridge import released_entry, read_settlement
+        entry = released_entry(factory, bound)
+        if entry is not None:
+            from .s2_principal_only import _PIN
+            _require(view.evidence == _PIN and len(proofs) == 1 and "r07_close" not in history
+                     and auth.get("funding_mode")==MANUAL_PREFUND and auth.get("source")==MANUAL_PREFUND_SOURCE
+                     and auth.get("authorization_ref")==entry["intent"]["authority"])
+            history["r07_close"] = read_settlement(bound, entry, proofs[0]["closing_at"], cut)
+        legs = _movement(bound, opening, chain, view, claimed, proofs, reds, history, data, factory=factory)
+        reply = dict(schema=SCHEMA, issuer="4.1", method=METHOD, owner=bound.copy(),
                     policy_ref=auth["policy_ref"], authority_ref=auth["authorization_ref"],
                     observed_at=cut, settled_at=cut, complete=True, credential_source="BINANCE_QUANT",
                     credential_source_verified=True, connect_reachable=True, region_product_eligible=True,
@@ -206,5 +217,9 @@ def _start(factory, bound, region_read, scope, cut):
                     settled_complete=True, inflight=False, um_exclusive=True, manual_redemptions=reds,
                     region_digest=region, legs_digest=legs, opening_digest=opening["receipt_sha256"],
                     inventory_digest=inventory["receipt_sha256"])
+
+        if entry is not None:
+            reply["r07_close"] = history["r07_close"]
+        return reply
 
     return finish
