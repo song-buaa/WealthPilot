@@ -264,3 +264,18 @@ def test_directory_recheck_cannot_hide_wallet_cash_drift(context):
         with pytest.raises(ValueError, match="^BINANCE_WALLET_CLOCK_OR_MOVEMENT$"):
             src.run(db)
         assert not db.query(PositionSnapshot).filter_by(broker="binance").count()
+
+
+def test_registered_exit_retires_only_native_zero(context):
+    source = Account()
+    with context.sessions() as db:
+        old = source.run(db)
+        source.balances = [r for r in source.balances if r["asset"] != "LDUSDC"]
+        source.balances.append(dict(asset="USDC", free="0", locked="0"))
+        source.wallets[1]["assetBalances"].pop()
+        after = source.run(db)
+        assert db.query(PositionSnapshot).filter_by(run_id=old, symbol="USDC:CRYPTO").count() == 1
+        assert db.query(PositionSnapshot).filter_by(run_id=after, symbol="USDC:CRYPTO").count() == 0
+        assert db.query(Position).filter_by(broker="binance", symbol="USDC:CRYPTO").count() == 0
+        assert db.query(Position).filter_by(broker="binance").count() == 2
+        assert "UNCOVERED_POSITIONS_RETAINED" not in db.get(PositionSnapshotRun, after).context_json
