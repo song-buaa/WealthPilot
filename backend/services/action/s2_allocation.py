@@ -267,8 +267,8 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
         if _batch is not None:
             if _batch["risk"].get("principal_evidence_sha256") != view.evidence:
                 raise ValueError("S2_PRINCIPAL_VIEW_CHANGED")
-            facts, earn_row = _dynamic_facts(owner, native, _batch, opening, history, inventory, product)
             proofs = m6_capital.read_prefund_proofs(*owner)
+            facts, earn_row = _dynamic_facts(owner, native, _batch, opening, history, inventory, view, proofs)
         elif evidence_read is None:
             facts, proofs = _private_evidence(owner, authority, native)
             if (facts["opening_evidence_sha256"] != opening["receipt_sha256"]
@@ -294,7 +294,10 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
                     or any(realtime < number(p["earn_realtime_at_close"])
                            for p in proofs if "earn_realtime_at_close" in p)):
                 raise ValueError("S2_REALTIME_COUNTER_ROLLBACK")
-        qualified_spot = spot_without_bonus(view, wallet["spot"], earn_row if _batch is not None else None)
+        observed_spot = number(wallet["spot"])
+        if _batch is not None and "personal_exclusion" in facts:
+            observed_spot = number(observed_spot - facts["personal_exclusion"])
+        qualified_spot = spot_without_bonus(view, observed_spot, earn_row if _batch is not None else None)
         if _batch is not None and view.evidence:
             last = max(proofs, key=lambda p: p["closing_at"])
             if (number(wallet["spot"]) < number(last["after"]["spot"])
@@ -321,9 +324,9 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
                              or owned != number(first["amount"], positive=True)
                              or native["non_s2_um_positions"] != []):
                 raise ValueError("S2_UNATTRIBUTED_UM")
-            if (number(wallet["um"]) != excluded + owned
-                    or number(native["um_available"]) != excluded + owned):
-                raise ValueError("S2_UNATTRIBUTED_UM")
+            from .s2_realized_bridge import project
+            owned = project(factory, owner, proofs, at, owned, excluded,
+                            number(wallet["um"]), number(native["um_available"]), _batch["history"])
             facts["s2_um_owned"] = str(owned)
         um = number(facts["s2_um_owned"])
         if um > prefunded_cash(events, as_of=at) or (_batch is None and number(native["um_available"]) > um):
@@ -349,7 +352,7 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
     return allocation_read
 
 
-def _dynamic_facts(owner, native, batch, opening, history, inventory, product):
+def _dynamic_facts(owner, native, batch, opening, history, inventory, view, proofs):
     """Project the original private batch, never a client payload or a balance-derived risk verdict."""
     from .s2_native_reader import _check_body, _ROUTES
 
@@ -373,7 +376,7 @@ def _dynamic_facts(owner, native, batch, opening, history, inventory, product):
     source = batch["history"]
     if (fingerprint(source) != native["history_digest"] or source["owner"] != owner
             or source["start"] != opening["event"]["effective_at"] or source["end"] != at
-            or not 0 < at - source["start"] <= m6_capital.MAX_CHUNK_MS
+            or not m6_capital.verify_history(source["start"], at, source["pages"], source.get("segments"))
             or source["complete"] is not True or source["um_exclusive"] is not True):
         raise ValueError("S2_DYNAMIC_HISTORY_UNQUALIFIED")
     if set(source["pages"]) != {key for key, _, _ in m6_capital._routes()}:
@@ -394,13 +397,23 @@ def _dynamic_facts(owner, native, batch, opening, history, inventory, product):
                         or not source["start"] <= row["insertTime"] <= row["completeTime"] < history[0]):
                     raise ValueError("S2_DEPOSIT_UNVERIFIED")
                 deposits[ref] = (row["completeTime"], number(row["amount"], positive=True))
+        elif label in {"MAIN_FUNDING", "FUNDING_MAIN"} and rows:
+            if not m6_capital._rows(source["pages"]["MAIN_FUNDING"], True):
+                raise ValueError("S2_UNCLASSIFIED_FLOW")
+            if label == "FUNDING_MAIN":
+                continue  # its complete page set is checked in MAIN_FUNDING
+            # Recheck the sealed flow independently of native coverage.
+            from .s2_personal_convert import exclusion
+            earn, = _check_body(batch["receipts"]["earn"], _ROUTES["earn"])["rows"]
+            facts["personal_exclusion"] = exclusion(owner, source, proofs, view,
+                                                    native["wallet_settled"]["spot"], earn)
         elif rows:
             raise ValueError("S2_UNCLASSIFIED_FLOW")
     if deposits != {e.event_ref: (e.effective_at, number(e.amount)) for e in history[2]
                     if e.kind == "EXTERNAL_DEPOSIT"}:
         raise ValueError("S2_DEPOSIT_PREFIX_CONFLICT")
     earn = _check_body(batch["receipts"]["earn"], _ROUTES["earn"])["rows"]
-    if earn and earn[0]["productId"] != product:
+    if earn and earn[0]["productId"] != view.product:
         raise ValueError("S2_EARN_PRODUCT_MISMATCH")
     excluded = number(earn[0]["cumulativeRealTimeRewards"]) if earn else number(0)
     facts.update(native_digest=fingerprint(native), settled_complete=batch["coverage"]["settled_complete"],

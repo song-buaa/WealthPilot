@@ -56,6 +56,26 @@ def period(kind, cutoff):
     return result
 
 
+def investment_windows(cutoff, *, html=False):
+    """Use the last included Beijing day to select calendar month and year."""
+    target = period("investment", cutoff)
+    last = cutoff - timedelta(days=1)
+    starts = {
+        "report": date.fromisoformat(target["start"]),
+        "month_to_date": last.replace(day=1),
+        "year_to_date": last.replace(month=1, day=1),
+        **({"last_30_days": cutoff - timedelta(days=30),
+            "last_365_days": cutoff - timedelta(days=365)} if target["frequency"] == "weekly" else {}),
+    }
+    if html and target["frequency"] != "daily":
+        raise ValueError("REPORT_HTML_TEMPLATE_INVALID")
+    if html:
+        starts.update(week_to_date=last - timedelta(days=last.weekday()),
+                      quarter_to_date=last.replace(month=1 + 3 * ((last.month - 1) // 3), day=1),
+                      half_year_to_date=last.replace(month=1 if last.month <= 6 else 7, day=1))
+    return target, starts
+
+
 def source_qualification(kind, portfolio_id, cutoff, source):
     """Build a deterministic binding from the authenticated owner's read result.
 

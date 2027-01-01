@@ -37,6 +37,7 @@ TITLES = {
 TITLES.update(LOOKUP_THROTTLED="交易所限频，等待原定退避",PREFUND_M6_GAP_UNKNOWN="优先资金未核",
               PREFUND_M6_MANUAL_REVIEW="资金优先级待本人核对",QUALIFIED_INPUT_UNAVAILABLE="开仓证据不齐",
               PROTECTION_RECONCILIATION_BLOCKED="保护对账受阻",PROTECTION_RESIZE_REQUIRED="保护覆盖待核")
+TITLES.update(UNGUARDED="持仓缺少保护", FLAT_HELD="外部平仓已核，原单待查")
 for items in _ALLOWED.values():
     for code in items:
         TITLES.setdefault(code,"准入或风险异常 "+code)
@@ -177,26 +178,6 @@ _RESULTS = {
 }
 
 
-def _combine(batch, now, current):
-    offset = now % HOUR
-    if not 180_000 <= offset < 240_000:
-        return False
-    active = set(current.get("incidents", {}))
-    if active - _CHECKS:
-        return False
-    for code, events in batch.items():
-        if code.startswith("ENTRY_RESULT_") and active:
-            # The local veto and its short-lived pause have one outcome.
-            if all(now-offset <= e["at"] <= now for e in events):
-                continue
-        if code not in _CHECKS:
-            return False
-        if any(e["stage"] != "RECOVERED" and not (
-                e["stage"] == "OPEN" and now-offset <= e["at"] <= now) for e in events):
-            return False
-    return True
-
-
 def summarize(batch, now, stale):
     latest = {code:items[-1] for code,items in batch.items()}
     view = max(latest.values(), key=lambda e:e["at"])["view"]
@@ -283,6 +264,30 @@ def summarize(batch, now, stale):
             action = "请检查币安委托、持仓和止损单，勿补单。"
         else:
             order = "此前的提醒已解除，仍需以交易所记录确认是否成交。"
+    if protection and view.get("stops"):
+        title = "请立即核查止损，禁止重复下单"
+        facts.append("、".join(view["stops"])+" 的止损请求结果未确认，止损可能尚未生效。")
+        order = "开仓已有成交证据，止损仍在只读查证。" if positions & set(view["stops"]) else "保护结果待核，持仓以交易所为准。"
+        risk = "新增风险已阻断，未确认的止损不能作为有效保护。"
+        action = "请本人立即核对币安合约持仓、条件委托及止损；系统不会重发未决请求。"
+    if protection and not view.get("stops") and positions:
+        title = "保护复核失败，新增已暂停"
+        facts.append("、".join(sorted(positions))+" 上次已证空头，当前止损或止盈覆盖不足或结果未确认。")
+        order = "请按风险未受控处理。原请求只核查，不重复下单。"
+        risk = "浮亏可能继续扩大，禁止增加仓位。"
+        action = "请立即处理已告警的风险；系统继续只读核对未决，勿重复下单。"
+    if protection and view.get("exposed"):
+        title="紧急：空头持仓未见有效保护"
+        facts=["、".join(view["exposed"])+" 交易所仍有做空持仓，未见有效止损委托。"]
+        order="开仓已成交，保护未确认；系统只查询，不补发。"
+        risk="价格上涨仍会扩大亏损；新增风险已阻断。"
+        action="请本人立即处理该笔持仓风险，勿重复下单。"
+    elif protection and view.get("flat") and set(view["flat"])==set(view.get("stops",())) and positions <= set(view["flat"]):
+        title="外部平空成交已核，保护原请求仍待对账"
+        facts=["、".join(view["flat"])+" 原空头已由外部成交抵清，最新核查未见持仓及挂单。"]
+        order="本次平仓不计为策略止损或止盈。原止损请求仍未确认。"
+        risk="原请求和预算锁保留，未恢复新增。"
+        action="已平仓请勿再次下单。系统继续只读对账。"
     if any(e["stage"] in {"ESCALATED","SUMMARY"} for e in latest.values()):
         title = "再次提醒，"+title
     # A retry backlog may contain earlier decisions. Never attribute them to the latest hour.
@@ -297,7 +302,17 @@ def summarize(batch, now, stale):
 
 def context(data):
     # Never forward raw logs, exchange receipts, identifiers or account data.
-    return dict(active=set(data.get("incidents", {})) & TITLES.keys(),
+    from .s2_astar import POOL
+    names=data.get("pending_stops")
+    stops=sorted(set(names) & POOL) if type(names) is list and all(type(k) is str for k in names) else []
+    readings=data.get("protection_observations")
+    def assets(value):
+        if type(readings) is not dict:
+            return []
+        return [name for name in stops if type(readings.get(name)) is dict
+                and readings[name].get("value")==value]
+    return dict(exposed=assets("EXPOSED"),flat=assets("EXTERNAL_FLAT"),
+                active=set(data.get("incidents", {})) & TITLES.keys(),stops=stops,
                 pending="ENTRY_UNRESOLVED" in data.get("incidents", {}))
 
 
@@ -311,6 +326,81 @@ def paper_unhealthy(now):
                 or not 0 <= now-int(stamp.timestamp()*1000) <= 30_000 or bool(h.get("rewarm")))
     except (ValueError, LookupError, ArithmeticError, OSError, AttributeError, TypeError, RuntimeError):
         return True
+
+
+def _business(folder, now, extra, current, incoming, state, path, receipts, transport):
+    """One private sender. Timer state is independent of the scheduler's audit queue."""
+    from copy import deepcopy
+    from .s2_owner_notice import daily, digest_date, plan, LOCAL
+    # A damaged source is not a healthy, empty account. Keep previous exposure open.
+    if current:
+        state["last_view"] = {k:current[k] for k in (
+            "live_positions","pending_stops","watch_facts","observed_at","incidents") if k in current}
+    else:
+        current=state.get("last_view",{})
+    work=deepcopy(state)
+    lines=plan(work,current,extra,now)
+    due=digest_date(now)
+    day=due and due!=state.get("digest_reserved") and due!=state.get("digest_accepted")
+    urgent=any(s.startswith("紧急") or "成交" in s or "外部平仓" in s for s in lines)
+    if not lines and day:
+        try:
+            lines=[daily(current,now)]
+        except (ValueError,ArithmeticError,LookupError,TypeError,OSError,OverflowError):
+            lines=[daily({},now)]
+    else:
+        day=False
+
+    ids={e["event_id"] for e in incoming}
+    acks={k:v for k,v in receipts.items() if k in ids}
+
+    def consume(sent=None):
+        for key in ids-acks.keys():
+            ack=dict(event_id=key,at=now)
+            if sent is None:
+                ack.update(handled=True)
+            else:
+                ack.update(accepted=True,receipt=sent)
+            acks[key]=ack
+        if acks!=receipts:
+            write_file(path,acks)
+
+    # Carry no payload or unverified position assertions from the legacy writer.
+    work.update(outbox=[],incidents={})
+    if not lines:
+        if work!=state or not (folder/QUEUE).exists():
+            write_file(folder/QUEUE,work)
+        consume()
+        return "NO_CHANGE"
+    # Apply backoff only to previously attempted notifications. Always re-plan
+    # against current evidence: no retry of stale stops or an earlier healthy digest.
+    if now < state.get("retry_at",0) and (not urgent or state.get("retry_kind")==lines):
+        return "RETRY_WAIT"
+    try:
+        doc=verified(load(folder/ROUTE))
+    except (OSError,LookupError,ValueError,TypeError,RecursionError,RuntimeError):
+        return "OWNER_UNBOUND"
+    if day:
+        # A network timeout cannot tell us if Telegram accepted the brief.
+        # Reserve one daily attempt before I/O. No second digest on ambiguous send.
+        state["digest_reserved"]=work["digest_reserved"]=due
+        write_file(folder/QUEUE,state)
+    try:
+        stamp=datetime.fromtimestamp(now/1000,LOCAL)
+        body="\n".join(lines) if day else f"Astar 双顶做空策略｜北京时间 {stamp:%m月%d日 %H:%M}\n"+"\n".join(lines)
+        message_id=post(doc,body,transport)
+    except (OSError,LookupError,ValueError,TypeError,RuntimeError,ArithmeticError):
+        state.update(failed=True,retry_at=now+min(300000,15000*2**min(5,state.get("misses",0))),
+                     misses=state.get("misses",0)+1,retry_kind=lines)
+        write_file(folder/QUEUE,state)
+        return "FAILED_RETRY"
+    if day:
+        work["digest_accepted"]=due
+    work.pop("retry_kind",None)
+    work.update(last_api_acceptance=now,failed=False,retry_at=0,misses=0)
+    write_file(folder/QUEUE,work)
+    consume(message_id if not day else None)
+    return "API_ACCEPTED_OWNER_UNCONFIRMED"
 
 
 def notify(folder, now, codes, *, transport=api):
@@ -331,48 +421,6 @@ def notify(folder, now, codes, *, transport=api):
         except (OSError,KeyError,ValueError,TypeError,RuntimeError,RecursionError):
             current,incoming={},[]
             extra.add("JOURNAL_UNKNOWN")
-        if state.get("failed"):
-            extra.add("TELEGRAM_FAILED")
         extra.intersection_update(TITLES)
         extra = {code for code in extra if not code.startswith("ENTRY_RESULT_")}
-        transition(state,{k:now for k in extra},now,clear=set(state.get("incidents",{})))
-        write_file(folder/QUEUE,state)
-        events=incoming+state["outbox"]
-        grouped={}
-        keys=set()
-        for e in sorted(events,key=lambda x:x["at"]):
-            if e["event_id"] in receipts:
-                continue
-            require(e["code"] in TITLES and e["stage"] in STAGES and re.fullmatch("[a-f0-9]{32}",e["event_id"]))
-            grouped.setdefault(e["code"],[]).append(e|dict(view=context(current)))
-            keys.add(e["event_id"])
-        if not grouped:
-            if state.get("outbox"):
-                state.update(outbox=[],failed=False,retry_at=0)
-                write_file(folder/QUEUE,state)
-            return "NO_CHANGE"
-        # Leave all keys unacknowledged during collection, including across restarts.
-        if not (extra - {"PAPER_FAULT"}) and _combine(grouped, now, current):
-            return "COLLECTING"
-        if now < state.get("retry_at",0):
-            return "RETRY_WAIT"
-        try:
-            doc=verified(load(folder/ROUTE))
-        except (OSError,LookupError,ValueError,TypeError,RecursionError,RuntimeError):
-            return "OWNER_UNBOUND"
-        try:
-            # Deliver a single current-state digest, retaining all prior correlation keys.
-            body=summarize(grouped,now,bool(extra-{"TELEGRAM_FAILED","PAPER_FAULT"}))
-            receipt=post(doc,body,transport)
-        except (OSError,LookupError,ValueError,TypeError,RuntimeError,ArithmeticError):
-            state.update(failed=True,retry_at=now+min(300000,15000*2**min(5,state.get("misses",0))),misses=state.get("misses",0)+1)
-            write_file(folder/QUEUE,state)
-            return "FAILED_RETRY"
-        # API acceptance is distinct from owner receipt. Never persist body, token or chat identity.
-        pending={e["event_id"] for e in incoming}
-        receipts={k:v for k,v in receipts.items() if k in pending}
-        receipts.update({k:dict(event_id=k,at=now,accepted=True,receipt=receipt) for k in keys})
-        write_file(path,receipts)
-        state.update(last_api_acceptance=now,failed=False,retry_at=0,misses=0,outbox=[])
-        write_file(folder/QUEUE,state)
-        return "API_ACCEPTED_OWNER_UNCONFIRMED"
+        return _business(folder,now,extra,current,incoming,state,path,receipts,transport)

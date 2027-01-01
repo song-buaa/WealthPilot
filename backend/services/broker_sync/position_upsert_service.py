@@ -106,6 +106,35 @@ def _snapshot_classification(
     return classify_instrument(evidence), evidence
 
 
+def _closed_wallet_zero(meta, symbol, security_type):
+    """Endpoint coverage is not a security type. Retire only an attested zero."""
+    book = meta.get("binance_valuation") or {}
+    if (not isinstance(book, dict) or not isinstance(book.get("assets"), dict)
+            or meta.get("source") != "binance_spot_account" or meta.get("complete") is not True
+            or meta.get("unvalued_assets") != [] or meta.get("outside_scope") != []
+            or book.get("scope_completeness") != "REGISTERED_WALLETS_RECONCILED"
+            or book.get("status") != "RECONCILED" or book.get("price_complete") is not True
+            or book.get("positions_counted_once") is not True
+            or security_type != "SPOT_ASSET" or not isinstance(symbol, str) or not symbol.endswith(":CRYPTO")):
+        return False
+    asset = symbol.removesuffix(":CRYPTO")
+    ledger = meta.get("balance_inventory")
+    if (not asset.isalnum() or not asset.isascii() or not isinstance(ledger, list)
+            or not all(isinstance(r, dict) and r.get("asset") for r in ledger)
+            or not isinstance(meta.get("wallet_flexible_positions", {}), dict)):
+        return False
+    inventory = [r for r in ledger if r["asset"] in (asset, "LD" + asset)]
+    if (asset in book["assets"] or asset in meta.get("wallet_flexible_positions", {})
+            or len(inventory) != 1 or inventory[0]["asset"] != asset):
+        return False
+    from decimal import Decimal
+    try:
+        return all(isinstance(inventory[0].get(field), str) and Decimal(inventory[0][field]) == 0
+                   for field in ("quantity", "free", "locked"))
+    except ArithmeticError:
+        return False
+
+
 class PositionUpsertService:
     """把 PositionSnapshot 同步到 Position 业务表。"""
 
@@ -321,7 +350,11 @@ class PositionUpsertService:
             run = self.session.get(PositionSnapshotRun, run_id)
             meta = json.loads(run.context_json or "{}")
             coverage, markets = meta.get("coverage"), meta.get("markets")
-            removable = [p for p in stale if (not coverage or p.broker_security_type in coverage)
+            removable = [p for p in stale if (not coverage or p.broker_security_type in coverage
+                or (broker == "binance" and sync_source == "api" and run.broker == broker
+                    and run.account_id == account_id and run.sync_source == sync_source
+                    and run.portfolio_id == p.portfolio_id
+                    and _closed_wallet_zero(meta, p.symbol, p.broker_security_type)))
                 and (not markets or (p.symbol and p.symbol.rsplit(":",1)[-1] in markets))]
             if len(removable) != len(stale):
                 meta.update(quality="partial", issues=sorted(set(meta.get("issues",[])+["UNCOVERED_POSITIONS_RETAINED"])))

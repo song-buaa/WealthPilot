@@ -327,7 +327,7 @@ def run(database, contract, *, now=None, recovery=False):
         return _weekly_check(database, contract, pid, cutoff, local, read_report_inputs)
     result = {}
     readers = {
-        "wealth": lambda: read_report_input(folder, pid, cutoff, html=True),
+        "wealth": lambda: read_report_input(folder, pid, cutoff, html=True, database=database, contract=contract),
         "investment": lambda: read_report_inputs(database, pid, cutoff, database_contract=contract, html=True),
     }
     for kind in (KINDS if early else ("investment",)):

@@ -2,6 +2,7 @@
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
+from .account_summary import project
 from .daily_html import (ACCOUNTS, CSS, INVESTMENT_SECTIONS, WEALTH_SECTIONS,
                          amount, e, hero, money, native_number, number, table, tone)
 
@@ -112,13 +113,21 @@ def trend(points):
     prev=None
     for i,(p,v) in enumerate(zip(points,values)):
         a=x(i)
+        if i and p.get("break_before"):
+            prev = None
+            divider = (a + x(i-1)) / 2
+            parts.append(f'<line x1="{divider:.1f}" x2="{divider:.1f}" y1="25" y2="175" stroke="#d97706" stroke-dasharray="3 3"/>')
         if v is None:
             prev=None
-            parts.append(f'<text x="{a:.1f}" y="100" text-anchor="middle" font-size="11" class="svgmuted">缺失</text>')
+            if len(points) <= 13:
+                label = "待核" if p.get("unverified") else "缺失"
+                parts.append(f'<text x="{a:.1f}" y="100" text-anchor="middle" font-size="11" class="svgmuted">{label}</text>')
         else:
             b=y(v)
             if prev:parts.append(f'<line x1="{prev[0]:.1f}" y1="{prev[1]:.1f}" x2="{a:.1f}" y2="{b:.1f}" stroke="#2563eb" stroke-width="2"/>')
-            parts.append(f'<circle cx="{a:.1f}" cy="{b:.1f}" r="3" fill="#2563eb"/><text x="{a:.1f}" y="{b-11:.1f}" text-anchor="middle" font-size="10" class="svgtext">{e(amount(v,minor=True))}</text>')
+            parts.append(f'<circle cx="{a:.1f}" cy="{b:.1f}" r="3" fill="#2563eb"/>')
+            if len(points) <= 4 or i in (0, len(points)-1):
+                parts.append(f'<text x="{a:.1f}" y="{b-11:.1f}" text-anchor="middle" font-size="10" class="svgtext">{e(amount(v,minor=True))}</text>')
             prev=(a,b)
         if len(points)<=7 or i in (0,len(points)-1):
             try: dt=date.fromisoformat(p.get("date"));label=f"{dt.month}/{dt.day}"
@@ -127,24 +136,80 @@ def trend(points):
     return '<svg class="trend" viewBox="0 0 370 210" aria-label="核心净资产观察趋势">'+''.join(parts)+'</svg>'
 
 
+def _details(title, body):
+    return f'<details><summary>{e(title)}</summary>{body}</details>'
+
+
+def _liquid_reference(p):
+    from ..daily_wealth.daily_sources import REFERENCE_LABELS
+
+    rows = p.get("reference_components") or []
+    total = p.get("reference_amount_cny_minor")
+    anchor = p.get("annual_revision") == 1 or (p.get("annual_revision") == 2 and p.get("investment_anchor_revision") == 1)
+    if (not anchor or type(total) is not int or total <= 0
+            or not isinstance(rows, list) or len(rows) != len(REFERENCE_LABELS)
+            or not all(isinstance(r, dict) and type(r.get("amount_cny_minor")) is int for r in rows)
+            or {r.get("source") for r in rows} != REFERENCE_LABELS.keys()
+            or sum(r["amount_cny_minor"] for r in rows) != total):
+        return ""
+    summary = '<h3>年初普通可投资资产参考</h3>' + hero(
+        "六户条件估值（覆盖 6/6）", money(total, minor=True), "仅供年度跟踪，不能直接作为正式收益分母")
+    html = table(("账户", "参考估值（人民币）"), [
+        (REFERENCE_LABELS[r["source"]], money(r["amount_cny_minor"], minor=True)) for r in rows])
+    gap = p.get("reference_wealth_gap_cny_minor")
+    if type(gap) is int:
+        html += '<p>六户参考减去本次财富观察中的投资资产和银行存款：' + e(money(gap, minor=True, signed=True)) + '。差异只作核对，不另加至总资产。</p>'
+    html += '<p>' + e(p.get("reference_basis") or "同一日界的六账户有据参考，排除住房公积金和独立养老。") + '</p>'
+    notes = p.get("reference_limitations") or []
+    for message in ([notes] if isinstance(notes, str) else notes):
+        html += '<p>' + e(message) + '</p>'
+    return summary + _details("六户估值明细与适用限制", html)
+
+
+def _change_details(metrics):
+    from ..daily_wealth.daily_sources import FLOW_LABELS, attribution_lines
+
+    opening = metrics.get("opening") or {}
+    closing = metrics["closing"]
+    keys = (("core_assets_cny_minor", "核心总资产"), ("liabilities_cny_minor", "已登记负债"),
+            ("core_net_worth_cny_minor", "核心净资产"))
+    html = ""
+    if not metrics["endpoint_comparable"] and opening.get(keys[0][0]) is not None:
+        rows = []
+        for key, label in keys:
+            a, b = opening.get(key), closing.get(key)
+            diff = b - a if type(a) is int and type(b) is int else None
+            rows.append((label, money(a, minor=True), money(b, minor=True),
+                         money(diff, minor=True, signed=True)))
+        html += '<h3>登记范围变动核对</h3>' + table(("指标", "期初", "期末", "账面观察差"), rows)
+        html += '<p>本期登记范围发生变化。账面差含新增、移除或重分类的影响，不作为同口径净资产增减。</p>'
+    facts = metrics["attribution"]
+    lines = attribution_lines(facts)
+    html += '<p>仅列已核事件，未覆盖的收支、偿债及收益未知。账户条件收益只供核对，不抵减家庭支出。</p>'
+    # Keep unknown observations in the audit; verified events stay visible.
+    labels = ("招商银行通知", "账户条件净收益小计", *(title + "：" for title in FLOW_LABELS.values()))
+    for line in lines:
+        if line.startswith(labels) and "UNKNOWN" not in line:
+            html += '<p>' + e(line) + '</p>'
+    return html + _details("同期已核事实与核对口径", ''.join('<p>' + e(line) + '</p>' for line in lines))
+
+
 def wealth(document, cutoff):
+    """Keep the approved eight chapters and KPI grid. New audit rows belong in disclosures."""
     m=document["metrics"]; c=m.get("closing",{}); delta=m.get("changes",{}); p=m.get("html_presentation",{})
     fields=(("core_assets_cny_minor","核心总资产"),("liabilities_cny_minor","已登记总负债"),
             ("pension_benefit_cny_minor","独立养老权益"),("extended_net_worth_cny_minor","扩展净资产参考"))
     net=c.get("core_net_worth_cny_minor"); change=delta.get("core_net_worth_cny_minor")
     change_text=("↓ " if number(change) is not None and number(change)<0 else "↑ " if number(change) is not None and number(change)>0 else "")+money(abs(number(change)) if number(change) is not None else None,minor=True)+" 较上一业务日"
+    if change is None:
+        change_text = "较上一业务日变化待核" if m.get("endpoint_comparable") else "较上一业务日暂不可比"
     overview=hero("核心净资产",money(net,minor=True),change_text,detail_class=tone(change))
     overview+='<div class="grid">'+''.join(f'<div class="kpi"><span>{label}</span><strong>{e(money(c.get(key),minor=True))}</strong><small class="{tone(delta.get(key))}">{e("与昨日持平" if number(delta.get(key))==0 else money(delta.get(key),minor=True,signed=True))}</small></div>' for key,label in fields)+'</div>'
     assets,debt=number(c.get(fields[0][0])),number(c.get(fields[1][0]))
     ratio=debt/assets*100 if debt is not None and assets is not None and assets>0 else None
     if ratio is not None:
         overview+=f'<div class="ratio"><b>核心资产负债率</b><b>{ratio:.2f}%</b></div><div class="ratio-track"><i style="width:{max(0,min(100,ratio)):.4f}%"></i></div><div class="ratio muted"><span>负债 {ratio:.2f}%</span><span>净资产 {100-ratio:.2f}%</span></div>'
-    rows=[]
-    for key,label in (*fields[:2],("core_net_worth_cny_minor","核心净资产"),*fields[2:]):
-        end,change=number(c.get(key)),number(delta.get(key))
-        rows.append((label,amount(end-change if end is not None and change is not None else None,minor=True),amount(end,minor=True),amount(change,minor=True)))
-    overview+='<h3>每日财富变化</h3>'+table(("指标",md((cutoff-timedelta(days=1)).isoformat()),md(cutoff.isoformat()),"变化"),rows)
-    overview+='<p>'+("两端同口径可比，但观察差不是投资收益或资金流。" if m.get("endpoint_comparable") else "两端口径或数据尚待核实。")+'</p>'
+
     cats=(("investment_assets_cny_minor","投资资产"),("cash_deposits_cny_minor","银行现金及存款"),("housing_assets_cny_minor","住房公积金"))
     arows=[(label,c.get(key)) for key,label in cats]
     asset=fig("核心资产结构",donut(arows,c.get(fields[0][0])))
@@ -167,8 +232,43 @@ def wealth(document, cutoff):
     asset+='<p>以上为原始证券估值，非账户净值；不可用此表汇总核心投资资产。逐账户财富净值及正式普通可投资资产分母仍以权威数据为准。</p>'
     loans=sorted([(short(r.get("label")),r.get("value")) for r in chart_rows(p,"负债结构")],key=lambda r:(number(r[1]) is None,-(number(r[1]) or 0)))
     liability=hero("已登记负债",money(debt,minor=True),"较上期不变" if number(delta.get(fields[1][0]))==0 else money(delta.get(fields[1][0]),minor=True,signed=True)).replace('class="hero"','class="hero compact"')
-    liability+=fig("已登记负债结构",donut(loans,debt))+table(("贷款","本金或参考余额"),[(k,money(v,minor=True)) for k,v in [*loans,("合计",debt)]])
-    if not any("信用卡" in label for label,_ in loans):liability+='<aside>普通信用卡欠款尚未登记，不能视为零。</aside>'
+    heading = "负债项目" if "liability_groups" in p else "贷款"
+    liability+=fig("已登记负债结构",donut(loans,debt))+table((heading,"本金或参考余额"),[(k,money(v,minor=True)) for k,v in [*loans,("合计",debt)]])
+    if "liability_groups" in p:
+        groups = p["liability_groups"]
+        liability += '<p>' + '；'.join(
+            e(f"{label} {count} 笔 {money(value, minor=True)}") for label, count, value in groups) + '。本金估算只作参考，应还提醒和额度占用不另加。</p>'
+        if not any(label == "信用卡" for label, _, _ in groups):
+            liability += '<aside>普通信用卡欠款尚未登记，不能视为零。</aside>'
+        if not any(label == "登记合计" for label, _, _ in groups):
+            liability += '<aside>登记明细与汇总未勾稽，缺项不能按零处理。</aside>'
+        ordinary = c.get("ordinary_investable_cny_minor")
+        basis = "登记流动资产按同次冻结政策投影，排除住房公积金和独立养老。" if ordinary is not None else (p.get("denominator_gap") or "同次冻结的范围、持仓去重或估值证据待核。")
+        asset += _liquid_reference(p)
+        if ordinary is None:
+            asset += '<p>普通可投资资产尚待核实，正式收益分母未知。</p>'
+        else:
+            asset += '<p>普通可投资资产：' + e(money(ordinary, minor=True)) + '。</p>'
+        evidence = '<p>普通可投资资产（严格资格）：' + e(money(ordinary, minor=True) if ordinary is not None else "UNKNOWN") + ' · ' + e(basis) + '</p>'
+        if ordinary is None and p.get("denominator_issues"):
+            evidence += '<p>资格提示：' + e("、".join(p["denominator_issues"])) + '</p>'
+        evidence += '<p>扩展净资产参考按核心净资产加独立养老保障权益计算。金额为冻结观察值，日界资格依年度证据核定。</p>'
+        if p.get("annual_revision") == 2 and p.get("investment_anchor_revision") == 1:
+            evidence += '<p>年度财富修订 2 · 投资锚点仍为第 1 版。12 月期末与次年期初共享同一边界，保留原稿。</p>'
+        elif p.get("annual_revision") == 1:
+            evidence += '<p>年度首版 U1 · 修订 1 · 日界估计仅供核验，缺证保留 UNKNOWN。</p>'
+        else:
+            asset += '<aside>年度首版绑定缺证，日界金额与普通可投资分母保留 UNKNOWN。</aside>'
+        for label, category, when, value, bound in p["boundary_items"]:
+            evidence += (f'<p><b>{e(short(label))}</b> · {e(category)} · {e(when or "UNKNOWN")}<br>'
+                         f'冻结观察 {e(money(value, minor=True))} · 日界估计 {e(money(bound, minor=True) if bound is not None else "UNKNOWN")}</p>')
+        for currency, value, rate, day, fetched in p.get("bank_fx") or []:
+            evidence += (f'<p>{e(currency)} 余额 {e(value)} · 兑人民币汇率 {e(rate or "UNKNOWN")}<br>'
+                         f'汇率日期 {e(day or "UNKNOWN")} · 取价时间 {e(fetched or "UNKNOWN")}</p>')
+        if any(item[-1] is None for item in p["boundary_items"]):
+            asset += '<p>部分登记项目缺少日界估计，保留原观察值。</p>'
+        asset += _details("年度登记、估值资格与汇率取价", evidence)
+    elif not any("信用卡" in label for label,_ in loans):liability+='<aside>普通信用卡欠款尚未登记，不能视为零。</aside>'
     liability+='<p>实际利率、利息成本及期间实付偿债金额需以有证记录为准；负债余额不变不代表没有还款。</p>'
     pension=p.get("pension",[]); pension_total=p.get("pension_registered")
     def pillar_label(row):
@@ -189,9 +289,22 @@ def wealth(document, cutoff):
         pr.extend(f'<tr class="child"><td>{e(label)}</td><td>{e(money(value,minor=True))}</td></tr>' for label,value in items)
     pr.append(f'<tr class="total"><td>三支柱合计</td><td>{e(money(pension_total,minor=True))}</td></tr>')
     pension_html+='<div class="tablewrap"><table class="pension-table"><thead><tr><th>支柱及项目</th><th>登记金额</th></tr></thead><tbody>'+''.join(pr)+'</tbody></table></div><p>养老登记权益独立列示，不计入核心净资产或普通可投资资产；累计保费不等于保单现金价值。</p>'
+    if p.get("late_pension_cny_minor"):
+        pension_html += '<p>第一支柱含经本人确认的日界后补登 ' + e(money(p["late_pension_cny_minor"],minor=True)) + '。按上年末个人账户余额登记，本次不另计利息。补登不列当期收入或投资收益。</p>'
+    if "boundary_items" in p:
+        pension_html += '<p>基本养老按原历史登记日期列示。三支柱登记金额只供核对，扩展参考仅加独立养老权益一次。</p>'
     points=chart_rows(p,"核心净资产观察趋势") or chart_rows(p,"净资产趋势")
-    history=fig("核心净资产观察趋势",trend(points))+table(("业务日","核心净资产"),[(md(r.get("date")),("归档缺失" if r.get("value") is None else money(r.get("value"),minor=True))) for r in points])
-    history+='<p>历史点来自已核验冻结或归档；历史缺口不连线。7日、30日变化无核验结果时不估算。</p>'
+    def observation(row):
+        if row.get("value") is None:
+            return "金额待核" if row.get("unverified") else "归档缺失"
+        return money(row["value"], minor=True)
+    history = fig("核心净资产观察趋势", trend(points)) + table(
+        ("业务日", "核心净资产"),
+        [(md(r.get("date")) + (" · 口径断点" if r.get("break_before") else ""), observation(r)) for r in points])
+    history += '<p>按各日原始口径列示。缺失及未核实日期不连线。'
+    if any(r.get("break_before") for r in points):
+        history += '虚线标记登记范围不可比的边界，前后金额不直接比较。'
+    history += '7日、30日变化无核验结果时不估算。</p>'
     extended=c.get(fields[3][0]); threshold=40000000
     def milestone(value,condition,label):
         val=number(value);state="✓ " if val is not None and condition(val) else "待核：" if val is None else "当前状态："
@@ -201,6 +314,10 @@ def wealth(document, cutoff):
     milestones+='<p>这是当前状态观察，不代表正式目标达成。正式目标金额、期限及基准未核实，不计算目标进度、缺口或预计完成时间。</p>'
     evaluation=table(("每日财富变化构成","金额"),[(label,money(delta.get(key),minor=True,signed=True)) for key,label in (("investment_assets_cny_minor","投资资产观察值"),("cash_deposits_cny_minor","银行现金及存款"),("liabilities_cny_minor","已登记负债"),("core_net_worth_cny_minor","核心净资产变化"))])
     evaluation+='<p>上述是余额变化的构成，不能据此确认投资亏损、实际收入或消费。</p>'
+    if not m.get("endpoint_comparable"):
+        evaluation = '<p>两端不可比，同口径增减未知。</p>'
+    if m.get("attribution"):
+        evaluation += _change_details(m)
     evaluation+=f'<p>核心净资产{("为正" if number(net)>0 else "非正") if number(net) is not None else "待核"}，负债率{f"{ratio:.2f}%" if ratio is not None else "待核"}。银行存款与用途受限住房资产应分别观察。</p>'
     coverage='<p>'+("本期两个冻结边界均存在，范围可比。" if m.get("endpoint_comparable") else "本期部分冻结边界缺失或范围不可比。")+("仍有数据质量限制。" if m.get("quality")!="COMPLETE" else "已核数据覆盖完整。")+'</p>'
     issues=set(p.get("issues",[]))
@@ -218,29 +335,21 @@ def wealth(document, cutoff):
         if codes & issues:descriptions.append(label)
     if descriptions:coverage=coverage[:-4]+"；".join(descriptions)+"。</p>"
     coverage+='<p>养老账户覆盖、企业年金归属和保险现金价值按来源资格保留。普通信用卡欠款与完整负债须核实；期间收入、支出、偿债额与投资收益在缺证时保留未知。正式普通可投资资产分母及目标进度须有独立证据。</p><p>冻结时间不等于所有数据的实际有效时点。权威结构化指标与原始证据按来源原样保留。</p>'
+    if "liability_groups" in p:
+        coverage = coverage.replace("普通信用卡欠款与完整负债须核实", "负债覆盖以本期登记和对账证据为准")
+    if issues:
+        coverage += _details("数据质量标记", '<p>' + e("、".join(sorted(issues))) + '</p>')
     return [overview,asset,liability,pension_html,history,milestones,evaluation,coverage]
 
 
-def _coverage_note(subtotal, accounts):
-    # A native bank approximation is not a comparable account return.
-    included = subtotal.get("included") or []
-    approximated = [ACCOUNTS.get(r["source"],"账户待核") for r in included
-                    if r.get("qualification") == "PO_APPROVED_ZERO_RETURN_APPROXIMATION"]
-    if not approximated:
-        return ""
-    with_rate = {
-        r["source"] for r in accounts
-        if number((r.get("conditional_estimate") or {}).get("performance", {}).get(
-            "modified_dietz", {}).get("value")) is not None
-    }
-    count = sum(r["source"] in with_rate and r.get("qualification") == "CONDITIONAL_ESTIMATE"
-                for r in included)
-    return (f"具备人民币条件收益及收益率 {count}/{len(ACCOUNTS)}，"
-             + "、".join(approximated) + "按零收益近似，仅列入金额小计。")
-
-
 def investment(document, cutoff):
-    data=document["metrics"];r=data.get("report",{});d=r.get("decision_reference",{});dp=d.get("decision_portfolio",{})
+    from .report_workflow import investment_windows
+    _, starts = investment_windows(cutoff, html=True)
+    data = document["metrics"]
+    summaries = {key: project(data.get(key) or {}, {"start": start.isoformat(), "end": cutoff.isoformat()})
+                 for key, start in starts.items()}
+    summary = summaries["report"]
+    r=data.get("report",{});d=r.get("decision_reference",{});dp=d.get("decision_portfolio",{})
     est=dp.get("conditional_six_source") or {}; formal=r.get("portfolio") or {}; use_formal=number(formal.get("net_investment_gain")) is not None
     p=formal if use_formal else est.get("performance",{});gain=number(p.get("net_investment_gain"))
     basis="正式" if use_formal else "条件估算" if gain is not None else "待核"
@@ -250,22 +359,15 @@ def investment(document, cutoff):
     endpoint_sources={side:{key for key,row in ac.items() if number((row.get(side) or {}).get("value")) is not None} for side in ("opening","closing")}
     comparable=endpoint_sources["opening"] & endpoint_sources["closing"]
     qualified=gain is not None and all(number(p.get(key)) is not None for key in ("opening_value","closing_value","net_external_flow"))
-    subtotal=dp.get("covered_gain_subtotal") or {}
-    has_subtotal=subtotal.get("status") in {"PARTIAL","ESTIMATED"} and bool(subtotal.get("included")) and number(subtotal.get("value")) is not None
     if qualified:
         endpoints=(("期初组合估值",p.get("opening_value"),False),("期末组合估值",p.get("closing_value"),False))
         overview+='<div class="summary-grid">'+''.join(f'<div class="kpi"><span>{e(name)}</span><strong>{e(money(value,signed=sign))}</strong></div>' for name,value,sign in (*endpoints,("净入金（估算）" if not use_formal else "净入金",p.get("net_external_flow"),True)))+'</div>'
         overview+='<p class="note">组合净收益 = 期末组合估值 − 期初组合估值 − 净入金。<br>Modified Dietz 收益率 = 组合净收益 ÷（期初组合估值 + 按时间加权的净入金）。</p>'
     else:
-        # Covered gain stays a subtotal; never label it the full portfolio.
-        if has_subtotal:
-            count=len(subtotal["included"])
-            overview=hero(f"已覆盖账户条件净收益小计（{count}/{len(ACCOUNTS)}）",money(subtotal["value"],signed=True),value_class=tone(subtotal["value"]))
-        else:
-            overview=''
+        overview = hero(summary.label(), money(summary.subtotal, signed=True) if summary.amounts else "待核",
+                        value_class=tone(summary.subtotal))
         overview+='<p class="note">六账户组合：净收益、净入金、Modified Dietz 收益率均待核。</p>' if all(number(p.get(k)) is None for k in ("net_investment_gain","net_external_flow","modified_dietz")) else '<p class="note">'+e("组合净收益 "+money(gain,signed=True)+"；净入金 "+money(p.get("net_external_flow"),signed=True)+"；Modified Dietz "+pct(p.get("modified_dietz"))+"。")+'</p>'
-        if has_subtotal and (note := _coverage_note(subtotal, ac.values())):
-            overview += '<p class="note">'+note+'</p>'
+        overview += '<p class="note">'+e(summary.note())+'按账户估算金额相加，不代表组合净收益。</p>'
         if comparable:
             totals=[sum((number(ac[key][side]["value"]) for key in comparable),Decimal(0)) for side in ("opening","closing")]
             overview+='<div class="summary-grid">'+''.join(f'<div class="kpi"><span>{e(label)}同范围参考资产</span><strong>{e(money(value))}</strong></div>' for label,value in zip(("期初","期末"),totals))+'<div class="kpi"><span>期末全部已覆盖参考资产（'+str(len(endpoint_sources["closing"]))+'/'+str(len(ACCOUNTS))+'）</span><strong>'+e(money(refs.get("closing")))+'</strong></div></div>'
@@ -278,18 +380,28 @@ def investment(document, cutoff):
             if names:missing.append(label+"缺"+"、".join(names))
         if missing:overview+='<p class="note">'+e("；".join(missing)+"。")+'</p>'
 
-    rows=[]
-    for key,name in ACCOUNTS.items():
-        f=src.get(key,{}).get("performance") or {}
-        selected=f if number(f.get("net_investment_gain")) is not None else (ac.get(key,{}).get("conditional_estimate") or {}).get("performance",{})
-        rows.append((name,money(selected.get("net_investment_gain"),signed=True),pct(selected.get("modified_dietz"))))
+    rows = []
+    by_source = {line.source: line for line in summary.lines}
+    for key, name in ACCOUNTS.items():
+        line = by_source.get(key)
+        if line:
+            rows.append((name + ("（零收益近似）" if line.cash_approximation else ""),
+                         money(line.gain, signed=True), pct(line.rate)))
+        else:
+            formal = src.get(key, {}).get("performance") or {}
+            rows.append((name, money(formal.get("net_investment_gain"), signed=True),
+                         pct(formal.get("modified_dietz"))))
     a=d.get("aligned_attribution") or {}
-    account=table(("账户","净收益","Modified Dietz 收益率"),rows,cls="account-table")
+    cash_basis = any(line.cash_approximation for line in summary.lines)
+    rate_title = "账户收益率" if cash_basis else "Modified Dietz 收益率"
+    account=table(("账户","净收益",rate_title),rows,cls="account-table")
     if account.startswith('<div class="tablewrap">'):account=account[len('<div class="tablewrap">'):-len("</div>")]
+    if cash_basis:
+        account+='<p class="note">招商银行跨余额校准，日常现金管理利息按零估算，实际本金流及 Modified Dietz 待核。其他账户按原口径展示。</p>'
     if qualified:
         account+='<p class="note">账户净收益与 Modified Dietz 收益率'+("均为条件估算。" if all((ac.get(k,{}).get("conditional_estimate") or {}).get("performance",{}).get("net_investment_gain",{}).get("status")=="ESTIMATED" for k in ACCOUNTS) else "按各账户已核资格展示。")+'六账户净收益合计 '+e(money(a.get("account_gain_sum"),signed=True))+'，组合层配对内部调拨后的人民币折算口径差为 '+e(money(a.get("account_to_portfolio_translation_difference"),signed=True))+'。</p>'
     else:
-        account+='<p class="note">有数账户按各自条件估算展示；缺证账户不计零收益。六账户合计与组合折算差待核。</p>'
+        account+='<p class="note">小计按同窗条件金额相加。缺证保留待核。账户收益率不相加、不平均。</p>'
 
     if not a:
         attribution='<p class="note">缺少对齐端点归因证据，暂不能展示贡献及对账，不使用其他归因口径替代。</p>'
@@ -370,31 +482,34 @@ def investment(document, cutoff):
         try: sd=date.fromisoformat(start); end=cutoff-timedelta(days=1); label=f"{sd.month}/{sd.day}–{end.month}/{end.day}"
         except (ValueError,TypeError):label="日期待核"
         if key=="week_to_date":week=selected
-        covered=((window.get("decision_reference") or {}).get("decision_portfolio") or {}).get("covered_gain_subtotal") or {}
+        figures = summaries[key]
         value=number(selected.get("net_investment_gain"))
         if value is not None:
             card= f'<strong class="{tone(value)}">{e(money(value,signed=True))}</strong><span class="sub">Modified Dietz {e(pct(selected.get("modified_dietz")))}</span>'
-        elif covered.get("status") in {"PARTIAL","ESTIMATED"} and covered.get("included") and number(covered.get("value")) is not None:
-            count=len(covered["included"])
-            card=f'<strong class="{tone(covered["value"])}">{e(money(covered["value"],signed=True))}</strong><span class="sub">条件净收益小计（{count}/{len(ACCOUNTS)}）</span><span class="sub">组合收益及收益率待核</span>'
+        elif figures.subtotal is not None:
+            card = (f'<strong class="{tone(figures.subtotal)}">{e(money(figures.subtotal,signed=True))}</strong>'
+                    f'<span class="sub">{e(figures.label())}</span><span class="sub">{e(figures.note())}</span>'
+                    '<span class="sub">组合净收益和收益率待核</span>')
         else:
             card='<strong class="neutral">待核</strong><span class="sub">组合收益及收益率缺证</span>'
         other+=f'<div class="kpi"><span>{name} {e(label)}</span>{card}</div>'
-        scope_note = _coverage_note(covered, (window.get("decision_reference") or {}).get("accounts", []))
-        if value is None and scope_note:
-            missing_rows.append((name,scope_note))
         if value is None:
-            groups={}
-            for row in covered.get("excluded",[]):
-                reason=str(row.get("reason") or "")
-                label_reason=("券商日结未覆盖" if "日结仅至" in reason else "估值或本金缺证" if "券商日结" in reason or "估值" in reason else "库存或钱包本金缺证" if "库存" in reason else "原币收益或本金缺证" if reason=="CNY_RETURN_OR_PRINCIPAL_UNPROVEN" else "期间证据不足")
-                groups.setdefault(label_reason,[]).append(ACCOUNTS.get(row.get("source"),"账户待核"))
+            groups = {}
+            included = {line.source for line in figures.lines if line.gain is not None}
+            for row in (window.get("decision_reference") or {}).get("accounts", []):
+                if row["source"] in included:
+                    continue
+                reason = str(row.get("reason") or "")
+                label_reason = ("券商日结未覆盖" if "日结仅至" in reason else
+                                "估值或本金缺证" if "券商日结" in reason or "估值" in reason else
+                                "库存或钱包本金缺证" if "库存" in reason else "条件金额待核")
+                groups.setdefault(label_reason, []).append(ACCOUNTS[row["source"]])
             missing="；".join("、".join(names)+"（"+reason+"）" for reason,names in groups.items())
             if missing:missing_rows.append((name,missing))
     other+='</div>'
     if missing_rows:
         other+='<details><summary>查看各周期缺证账户</summary>'+''.join(f'<p class="note"><strong>{e(name)}</strong>：{e(missing)}</p>' for name,missing in missing_rows)+'</details>'
-    other+='<p class="note">小计仅含具备期间收益证据的账户，不是组合收益；缺少完整本金或估值时保留待核。</p>' if missing_rows else '<p class="note">周期数值依后端资格展示。</p>'
+    other+='<p class="note">按各期间独立汇总账户条件值。缺证不补零，银行近似收益不计作独立收益证据。</p>' if missing_rows else '<p class="note">周期数值依后端资格展示。</p>'
     if qualified:
         findings=[f"当日组合净收益 {money(gain,signed=True)}，Modified Dietz 收益率 {pct(p.get('modified_dietz'))}，{basis}。"]
     else:
@@ -410,7 +525,10 @@ def investment(document, cutoff):
         if not use_formal:quality_note+="正式组合收益与收益率尚未核实。"
     else:
         quality_note="历史日界估值、资金本金及应计证据尚未完整，不将观察资产变化视为收益。"
-        missing_names=[ACCOUNTS.get(key,key) for key,row in ac.items() if row.get("reason")]
+        missing_names=[ACCOUNTS.get(key,key) for key,row in ac.items()
+                       if row.get("reason") and not (key in by_source and by_source[key].cash_approximation)]
+        if cash_basis:
+            quality_note+="招商银行本金流待核，校准差额不列为收益、消费或外部入金。"
         if missing_names:quality_note+="当日期间收益缺证："+ "、".join(missing_names)+"。"
     spot = ac.get("BINANCE_SPOT", {})
     if (spot.get("flexible_reference") or {}).get("quantity_bridge") == "RECONCILED_CONDITIONAL_SCOPE":
@@ -418,6 +536,8 @@ def investment(document, cutoff):
                          "份额与价格取样时间有差异，假设无遗漏净本金；独立合约账户未纳入。")
         flexible = spot["flexible_reference"]
         quality_note += " USDT 采用美元平价参考，其他底层资产使用独立交易对报价。"
+        if spot.get("scope_limitation") == "SPOT_AND_BOUND_FLEXIBLE_ONLY":
+            quality_note += " 仅两端共同范围，非完整钱包收益。"
         if flexible.get("wallet_coverage") == "ALLOWED_ROUTES_COMPLETE_WINDOW_ONLY":
             quality_note += " 已核可查钱包路径，无法排除其他路径的对冲划转。"
         else:
@@ -454,5 +574,8 @@ def investment(document, cutoff):
 def render_v2(kind, cutoff, document):
     names,bodies=(WEALTH_SECTIONS,wealth(document,cutoff)) if kind=="wealth" else (INVESTMENT_SECTIONS,investment(document,cutoff))
     title="财富总览日报" if kind=="wealth" else "投资收益日报"
+    style = CSS
+    if kind == "wealth":
+        style += "details{margin:10px 0;overflow-wrap:anywhere}summary{cursor:pointer;font-size:13px;color:#315b99}"
     sections="".join(f'<section><h2><span>{i+1:02}</span>{name}</h2>{body}</section>' for i,(name,body) in enumerate(zip(names,bodies)))
-    return (f'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:"><title>{title}</title><style>{CSS}</style></head><body><main><header><h1>{title}</h1><div class="muted">{cutoff.year}年{cutoff.month}月{cutoff.day}日 星期{"一二三四五六日"[cutoff.weekday()]}</div></header>{sections}</main></body></html>').encode()
+    return (f'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:"><title>{title}</title><style>{style}</style></head><body><main><header><h1>{title}</h1><div class="muted">{cutoff.year}年{cutoff.month}月{cutoff.day}日 星期{"一二三四五六日"[cutoff.weekday()]}</div></header>{sections}</main></body></html>').encode()

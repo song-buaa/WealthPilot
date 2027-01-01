@@ -12,6 +12,8 @@ from tests.test_s8_s2_astar import NOW, OWNER, T, factory, owner_receipts, prefu
 
 @pytest.fixture
 def case(factory, prefund_receipts, request, tmp_path, monkeypatch):
+    if getattr(request, "param", None) == "rolling":
+        monkeypatch.setitem(globals(), "T", T - 3 * m6_capital.MAX_CHUNK_MS)
     auth, native, base = prefund_receipts
     auth["cap_usdt"] = "105"
     opening = dict(portfolio_id=OWNER[0], account=OWNER[1], receipt_sha256="1"*64,
@@ -60,7 +62,7 @@ def case(factory, prefund_receipts, request, tmp_path, monkeypatch):
     move = dict(common, operation="SPOT_TO_UM", native_ref="12", opening_at=T+3, closing_at=T+5,
                 before=b, after=c, funding_mode="MANUAL_PREFUND", attribution="S2_ONLY",
                 native_receipt_sha256="a"*64, allocation_receipt_sha256="b"*64)
-    raw = dict(tranId="12", type="MAIN_UMFUTURE", asset="USDT", status="CONFIRMED",
+    raw = dict(tranId=12 if NOW - T > m6_capital.MAX_CHUNK_MS else "12", type="MAIN_UMFUTURE", asset="USDT", status="CONFIRMED",
                amount="30", timestamp=T+4)
     native.update(wallet_settled=dict(c, earn="170.1"), um_available="30")
     facts = dict(base, native_digest=fingerprint(native), checkpoint_digest=fingerprint(opening),
@@ -407,7 +409,7 @@ def test_flat_native_cannot_clear_an_unresolved_local_claim(dynamic_case, factor
     assert entry() is None
 
 
-@pytest.mark.parametrize("case", ["ordinary", "pinned"], indirect=True)
+@pytest.mark.parametrize("case", ["ordinary", "pinned", "rolling"], indirect=True)
 def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_batch, factory, monkeypatch, caplog):
     from backend.services.action import s2_native_source as src
     from backend.services.action.s2_allocation import bind_dynamic_readers, bind_risk_read
@@ -441,6 +443,8 @@ def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_
         if route == "/api/v3/account":
             return bodies["spot"]
         if route == "/sapi/v1/asset/transfer":
+            if params["startTime"] != T:
+                return {"total": 0}
             return history["pages"][params["type"]][0]
         return []
 
@@ -660,11 +664,11 @@ def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_
                               coverage_read=coverage_read, current=lambda *_: verdict,
                               quant_read=lambda: config)
     calls.clear()
-    assert review(factory, OWNER, inputs, decision=T, clock=clock, read_once=snapshot) == "READ_ONLY_BOOK"
+    assert review(factory, OWNER, inputs, decision=auth["approved_at"], clock=clock, read_once=snapshot) == "READ_ONLY_BOOK"
     assert sorted(calls) == sorted(src._ROUTES)
     calls.clear()
     inputs.authority_read = lambda *_: None
-    assert review(factory, OWNER, inputs, decision=T, clock=clock, read_once=snapshot) == "INPUT_UNKNOWN"
+    assert review(factory, OWNER, inputs, decision=auth["approved_at"], clock=clock, read_once=snapshot) == "INPUT_UNKNOWN"
     assert not calls
     inputs.authority_read = lambda *_: auth
     verdict.update(m6_gap="2", m6_gap_status="KNOWN")

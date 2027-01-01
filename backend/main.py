@@ -208,13 +208,8 @@ async def lifespan(app: FastAPI):
         from backend.services.action.m6_execution_job import register_scheduler as register_m6_execution
         register_m6_execution(scheduler, get_session, m6_portfolio_id)
         if _os.environ.get("WEALTHPILOT_S2_SCHEDULER_ENABLED") == "1":
-            from backend.services.action.s2_manual_host import install_private_host
-            installed = install_private_host(app, get_session, m6_portfolio_id, enabled=True)
-            from backend.services.action.s2_scheduler import register_host_scheduler
-            if installed:
-                from backend.services.action.s2_observation import register_observation
-                register_observation(scheduler, inspect=None)
-            register_host_scheduler(scheduler, getattr(app.state, "s2_private_runtime", None))
+            from backend.services.action.s2_manual_host import register_private_service
+            register_private_service(app, scheduler, get_session, m6_portfolio_id)
         elif _os.environ.get("WEALTHPILOT_S2_OBSERVE_ONLY") == "1":
             from backend.services.action.s2_observation import register_observation
             from backend.services.action.s2_host import bind_observation

@@ -113,7 +113,14 @@ def report_input(folder, service, kind, cutoff, client, *, html=False):
     if kind == "wealth":
         from backend.services.daily_wealth.report_input import read_report_input
 
-        return read_report_input(folder, service.portfolio_id, cutoff, **({"html": True} if html else {}))
+        options = {}
+        if html:
+            options["html"] = True
+            contract = Path(folder) / "database-contract.json"
+            if contract.is_file():
+                from app.shared_sqlite import load_contract
+                options.update(database=Path(load_contract(contract)["database_path"]), contract=contract)
+        return read_report_input(folder, service.portfolio_id, cutoff, **options)
     if kind in {"review", "plan"}:
         from backend.services.weekly_investment.weekly_context import weekly_context
 

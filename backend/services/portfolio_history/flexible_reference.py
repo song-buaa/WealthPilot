@@ -305,6 +305,80 @@ def _inventories(reference):
     return opening, closing
 
 
+def _observed_ledger(session, pid, native, book, period, folder, boundaries):
+    """A frozen directory proves units. Only a bound native journal can explain movement."""
+    from backend.services.broker_sync.binance.flexible_evidence import _position
+    from .registered_activity import read_registered_activity
+
+    if (not boundaries or not folder or period.end != period.start + DAY
+            or len(boundaries) != 2 or not all(boundaries)):
+        return None
+    points = []
+    for state, day in zip(boundaries, (period.start, period.end), strict=True):
+        point, meta, spot = _position(session, pid, native, book, state, day, {})
+        proof = point.get("wallet_cut") or {}
+        if (proof.get("scope") != "REGISTERED_WALLETS" or proof["requires_history"]
+                or not point["terminal_page"] or point["execution_status"] != "completed_empty"):
+            return None
+        assets = set(proof["products"])
+        if not assets <= point["prices_usdt"].keys():
+            return None
+        point["spot"] = {a: str(spot.get(a, ZERO)) for a in assets}
+        point["earn"] = {a: meta["wallet_flexible_positions"][a]["rows"][0]["totalAmount"] for a in assets}
+        point["inventory"] = {a: str(D(point["spot"][a])+D(point["earn"][a])) for a in assets}
+        points.append(point)
+    facts = read_registered_activity(folder, book, *points, session, boundaries)
+    if not facts:
+        return None
+    opening, closing = points
+    return dict(opening=opening, closing=closing, bound_activity=True, activity_start=period.start.isoformat(),
+                qualification="CONDITIONAL_NATIVE_REFERENCE",
+                owner_bound=True, principal_qualified=False, assets=sorted(opening["inventory"]),
+                evidence_refs=facts["evidence_refs"], limits=list(facts["limits"]), scope="REGISTERED_WALLETS",
+                wallet_coverage="ALLOWED_ROUTES_COMPLETE_WINDOW_ONLY", account_gain=None,
+                external_flows=[]), facts
+
+
+def _window_routes(window, ref, period):
+    """Use verified terminal pages. An earlier, settled leg is outside both clocks."""
+    from .spot_wallet_archive import _activity_index
+
+    routes = dict(window["rows"])
+    funding = routes.pop("MAIN_FUNDING")
+    if any(routes.values()):
+        first = min(boundary(period.start), _instant(ref["opening"]["observed_at"]))
+        last = max(boundary(period.end), _instant(ref["closing"]["observed_at"]))
+        lower, upper = (int(t.timestamp() * 1000) for t in (first, last))
+        # The ordinary activity index excludes unknown routes, bad IDs, duplicate
+        # rows, pending deposits and contradictory clocks across the whole archive.
+        for at, row in _activity_index(dict(window, rows=routes)).values():
+            if row.get("completeTime", at) >= lower and at <= upper:
+                raise ValueError("SPOT_ACTIVITY_ROUTE_CONFLICT")
+    return funding
+
+
+def _closed_activity(ref, facts, folder, book, period):
+    """Reject unaccounted routes, unknown principal or unmatched native units."""
+    window = read_wallet_window(folder, book, period.start-DAY, period.end)
+    if not (window and window["evidence_sha256"] in ref["evidence_refs"]
+            and _window_routes(window, ref, period) == [facts["funding_leg"]]):
+        raise ValueError("SPOT_ACTIVITY_ROUTE_CONFLICT")
+    for field, key in (("spot", "spot_delta"), ("earn", "flexible_delta")):
+        if set(facts[key]) != set(ref["assets"]):
+            raise ValueError("SPOT_ACTIVITY_SCOPE_CONFLICT")
+        for coin, change in facts[key].items():
+            if D(ref["closing"][field].get(coin, ZERO))-D(ref["opening"][field][coin]) != change:
+                raise ValueError("SPOT_ACTIVITY_QUANTITY_CONFLICT")
+    left, right = ref["opening"], ref["closing"]
+    for key in ("spot", "earn", "inventory"):
+        if not set(right[key]) <= set(left[key]):
+            raise ValueError("SPOT_ACTIVITY_SCOPE_CONFLICT")
+    # Terminal history proves the internal conversion. No synthetic trade,
+    # no residual cash adjustment and no second credit of rewards or P&L.
+    ref["limits"] = sorted(set(ref["limits"]) | {"NATIVE_PRODUCT_AND_CONVERSION_RECONCILED"})
+    return dict(facts=[], evidence_sha256=window["evidence_sha256"])
+
+
 def combined_reference(session, pid, native, book, period, events, rates, folder, boundaries):
     """Bind one account, both frozen endpoints, Spot movements and Earn subledger.
 
@@ -315,10 +389,19 @@ def combined_reference(session, pid, native, book, period, events, rates, folder
     try:
         from backend.services.broker_sync.binance.flexible_evidence import read_evidence
         ref = read_evidence(session, pid, native, book, period, folder=folder, boundaries=boundaries)
+        activity = None
         if not ref or ref["qualification"] != "CONDITIONAL_NATIVE_REFERENCE":
-            return None, ref
-        initial, final = _inventories(ref)
-        funding = _funding(folder, book, period, ref)
+            if (not ref or ref.get("qualification") != "PARTIAL"
+                    or ref.get("limits") != ["FLEXIBLE_BOUND_PRODUCT_OR_HISTORY_MISSING"]):
+                return None, ref
+            bound = _observed_ledger(session, pid, native, book, period, folder, boundaries)
+            if not bound:
+                return None, ref
+            ref, activity = bound
+            funding = _closed_activity(ref, activity, folder, book, period)
+        else:
+            initial, final = _inventories(ref)
+            funding = _funding(folder, book, period, ref)
         owned = [e for e in events if e.account_ref == book.account_ref]
         # Outside-product application records do not establish a Spot
         # cash debit, extinguishment or redeemable balance. Never cancel a
@@ -348,8 +431,16 @@ def combined_reference(session, pid, native, book, period, events, rates, folder
                 ref["registered_observation_sides"] = [
                     side for side, cut in zip(("opening", "closing"), cuts, strict=True) if cut is not None]
             else:
-                registered = _registered_marks(ref, cuts, sum((D(leg["native_amount"]) for leg in legs), ZERO), legs)
+                if activity:
+                    if legs or not all(cuts):
+                        raise ValueError("BINANCE_NATIVE_ACTIVITY_SCOPE_CONFLICT")
+                    move = -activity["um_native_change"]
+                else:
+                    move = sum((D(leg["native_amount"]) for leg in legs), ZERO)
+                registered = _registered_marks(ref, cuts, move, legs)
         scope_flows = []
+        if activity and (not registered or legs or owned or funding["facts"]):
+            raise ValueError("BINANCE_NATIVE_EVENT_CONFLICT")
         if legs:
             # This leg closes the native Spot balance. Only the wider paired
             # observation also marks its UM counterparty and eliminates the flow.
@@ -360,7 +451,10 @@ def combined_reference(session, pid, native, book, period, events, rates, folder
                 for leg in legs:
                     day = date.fromisoformat(leg["date"])
                     scope_flows.append((day, D(leg["native_amount"]) * rates(day)[2]))
-        observed = _spot_funding_bridge(initial, final, funding, owned, rates, tolerance=ZERO)
+        if activity:
+            observed = ()
+        else:
+            observed = _spot_funding_bridge(initial, final, funding, owned, rates, tolerance=ZERO)
         flows = tuple(sorted((*observed, *scope_flows)))
         for reviewed in getattr(book, "reviewed", ()):
             known = sorted((f.day, f.amount) for f in reviewed.flows if period.start <= f.day < period.end)
@@ -398,9 +492,12 @@ def combined_reference(session, pid, native, book, period, events, rates, folder
         ref["currency"] = "CNY"
         ref["funding_evidence"] = "VERIFIED_ALLOWED_ROUTES" if funding.get("evidence_sha256") else "QUANTITY_REFERENCE"
         caveat = ""
+        if activity:
+            caveat = "同户赎回、经资金钱包兑换均属内部。合约已结损益、费用、资金费只核对钱包变化，不再加至净权益。"
+
         if ref.get("other_product_legs"):
             caveat = "另有独立产品申购，实扣和权益未证；仅估现货及已核活期，假设其他产品无遗漏净本金。"
-        if any(a.get("spot_dividends_paid") for a in ref["activity"].values()):
+        if any(a.get("spot_dividends_paid") for a in ref.get("activity", {}).values()):
             caveat += "已证活动派付计一次，再申购不另计收益。"
         if ref.get("registered_observation_sides"):
             caveat += "登记范围跨端变化，仅比较两端共同现货和已核活期，合约钱包及其损益待核。"

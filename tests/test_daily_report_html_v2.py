@@ -144,7 +144,8 @@ def test_incomplete_endpoints_are_reference_subtotals_and_unknown_principal():
     assert '期初同范围参考资产' in html and '期末同范围参考资产' in html
     assert '期末全部已覆盖参考资产（2/6）' in html
     assert '共同估值范围 1/6' in html and '差额不等于收益' in html
-    assert '已覆盖账户条件净收益小计（1/6）' in html and '条件净收益小计（1/6）' in html
+    # The old fixture has only an opaque strict subtotal and no eligible detail.
+    assert '账户条件净收益小计' in html and '金额覆盖 0/6' in html and '金额覆盖 1/6' not in html
     assert '资金归属待核' in html and '已反映于账户期末观察' in html
     assert '组合净收益 = 期末组合估值' not in html and '当日期间收益缺证：IBKR' in html
 
@@ -202,9 +203,71 @@ def test_ibkr_discloses_only_the_valuation_proxy_used(account_proxy, portfolio_p
 
 
 def test_cumulative_cash_approximation_is_not_a_rate_or_a_zero_combination():
-    from backend.services.weekly_investment.daily_html_v2 import _coverage_note
-    included = [{"source":"IBKR","qualification":"CONDITIONAL_ESTIMATE"},
-                {"source":"CMB_CHAOCHAOBAO","qualification":"PO_APPROVED_ZERO_RETURN_APPROXIMATION"}]
-    metrics = dict(conditional_estimate={"performance":{"modified_dietz":{"value":"0.00"}}})
-    note = _coverage_note({"included":included},[dict(source="IBKR", **metrics)])
-    assert "1/6" in note and "金额" in note
+    from backend.services.weekly_investment.account_summary import project
+    d = {"accounts":[dict(source="CMB_CHAOCHAOBAO",bank_approximation=True)],
+         "decision_portfolio":{"covered_gain_subtotal":{"included":[
+         {"source":"CMB_CHAOCHAOBAO","qualification":"PO_APPROVED_ZERO_RETURN_APPROXIMATION"}]}}}
+    row = project({"decision_reference":d},{})
+    assert row.paired == row.amounts == 0 and row.subtotal is None
+
+
+def test_original_scope_points_do_not_create_comparable_changes():
+    from backend.services.daily_wealth.report_input import _observed_points
+    from backend.services.weekly_investment.daily_html_v2 import trend
+
+    def point(value, scope="a"):
+        return dict(scope_version=1, scope_signature=scope, core_net_worth_cny_minor=value)
+
+    day = date(2027, 1, 1)
+    history = {f"2026-12-{i}": point(i * 100) for i in range(20, 32) if i != 21}
+    before = deepcopy(history)
+    points = _observed_points(day, history, point(0, "b"))
+    assert history == before
+    assert [p["value"] for p in points] == [2000, None, *range(2200, 3200, 100), 0]
+    assert [p["date"] for p in points if p.get("break_before")] == [day.isoformat()]
+    svg = trend(points)
+    assert svg.count("<circle ") == 12 and svg.count('stroke="#2563eb"') == 9
+    assert svg.count("stroke-dasharray") == 1
+    history["2026-12-21"] = point(None)
+    points = _observed_points(day, history, point(3000))
+    assert points[1]["unverified"] and "待核" in trend(points)
+    assert "stroke-dasharray" not in trend(points)
+
+
+@pytest.mark.parametrize("scenario", ["ordinary", "annual", "partial"])
+def test_wealth_fixed_body(scenario):
+    import re
+    from backend.services.daily_wealth.daily_sources import REFERENCE_LABELS
+    from backend.services.weekly_investment.daily_html import WEALTH_SECTIONS
+
+    day = date(2027, 1, 1) if scenario == "annual" else DAY
+    doc = _source("wealth", day)["document"]
+    doc["template_version"] = CURRENT_TEMPLATES["wealth"]
+    metrics = doc["metrics"]
+    props = metrics["html_presentation"]
+    annual = scenario == "annual"
+    metrics.update(endpoint_comparable=not annual, quality="COMPLETE" if scenario == "ordinary" else "PARTIAL")
+    if annual:
+        props.update(annual_revision=2, investment_anchor_revision=1,
+                     reference_components=[dict(source=k, amount_cny_minor=100) for k in REFERENCE_LABELS],
+                     reference_amount_cny_minor=600, liability_groups=[], denominator_issues=["TEST_GAP"],
+                     boundary_items=[["合成", "测试", "2026-12-31", 100, None]] * 20,
+                     bank_fx=[["USD", 1, None, None, None]])
+    if scenario == "partial":
+        props["issues"] = ["TEST_GAP"]
+        metrics["closing"]["core_net_worth_cny_minor"] = None
+    original = deepcopy(doc)
+    html = render("wealth", day, doc).decode()
+    assert original == doc
+    main = re.sub(r"<details>.*?</details>", "", html, flags=re.S)
+    assert len(WEALTH_SECTIONS) == main.count("<section>") == 8
+    assert all(title in main for title in WEALTH_SECTIONS)
+    first = main.split("</section>")[0]
+    assert first.count('class="kpi"') == 4 and first.count('class="hero"') == 1
+    assert "<table" not in first and main.count("<table") <= 7
+    assert "TEST_GAP" not in main
+    if annual:
+        assert "六户条件估值" in main and "正式收益分母未知" in main
+        assert html.count("冻结观察 ") >= 20 and "汇率日期" in html and "TEST_GAP" in html
+    if scenario == "partial":
+        assert "仍有数据质量限制" in main and "TEST_GAP" in html

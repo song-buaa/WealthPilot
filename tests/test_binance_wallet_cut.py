@@ -161,3 +161,31 @@ def test_both_authoritative_edges_keep_distinct_source_digests(store):
     assert a["scope"] == b["scope"] == "REGISTERED_WALLETS"
     assert a["source_sha256"] == first != second == b["source_sha256"]
     assert a["products"]["BTC"]["product_sha256"] == b["products"]["BTC"]["product_sha256"]
+
+
+@pytest.mark.parametrize("error", [None, "digest", "late", "amount", "duplicate", "missing"])
+def test_registered_inventory_only_uses_own_position_never_adjacent_clock(store, error):
+    db, save = store
+    save(2, observation(14, registered=True), "14:01:00")
+    held = observation(14, registered=True)
+    del held["btc_flexible_observation"], held["usdt_flexible_observation"]
+    page = held["wallet_flexible_positions"]["BTC"]
+    if error == "digest":
+        page["page_sha256"] = ["f"*64]
+    elif error == "late":
+        page["observed_at"] = "2025-01-01T00:00:00Z"
+    elif error == "amount":
+        held["binance_valuation"]["assets"]["BTC"]["earn_quantity"] = "2"
+    elif error == "duplicate":
+        page["rows"] *= 2
+    elif error == "missing":
+        del held["wallet_flexible_positions"]["BTC"]
+    digest = save(3, held, "14:02:00", trigger="analysis")
+    if error:
+        with pytest.raises(ValueError):
+            point(db, document(3))
+        return
+    ref = point(db, document(3))
+    assert ref["run_id"] == 3 and ref["wallet_cut"]["source_sha256"] == digest
+    assert ref["wallet_cut"]["products"]["BTC"]["position_sha256"] == page["page_sha256"][0]
+    assert ref["earn"] == {} and "account_gain" not in ref

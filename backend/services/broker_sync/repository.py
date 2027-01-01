@@ -387,6 +387,10 @@ class PositionSnapshotRepository:
                     "BINANCE_UID_MISMATCH", "BINANCE_ACCOUNT_TYPE_NOT_SPOT", "CASH_IDENTITY_COLLISION_REQUIRES_REVIEW",
                     "NATIVE_BATCH_INCOMPLETE", "NATIVE_BATCH_INVALID", "NATIVE_ACCOUNT_UNPROVEN",
                     "NATIVE_RECONCILIATION_FAILED", "NATIVE_BATCH_STALE", "NATIVE_LEGACY_REVIEW_REQUIRED", 'BINANCE_UNSUPPORTED_ASSETS', 'BINANCE_PRICE_UNAVAILABLE', 'BINANCE_CONNECTION_UNAVAILABLE', 'BINANCE_PERMISSION_DENIED', 'BINANCE_SIGNATURE_INVALID', 'BINANCE_CLOCK_SKEW', 'BINANCE_RATE_LIMITED', 'BINANCE_SOURCE_UNAVAILABLE', 'BINANCE_RESPONSE_INVALID', 'BINANCE_PRECISION_UNSUPPORTED', 'BINANCE_HISTORY_LIMIT', 'BINANCE_TRADE_VALUE_CONFLICT', 'BINANCE_HISTORY_PAGE_INVALID', 'BINANCE_SCHEMA_REQUIRED'} else "SYNC_SOURCE_FAILED"
+                if broker == "binance" and isinstance(exc, ValueError):
+                    from app.sync_status import SAFE_SYNC_CODES
+                    if str(exc).startswith("BINANCE_") and str(exc) in SAFE_SYNC_CODES:
+                        code = str(exc)
                 failure_metadata = dict(metadata() or {}) if metadata and (broker == "binance" or after_upsert is not None) else {}
                 self.mark_run_failed(run_id, code, attempt, failure_metadata,
                                      ibkr_attempts=attempts if observation is not None else None)

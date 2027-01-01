@@ -14,6 +14,7 @@ from time import sleep
 from zoneinfo import ZoneInfo
 
 from app import asset_views
+from .annual_registration import bind_registration_observation, registration_clock, deposit_components
 from app.daily_state_schema import TABLE, verify as verify_schema
 from app.shared_sqlite import load_contract, private_file, verify, writer_connection
 
@@ -200,6 +201,12 @@ def project(day, view, *, source_ref=None, source_hash=None, opening=False):
     raw_positions = {r["id"]: r for r in views.get("positions", {}).get("items", [])}
     positions = facts.get("investable_security_inputs") or facts.get("security_inputs") or []
     manual = {r["id"]: _confirmed_manual_basis(r) for r in views.get("get_manual_wealth_items", {}).get("items", [])}
+
+    def observed_registration(item):
+        if day == ANNUAL_BOUNDARY_DAY:
+            return registration_clock(view, item, cutoff) or item.get("updated_at")
+        return item.get("updated_at")
+
     by_account = {}
     for position in positions:
         if position.get("account_ref") and position.get("segment") == "投资":
@@ -232,15 +239,19 @@ def project(day, view, *, source_ref=None, source_hash=None, opening=False):
             if not opening and ref not in bound_banks:
                 unmatched_banks.add(source)
                 continue
-            effective, observed = item.get("value_as_of"), item.get("updated_at")
+            effective, observed = item.get("value_as_of"), observed_registration(item)
             eligible = _before(effective, cutoff) and (captured < cutoff or _before(observed, cutoff))
             eligible = eligible and not item.get("already_investment_accounted")
             row = _clocks_and_values(item, cutoff, count_ok=eligible,
                                      effective_at=effective, observed_at=observed, manual=True)
             row["source_ref"] = ref
+            parts = (deposit_components(item, cutoff) if eligible and day == ANNUAL_BOUNDARY_DAY
+                     and source == "HSBC_ONE" and item.get("currency") == "MULTI" else None)
+            if parts:
+                row.update(quality="ESTIMATE", reason="BANK_NOTICE_COVERAGE_UNVERIFIED")
             by_source[source].append({"account_ref": ref, "source_ref": ref, "source": item.get("source_type"),
                                       "coverage": "PARTIAL" if eligible else "UNKNOWN", "quality": row["quality"],
-                                      "reason": row["reason"] or "BOUNDARY_COVERAGE_UNVERIFIED", "components": [row]})
+                                      "reason": row["reason"] or "BOUNDARY_COVERAGE_UNVERIFIED", "components": parts or [row]})
     sources = []
     for name in SOURCES:
         accounts = sorted(by_source[name], key=lambda row: (row["account_ref"], row.get("source_ref") or ""))
@@ -256,7 +267,7 @@ def project(day, view, *, source_ref=None, source_hash=None, opening=False):
     for item in sorted(manual.values(), key=lambda row: row["id"]):
         if str(item.get("kind", "")).lower() != "liability":
             continue
-        observed, effective = item.get("updated_at"), item.get("value_as_of")
+        observed, effective = observed_registration(item), item.get("value_as_of")
         eligible = _before(effective, cutoff) and (captured < cutoff or _before(observed, cutoff))
         liabilities.append({"source_ref": f"wealth:{item['id']}", "category": item.get("category"),
                             "currency": item.get("currency"), "effective_at": effective, "observed_at": observed,
@@ -549,6 +560,8 @@ def _annual_registered_wealth(view, day):
         eligible = (_before(effective, cutoff) and _before(recorded, cutoff)
                     and (not reviewed or _before(reviewed, cutoff))
                     and not item.get("already_investment_accounted"))
+        witness = registration_clock(view, item, cutoff)
+        eligible = eligible or bool(witness and not item.get("already_investment_accounted"))
         values = _clocks_and_values(item, cutoff, count_ok=eligible,
                                     effective_at=effective, observed_at=reviewed, manual=True)
         item_type = item.get("item_type")
@@ -558,7 +571,21 @@ def _annual_registered_wealth(view, day):
                  else "HOUSING" if item_type == "housing_fund" else "REGISTERED_ASSET")
         semantics = (retirement[1] if retirement else
                      "registered_liability_amount" if kind == "liability" else "registered_account_value")
-        limitations = list(retirement[2]) if retirement else []
+        bank = item.get("bank_balance") or {}
+        if (item_type == "pension_insurance" and bank.get("scope") == "PENSION_PREMIUM"
+                and bank.get("amount_semantics") == "cumulative_paid_premium"):
+            semantics = "cumulative_paid_premium"
+            limitations = ["INSURANCE_CASH_VALUE_UNKNOWN"]
+        else:
+            limitations = list(retirement[2]) if retirement else []
+        if kind == "liability" and bank.get("scope") == "LOAN_ESTIMATE":
+            limitations.append("INSTALLMENT_PRINCIPAL_ASSUMPTION")
+        if witness and eligible:
+            limitations.append("UNCHANGED_REGISTRATION_OBSERVED_BEFORE_BOUNDARY")
+        if (eligible and item.get("id") in BANK_ITEMS["HSBC_ONE"] and item.get("currency") == "MULTI"
+                and deposit_components(item, cutoff)):
+            values["cny_value"] = _decimal(item["current_value"])
+            limitations.append("COMPONENT_FX_REFERENCE_ONLY")
         if _instant(recorded) is None and recorded:
             limitations.append("REGISTERED_UPDATE_TIMEZONE_UNVERIFIED")
         if item.get("already_investment_accounted"):
@@ -601,6 +628,7 @@ def _retain_annual_observation(database, contract_path, portfolio_id, day, view)
             return "UNCHANGED", existing["revision"]
         from backend.services.wealth_service import freeze_investable_scope
 
+        view = bind_registration_observation(conn, view, day)
         view = {**view, "annual_registered_wealth": _annual_registered_wealth(view, day)}
         view, encoded = _write_annual_view(conn, portfolio_id, day, view, 1, freeze_investable_scope)
         ref = view["snapshot_id"]

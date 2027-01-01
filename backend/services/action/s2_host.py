@@ -72,12 +72,15 @@ def assemble_runtime(factory, owner, venue, *, clock, connection_ready, entries_
     next_check = 0
     monitor_ok = False
 
+    from .s2_protection_case import watcher
+    check_pair = watcher()
+
     def tick(*, status):
         nonlocal next_check, monitor_ok
         now = clock()
         if connection_ready(owner, now) is not True:
             return status("S2_HOST_CONNECTION_UNQUALIFIED")
-        enabled = entries_enabled(owner, now) is True
+        enabled = entries_enabled(owner, now) is True  # Fresh startup must precede the next natural window.
         with factory() as db:
             watched = tuple(ledger(db, owner).values())
         if any(r["state"] == incident.CONFLICT for r in watched):
@@ -97,6 +100,9 @@ def assemble_runtime(factory, owner, venue, *, clock, connection_ready, entries_
         if resolved and not monitor_ok:
             enabled = False
             status("QUERY_ONLY_ALERT")
+        if not check_pair(venue, factory, owner, {item["key"]:item for item in watched}, still_bound):
+            enabled = False
+            status("S2_PROTECTION_RECONCILIATION_BLOCKED")
         return run_cycle(
             factory, owner, venue, clock=clock, enabled=enabled,
             input_at=input_at, restore=restore, qualify=allowed, status=status, wallet=wallet,

@@ -134,17 +134,62 @@ def produce():
         LOG.warning("component=s2_observe decision=%d code=PUBLICATION_UNKNOWN", decision)
 
 
-def check_stream(now):
+def _local_warmup(market, now):
+    """Validate the complete scope before treating any one symbol as available."""
+    rows = market.get("per_asset")
+    observed = market["observed"]
+    unavailable = {}
+    if (type(rows) is not dict or set(rows) != SCOPE
+            or set(market) != {"version","observed","feed","assets","per_asset","live_route",
+                               "hard_fault","storage_ok","armed"}
+            or market.get("live_route") != ["market","public"]
+            or market.get("hard_fault") is not False or market.get("storage_ok") is not True
+            or market.get("armed") is not True):
+        raise ValueError("S2_OBSERVER_FAULT")
+    for asset, row in rows.items():
+        if type(row) is not dict or set(row) != {"mark","trade","depth","since","cause"}:
+            raise ValueError("S2_OBSERVER_FAULT")
+        if row["cause"] not in ("START","DEPTH_IDLE","MARK_IDLE"):
+            raise ValueError("S2_OBSERVER_FAULT")
+        stamps = [row[k] for k in ("mark","trade","depth")]
+        if any(t is not None and (type(t) is not int or not 0 < t <= observed+1000) for t in stamps):
+            raise ValueError("S2_OBSERVER_FAULT")
+        since = row["since"]
+        if since is None:
+            unavailable[asset] = row["cause"]
+        elif type(since) is not int or not 0 < since <= observed or None in stamps:
+            raise ValueError("S2_OBSERVER_FAULT")
+        elif observed-since < 60_000:
+            unavailable[asset] = "WARMING"
+        elif now-row["depth"] > 5000 or now-row["mark"] > 5000:
+            unavailable[asset] = "STALE"
+    if "BTC" in unavailable or POOL <= unavailable.keys():
+        raise ValueError("S2_OBSERVER_NOT_WARM")
+    return unavailable
+
+
+def check_stream(now, *, read_clock=None):
     """Market continuity only. No paper equity, fees, orders or owner facts."""
     # Selection is by installed source, never by picking the better result.
     independent = FOLDER / "live-market.json"
     if (FOLDER/".s2-feed.lock").exists() or independent.exists() or independent.is_symlink():
         check_dir(FOLDER)
         market = json.loads(private_file(independent, 0o600).read_bytes())
-        if (type(market) is not dict or market.get("version") != 1
+        # A producer can atomically replace the receipt between clock() and
+        # read_bytes(). Validate against actual completion, never a grace offset.
+        if read_clock is not None:
+            end = read_clock()
+            if type(end) is not int or end < now or end//HOUR != now//HOUR:
+                raise ValueError("S2_OBSERVER_INCOMPLETE")
+            now = end
+        if (type(market) is not dict or type(market.get("version")) is not int or market["version"] not in (1,2)
                 or market.get("assets") != sorted(SCOPE) or market.get("feed") != PUBLIC_FEED
-                or type(market.get("observed")) is not int or type(market.get("healthy_since")) is not int
-                or market["healthy_since"] <= 0 or not 0 <= now-market["observed"] <= 5000):
+                or type(market.get("observed")) is not int
+                or not 0 <= now-market["observed"] <= 5000):
+            raise ValueError("S2_OBSERVER_NOT_WARM")
+        if market["version"] == 2:
+            return _local_warmup(market, now)
+        if type(market.get("healthy_since")) is not int or market["healthy_since"] <= 0:
             raise ValueError("S2_OBSERVER_NOT_WARM")
         health = market | {"observed": datetime.fromtimestamp(market["observed"]/1000, tz=timezone.utc).isoformat()}
     else:
@@ -165,13 +210,31 @@ def check_stream(now):
         raise ValueError("S2_OBSERVER_NOT_WARM")
 
 
-def read_current_hour(decision, now):
+def require_entry_market(asset, at):
+    """Re-read for the exact opening at reservation and immediately before transport."""
+    if asset not in POOL or asset in (check_stream(at, read_clock=milliseconds) or {}):
+        raise ValueError("S2_OBSERVER_NOT_WARM")
+
+
+def _hour_evidence(decision, now, read_clock):
     """Shared signal_read boundary. No missing evidence can become an empty plan."""
     plans = read_frozen_input(FOLDER, decision, now, require_full=True)
     at = milliseconds()
-    check_stream(at)
+    unavailable = check_stream(at, read_clock=read_clock) or {}
     if not now <= at <= milliseconds() < decision + 240_000:
         raise ValueError("S2_OBSERVER_INCOMPLETE")
+    return plans, unavailable
+
+
+def read_current_hour(decision, now, *, read_clock=None):
+    plans, unavailable = _hour_evidence(decision, now, read_clock)
+    # Never erase an actual candidate from the diagnostic record or replay
+    # a missed hour. All 21 original frozen receipts remain mandatory.
+    if unavailable and plans:
+        qualified = [p for p in plans if p.asset not in unavailable]
+        if not qualified:
+            raise ValueError("S2_OBSERVER_NOT_WARM")
+        plans = qualified
     return plans
 
 

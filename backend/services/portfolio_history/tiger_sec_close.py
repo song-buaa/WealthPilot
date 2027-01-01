@@ -73,7 +73,15 @@ def _supplement(folder, native, book, opening, closing, cutoff, provider, *, clo
     covered, known, _ = _coverage(folder, owner, native, required, closing)
     if covered == required:
         return "ALREADY_COVERED"
-    if required-covered != {last} or not known:
+    if required-covered != {last}:
+        return "NO_BOUND_PRIOR_ACTIVITY"
+    if not known:
+        # A quiet opening day can hide the last positive anchor. Search only
+        # the existing account's original 14-day SEC limit. The wider set
+        # validates overlap; it never widens the return interval.
+        required = {last - offset*DAY for offset in range(14)}
+        covered, known, _ = _coverage(folder, owner, native, required, closing)
+    if not known:
         return "NO_BOUND_PRIOR_ACTIVITY"
     path = Path(folder) / f"tiger-sec-close-{owner}-{cutoff.isoformat()}.json"
     if path.exists() or path.is_symlink():
@@ -82,6 +90,9 @@ def _supplement(folder, native, book, opening, closing, cutoff, provider, *, clo
     # previously signed transaction in the same bounded request; never infer
     # zero activity merely from an empty response.
     anchor = max(_ledger_day(r["business_date"]) for r, _ in known.values())
+    required = {day for day in required if day >= anchor}
+    if required - covered != {last}:
+        return "NO_BOUND_PRIOR_ACTIVITY"
     issued = clock()
     if not boundary(cutoff) <= issued < boundary(cutoff)+DAY/4:
         return "OUTSIDE_ACTIVE_SCOPE"
