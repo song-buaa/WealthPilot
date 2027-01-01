@@ -65,14 +65,7 @@ def _observe(archive, day, *, html=False, database=None, contract=None):
                                "semantics": item.get("amount_semantics")} for item in pillar.get("items", [])]}
                    for pillar in retirement.get("pillars", [])]
         history = render._history(capture["history"])
-        trend = []
-        for offset in range(30, -1, -1):
-            past = day - timedelta(days=offset)
-            record = summary if past == day else history.get(past.isoformat())
-            if record is None and past < day and not any(key <= past.isoformat() for key in history):
-                continue
-            trend.append(dict(date=past.isoformat(), value=(record.get("core_net_worth_cny_minor")
-                             if _comparable(record, summary) else None)))
+        trend = _observed_points(day, history, summary)
         observation["html_presentation"] = {
             "pension": pension,
             "pension_registered": retirement.get("registered_amount_cny_minor"),
@@ -120,6 +113,27 @@ def _observe(archive, day, *, html=False, database=None, contract=None):
         from .opening_reference import apply_review
         apply_review(observation, overlay)
     return observation
+
+
+def _observed_points(day, history, summary):
+    """HTML shows original frozen observations. Period deltas still require comparable endpoints."""
+    points = []
+    previous = None
+    first = min(history, default=day.isoformat())
+    for offset in range(30, -1, -1):
+        past = (day - timedelta(days=offset)).isoformat()
+        record = summary if offset == 0 else history.get(past)
+        if offset and past < first and record is None:
+            continue
+        value = record.get("core_net_worth_cny_minor") if record else None
+        point = dict(date=past, value=value)
+        if record is not None and value is None:
+            point["unverified"] = True
+        if previous and value is not None and not _comparable(previous, record):
+            point["break_before"] = True
+        points.append(point)
+        previous = record if value is not None else None
+    return points
 
 
 def _comparable(left, right):
