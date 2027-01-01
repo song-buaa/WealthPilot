@@ -64,7 +64,8 @@ def read(factory, owner, service, receipt, owned):
     proofs, reds = s2_coverage._private_legs(owner)
     with factory() as session:
         anchor = bridge_receipt(session, owner)
-        _require(anchor and m6_earn.journal(session, *owner)[3] is None)
+        principal, _, _, pending = m6_earn.journal(session, *owner)
+        _require(anchor and pending is None)
     source, product, fresh = _observe(service, opening, receipt, view)
     start, end = source["start"], source["end"]
     events = _events(owner, start, end, source["pages"], chain, proofs, reds)
@@ -74,7 +75,8 @@ def read(factory, owner, service, receipt, owned):
     wallets = dict(spot=cash["free"], earn=product["totalAmount"])
     result = _bridge(owner, opening, events, inv, view, debit, proofs, source, wallets, product)
     with factory() as session:
-        _require(bridge_receipt(session, owner) == anchor)
+        _require(bridge_receipt(session, owner) == anchor and principal == result.earn_principal
+                 and m6_earn.journal(session, *owner) == (principal, view.spot_rewards, view.product, None))
     _require((opening, chain, inv, view, claimed) == s2_allocation._ledger(factory, owner)
              and (proofs, reds) == s2_coverage._private_legs(owner))
     # Gross Spot stays intact for the original broker, physical cash and allocation checks.
@@ -86,12 +88,8 @@ def read(factory, owner, service, receipt, owned):
 
 
 def verified_principal(factory, owner, principal, receipt):
-    proof, = s2_coverage._private_legs(owner)[1]
     from .m6_earn_history import bridge_receipt
     with factory() as session:
         _require(bridge_receipt(session, owner) is not None)
-    # Only the original manual debit is journal-external. All later strategy
-    # redemptions are already reflected in the subscription journal.
-    net = number(principal - number(proof["amount"], positive=True))
-    _require(net == number(receipt["m6_earn_principal"]))
-    return net
+    _require(number(principal) == number(receipt["m6_earn_principal"]))
+    return principal

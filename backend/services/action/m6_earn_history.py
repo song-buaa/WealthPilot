@@ -4,7 +4,6 @@ Only the normal recovery transaction can append a receipt. The original claim,
 subsequent manual debit and UM prefunding stay in their respective journals.
 """
 from decimal import Decimal, Inexact, Rounded, localcontext
-import os
 import json
 
 from sqlalchemy import text
@@ -14,7 +13,7 @@ from .models import AuditLog
 from .spot_sizing import canonical, fingerprint, number
 
 
-SOURCE = "M6_NATIVE_SUBSCRIPTION_BEFORE_MANUAL_PREFUND_V1"
+SOURCE = m6_earn.HISTORICAL
 
 
 def _check(ok):
@@ -102,8 +101,6 @@ def recover(factory, pending, service, now):
     if (pending["state"] != "ACCEPTED"
             or pending["transfer"]["operation"] != "subscribe"):
         return False
-    if not os.environ.get("WEALTHPILOT_SQLITE_CONTRACT"):
-        return False
     anchor = s2_principal_only._receipt()
     if not anchor or anchor.get("accepted") != pending:
         return False
@@ -141,7 +138,9 @@ def bridge_receipt(session, owner):
     if not marked:
         return None
     row, = marked
-    accepted = s2_principal_only._receipt()["accepted"]
+    anchor = s2_principal_only._receipt()
+    _check(bool(anchor))
+    accepted = anchor["accepted"]
     claim = accepted | {"state": "CLAIMED"}
     del claim["broker_id"]
     matches = [r for r in records if r["key"] == accepted["key"]

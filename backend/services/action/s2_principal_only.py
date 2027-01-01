@@ -46,7 +46,7 @@ def _receipt():
 
 def prefund_view(session, portfolio_id, account):
     """S2 reserved principal only. M6 still sees ACCEPTED and cannot redispatch."""
-    prior, rewards, product, pending = m6_earn.journal(session, portfolio_id, account)
+    prior, rewards, product, pending = m6_earn.journal(session, portfolio_id, account, before_manual=True)
     if pending is None:
         from .m6_earn_history import bridge_receipt
         if bridge_receipt(session, [portfolio_id, account]):
