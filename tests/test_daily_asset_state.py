@@ -484,6 +484,30 @@ def test_annual_wealth_only_revision_keeps_original_investment_qualification(dat
     after = period_inputs._qualify_boundary(second, identities, reviewed=reviewed)
     assert before["sources"] == after["sources"]
     assert after["sources"][0]["accounts"][0]["net_value_cny"] == "150"
+    # A registered activity file remains sealed to its original investment cut.
+    # A fresh reader must trust the retained revision, not an in-memory anchor.
+    from sqlalchemy.orm import Session
+    from backend.services.portfolio_history.registered_activity import _check_binding
+    from copy import deepcopy
+    seal = [1, first["evidence_sha256"]]
+    cut = dict(date=day.isoformat(), revision=2, boundary_sha256=second["evidence_sha256"])
+    engine = create_engine(f"sqlite:///{db}")
+    with Session(engine) as session:
+        session.connection().exec_driver_sql("BEGIN")
+        _check_binding(cut, seal, session, 7, second)
+        _check_binding(cut, [2, cut["boundary_sha256"]], None, 7, None)
+        forged = deepcopy(second)
+        forged["payload"]["sources"].clear()
+        for changed, binding, pid, record in (
+            (cut, seal, 7, forged), (cut, seal, 8, second), (cut, [1, "f"*64], 7, second),
+            ({**cut, "revision": 3}, seal, 7, second), ({**cut, "date": (day-timedelta(days=1)).isoformat()}, seal, 7, second),
+            ({**cut, "boundary_sha256": "f"*64}, seal, 7, second),
+        ):
+            with pytest.raises(ValueError):
+                _check_binding(changed, binding, session, pid, record)
+        assert session.connection().connection.driver_connection.total_changes == 0
+    engine.dispose()
+
     altered = {**second["payload"], "status": "UNKNOWN"}
     with daily._reader(db, contract) as (conn, pid):
         assert daily.read_boundary(conn, pid, day, revision=1) == first
