@@ -298,7 +298,12 @@ def bound_scope(database, contract, pid, day, view):
 
         frozen = read(link)
         _require(view["totals"] == frozen["totals"] and view["captured_at"] == frozen["captured_at"])
-        extra = {"investment_anchor_revision": 1}
+        extra = {
+            "investment_anchor_revision": 1,
+            "revision": 1,
+            "evidence_sha256": first["evidence_sha256"],
+            "reviewed_pensions": [],
+        }
         if (
             base.get("policy_sha256")
             and base.get("denominator") == REGISTERED_LIQUID_ASSETS

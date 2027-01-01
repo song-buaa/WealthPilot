@@ -327,3 +327,30 @@ def test_only_positive_qualified_prices_and_finite_cny():
         opening._value_inventory([row], {"missing": (1, 1, 1, "CNY")}, {}, "tiger", DAY)
     with pytest.raises(ValueError):
         opening._value_inventory([row], {"USDT:CRYPTO": (16, 1, 16, "USDT")}, {}, "tiger", DAY)
+
+
+def test_first_annual_revision_has_its_own_evidence_without_a_late_review(monkeypatch):
+    from contextlib import contextmanager
+    from app import asset_views
+
+    ref = dict(u1_ref="asset-view:v1:107", u1_payload_sha256="b" * 64, wealth_binding=state.ANNUAL_BINDING)
+    first = dict(revision=1, evidence_sha256="a" * 64, payload=dict(reference=ref))
+    frozen = dict(totals={}, captured_at="2027-01-01T00:10:00+08:00")
+
+    @contextmanager
+    def reader(*args):
+        yield SimpleNamespace(execute=lambda *a: SimpleNamespace(fetchone=lambda: ("frozen",))), 7
+
+    monkeypatch.setattr(state, "_reader", reader)
+    monkeypatch.setattr(state, "read_boundary", lambda *a, **kw: first)
+    monkeypatch.setattr(asset_views, "decode", lambda raw: frozen)
+    view = dict(
+        **frozen,
+        annual_report_scope=dict(revision=1, evidence_sha256=first["evidence_sha256"]),
+        daily_wealth_annual_u1={key: ref[key] for key in ("u1_ref", "u1_payload_sha256")},
+    )
+    scope = opening.bound_scope("db", "contract", 7, DAY, view)
+    observation = dict(reference={}, summary={})
+    opening.apply_review(observation, scope)
+    assert observation["reference"] == {"annual_revision": 1, "annual_evidence_sha256": first["evidence_sha256"]}
+    assert observation["summary"] == {}
