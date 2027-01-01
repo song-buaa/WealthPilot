@@ -185,21 +185,69 @@ def _legacy_preflight(factory,portfolio_id,account,signal,authority,inventory,se
                    refresh=lambda:capture_spot_account(service),authority_reader=runtime_reader,policy_reader=_policy_digest)
 
 
+class FlatReview:
+    """Non-executable conclusion. Deliberately contains no capital or order proof."""
+    __slots__ = ("observed_at", "orders_at")
+
+    def __init__(self, receipt):
+        self.observed_at = receipt["observed_at"]
+        self.orders_at = receipt["orders_observed_at"]
+
+
+def _empty_target(factory, portfolio_id, account, signal, inventory, receipt):
+    """A negative trend implies zero regardless of capital. Never infer spendable cash."""
+    from .m6_earn import journal
+    if (signal.long is not False or inventory["allocated_btc"] != 0 or inventory["trade_count"] != 0
+            or receipt["account"] != account or receipt["orders"] != []
+            or type(receipt["observed_at"]) is not int or type(receipt["orders_observed_at"]) is not int
+            or not signal.opens_at <= receipt["observed_at"] <= receipt["orders_observed_at"] < signal.expires_at
+            or receipt["orders_observed_at"]-receipt["observed_at"] > MAX_AGE_MS
+            or pending_release(factory, portfolio_id, account)):
+        return False
+    btc, = [row for row in receipt["balance_inventory"] if row["asset"] == "BTC"]
+    cash, = [row for row in receipt["balance_inventory"] if row["asset"] == "USDT"]
+    if number(btc["free"]) or number(btc["locked"]) or number(cash["locked"]) or number(cash["free"]) < 0:
+        return False
+    with factory() as session:
+        _, _, _, pending = journal(session, portfolio_id, account)
+        return bool(pending and pending["state"] == "ACCEPTED" and pending.get("broker_id")
+                    and pending["transfer"]["operation"] == "subscribe"
+                    and pending["opening"]["observed_at"] < signal.opens_at
+                    and _opening(session, portfolio_id, account))
+
+
 def evidence_reader(factory, portfolio_id, account, signal, authority, inventory, *, warm_earn=None):
     """Build qualified current evidence; release approved legacy cash only after a valid buy."""
     service=BinanceSyncService()
     if service.account_id!=account:
         raise ValueError("M6_ACCOUNT_IDENTITY_MISMATCH")
     receipt=capture_spot_account(service)
-    if warm_earn is not None and warm_earn():
+    try:
+        refreshed = warm_earn is not None and warm_earn()
+    except ValueError as error:
+        # The original two-wallet rejection stays in force. Only a read-only
+        # zero-to-zero decision can finish independently of that cash dispute.
+        if (error.args == ("M6_EARN_SETTLEMENT_UNVERIFIED",)
+                and _empty_target(factory, portfolio_id, account, signal, inventory, receipt)):
+            return FlatReview(receipt)
+        raise
+    if refreshed:
         receipt=capture_spot_account(service)
     if pending_release(factory,portfolio_id,account):
         adapter=create_runtime_adapter(factory,portfolio_id,runtime_authorized=True)
         receipt=reconcile_release(factory,portfolio_id,account,adapter=adapter,refresh=lambda:capture_spot_account(service))
     if receipt["orders"]:
         receipt=_legacy_preflight(factory,portfolio_id,account,signal,authority,inventory,service,receipt)
-    receipt, available, events, proof = read_capital(factory, portfolio_id, account, service, receipt,
-                                                     authority, inventory, initialize=True)
+    try:
+        receipt, available, events, proof = read_capital(factory, portfolio_id, account, service, receipt,
+                                                         authority, inventory, initialize=True)
+    except ValueError as error:
+        # The automatic recovery may return without closing (e.g. beyond the
+        # venue history window); it must never allow spending pending principal.
+        if (error.args == ("M6_EARN_SETTLEMENT_PENDING",)
+                and _empty_target(factory, portfolio_id, account, signal, inventory, receipt)):
+            return FlatReview(receipt)
+        raise
     prepared=_build(portfolio_id,account,authority,inventory,service,receipt,events,available,())
     if not proof:
         return prepared
