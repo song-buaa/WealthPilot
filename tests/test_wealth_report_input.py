@@ -212,3 +212,131 @@ def test_debt_groups_never_turn_an_unmatched_balance_into_a_total():
     assert liability_groups(debts, 3000)[-1] == ["合计待核", 2, None]
     debts[1]["current_value"] = 1
     assert liability_groups(debts, 3000)[-1] == ["合计待核", 2, None]
+
+
+def test_annual_reference_separate_from_policy_and_reconcile():
+    from backend.services.weekly_investment.daily_html_v2 import _liquid_reference
+    from backend.services.daily_wealth.daily_sources import REFERENCE_LABELS
+    items = [dict(source=name, amount_cny_minor=1200) for name in REFERENCE_LABELS]
+    p = dict(annual_revision=2, investment_anchor_revision=1, reference_amount_cny_minor=7200,
+             reference_basis="same day <source>", reference_components=items, reference_limitations=["partial"],
+             reference_wealth_gap_cny_minor=-910)
+    body = _liquid_reference(p)
+    assert "6/6" in body and "72.00" in body and "9.10" in body and "&lt;source&gt;" in body
+    assert _liquid_reference(dict(p, annual_revision=1))
+    assert not _liquid_reference(dict(p, investment_anchor_revision=None))
+    assert not _liquid_reference(dict(p, reference_amount_cny_minor=7201))
+    assert not _liquid_reference(dict(p, reference_components=items[1:] + [items[-1]]))
+    assert not _liquid_reference(dict(p, reference_components=items[:-1]))
+    assert not _liquid_reference(dict(p, reference_amount_cny_minor=True))
+
+
+def test_wealth_bridge_same_dates_and_scope_change_display(archive, monkeypatch):
+    from backend.services.weekly_investment.daily_html import CURRENT_TEMPLATES, render
+    from backend.services.daily_wealth import daily_sources
+    folder, _ = archive
+    capture(folder, "2026-12-20")
+    facts = source("2026-12-21")
+    original = facts["views"]["get_manual_wealth_items"]["items"]
+    original.append(dict(id=9, kind="liability", item_type="credit_card", current_value=400))
+    facts["totals"].update(total_liabilities=1500, net_worth=-499.99)
+    facts["views"]["wealth_summary"].update(total_liabilities=1500, net_worth=-499.99)
+    facts["views"]["get_wealth_overview"].update(total_liabilities_minor=150000, net_worth_minor=-49999)
+    with closing(service.open_archive(folder, 7)) as store:
+        store.capture("2026-12-21", facts)
+        store.publish("2026-12-21")
+
+    def facts_for_period(db, contract, pid, directory, start, end):
+        assert (db, contract, pid, directory) == ("db", "contract", 7, folder)
+        assert start == date(2026, 12, 20) and end == date(2026, 12, 21)
+        return dict(coverage="PARTIAL", observations={"income": dict(amount=543, count=2)},
+                    covered=5, paired=4, conditional_gain=-15050)
+
+    monkeypatch.setattr(daily_sources, "read_period", facts_for_period)
+    cutoff = date(2026, 12, 21)
+    doc = report_input.read_report_input(folder, 7, cutoff, html=True, database="db", contract="contract")["document"]
+    doc["template_version"] = CURRENT_TEMPLATES["wealth"]
+    html = render("wealth", cutoff, doc).decode()
+    assert not doc["metrics"]["endpoint_comparable"]
+    assert doc["metrics"]["changes"]["liabilities_cny_minor"] is None
+    assert doc["metrics"]["opening"]["liabilities_cny_minor"] == 110000
+    assert doc["metrics"]["investment_return_cny_minor"] is None
+    assert doc["metrics"]["income_cny_minor"] is None
+    for value in ("5.43", "5/6", "4/6", "150.50", "UNKNOWN", "余额校准"):
+        assert value in html and value in doc["markdown"]
+    assert "登记范围变动" in html and "400.00" in html and html.count("<section>") == 8
+
+
+def test_income_spending_and_debt_are_disjoint_observations():
+    from backend.services.daily_wealth.daily_sources import _observations
+
+    def fact(kind, amount, *, base=None, currency="CNY", eligible=False):
+        return (SimpleNamespace(event_type=kind, original_amount=amount, base_net_amount=base, currency=currency),
+                SimpleNamespace(eligibility_status="ELIGIBLE" if eligible else "INELIGIBLE"))
+
+    facts = _observations([fact("INCOME", 4), fact("LOAN_DISBURSEMENT", 30), fact("CREDIT_CARD_REPAYMENT", 7),
+        fact("FEE_INTEREST", 2), fact("CONSUMPTION", 8, base=5, eligible=True), fact("REFUND", 3),
+        fact("INVESTMENT_TRANSFER", 99), fact("INTERNAL_TRANSFER", 110), fact("DEBT_REPAYMENT", 6),
+        fact("CONSUMPTION", 10, base=10), fact("INCOME", 41, currency="USD"), fact("OTHER", 100)])
+    assert facts == {k: dict(amount=v, count=1) for k, v in (
+        ("income", 400), ("expense", 500), ("card", 700), ("debt", 600), ("service", 200))}
+    assert _observations([]) == {}
+    assert _observations([fact("CONSUMPTION", 8, base=0, eligible=True)])["expense"]["amount"] == 0
+
+
+def test_owner_cash_receipts_dedup_verified_only():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app.database import Base
+    from backend.services.consumption.tests.test_analytics_service import _account, _event
+    from backend.services.daily_wealth.daily_sources import _observed_flows
+
+    start, stop = date(2026, 7, 3), date(2026, 7, 4)
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    with Session(bind=engine) as session:
+        owner = _account(session)
+        other = _account(session, "elsewhere")
+        _event(session, "old", account=owner, when=date(2026, 7, 2))
+        _event(session, "next", account=owner, when=stop)
+        _event(session, "income", account=owner, event_type="INCOME")
+        _event(session, "foreign", account=other, amount="100", net="100")
+        _event(session, "approved", account=owner, net="5.60")
+        _event(session, "void", account=owner, active=False)
+        session.flush()
+        assert not _observed_flows(session, start, stop)
+        owner.ownership_status = "CONFIRMED_OWNED"
+        session.flush()
+        assert _observed_flows(session, start, stop) == {"expense": dict(amount=560, count=1)}
+    engine.dispose()
+
+
+def test_gain_observation_requires_same_window_and_preserves_zero(monkeypatch):
+    from backend.services.daily_wealth import daily_sources
+    from backend.services.portfolio_history import report_input as investment
+    from backend.services.weekly_investment import account_summary
+
+    start, end = date(2026, 12, 31), date(2027, 1, 1)
+    requested = {"start": start.isoformat(), "end": end.isoformat()}
+    payload = dict(requested_period=requested, effective_period=requested,
+                   period_in_progress=False, portfolio_currency="CNY",
+                   closing_boundary={"business_date": end.isoformat(), "evidence_sha256": "a" * 64},
+                   opening_boundary={"business_date": start.isoformat(), "evidence_sha256": "b" * 64},
+                   portfolio={"net_investment_gain": dict(value="0", status="UNKNOWN")})
+    monkeypatch.setattr(investment, "_performance", lambda *a, **kw: payload)
+    summary = SimpleNamespace(subtotal=None, paired=0, amounts=0)
+    monkeypatch.setattr(account_summary, "project", lambda *a, **kw: summary)
+
+    def result():
+        return daily_sources._gains(None, 7, None, start, end)
+
+    assert result()["conditional_gain"] is None and result()["formal_gain"] is None
+    from decimal import Decimal
+    summary.subtotal = Decimal("0")
+    payload["portfolio"]["net_investment_gain"]["status"] = "KNOWN"
+    assert result()["formal_gain"] == result()["conditional_gain"] == 0
+    payload["closing_boundary"]["business_date"] = start.isoformat()
+    assert not result()
+    payload["closing_boundary"]["business_date"] = end.isoformat()
+    payload["effective_period"] = None
+    assert not result()

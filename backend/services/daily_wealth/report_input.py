@@ -2,8 +2,8 @@
 from contextlib import closing
 from datetime import date, datetime, timedelta
 
-from backend.services.weekly_investment.report_workflow import period
-from . import render, service
+from backend.services.weekly_investment.report_workflow import period, digest
+from . import render, service, daily_sources
 
 
 TEMPLATE = "wealth-period-2.0"
@@ -50,6 +50,9 @@ def _observe(archive, day, *, html=False):
     if html:
         views = view.get("views", {})
         manual = views.get("get_manual_wealth_items", {}).get("items", [])
+        # Compare only anchor clocks; never expose account keys or derive a flow from a reset.
+        observation["anchors"] = {r["id"]: (r.get("bank_balance") or {}).get("confirmed_at") for r in manual
+                                  if r.get("item_type") == "bank_cash" and r.get("id") is not None}
         retirement = views.get("get_retirement_overview", {})
         investment = views.get("get_investment_details", {})
         pension = [{"label": f"第{pillar.get('pillar')}支柱", "value": pillar.get("registered_amount_cny_minor"),
@@ -98,6 +101,12 @@ def _observe(archive, day, *, html=False):
             presentation["denominator_gap"] = scope.get("gap")
             presentation["annual_revision"] = scope.get("revision")
             presentation["denominator_issues"] = scope.get("issues", [])
+            if (scope.get("revision") in {1, 2}
+                    and scope.get("denominator") == render.REGISTERED_LIQUID_ASSETS):
+                for field in ("investment_anchor_revision", "reference_amount_cny_minor", "reference_basis", "reference_components",
+                              "reference_limitations", "reference_wealth_gap_cny_minor"):
+                    if field in scope:
+                        presentation[field] = scope[field]
             presentation["bank_fx"] = render.bank_rates(manual)
             presentation["liability_groups"] = render.liability_groups(
                 [row for row in manual if row.get("kind", "").lower() == "liability"],
@@ -111,7 +120,7 @@ def _comparable(left, right):
                 and left["scope_signature"] == right.get("scope_signature"))
 
 
-def read_report_input(folder, portfolio_id, cutoff: date, *, html=False):
+def read_report_input(folder, portfolio_id, cutoff: date, *, html=False, database=None, contract=None):
     """Return a deterministic candidate document; Sunday replaces the daily report.
 
     A weekly period has seven closing observations and a distinct opening
@@ -158,6 +167,19 @@ def read_report_input(folder, portfolio_id, cutoff: date, *, html=False):
     if html:
         presentation = closing_observation["html_presentation"]
         metrics["html_presentation"] = presentation
+        if database and contract:
+            opening_metrics = {key: opening.get(key) if opening else None for key in AMOUNTS}
+            metrics["opening"] = opening_metrics
+            metrics["attribution"] = daily_sources.read_period(
+                database, contract, portfolio_id, folder, start, cutoff)
+            metrics["investment_return_cny_minor"] = metrics["attribution"].get("formal_gain")
+            if observations[start]:
+                left, right = observations[start]["anchors"], closing_observation["anchors"]
+                metrics["attribution"]["anchor_changes"] = sum(
+                    bool(right[k] and left[k] != right[k]) for k in left.keys() & right.keys())
+            evidence.append(dict(kind="wealth_period_attribution", start=start.isoformat(),
+                                 end_exclusive=cutoff.isoformat(), sha256=digest(metrics["attribution"])))
+            metrics["quality"] = quality = "PARTIAL"  # observed events are never full cash coverage
     weekly = selected["frequency"] == "weekly"
     title = "财富周报" if weekly else "财富日报"
     lines = [f"# {title} V2.0", "", f"统计周期（北京时间）：{selected['start']} 00:00 至 {selected['end_exclusive']} 00:00（末端不含）",
@@ -166,13 +188,17 @@ def read_report_input(folder, portfolio_id, cutoff: date, *, html=False):
              "## 期末财富与期间变化", "", "| 指标 | 期末观察 | 期间观察差 |", "| --- | --- | --- |"]
     lines.extend(f"| {label} | {render._money(end.get(key))} | {render._money(changes[key])} |"
                  for key, label in AMOUNTS.items())
-    lines.extend(["", "期间差为同口径端点观察差，不等同收益、还款或资金流。收入、支出、偿债额、投资收益及原因：UNKNOWN（无同周期已核证据）。",
+    notice = ("同口径观察差不能推算收支、还款或收益。详见同期可核事实。" if "attribution" in metrics else
+              "期间差为同口径端点观察差，不等同收益、还款或资金流。收入、支出、偿债额、投资收益及原因：UNKNOWN（无同周期已核证据）。")
+    lines.extend(["", notice,
                   "", "## 期间趋势与覆盖", "", "| 截止日 | 核心净资产 | 质量 |", "| --- | --- | --- |"])
     lines.extend(f"| {point['date']} | {render._money(point['value'])} | {point['quality']} |" for point in points)
     lines.extend(["", "缺失边界：" + ("、".join(missing) or "无") + "。缺失或不可比点不连线。",
                   "期初、期末范围" + ("可比。" if comparable else "不可比或缺失，期间变化保留 UNKNOWN。"),
                   "", "## 期末原冻结明细与资格", "", "以下为期末单日原系统证据；其中相邻日/7日/30日观察差保留原语义，不是本报告期间归因。", "",
                   closing_observation["markdown"]])
+    if metrics.get("attribution"):
+        lines.extend(["", "## 同期可核事实", "", *daily_sources.attribution_lines(metrics["attribution"])])
     document = dict(markdown="\n".join(lines), metrics=metrics, charts=charts, evidence=evidence,
                     template_version=TEMPLATE)
     return dict(status="READY", period=selected, document=document)
