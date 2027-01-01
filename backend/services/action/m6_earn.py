@@ -12,6 +12,7 @@ from .models import AuditLog
 from .spot_sizing import canonical, fingerprint, number
 
 EVENT = "m6_earn_transfer"
+HISTORICAL = "M6_NATIVE_SUBSCRIPTION_BEFORE_MANUAL_PREFUND_V1"
 
 
 def subscription_terms(client):
@@ -200,7 +201,7 @@ def settle(factory, transfer, *, native_record, opening, closing, rewards=()):
         return settled
 
 
-def journal(session, portfolio_id, account):
+def journal(session, portfolio_id, account, *, before_manual=False):
     """Current internal principal, independently identified Spot rewards and the outstanding claim."""
     rows = {}
     for log in session.query(AuditLog).filter_by(event_type=EVENT).order_by(AuditLog.id):
@@ -215,12 +216,29 @@ def journal(session, portfolio_id, account):
     principal = sum((number(row["transfer"]["amount"]) *
                      (1 if row["transfer"]["operation"] == "subscribe" else -1)
                      for row in settled), Decimal(0))
+    if any(row.get("source") == HISTORICAL for row in settled):
+        from .m6_earn_history import bridge_receipt
+        from .s2_coverage import _private_legs
+        owner = [portfolio_id, account]
+        if bridge_receipt(session, owner) is None:
+            raise ValueError("M6_HISTORICAL_SUBSCRIPTION_CONFLICT")
+        # S2 replays its own gross -> manual debit. Every ordinary M6 reader
+        # gets net principal and cannot draw on an already redeemed leg.
+        if not before_manual:
+            debit, = _private_legs(owner)[1]
+            principal -= number(debit["amount"], positive=True)
     if principal < 0:
         raise ValueError("M6_EARN_PRINCIPAL_CONFLICT")
     spot_rewards = sum((Decimal(row["spot_delta"]) + number(row["transfer"]["amount"]) *
                         (1 if row["transfer"]["operation"] == "subscribe" else -1)
                         for row in settled), Decimal(0))
     return principal, spot_rewards, next(iter(products), None), next(iter(pending), None)
+
+
+def has_archive(session, portfolio_id, account):
+    from .m6_earn_history import bridge_receipt
+
+    return bridge_receipt(session, [portfolio_id, account]) is not None
 
 
 def trial_state(session, portfolio_id, account, opportunity):

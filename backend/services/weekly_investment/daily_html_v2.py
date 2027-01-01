@@ -24,7 +24,7 @@ NAME_ALIASES = {
     "易方达养老目标日期2055五年持有期混合型基金中基金（FOF）": "易方达养老2055 FOF",
 }
 PILLARS = ("第一支柱：基本养老保险", "第二支柱：企业年金", "第三支柱：个人养老金及商业养老险")
-PENSION_ORDER = ("易方达养老2055 FOF", "建信普泽养老2050 FOF", "华夏养老2050 FOF Y", "自由人生养老险累计实缴保费")
+PENSION_ORDER = ("易方达养老2055 FOF", "建信普泽养老2050 FOF", "华夏养老2050 FOF Y", "自由人生养老险")
 
 
 def short(name):
@@ -102,13 +102,13 @@ def trend(points):
     lo=min(Decimal(0),(min(known)/step).to_integral_value(rounding=ROUND_FLOOR)*step)
     hi=max(step,(max(known)/step).to_integral_value(rounding=ROUND_CEILING)*step)
     while (hi-lo)/step>6:step*=2
-    x=lambda k: 52+276*k/max(1,len(points)-1)
+    x=lambda k: 66+270*k/max(1,len(points)-1)
     y=lambda n: 175-140*float((n-lo)/(hi-lo))
     parts=[]
     tick=lo
     while tick<=hi:
         yy=y(tick)
-        parts.append(f'<line x1="40" y1="{yy:.1f}" x2="348" y2="{yy:.1f}" stroke="#e2e8f0"/><text x="35" y="{yy+3:.1f}" text-anchor="end" font-size="10" class="svgmuted">{tick/1000000:g}万</text>')
+        parts.append(f'<line x1="56" y1="{yy:.1f}" x2="350" y2="{yy:.1f}" stroke="#e2e8f0"/><text x="52" y="{yy+3:.1f}" text-anchor="end" font-size="10" class="svgmuted">{tick/1000000:g}万</text>')
         tick+=step
     prev=None
     for i,(p,v) in enumerate(zip(points,values)):
@@ -126,8 +126,6 @@ def trend(points):
             b=y(v)
             if prev:parts.append(f'<line x1="{prev[0]:.1f}" y1="{prev[1]:.1f}" x2="{a:.1f}" y2="{b:.1f}" stroke="#2563eb" stroke-width="2"/>')
             parts.append(f'<circle cx="{a:.1f}" cy="{b:.1f}" r="3" fill="#2563eb"/>')
-            if len(points) <= 4 or i in (0, len(points)-1):
-                parts.append(f'<text x="{a:.1f}" y="{b-11:.1f}" text-anchor="middle" font-size="10" class="svgtext">{e(amount(v,minor=True))}</text>')
             prev=(a,b)
         if len(points)<=7 or i in (0,len(points)-1):
             try: dt=date.fromisoformat(p.get("date"));label=f"{dt.month}/{dt.day}"
@@ -136,8 +134,72 @@ def trend(points):
     return '<svg class="trend" viewBox="0 0 370 210" aria-label="核心净资产观察趋势">'+''.join(parts)+'</svg>'
 
 
-def _details(title, body):
-    return f'<details><summary>{e(title)}</summary>{body}</details>'
+def _recent_days(points, cutoff):
+    """Select seven calendar slots, without carrying values across gaps or scope changes."""
+    observed = {p.get("date"): p for p in points}
+    rows = []
+    for offset in range(6, -1, -1):
+        day = (cutoff - timedelta(days=offset)).isoformat()
+        row = dict(observed.get(day) or {"date": day, "value": None})
+        if not rows:
+            row.pop("break_before", None)
+        elif day == "2027-01-01" and row.get("value") is not None:
+            row["break_before"] = True
+        rows.append(row)
+    return rows
+
+
+def _history(points, cutoff):
+    week = _recent_days(points, cutoff)
+    rows = []
+    for point in week:
+        day = point["date"]
+        label = md(day)
+        if point.get("break_before"):
+            label += " · 年初基线调整" if day == "2027-01-01" else " · 口径调整"
+        value = point.get("value")
+        state = "金额待核" if point.get("unverified") else "归档缺失"
+        rows.append((label, money(value, minor=True) if number(value) is not None else state))
+    return fig("近七日核心净资产", trend(week)) + table(("日期", "核心净资产"), rows)
+
+
+def _annual_base(metrics, cutoff):
+    return cutoff == date(2027, 1, 1) and bool(metrics.get("annual_wealth_revision"))
+
+
+def _daily_change(metrics, key, cutoff):
+    """Only qualified source changes. Never infer a delta from adjacent balances."""
+    if number(metrics.get("closing", {}).get(key)) is None:
+        return "金额待核"
+    if _annual_base(metrics, cutoff):
+        return "年初基线"
+    if not metrics.get("endpoint_comparable"):
+        return "暂不可比"
+    value = number((metrics.get("changes") or {}).get(key))
+    if value is None:
+        return "变化待核"
+    if value == 0:
+        return "与昨日持平"
+    return "较昨日 " + money(value, minor=True, signed=True)
+
+
+def _wealth_name(label):
+    names = {
+        "朝朝宝": "招商银行", "招商银行朝朝宝": "招商银行",
+        "汇丰 One": "汇丰银行", "汇丰One": "汇丰银行",
+        **ACCOUNTS, "BINANCE_SPOT": "Binance",
+        "理想汽车": "理想汽车（美股）", "理想汽车－Ｗ": "理想汽车（港股）",
+        "美团－Ｗ": "美团", "盈透账户现金（USD）": "IBKR", "盈透证券": "IBKR",
+        "老虎证券账户": "老虎证券", "国金证券账户": "国金证券", "汇丰银行 One": "汇丰银行",
+        "盈透证券账户": "IBKR", "招商银行（朝朝宝）": "招商银行",
+        "招行-e招贷": "招商银行e招贷", "招商银行e招贷（参考）": "招商银行e招贷",
+        "USDT（美元等值交易现金）": "USDT", "USDC（钱包合计）": "USDC",
+    }
+    clean = (label or "").removesuffix("（期后补登）").removesuffix("（登记钱包）")
+    for city in ("北京", "杭州", "深圳"):
+        if clean == city + "基本养老保险个人账户":
+            return city + "个人账户"
+    return names.get(clean, short(clean))
 
 
 def _liquid_reference(p):
@@ -145,66 +207,64 @@ def _liquid_reference(p):
 
     rows = p.get("reference_components") or []
     total = p.get("reference_amount_cny_minor")
-    anchor = p.get("annual_revision") == 1 or (p.get("annual_revision") == 2 and p.get("investment_anchor_revision") == 1)
+    anchor = p.get("annual_revision") == 1 or (
+        p.get("annual_revision") == 2 and p.get("investment_anchor_revision") == 1)
     if (not anchor or type(total) is not int or total <= 0
             or not isinstance(rows, list) or len(rows) != len(REFERENCE_LABELS)
             or not all(isinstance(r, dict) and type(r.get("amount_cny_minor")) is int for r in rows)
             or {r.get("source") for r in rows} != REFERENCE_LABELS.keys()
             or sum(r["amount_cny_minor"] for r in rows) != total):
         return ""
-    summary = '<h3>年初普通可投资资产参考</h3>' + hero(
-        "六户条件估值（覆盖 6/6）", money(total, minor=True), "仅供年度跟踪，不能直接作为正式收益分母")
-    html = table(("账户", "参考估值（人民币）"), [
-        (REFERENCE_LABELS[r["source"]], money(r["amount_cny_minor"], minor=True)) for r in rows])
-    gap = p.get("reference_wealth_gap_cny_minor")
-    if type(gap) is int:
-        html += '<p>六户参考减去本次财富观察中的投资资产和银行存款：' + e(money(gap, minor=True, signed=True)) + '。差异只作核对，不另加至总资产。</p>'
-    html += '<p>' + e(p.get("reference_basis") or "同一日界的六账户有据参考，排除住房公积金和独立养老。") + '</p>'
-    notes = p.get("reference_limitations") or []
-    for message in ([notes] if isinstance(notes, str) else notes):
-        html += '<p>' + e(message) + '</p>'
-    return summary + _details("六户估值明细与适用限制", html)
+    return '<p>年初可投资资产参考：' + e(money(total, minor=True)) + '（估算）</p>'
 
 
-def _change_details(metrics):
-    from ..daily_wealth.daily_sources import FLOW_LABELS, attribution_lines
+def _daily_evaluation(metrics):
+    from ..daily_wealth.daily_sources import FLOW_LABELS
 
-    opening = metrics.get("opening") or {}
-    closing = metrics["closing"]
-    keys = (("core_assets_cny_minor", "核心总资产"), ("liabilities_cny_minor", "已登记负债"),
-            ("core_net_worth_cny_minor", "核心净资产"))
-    html = ""
-    if not metrics["endpoint_comparable"] and opening.get(keys[0][0]) is not None:
-        rows = []
-        for key, label in keys:
-            a, b = opening.get(key), closing.get(key)
-            diff = b - a if type(a) is int and type(b) is int else None
-            rows.append((label, money(a, minor=True), money(b, minor=True),
-                         money(diff, minor=True, signed=True)))
-        html += '<h3>登记范围变动核对</h3>' + table(("指标", "期初", "期末", "账面观察差"), rows)
-        html += '<p>本期登记范围发生变化。账面差含新增、移除或重分类的影响，不作为同口径净资产增减。</p>'
-    facts = metrics["attribution"]
-    lines = attribution_lines(facts)
-    html += '<p>仅列已核事件，未覆盖的收支、偿债及收益未知。账户条件收益只供核对，不抵减家庭支出。</p>'
-    # Keep unknown observations in the audit; verified events stay visible.
-    labels = ("招商银行通知", "账户条件净收益小计", *(title + "：" for title in FLOW_LABELS.values()))
-    for line in lines:
-        if line.startswith(labels) and "UNKNOWN" not in line:
-            html += '<p>' + e(line) + '</p>'
-    return html + _details("同期已核事实与核对口径", ''.join('<p>' + e(line) + '</p>' for line in lines))
+    facts = metrics.get("attribution") or {}
+    rows = []
+    for key, label in FLOW_LABELS.items():
+        row = (facts.get("observations") or {}).get(key)
+        if row and number(row.get("amount")) is not None:
+            rows.append((label, money(row["amount"], minor=True)))
+    for key, label in (("in", "入账"), ("out", "扣款")):
+        row = (facts.get("bank_notices") or {}).get(key)
+        if row and number(row.get("amount")) is not None:
+            rows.append((f"招商银行{label}（用途待核）", money(row["amount"], minor=True)))
+    gain = facts.get("formal_gain")
+    if number(gain) is not None:
+        rows.append(("组合投资收益", money(gain, minor=True, signed=True)))
+    elif number(facts.get("conditional_gain")) is not None and type(facts.get("covered")) is int:
+        rows.append((f'账户净收益估算（覆盖 {facts["covered"]}/6 户）',
+                     money(facts["conditional_gain"], minor=True, signed=True)))
+    return table(("当日已知收支与收益", "金额"), rows) if rows else ""
 
 
 def wealth(document, cutoff):
-    """Keep the approved eight chapters and KPI grid. New audit rows belong in disclosures."""
-    m=document["metrics"]; c=m.get("closing",{}); delta=m.get("changes",{}); p=m.get("html_presentation",{})
-    fields=(("core_assets_cny_minor","核心总资产"),("liabilities_cny_minor","已登记总负债"),
+    """Render only the PO-approved daily fields. Keep diagnostics in source evidence."""
+    m = document["metrics"]
+    c = m.get("closing", {})
+    delta = m.get("changes", {})
+    p = m.get("html_presentation", {})
+    fields = (("core_assets_cny_minor","核心总资产"),("liabilities_cny_minor","已登记总负债"),
             ("pension_benefit_cny_minor","独立养老权益"),("extended_net_worth_cny_minor","扩展净资产参考"))
-    net=c.get("core_net_worth_cny_minor"); change=delta.get("core_net_worth_cny_minor")
-    change_text=("↓ " if number(change) is not None and number(change)<0 else "↑ " if number(change) is not None and number(change)>0 else "")+money(abs(number(change)) if number(change) is not None else None,minor=True)+" 较上一业务日"
-    if change is None:
-        change_text = "较上一业务日变化待核" if m.get("endpoint_comparable") else "较上一业务日暂不可比"
-    overview=hero("核心净资产",money(net,minor=True),change_text,detail_class=tone(change))
-    overview+='<div class="grid">'+''.join(f'<div class="kpi"><span>{label}</span><strong>{e(money(c.get(key),minor=True))}</strong><small class="{tone(delta.get(key))}">{e("与昨日持平" if number(delta.get(key))==0 else money(delta.get(key),minor=True,signed=True))}</small></div>' for key,label in fields)+'</div>'
+    net = c.get("core_net_worth_cny_minor")
+
+    def change(key):
+        return _daily_change(m, key, cutoff)
+
+    def balance(value):
+        return money(value, minor=True) if number(value) is not None else "待核"
+
+    def color(key):
+        return tone(delta.get(key)) if m.get("endpoint_comparable") and not _annual_base(m, cutoff) else "neutral"
+
+    overview = hero("核心净资产", balance(net), change("core_net_worth_cny_minor"),
+                    detail_class=color("core_net_worth_cny_minor"))
+    overview += '<div class="grid">' + ''.join(
+        f'<div class="kpi"><span>{label}</span><strong>{e(balance(c.get(key)))}</strong>'
+        f'<small class="{color(key)}">{e(change(key))}</small></div>'
+        for key, label in fields) + '</div>'
     assets,debt=number(c.get(fields[0][0])),number(c.get(fields[1][0]))
     ratio=debt/assets*100 if debt is not None and assets is not None and assets>0 else None
     if ratio is not None:
@@ -213,68 +273,41 @@ def wealth(document, cutoff):
     cats=(("investment_assets_cny_minor","投资资产"),("cash_deposits_cny_minor","银行现金及存款"),("housing_assets_cny_minor","住房公积金"))
     arows=[(label,c.get(key)) for key,label in cats]
     asset=fig("核心资产结构",donut(arows,c.get(fields[0][0])))
-    asset+=table(("资产类别","期末金额","期间变化"),[(label,money(c.get(key),minor=True),money(delta.get(key),minor=True,signed=True)) for key,label in (*cats,fields[0])])
-    manual=p.get("manual_assets",[])
-    asset+='<h3>银行及住房明细</h3>'+table(("账户","金额"),[(short(r.get("label")),money(r.get("value"),minor=True)) for r in manual])
-    components=[]
-    for row in manual:
-        for component in row.get("bank_components",[]):
-            if number(component.get("amount")) == 0:
-                continue
-            native=component.get("currency")
-            label={"HKD":"港币","CNY":"人民币","USD":"美元"}.get(native,native or "原币")
-            label+={"SAVINGS":"活期","TIME_DEPOSIT":"定期","demand":"活期","time_deposit":"定期","cash":"活期","deposit":"定期","current":"活期","time":"定期","demand_deposit":"活期"}.get(component.get("kind"),"分量")
-            components.append(f"{label}{amount(component.get('amount')).removesuffix('.00')}（折合{amount(component.get('cny_amount'))}元）")
-    asset+='<p>'+e("汇丰余额为参考值，其中"+"，".join(components)+"。" if components else "银行余额可能含参考值及定期存款。")+'住房公积金已计入核心资产，不属于普通可投资资产。</p>'
+    asset += table(("资产类别", "当日金额", "每日变化"), [
+        (label, balance(c.get(key)), change(key)) for key, label in (*cats, fields[0])])
+    manual = p.get("manual_assets", [])
+    if manual:
+        asset += '<h3>银行及住房明细</h3>' + table(("账户", "金额"), [
+            (_wealth_name(r.get("label")), balance(r.get("value"))) for r in manual])
+    if "ordinary_investable_cny_minor" in c:
+        ordinary = c["ordinary_investable_cny_minor"]
+        asset += f'<p>普通可投资资产：{e(balance(ordinary))}</p>'
+    asset += _liquid_reference(p)
     holdings=sorted((r for r in chart_rows(p,"主要投资持仓参考") if number(r.get("value")) is not None),key=lambda r:-number(r["value"]))[:10]
-    aliases={"理想汽车":"理想汽车（美元持仓）","理想汽车－Ｗ":"理想汽车（港币持仓）","美团－Ｗ":"美团（港币持仓）","ISHARES TRSY 1-3YR USD ACC B":"美国1–3年期国债ETF","纳指100ETF":"纳指100ETF（原记录）","伯克希尔B":"伯克希尔B"}
-    asset+=fig("主要投资持仓参考",bars([(aliases.get(r["label"],short(r["label"])),r["value"]) for r in holdings]))
-    asset+='<p>以上为原始证券估值，非账户净值；不可用此表汇总核心投资资产。逐账户财富净值及正式普通可投资资产分母仍以权威数据为准。</p>'
-    loans=sorted([(short(r.get("label")),r.get("value")) for r in chart_rows(p,"负债结构")],key=lambda r:(number(r[1]) is None,-(number(r[1]) or 0)))
-    liability=hero("已登记负债",money(debt,minor=True),"较上期不变" if number(delta.get(fields[1][0]))==0 else money(delta.get(fields[1][0]),minor=True,signed=True)).replace('class="hero"','class="hero compact"')
+    if holdings:
+        asset += fig("主要投资持仓参考", bars([(_wealth_name(r["label"]), r["value"]) for r in holdings]))
+    loans=sorted([(_wealth_name(r.get("label")),r.get("value")) for r in chart_rows(p,"负债结构")],key=lambda r:(number(r[1]) is None,-(number(r[1]) or 0)))
+    liability = hero("已登记负债", balance(debt), change(fields[1][0]), secondary=True)
     heading = "负债项目" if "liability_groups" in p else "贷款"
-    liability+=fig("已登记负债结构",donut(loans,debt))+table((heading,"本金或参考余额"),[(k,money(v,minor=True)) for k,v in [*loans,("合计",debt)]])
-    if "liability_groups" in p:
-        groups = p["liability_groups"]
-        liability += '<p>' + '；'.join(
-            e(f"{label} {count} 笔 {money(value, minor=True)}") for label, count, value in groups) + '。本金估算只作参考，应还提醒和额度占用不另加。</p>'
-        if not any(label == "信用卡" for label, _, _ in groups):
-            liability += '<aside>普通信用卡欠款尚未登记，不能视为零。</aside>'
+    liability+=fig("已登记负债结构",donut(loans,debt))+table((heading,"本金或参考余额"),[(k,balance(v)) for k,v in [*loans,("合计",debt)]])
+    groups = p.get("liability_groups")
+    if groups is not None:
+        breakdown = [e(f"{label} {count} 笔") for label, count, _ in groups if label != "登记合计"]
+        if breakdown:
+            liability += '<p>' + '；'.join(breakdown) + '</p>'
         if not any(label == "登记合计" for label, _, _ in groups):
-            liability += '<aside>登记明细与汇总未勾稽，缺项不能按零处理。</aside>'
-        ordinary = c.get("ordinary_investable_cny_minor")
-        basis = "登记流动资产按同次冻结政策投影，排除住房公积金和独立养老。" if ordinary is not None else (p.get("denominator_gap") or "同次冻结的范围、持仓去重或估值证据待核。")
-        asset += _liquid_reference(p)
-        if ordinary is None:
-            asset += '<p>普通可投资资产尚待核实，正式收益分母未知。</p>'
-        else:
-            asset += '<p>普通可投资资产：' + e(money(ordinary, minor=True)) + '。</p>'
-        evidence = '<p>普通可投资资产（严格资格）：' + e(money(ordinary, minor=True) if ordinary is not None else "UNKNOWN") + ' · ' + e(basis) + '</p>'
-        if ordinary is None and p.get("denominator_issues"):
-            evidence += '<p>资格提示：' + e("、".join(p["denominator_issues"])) + '</p>'
-        evidence += '<p>扩展净资产参考按核心净资产加独立养老保障权益计算。金额为冻结观察值，日界资格依年度证据核定。</p>'
-        if p.get("annual_revision") == 2 and p.get("investment_anchor_revision") == 1:
-            evidence += '<p>年度财富修订 2 · 投资锚点仍为第 1 版。12 月期末与次年期初共享同一边界，保留原稿。</p>'
-        elif p.get("annual_revision") == 1:
-            evidence += '<p>年度首版 U1 · 修订 1 · 日界估计仅供核验，缺证保留 UNKNOWN。</p>'
-        else:
-            asset += '<aside>年度首版绑定缺证，日界金额与普通可投资分母保留 UNKNOWN。</aside>'
-        for label, category, when, value, bound in p["boundary_items"]:
-            evidence += (f'<p><b>{e(short(label))}</b> · {e(category)} · {e(when or "UNKNOWN")}<br>'
-                         f'冻结观察 {e(money(value, minor=True))} · 日界估计 {e(money(bound, minor=True) if bound is not None else "UNKNOWN")}</p>')
-        for currency, value, rate, day, fetched in p.get("bank_fx") or []:
-            evidence += (f'<p>{e(currency)} 余额 {e(value)} · 兑人民币汇率 {e(rate or "UNKNOWN")}<br>'
-                         f'汇率日期 {e(day or "UNKNOWN")} · 取价时间 {e(fetched or "UNKNOWN")}</p>')
-        if any(item[-1] is None for item in p["boundary_items"]):
-            asset += '<p>部分登记项目缺少日界估计，保留原观察值。</p>'
-        asset += _details("年度登记、估值资格与汇率取价", evidence)
-    elif not any("信用卡" in label for label,_ in loans):liability+='<aside>普通信用卡欠款尚未登记，不能视为零。</aside>'
-    liability+='<p>实际利率、利息成本及期间实付偿债金额需以有证记录为准；负债余额不变不代表没有还款。</p>'
+            liability += '<aside>负债明细与合计待核。</aside>'
+        has_card = any(label == "信用卡" for label, _, _ in groups)
+    else:
+        has_card = any("信用卡" in label for label, _ in loans)
+    if not has_card:
+        liability += '<aside>信用卡欠款尚未登记。</aside>'
     pension=p.get("pension",[]); pension_total=p.get("pension_registered")
     def pillar_label(row):
         label=str(row.get("label") or "")
         return next((name for i,name in enumerate(PILLARS,1) if str(i) in label or name.split("：")[0] in label), label or "支柱待核")
-    pension_html=hero("独立养老登记权益",money(pension_total,minor=True),"较上期不变" if number(delta.get(fields[2][0]))==0 else money(delta.get(fields[2][0]),minor=True,signed=True)).replace('class="hero"','class="hero compact"')
+    pension_change = change(fields[2][0]) if pension_total == c.get(fields[2][0]) else "变化待核"
+    pension_html = hero("独立养老权益", balance(pension_total), pension_change, secondary=True)
     pension_html+=fig("养老三支柱结构",donut([(pillar_label(row).split("：")[0],row.get("value")) for i,row in enumerate(pension)],pension_total,pension=True))
     pr=[]
     for i,pillar in enumerate(pension):
@@ -282,64 +315,32 @@ def wealth(document, cutoff):
         pr.append(f'<tr class="pillar p{i+1}"><td>{e(label)}</td><td>{e(money(pillar.get("value"),minor=True))}</td></tr>')
         items=[]
         for r in pillar.get("items",[]):
-            name=short(r.get("label"))
-            if r.get("semantics")=="cumulative_paid_premium":name+="累计实缴保费"
+            name = _wealth_name(r.get("label"))
             items.append((name,r.get("value")))
         if label==PILLARS[2]:items.sort(key=lambda x:PENSION_ORDER.index(x[0]) if x[0] in PENSION_ORDER else len(PENSION_ORDER))
-        pr.extend(f'<tr class="child"><td>{e(label)}</td><td>{e(money(value,minor=True))}</td></tr>' for label,value in items)
-    pr.append(f'<tr class="total"><td>三支柱合计</td><td>{e(money(pension_total,minor=True))}</td></tr>')
-    pension_html+='<div class="tablewrap"><table class="pension-table"><thead><tr><th>支柱及项目</th><th>登记金额</th></tr></thead><tbody>'+''.join(pr)+'</tbody></table></div><p>养老登记权益独立列示，不计入核心净资产或普通可投资资产；累计保费不等于保单现金价值。</p>'
-    if p.get("late_pension_cny_minor"):
-        pension_html += '<p>第一支柱含经本人确认的日界后补登 ' + e(money(p["late_pension_cny_minor"],minor=True)) + '。按上年末个人账户余额登记，本次不另计利息。补登不列当期收入或投资收益。</p>'
-    if "boundary_items" in p:
-        pension_html += '<p>基本养老按原历史登记日期列示。三支柱登记金额只供核对，扩展参考仅加独立养老权益一次。</p>'
+        pr.extend(f'<tr class="child"><td>{e(label)}</td><td>{e(balance(value))}</td></tr>' for label,value in items)
+    pr.append(f'<tr class="total"><td>三支柱合计</td><td>{e(balance(pension_total))}</td></tr>')
+    pension_html += ('<div class="tablewrap"><table class="pension-table"><thead><tr><th>支柱及项目</th>'
+                     '<th>登记金额</th></tr></thead><tbody>' + ''.join(pr) + '</tbody></table></div>')
+    if any(item.get("semantics") == "cumulative_paid_premium" for row in pension for item in row.get("items", [])):
+        pension_html += '<p>商业养老险按累计实缴保费列示。</p>'
     points=chart_rows(p,"核心净资产观察趋势") or chart_rows(p,"净资产趋势")
-    def observation(row):
-        if row.get("value") is None:
-            return "金额待核" if row.get("unverified") else "归档缺失"
-        return money(row["value"], minor=True)
-    history = fig("核心净资产观察趋势", trend(points)) + table(
-        ("业务日", "核心净资产"),
-        [(md(r.get("date")) + (" · 口径断点" if r.get("break_before") else ""), observation(r)) for r in points])
-    history += '<p>按各日原始口径列示。缺失及未核实日期不连线。'
-    if any(r.get("break_before") for r in points):
-        history += '虚线标记登记范围不可比的边界，前后金额不直接比较。'
-    history += '7日、30日变化无核验结果时不估算。</p>'
+    history = _history(points, cutoff)
     extended=c.get(fields[3][0]); threshold=40000000
     def milestone(value,condition,label):
         val=number(value);state="✓ " if val is not None and condition(val) else "待核：" if val is None else "当前状态："
-        return f'<div class="milestone"><b>{e(state+label)}</b><span>{e(money(value,minor=True))}</span></div>'
+        return f'<div class="milestone"><b>{e(state+label)}</b><span>{e(balance(value))}</span></div>'
     milestones=milestone(net,lambda n:n>0,"核心净资产为正" if number(net) is not None and number(net)>0 else "核心净资产")
     milestones+=milestone(extended,lambda n:n>threshold,"扩展净资产参考高于40万元" if number(extended) is not None and number(extended)>threshold else "扩展净资产参考")
-    milestones+='<p>这是当前状态观察，不代表正式目标达成。正式目标金额、期限及基准未核实，不计算目标进度、缺口或预计完成时间。</p>'
-    evaluation=table(("每日财富变化构成","金额"),[(label,money(delta.get(key),minor=True,signed=True)) for key,label in (("investment_assets_cny_minor","投资资产观察值"),("cash_deposits_cny_minor","银行现金及存款"),("liabilities_cny_minor","已登记负债"),("core_net_worth_cny_minor","核心净资产变化"))])
-    evaluation+='<p>上述是余额变化的构成，不能据此确认投资亏损、实际收入或消费。</p>'
-    if not m.get("endpoint_comparable"):
-        evaluation = '<p>两端不可比，同口径增减未知。</p>'
-    if m.get("attribution"):
-        evaluation += _change_details(m)
-    evaluation+=f'<p>核心净资产{("为正" if number(net)>0 else "非正") if number(net) is not None else "待核"}，负债率{f"{ratio:.2f}%" if ratio is not None else "待核"}。银行存款与用途受限住房资产应分别观察。</p>'
-    coverage='<p>'+("本期两个冻结边界均存在，范围可比。" if m.get("endpoint_comparable") else "本期部分冻结边界缺失或范围不可比。")+("仍有数据质量限制。" if m.get("quality")!="COMPLETE" else "已核数据覆盖完整。")+'</p>'
-    issues=set(p.get("issues",[]))
-    descriptions=[]
-    for codes, label in (
-        ({"LATEST_POSITION_SYNC_FAILED","STALE_ACCOUNT_SYNC"},"部分券商持仓同步失败或过期"),
-        ({"PRICE_TIME_UNKNOWN","CASH_TIME_UNKNOWN","PRICE_STALE","CASH_TIME_STALE"},"价格和现金有效时间不明确"),
-        ({"GUOJIN_USER_CONFIRMED_MARKET_VALUATION"},"国金为人工确认参考估值"),
-        ({"BINANCE_NON_SPOT_WALLETS_NOT_COVERED"},"币安仅覆盖现货"),
-        ({"USDT_USD_VALUATION_CONVENTION"},"USDT按美元等值口径"),
-        ({"HSBC_NOTICE_POLL_UNVERIFIED"},"汇丰通知轮询未核验"),
-        ({"HSBC_REFERENCE_BALANCE","NATIVE_BANK_REFERENCE_PARTIAL"},"银行余额为参考"),
-        ({"BALANCE_LONG_UNUPDATED","MIXED_BALANCE_DATES"},"部分登记资产日期较早"),
-    ):
-        if codes & issues:descriptions.append(label)
-    if descriptions:coverage=coverage[:-4]+"；".join(descriptions)+"。</p>"
-    coverage+='<p>养老账户覆盖、企业年金归属和保险现金价值按来源资格保留。普通信用卡欠款与完整负债须核实；期间收入、支出、偿债额与投资收益在缺证时保留未知。正式普通可投资资产分母及目标进度须有独立证据。</p><p>冻结时间不等于所有数据的实际有效时点。权威结构化指标与原始证据按来源原样保留。</p>'
-    if "liability_groups" in p:
-        coverage = coverage.replace("普通信用卡欠款与完整负债须核实", "负债覆盖以本期登记和对账证据为准")
-    if issues:
-        coverage += _details("数据质量标记", '<p>' + e("、".join(sorted(issues))) + '</p>')
-    return [overview,asset,liability,pension_html,history,milestones,evaluation,coverage]
+    evaluation = _daily_evaluation(m)
+    if m.get("endpoint_comparable") and not _annual_base(m, cutoff):
+        evaluation += table(("净资产变化构成", "每日变化"), [
+            (label, change(key)) for key, label in (*cats, fields[1], ("core_net_worth_cny_minor", "核心净资产"))])
+    elif not _annual_base(m, cutoff):
+        evaluation += "<p>与昨日暂不可比。</p>"
+    if m.get("quality") != "COMPLETE" or not evaluation:
+        evaluation += '<p>仅列已知项目，部分数据待核。</p>'
+    return [overview, asset, liability, pension_html, history, milestones, evaluation]
 
 
 def investment(document, cutoff):
@@ -572,10 +573,23 @@ def investment(document, cutoff):
 
 
 def render_v2(kind, cutoff, document):
-    names,bodies=(WEALTH_SECTIONS,wealth(document,cutoff)) if kind=="wealth" else (INVESTMENT_SECTIONS,investment(document,cutoff))
+    if kind == "wealth":
+        names, bodies = WEALTH_SECTIONS[:-1], wealth(document, cutoff)
+    else:
+        names, bodies = INVESTMENT_SECTIONS, investment(document, cutoff)
     title="财富总览日报" if kind=="wealth" else "投资收益日报"
     style = CSS
     if kind == "wealth":
-        style += "details{margin:10px 0;overflow-wrap:anywhere}summary{cursor:pointer;font-size:13px;color:#315b99}"
+        style += """
+.kpi small{font-size:12px}.trend{display:block;width:100%}
+.kpi strong,.hero strong{white-space:normal;overflow-wrap:anywhere}
+.trend{max-width:530px;margin:auto}
+@media(max-width:420px){
+  .grid{gap:6px}.kpi{padding:8px}.kpi small{font-size:11px}
+  table{table-layout:fixed}th,td{white-space:normal;overflow-wrap:anywhere;padding:7px 3px}
+  th:first-child:not(:nth-last-child(2)),td:first-child:not(:nth-last-child(2)){width:24%}
+  .legend span{overflow-wrap:anywhere}.tablewrap table{width:100%}
+}
+"""
     sections="".join(f'<section><h2><span>{i+1:02}</span>{name}</h2>{body}</section>' for i,(name,body) in enumerate(zip(names,bodies)))
     return (f'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:"><title>{title}</title><style>{style}</style></head><body><main><header><h1>{title}</h1><div class="muted">{cutoff.year}年{cutoff.month}月{cutoff.day}日 星期{"一二三四五六日"[cutoff.weekday()]}</div></header>{sections}</main></body></html>').encode()

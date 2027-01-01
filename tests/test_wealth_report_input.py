@@ -132,9 +132,11 @@ def test_bound_annual_debt_currency_and_scope(archive, qualified):
     assert metrics["closing"]["ordinary_investable_cny_minor"] == (12345 if qualified else None)
     assert metrics["closing"]["extended_net_worth_cny_minor"] == -8764
     assert metrics["closing"]["core_net_worth_cny_minor"] == -9999
-    for label in ("登记合计", "估算本金", "信用卡", "普通可投资资产", "日界", "190.01", "UNKNOWN", "HKD"):
-        assert label in raw and label in doc["markdown"]
-    assert "2026-12-30" in raw and "2026/12/30" in doc["markdown"]
+    for label in ("登记合计", "估算本金", "信用卡", "日界", "190.01", "UNKNOWN", "HKD"):
+        assert label in doc["markdown"]
+    assert "2026/12/30" in doc["markdown"]
+    assert "普通可投资资产" in raw and "估算本金" in raw and "信用卡" in raw
+    assert all(token not in raw for token in ("190.01", "日界", "UNKNOWN", "HKD", "<details", "2026-12-30"))
     assert ("123.45" in raw) == qualified
     assert "信用卡欠款尚未登记" not in raw
 
@@ -222,7 +224,8 @@ def test_annual_reference_separate_from_policy_and_reconcile():
              reference_basis="same day <source>", reference_components=items, reference_limitations=["partial"],
              reference_wealth_gap_cny_minor=-910)
     body = _liquid_reference(p)
-    assert "6/6" in body and "72.00" in body and "9.10" in body and "&lt;source&gt;" in body
+    assert "72.00" in body and "估算" in body
+    assert "6/6" not in body and "9.10" not in body and "source" not in body
     assert _liquid_reference(dict(p, annual_revision=1))
     assert not _liquid_reference(dict(p, investment_anchor_revision=None))
     assert not _liquid_reference(dict(p, reference_amount_cny_minor=7201))
@@ -263,8 +266,10 @@ def test_wealth_bridge_same_dates_and_scope_change_display(archive, monkeypatch)
     assert doc["metrics"]["investment_return_cny_minor"] is None
     assert doc["metrics"]["income_cny_minor"] is None
     for value in ("5.43", "5/6", "4/6", "150.50", "UNKNOWN", "余额校准"):
-        assert value in html and value in doc["markdown"]
-    assert "登记范围变动" in html and "400.00" in html and html.count("<section>") == 8
+        assert value in doc["markdown"]
+    assert "5.43" in html and "5/6" in html and "150.50" in html
+    assert "暂不可比" in html and "UNKNOWN" not in html and "登记范围变动" not in html
+    assert html.count("<section>") == 7
 
 
 def test_income_spending_and_debt_are_disjoint_observations():

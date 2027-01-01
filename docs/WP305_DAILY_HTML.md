@@ -15,7 +15,7 @@
 
 ## Round 02 展示合同
 
-固定基准为私有交付仓 1eced0e10b7592dd50128946ff12cc732b854d8e 的两份 PO 定稿。v2 按 8/7 章明确结构消费用于显示的白名单字段；不拼接 Markdown、原因码或原始表格。收益归因仅消费各账户 aligned_attribution.instruments[].covered_contribution 和组合 aligned_attribution.categories、covered_contribution、account_unallocated、account_to_portfolio_translation_difference、portfolio_unallocated_after_translation、portfolio_unexplained_difference。缺失时留待核，禁止回退其他归因。财富资产分类采用原冻结结构化核心分类，银行分量及质量从原冻结提取；空值和历史间断保留。既有 v1 工件和正式归档仍读取原字节，切换自动投递须两份产品独立验收。
+固定基准为私有交付仓 1eced0e10b7592dd50128946ff12cc732b854d8e 的两份 PO 定稿。v2 原按 8/7 章明确结构消费用于显示的白名单字段；不拼接 Markdown、原因码或原始表格。收益归因仅消费各账户 aligned_attribution.instruments[].covered_contribution 和组合 aligned_attribution.categories、covered_contribution、account_unallocated、account_to_portfolio_translation_difference、portfolio_unallocated_after_translation、portfolio_unexplained_difference。缺失时留待核，禁止回退其他归因。财富资产分类采用原冻结结构化核心分类，银行分量及质量从原冻结提取；空值和历史间断保留。既有 v1 工件和正式归档仍读取原字节，切换自动投递须两份产品独立验收。
 
 ## 后端独立生成与只读投递（2026-12-24）
 
@@ -32,3 +32,14 @@
 
 - 原时隙和归档合同不变。提前就绪需六个不同登记来源均有界值、同户条件金额及可用 Modified Dietz，原成交和组合门独立保留。银行金额近似单列。到达有界等待上限仍可出具带缺口的待审稿，计算资格不随落稿放宽。原任务仅允许自然生成且仍待审的首稿自动追加一次。所有既有窗口资格须保留，覆盖严格增加或在同覆盖下有新增证据支持本金、收益额或收益率实质变化方可补正。模板、账户范围、父指纹与锁内状态复核，人工修订、已确认及已归档版本受保护。
 - 周日仍读北京自然周，复用同一期间投影。原周证据版本、周待审稿、正式档、产品消费各自核对；日报调度不得代替周报。周稿没有可信生成来源时，只能核对现存时间、证据指纹和读取资格。私域原件读取与应用推送到达分别留证。
+
+
+## 财富总览固定版（WP-295-DAILY-TEMPLATE R02 · PO 2027-01-01）
+
+本条优先于旧的八章、折叠核对区约定。继续使用财富 V2 公共模板。基准为 2026-12-30、31 已归档卡片与图表，资产负债总览、资产明细、负债情况、养老资产、净资产历史趋势、降杠杆及财富里程碑、综合财务评估七章。首页一主四辅，无明细表。投资收益日报、旧版字节和人工确认流程独立。
+
+- 每日变动只取获准的原 changes；上涨、下降带符号，零为与昨日持平。不可比与缺证使用简明中文。2027-01-01 年初基线不倒算，次日按原同口径门禁比较。
+- 近七个自然日含截止日，图表共用同一组原金额；缺证、跨口径断线，边界标记随窗口滚出，金额仅标在逐日表。桌面和手机验证坐标文字、长名、四卡及表格。
+- 财富账户使用招商银行、汇丰银行、IBKR、老虎证券、国金证券、Binance、北京个人账户、杭州个人账户、深圳个人账户。沿用原资产短名；估算和缺证只作行内标识，禁止产品、登记钱包、期后补登等技术后缀。合同允许的期初参考仅列有据估算总额。
+- 日报只消费已核业务字段。数据修复、新来源、跨年盘点、证据增强或方法调整均不自行改变命名、布局、图表、分类及展示规则。技术信息存原结构、诊断和研发回执，禁止向报告追加说明、表格、附录、脚注或折叠区。任何实质模板变化先由 PO 确认，再更新此规范和既有测试。
+- 现有 tests/test_daily_report_html_v2.py、test_wealth_report_input.py 及 test_daily_report_job.py 覆盖普通日、跨年、缺证及自然生成入口。私人原件仅在授权私域与移动浏览器、桌面浏览器实渲对版。

@@ -102,6 +102,14 @@ class BusinessClient:
                     env.update({k:os.environ[k] for k in MODEL_ENV_KEYS | TIME_ENV_KEYS | {"WEALTHPILOT_L1_RESEARCH_V2",
                                 "WEALTHPILOT_L1_VALUATION_SOURCE_ROOT", "BINANCE_HTTPS_CONNECT_PORT"} if k in os.environ})
                     from backend.services.investment_policy.runtime import POLICY_ENV_KEYS
+                    from pocs.chatgpt_skills.quant_chat import OPERATIONS
+                    if operation in OPERATIONS and self.settings.real_config and os.environ.get("WEALTHPILOT_QUANT_CHAT") in {"read","owner"}:
+                        config=json.loads(Path(self.settings.real_config).read_bytes())
+                        env["WEALTHPILOT_DB_PATH"]=config["database_path"]
+                        env["WEALTHPILOT_SQLITE_CONTRACT"]=config["database_contract_path"]
+                        for name in ("WEALTHPILOT_QUANT_OPS_DIR","WEALTHPILOT_QUANT_CHAT"):
+                            if name in os.environ:
+                                env[name] = os.environ[name]
                     evidence_keys = {"WEALTHPILOT_ETF_EVIDENCE_FILE", "WEALTHPILOT_ETF_EVIDENCE_SHA256",
                                      "WEALTHPILOT_ETF_RELEASE_DIRECTORY", "WEALTHPILOT_ETF_RELEASE_PUBLIC_KEY",
                                      "WEALTHPILOT_ETF_RELEASE_OWNER_UID", OWNER_EVIDENCE_ENV_KEY}
@@ -279,6 +287,9 @@ def create_server(settings):
     weekly, weekly_writes = weekly_investment.configured(settings)
     workflow, workflow_writes = report_workflow.configured(settings)
     client = BusinessClient(settings)
+    # A single dedicated instance of the existing subprocess adapter. The business DB
+    # path must be fixed before importing allocation/asset modules, even in read mode.
+    quant_client = None
     analysis_settings = SimpleNamespace(**vars(settings))
     analysis_settings.business_python = getattr(settings, "analysis_business_python", None) or getattr(settings, "business_python", "")
     analysis_settings.worker_cwd = getattr(settings, "analysis_working_directory", None)
@@ -290,6 +301,8 @@ def create_server(settings):
             yield {}
         finally:
             client.close()
+            if quant_client:
+                quant_client.close()
             analysis_client.close()
             if weekly is not None:
                 weekly.archive.close()
@@ -433,6 +446,11 @@ def create_server(settings):
                          instructions="\n\n".join(instructions))
     overview.settings = settings
     security_meta = {"securitySchemes": [{"type": "noauth"}]}  # Private Tunnel supplies access control.
+    channel = os.environ.get("WEALTHPILOT_QUANT_CHAT")
+    if channel in ("read","owner") and settings.real_config and not getattr(settings,"mock_database",None):
+        from pocs.chatgpt_skills.quant_chat import register as register_quant
+        quant_client = BusinessClient(settings)
+        register_quant(server,quant_client,security_meta,writable=channel=="owner")
     if weekly is not None:
         weekly_investment.register(server, weekly, security_meta, write_enabled=weekly_writes,
                                    workflow_folder=Path(settings.real_config).parent)

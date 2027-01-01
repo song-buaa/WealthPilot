@@ -17,7 +17,7 @@ def source(kind, day):
     return value
 
 
-@pytest.mark.parametrize("kind,sections", [("wealth", 8), ("investment", 7)])
+@pytest.mark.parametrize("kind,sections", [("wealth", 7), ("investment", 7)])
 def test_backend_draft_without_chat_retains_original(tmp_path, kind, sections):
     root = tmp_path / "archive"
     root.mkdir(mode=0o700)
