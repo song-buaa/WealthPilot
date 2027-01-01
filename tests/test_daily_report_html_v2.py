@@ -101,10 +101,10 @@ def test_wealth_gap_unknown_and_no_markdown_dump():
            "template_version": CURRENT_TEMPLATES["wealth"]}
     html = render("wealth", DAY, doc).decode()
     assert "归档缺失" in html and "DO_NOT_DUMP" not in html and "&lt;unsafe&gt;" not in html
-    assert html.count("<section>") == 8
+    assert html.count("<section>") == 7
     # Only horizontal axis lines; no bridge across the missing date.
     assert 'stroke="#2563eb" stroke-width="2"' not in html
-    assert "普通信用卡欠款尚未登记，不能视为零" in html
+    assert "信用卡欠款尚未登记" in html
 
 
 @pytest.mark.parametrize("kind", ["wealth", "investment"])
@@ -259,15 +259,118 @@ def test_wealth_fixed_body(scenario):
     original = deepcopy(doc)
     html = render("wealth", day, doc).decode()
     assert original == doc
-    main = re.sub(r"<details>.*?</details>", "", html, flags=re.S)
-    assert len(WEALTH_SECTIONS) == main.count("<section>") == 8
-    assert all(title in main for title in WEALTH_SECTIONS)
+    main = html
+    assert len(WEALTH_SECTIONS) - 1 == main.count("<section>") == 7
+    assert re.findall(r"<h2><span>..</span>(.*?)</h2>", main) == [
+        "资产负债总览", "资产明细", "负债情况", "养老资产", "净资产历史趋势", "降杠杆及财富里程碑", "综合财务评估"]
+    assert WEALTH_SECTIONS[-1] not in html
     first = main.split("</section>")[0]
     assert first.count('class="kpi"') == 4 and first.count('class="hero"') == 1
     assert "<table" not in first and main.count("<table") <= 7
-    assert "TEST_GAP" not in main
+    assert all(word not in html for word in (
+        "TEST_GAP", "<details", "<summary", "UNKNOWN", "数据覆盖与限制", "技术附录", "估值资格", "核对口径",
+        "日界估计", "汇率日期", "六户", "冻结观察", "年度登记", "覆盖 6/6", "数据质量", "累计实缴保费</td>"))
+    assert main.count("<h2>") == 7 and main.count("<tr>") <= 50
+    assert main.count('<svg class="trend"') <= 1
     if annual:
-        assert "六户条件估值" in main and "正式收益分母未知" in main
-        assert html.count("冻结观察 ") >= 20 and "汇率日期" in html and "TEST_GAP" in html
+        assert "年初可投资资产参考" in main and "估算" in main
+        assert len(props["boundary_items"]) == 20 and "TEST_GAP" in props["denominator_issues"]
     if scenario == "partial":
-        assert "仍有数据质量限制" in main and "TEST_GAP" in html
+        assert "部分数据待核" in main and props["issues"] == ["TEST_GAP"]
+
+
+@pytest.mark.parametrize("comparable,delta,detail", [
+    (True, 100, "+¥1.00"), (True, -100, "−¥1.00"), (True, 0, "与昨日持平"),
+    (True, None, "变化待核"), (False, 100, "暂不可比")])
+def test_daily_changes_share_one_qualification(comparable, delta, detail):
+    from backend.services.weekly_investment.daily_html_v2 import _daily_change
+    keys = ("core_assets_cny_minor", "liabilities_cny_minor", "pension_benefit_cny_minor",
+            "extended_net_worth_cny_minor", "cash_deposits_cny_minor", "core_net_worth_cny_minor")
+    facts = dict(closing=dict.fromkeys(keys, 1400), changes=dict.fromkeys(keys, delta),
+                 endpoint_comparable=comparable)
+    for key in keys:
+        assert detail in _daily_change(facts, key, date(2027, 1, 2))
+        assert _daily_change(dict(facts, annual_wealth_revision=2), key, date(2027, 1, 1)) == "年初基线"
+        assert "待核" in _daily_change(dict(facts, closing={}), key, DAY)
+
+
+def test_wealth_display_names():
+    from backend.services.weekly_investment.daily_html_v2 import _wealth_name
+    names = ["朝朝宝", "汇丰 One", "IBKR", "TIGER", "GUOJIN", "Binance（登记钱包）",
+             "北京基本养老保险个人账户", "杭州基本养老保险个人账户", "深圳基本养老保险个人账户（期后补登）"]
+    assert list(map(_wealth_name, names)) == [
+        "招商银行", "汇丰银行", "IBKR", "老虎证券", "国金证券", "Binance", "北京个人账户", "杭州个人账户", "深圳个人账户"]
+
+
+def test_seven_calendar_slots_keep_real_values_and_gaps():
+    from backend.services.weekly_investment.daily_html_v2 import _recent_days, _history
+    points = [{"date": f"2026-12-{i}", "value": i} for i in range(20, 32) if i != 28]
+    points += [{"date": "2027-01-01", "value": 0, "break_before": True},
+               {"date": "2027-01-02", "value": 100}]
+    before = deepcopy(points)
+    cutoff = date(2027, 1, 2)
+    week = _recent_days(points, cutoff)
+    assert [p["value"] for p in week] == [27, None, 29, 30, 31, 0, 100]
+    html = _history(points, cutoff)
+    assert html.count("<circle ") == 6 and html.count('stroke="#2563eb"') == 3
+    assert html.count("年初基线调整") == 1 and html.count("<tr>") == 8
+    assert "12月26日" not in html and "归档缺失" in html
+    assert "年初基线调整" not in _history(points, date(2027, 1, 7))
+    assert _recent_days(points, date(2027, 1, 7))[0]["value"] == 0
+    assert before == points
+
+
+@pytest.mark.parametrize("day,comparable,expected", [
+    (date(2027, 1, 1), False, "年初基线"),
+    (date(2027, 1, 2), True, "与昨日持平"),
+    (date(2027, 1, 4), False, "暂不可比"),
+])
+def test_card_and_table_contract(day, comparable, expected):
+    source = _source("wealth", day)
+    document = source["document"]
+    document["template_version"] = CURRENT_TEMPLATES["wealth"]
+    facts = document["metrics"]
+    keys = ("core_assets_cny_minor", "liabilities_cny_minor", "pension_benefit_cny_minor",
+            "extended_net_worth_cny_minor", "core_net_worth_cny_minor", "investment_assets_cny_minor",
+            "cash_deposits_cny_minor", "housing_assets_cny_minor")
+    facts.update(closing=dict.fromkeys(keys, 78000), changes=dict.fromkeys(keys, 0),
+                 endpoint_comparable=comparable, annual_wealth_revision=2)
+    facts["html_presentation"].update(pension_registered=78000, bank_fx=[["USD", 1, 3, "TEST_DAY", None]],
+        manual_assets=[{"label": "朝朝宝", "value": 500}, {"label": "汇丰 One", "value": 300}],
+        denominator_issues=["PRIVATE_TECHNICAL"], boundary_items=[["PRIVATE_AUDIT_ROW"]]*100)
+    original = deepcopy(document)
+    html = render("wealth", day, document).decode()
+    assert document == original
+    sections = html.split("<section>")[1:]
+    assert [sections[i].count(expected) for i in range(4)] == [5, 4, 1, 1]
+    assert "招商银行" in html and "汇丰银行" in html and "汇丰 One" not in html
+    assert all(term not in html for term in ("PRIVATE_", "TEST_DAY", "<details", "UNKNOWN", "登记钱包",
+                                             "期后补登", "数据覆盖与限制", "<footer", "技术附录"))
+    assert "—" not in sections[0] and "—" not in sections[1]
+    if comparable:
+        facts["changes"]["liabilities_cny_minor"] = -632
+        facts["changes"]["core_assets_cny_minor"] = 450
+        facts["changes"]["extended_net_worth_cny_minor"] = None
+        html = render("wealth", day, document).decode()
+        assert html.count("−¥6.32") == 3 and "+¥4.50" in html and "变化待核" in html
+
+
+def test_rollover_dashboard_is_display_only():
+    day = date(2027, 1, 1)
+    document = _source("wealth", day)["document"]
+    document["template_version"] = CURRENT_TEMPLATES["wealth"]
+    metrics = document["metrics"]
+    props = metrics["html_presentation"]
+    metrics.update(annual_wealth_revision=2, endpoint_comparable=False)
+    props.update(issues=["INTERNAL_SENTINEL"], bank_fx=[["TEST_RATE", 1, 4, "TEST_DAY", "TEST_PRICE"]],
+                 boundary_items=[["PRIVATE_RAW", "TEST_KIND", "2026-12-30", 1, 2]] * 80,
+                 reference_limitations=["TECHNICAL_TEST"], manual_assets=[
+                     {"label": "朝朝宝", "value": 30}, {"label": "汇丰 One", "value": 20}])
+    original = deepcopy(document)
+    raw = render("wealth", day, document).decode()
+    assert document == original
+    assert "招商银行" in raw and "汇丰银行" in raw
+    assert all(k not in raw for k in ("TEST_", "TECHNICAL_TEST", "<details", "汇丰 One", "PRIVATE_RAW"))
+    assert "<table" not in raw.split("</section>")[0]
+    assert raw.count("<section>") == 7 and raw.count("<table") <= 7
+    assert "数据覆盖与限制" not in raw
