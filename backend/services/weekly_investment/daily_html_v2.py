@@ -297,14 +297,19 @@ def investment(document, cutoff):
     for key, name in ACCOUNTS.items():
         line = by_source.get(key)
         if line:
-            rows.append((name, money(line.gain, signed=True), pct(line.rate)))
+            rows.append((name + ("（零收益近似）" if line.cash_approximation else ""),
+                         money(line.gain, signed=True), pct(line.rate)))
         else:
             formal = src.get(key, {}).get("performance") or {}
             rows.append((name, money(formal.get("net_investment_gain"), signed=True),
                          pct(formal.get("modified_dietz"))))
     a=d.get("aligned_attribution") or {}
-    account=table(("账户","净收益","Modified Dietz 收益率"),rows,cls="account-table")
+    cash_basis = any(line.cash_approximation for line in summary.lines)
+    rate_title = "账户收益率" if cash_basis else "Modified Dietz 收益率"
+    account=table(("账户","净收益",rate_title),rows,cls="account-table")
     if account.startswith('<div class="tablewrap">'):account=account[len('<div class="tablewrap">'):-len("</div>")]
+    if cash_basis:
+        account+='<p class="note">招行跨余额校准，日常现金管理利息按零估算，实际本金流及 Modified Dietz 待核。其他账户按原口径展示。</p>'
     if qualified:
         account+='<p class="note">账户净收益与 Modified Dietz 收益率'+("均为条件估算。" if all((ac.get(k,{}).get("conditional_estimate") or {}).get("performance",{}).get("net_investment_gain",{}).get("status")=="ESTIMATED" for k in ACCOUNTS) else "按各账户已核资格展示。")+'六账户净收益合计 '+e(money(a.get("account_gain_sum"),signed=True))+'，组合层配对内部调拨后的人民币折算口径差为 '+e(money(a.get("account_to_portfolio_translation_difference"),signed=True))+'。</p>'
     else:
@@ -432,7 +437,10 @@ def investment(document, cutoff):
         if not use_formal:quality_note+="正式组合收益与收益率尚未核实。"
     else:
         quality_note="历史日界估值、资金本金及应计证据尚未完整，不将观察资产变化视为收益。"
-        missing_names=[ACCOUNTS.get(key,key) for key,row in ac.items() if row.get("reason")]
+        missing_names=[ACCOUNTS.get(key,key) for key,row in ac.items()
+                       if row.get("reason") and not (key in by_source and by_source[key].cash_approximation)]
+        if cash_basis:
+            quality_note+="招行本金流待核，校准差额不列为收益、消费或外部入金。"
         if missing_names:quality_note+="当日期间收益缺证："+ "、".join(missing_names)+"。"
     spot = ac.get("BINANCE_SPOT", {})
     if (spot.get("flexible_reference") or {}).get("quantity_bridge") == "RECONCILED_CONDITIONAL_SCOPE":

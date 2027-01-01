@@ -29,6 +29,7 @@ class Line:
     gain: Decimal | None
     rate: Decimal | None
     limited: bool
+    cash_approximation: bool = False
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,8 @@ class Summary:
             parts.append(f"另有 {self.amounts-self.paired} 户仅有金额。")
         if any(r.limited and (r.gain is not None or r.rate is not None) for r in self.lines):
             parts.append("币安仅含两端共同核实的现货和活期，不含合约钱包。")
+        if any(r.cash_approximation for r in self.lines):
+            parts.append("招行按日常现金管理零收益近似计入。余额校准差额不计收益或出入金。")
         if self.rounding:
             parts.append(f"先合计再取分，较逐行显示值相加差 {self.rounding:+.2f} 元。")
         return "".join(parts)
@@ -77,9 +80,12 @@ def _project(window, expected):
         _require(source in ACCOUNTS and source not in by_source)
         by_source[source] = account
         estimate = account.get("conditional_estimate")
-        if not estimate or estimate.get("source_coverage") != "BOUND_ACCOUNT":
-            continue
-        if estimate.get("qualification") != "CONDITIONAL_ESTIMATE" or estimate.get("currency") != "CNY":
+        cash = account.get("cash_management_reference")
+        if cash is not None:
+            _require(estimate is None and isinstance(cash, dict) and cash)
+            estimate = cash
+        elif (not estimate or estimate.get("source_coverage") != "BOUND_ACCOUNT"
+              or estimate.get("qualification") != "CONDITIONAL_ESTIMATE" or estimate.get("currency") != "CNY"):
             continue
         owner = estimate.get("account_ref")
         _require(isinstance(owner, str) and owner.strip() and account.get("account_refs") == [owner] and owner not in used)
@@ -92,6 +98,13 @@ def _project(window, expected):
         _require(isinstance(estimate.get("evidence_refs"), (tuple, list)) and estimate["evidence_refs"]
                  and all(isinstance(v, str) and v.strip() for v in estimate["evidence_refs"]))
         _require(account.get("reference_account_ref") in (None, owner))
+        if cash is not None:
+            _require(source == "CMB_CHAOCHAOBAO" and cash["qualification"] == "PO_APPROVED_ZERO_RETURN_APPROXIMATION"
+                     and cash["currency"] == "CNY" and source not in coverage.get("conditional_return_sources", ())
+                     and cash["gain_cny"] == "0" and cash["assumed_rate"] in ("0", None)
+                     and (cash["assumed_rate"] is None or number(account["opening"]["value"]) > 0))
+            lines.append(Line(source, Decimal(cash["gain_cny"]), number(cash["assumed_rate"]), False, True))
+            continue
         data = estimate["performance"]
         limited = source == "BINANCE_SPOT" and account.get("scope_limitation") == "SPOT_AND_BOUND_FLEXIBLE_ONLY"
         lines.append(Line(source, _eligible(data.get(GAIN)), _eligible(data.get(RATE)), limited))
@@ -100,12 +113,16 @@ def _project(window, expected):
         _require(len(sources) == len(set(sources)) and set(sources) <= by_source.keys())
         # Identity coverage is not a guarantee of two usable metrics.
         expected_refs = coverage["conditional_account_refs"]
-        _require(len(expected_refs) == len(set(expected_refs)) == len(sources)
-                 and used <= set(expected_refs))
+        _require(len(expected_refs) == len(set(expected_refs)) == len(sources))
         owners = {name: (by_source[name].get("conditional_estimate") or {}).get("account_ref") for name in sources}
         _require(set(owners.values()) == set(expected_refs))
-        _require(all(owners.get(v.source) for v in lines))
+        # A separately approved rate assumption cannot certify a Dietz row.
+        _require(all(owners.get(v.source) == by_source[v.source]["account_refs"][0]
+                     for v in lines if not v.cash_approximation))
     _require(not used or "conditional_return_sources" in coverage)
+    if not any(r.gain is not None and not r.cash_approximation for r in lines):
+        # A bank assumption alone never creates an apparent zero book.
+        lines = [r for r in lines if not r.cash_approximation]
     amounts = [x.gain for x in lines if x.gain is not None]
     total = sum(amounts, Decimal(0)) if amounts else None
     paired = sum(x.rate is not None for x in lines if x.gain is not None)
@@ -116,7 +133,7 @@ def _project(window, expected):
 
 
 def project(window, expected):
-    """No repricing, implicit zero bank interest, or account-rate aggregation."""
+    """No repricing, zero-filling, or aggregation of rates across accounts."""
     try:
         with localcontext() as ctx:
             ctx.prec = 80
