@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from .quant_ops import validate, directory, operations
+from .quant_ops import validate, operations, observation_directory
 
 BJT = timezone(timedelta(hours=8))
 RECEIPT = "gldm-monthly.json"
@@ -66,9 +66,7 @@ def monthly_review(portfolio, *, now=None, reader=qualified_gold, sender=None):
     from app.shared_sqlite import private_file
     import os
     from pathlib import Path
-    root = directory()
-    if root is None:
-        return
+    root = observation_directory(portfolio)
     at = (now or datetime.now(BJT)).astimezone(BJT)
     month = at.strftime("%Y-%m")
     path = root/RECEIPT
@@ -100,7 +98,8 @@ def monthly_review(portfolio, *, now=None, reader=qualified_gold, sender=None):
 
 
 def register_monthly(scheduler, portfolio):
-    if not __import__("os").environ.get("WEALTHPILOT_QUANT_OPS_DIR"):
+    import os
+    if not os.environ.get("WEALTHPILOT_QUANT_OPS_DIR") and os.environ.get("WEALTHPILOT_QUANT_CHAT") != "read":
         return
     def review():
         try:

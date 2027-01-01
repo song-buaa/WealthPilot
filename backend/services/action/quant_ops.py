@@ -226,16 +226,40 @@ def manage(portfolio, field, value, *, evidence, proof=None, clock=time.time):
         return dict(status="RECORDED",revision=len(rows)+1, applied_version=candidate,repeat=False)
 
 
+def observation_directory(portfolio):
+    """Private host telemetry only. Never supplies controls, signatures or receipts for writes."""
+    folder = directory()
+    if folder is not None:
+        return folder
+    from app.shared_sqlite import load_contract
+    path = Path(os.environ["WEALTHPILOT_SQLITE_CONTRACT"])
+    require(os.environ.get("WEALTHPILOT_QUANT_CHAT") == "read"
+            and type(portfolio) is int and portfolio > 0 and path.is_absolute()
+            and path.resolve(strict=True) == path and load_contract(path)["portfolio_id"] == portfolio
+            and path.parent.stat().st_uid == os.getuid() and stat.S_IMODE(path.parent.stat().st_mode)==0o700)
+    return path.parent
+
+
+def observe_host(portfolio, label, now):
+    if ENV in os.environ:
+        return attached(portfolio, label, now)
+    root = observation_directory(portfolio)
+    doc = json.loads(private_file(root/"quant-read-scheduler.json",0o600).read_bytes())
+    require(doc["portfolio"] == portfolio and doc["reader"] == DOMAIN and doc["instance"] == "READ_ONLY"
+            and type(doc["at"]) is int and 0 <= now-doc["at"] < 120_000 and label in doc["registered"])
+    return doc
+
+
 def cycle(portfolio,label,result):
     """Only the original owner job may report its own execution result."""
-    if ENV not in os.environ:
+    if ENV not in os.environ and os.environ.get("WEALTHPILOT_QUANT_CHAT") != "read":
         return
     try:
         from .s2_heartbeat import write_file
         require(label in {"M6","EARN"})
         if not isinstance(result,str) or not re.fullmatch("[A-Z0-9_]{1,64}",result):
             result="UNKNOWN"
-        write_file(directory()/("cycle-"+label+".json"),
+        write_file(observation_directory(portfolio)/("cycle-"+label+".json"),
                    dict(portfolio=portfolio,at=int(time.time()*1000),result=result))
     except Exception:
         pass  # Readback loss cannot stall trading or claim recovery.
@@ -262,9 +286,12 @@ def register_receipt(scheduler,portfolio):
                 current=scheduler.get_job(job)
                 if current is not None and current.next_run_time:
                     registered[label]=current.next_run_time.isoformat()
-            folder=directory()
-            write_file(folder/"scheduler.json",dict(portfolio=portfolio,at=int(time.time()*1000),
-                       registered=registered,reader=DOMAIN,instance=_owner(folder,portfolio)[0]["instance"]))
+            folder=observation_directory(portfolio)
+            installed = ENV in os.environ
+            instance = _owner(folder,portfolio)[0]["instance"] if installed else "READ_ONLY"
+            name = "scheduler.json" if installed else "quant-read-scheduler.json"
+            write_file(folder/name,dict(portfolio=portfolio,at=int(time.time()*1000),
+                       registered=registered,reader=DOMAIN,instance=instance))
         except Exception:
             pass  # Observation expires. No control or trading effect.
     scheduler.add_job(attest,"interval",id="quant_gate_receipt",seconds=60,

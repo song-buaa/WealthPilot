@@ -349,3 +349,40 @@ def test_calendar_receipt_failed_delivery_only_once(controls):
     receipt=(controls[0]/review.RECEIPT).read_text()
     assert len(count)==1 and "synthetic token" not in receipt
     assert json.loads(receipt)["delivery"]=="UNVERIFIED"
+
+
+def test_private_read_mode_has_receipts_not_operational_authority(tmp_path, monkeypatch):
+    from app import shared_sqlite
+    from datetime import datetime
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    contract = root/"contract.json"
+    contract.write_text("{}")
+    monkeypatch.setattr(shared_sqlite, "load_contract", lambda p: {"portfolio_id":7})
+    monkeypatch.delenv(ops.ENV,raising=False)
+    monkeypatch.setenv("WEALTHPILOT_SQLITE_CONTRACT",str(contract))
+    monkeypatch.setenv("WEALTHPILOT_QUANT_CHAT","read")
+    assert ops.directory() is None and ops.operations(7)==ops.DEFAULT
+    assert chat.directory_state(7)["write_scope"]==[]
+    engine=Mock()
+    engine.get_job.return_value=SimpleNamespace(next_run_time=datetime.now(timezone.utc))
+    review.register_monthly(engine,7)
+    ops.register_receipt(engine,7)
+    assert engine.add_job.call_count==2
+    job,beat=engine.add_job.call_args_list
+    assert (job.kwargs["day"],job.kwargs["hour"],job.kwargs["minute"])==(1,9,30)
+    beat.args[0]()
+    current=int(__import__("time").time()*1000)
+    assert chat.service_receipt(7,"M6",current)["registered"] is True
+    assert chat.service_receipt(8,"M6",current)["registered"] is None
+    assert chat.service_receipt(7,"ASTAR",current+150000)["registered"] is None
+    ops.cycle(7,"M6","M6_TARGET_ZERO_ALREADY_FLAT_EARN_UNRESOLVED")
+    assert chat.cycle_receipt(7,"M6")["result"].endswith("EARN_UNRESOLVED")
+    assert not list(root.glob("runtime-*")) and not (root/"owner.json").exists()
+    sender=Mock()
+    review.monthly_review(7,reader=lambda *a:dict(result="WITHIN"),sender=sender)
+    assert json.loads((root/review.RECEIPT).read_bytes())["delivery"]=="NONE"
+    sender.assert_not_called()
+    root.chmod(0o755)
+    assert chat.service_receipt(7,"GLDM",current)["registered"] is None
+    assert ops.directory() is None and ops.operations(7)==ops.DEFAULT

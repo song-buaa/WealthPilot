@@ -147,6 +147,8 @@ def read_ledger(session, portfolio, account):
             if [x["portfolio_id"],x["account"]]==[portfolio,account]:
                 f=m6_signal_job.read_frozen(session,portfolio,account,x["opportunity"])
                 return dict(opportunity=f.opportunity,as_of=ms(f.signal_at),trend_long=f.long,
+                            target_btc_weight="0" if f.long is False else UNKNOWN,
+                            execution_basis="冻结信号只给目标，资金待核不解锁，执行以当窗回执为准",
                             close_usdt=money(f.close),ma10_usdt=money(f.ma10),expired=time.time()*1000>=f.expires_at)
     def orders():
         output=[]
@@ -290,7 +292,7 @@ def status(config, *, clock=time.time):
         except Exception:
             journal={}
     heartbeat=safe(lambda:pulse(root,now)) if root and evidence["ASTAR"]["authorized"] else None
-    review=safe(lambda:json.loads(private_file(ops.directory()/RECEIPT,0o600).read_bytes()))
+    review=safe(lambda:json.loads(private_file(ops.observation_directory(portfolio)/RECEIPT,0o600).read_bytes()))
     if review and (not isinstance(review,dict) or review.get("portfolio")!=portfolio):
         review=None
     default = ops.DEFAULT if state else dict(m6_buy=None,astar_entry=None,earn_subscribe=None,
@@ -367,14 +369,14 @@ def status(config, *, clock=time.time):
 
 def service_receipt(portfolio,label,at):
     def observed():
-        a=ops.attached(portfolio,label,at)
+        a=ops.observe_host(portfolio,label,at)
         return dict(observed=ms(a["at"]),registered=label in a["registered"],
                     next_fire=a["registered"].get(label),source="original_scheduler")
     return safe(observed,dict(registered=None,source="NO_FRESH_HOST_RECEIPT"))
 
 
 def cycle_receipt(portfolio,label):
-    folder=ops.directory()
+    folder=ops.observation_directory(portfolio)
     doc=json.loads(private_file(folder/("cycle-"+label+".json"),0o600).read_bytes())
     ops.require(doc["portfolio"]==portfolio)
     return {k:doc[k] for k in ("at","result")}
