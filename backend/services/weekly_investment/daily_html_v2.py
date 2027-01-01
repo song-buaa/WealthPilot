@@ -228,7 +228,7 @@ def wealth(document, cutoff):
             liability += '<aside>登记明细与汇总未勾稽，缺项不能按零处理。</aside>'
         ordinary = c.get("ordinary_investable_cny_minor")
         basis = "登记流动资产按同次冻结政策投影，排除住房公积金和独立养老。" if ordinary is not None else (p.get("denominator_gap") or "同次冻结的范围、持仓去重或估值证据待核。")
-        asset += '<h3>普通可投资资产（正式）</h3><p>' + e(money(ordinary, minor=True) if ordinary is not None else "UNKNOWN") + ' · ' + e(basis) + '</p>'
+        asset += '<h3>普通可投资资产（严格资格）</h3><p>' + e(money(ordinary, minor=True) if ordinary is not None else "UNKNOWN") + ' · ' + e(basis) + '</p>'
         if "reference_amount_cny_minor" in p:
             asset += _liquid_reference(p)
         if ordinary is None and p.get("denominator_issues"):
@@ -242,7 +242,9 @@ def wealth(document, cutoff):
             asset += table(("原币", "余额", "兑人民币汇率", "汇率日期", "取价时间"), [
                 (currency, value, rate or "UNKNOWN", day or "UNKNOWN", fetched or "UNKNOWN")
                 for currency, value, rate, day, fetched in p["bank_fx"]])
-        if p.get("annual_revision") == 1:
+        if p.get("annual_revision") == 2 and p.get("investment_anchor_revision") == 1:
+            overview += '<p>年度财富修订 2 · 投资锚点仍为第 1 版。12 月期末与次年期初共享同一边界，保留原稿。</p>'
+        elif p.get("annual_revision") == 1:
             overview += '<p>年度首版 U1 · 修订 ' + e(p["annual_revision"]) + ' · 日界估计仅供核验，缺证保留 UNKNOWN。</p>'
         else:
             overview += '<aside>年度首版绑定缺证，日界金额与普通可投资分母保留 UNKNOWN。</aside>'
@@ -267,6 +269,8 @@ def wealth(document, cutoff):
         pr.extend(f'<tr class="child"><td>{e(label)}</td><td>{e(money(value,minor=True))}</td></tr>' for label,value in items)
     pr.append(f'<tr class="total"><td>三支柱合计</td><td>{e(money(pension_total,minor=True))}</td></tr>')
     pension_html+='<div class="tablewrap"><table class="pension-table"><thead><tr><th>支柱及项目</th><th>登记金额</th></tr></thead><tbody>'+''.join(pr)+'</tbody></table></div><p>养老登记权益独立列示，不计入核心净资产或普通可投资资产；累计保费不等于保单现金价值。</p>'
+    if p.get("late_pension_cny_minor"):
+        pension_html += '<p>第一支柱含经本人确认的日界后补登 ' + e(money(p["late_pension_cny_minor"],minor=True)) + '。按上年末个人账户余额登记，本次不另计利息。补登不列当期收入或投资收益。</p>'
     if "boundary_items" in p:
         pension_html += '<p>基本养老按原历史登记日期列示。三支柱登记金额只供核对，扩展参考仅加独立养老权益一次。</p>'
     points=chart_rows(p,"核心净资产观察趋势") or chart_rows(p,"净资产趋势")
@@ -360,7 +364,7 @@ def investment(document, cutoff):
     account=table(("账户","净收益",rate_title),rows,cls="account-table")
     if account.startswith('<div class="tablewrap">'):account=account[len('<div class="tablewrap">'):-len("</div>")]
     if cash_basis:
-        account+='<p class="note">招行跨余额校准，日常现金管理利息按零估算，实际本金流及 Modified Dietz 待核。其他账户按原口径展示。</p>'
+        account+='<p class="note">招商银行跨余额校准，日常现金管理利息按零估算，实际本金流及 Modified Dietz 待核。其他账户按原口径展示。</p>'
     if qualified:
         account+='<p class="note">账户净收益与 Modified Dietz 收益率'+("均为条件估算。" if all((ac.get(k,{}).get("conditional_estimate") or {}).get("performance",{}).get("net_investment_gain",{}).get("status")=="ESTIMATED" for k in ACCOUNTS) else "按各账户已核资格展示。")+'六账户净收益合计 '+e(money(a.get("account_gain_sum"),signed=True))+'，组合层配对内部调拨后的人民币折算口径差为 '+e(money(a.get("account_to_portfolio_translation_difference"),signed=True))+'。</p>'
     else:
@@ -491,7 +495,7 @@ def investment(document, cutoff):
         missing_names=[ACCOUNTS.get(key,key) for key,row in ac.items()
                        if row.get("reason") and not (key in by_source and by_source[key].cash_approximation)]
         if cash_basis:
-            quality_note+="招行本金流待核，校准差额不列为收益、消费或外部入金。"
+            quality_note+="招商银行本金流待核，校准差额不列为收益、消费或外部入金。"
         if missing_names:quality_note+="当日期间收益缺证："+ "、".join(missing_names)+"。"
     spot = ac.get("BINANCE_SPOT", {})
     if (spot.get("flexible_reference") or {}).get("quantity_bridge") == "RECONCILED_CONDITIONAL_SCOPE":

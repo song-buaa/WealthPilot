@@ -4,14 +4,14 @@ These disclosures cannot prove cash-flow coverage or explain a residual.
 """
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, ROUND_HALF_EVEN
+from decimal import Decimal
 from pathlib import Path
 
 from backend.services.weekly_investment.daily_html import ACCOUNTS
 from backend.services.weekly_investment.account_summary import CENT
 from .render import minor, _money
 
-REFERENCE_LABELS = {**ACCOUNTS, "BINANCE_SPOT": "币安（登记钱包）", "CMB_CHAOCHAOBAO": "招商银行朝朝宝", "HSBC_ONE": "汇丰 One"}
+REFERENCE_LABELS = {**ACCOUNTS, "BINANCE_SPOT": "Binance（登记钱包）", "CMB_CHAOCHAOBAO": "招商银行朝朝宝", "HSBC_ONE": "汇丰 One"}
 
 
 # Source-specific observations; never added together or posted to net worth.
@@ -158,7 +158,7 @@ def attribution_lines(data):
     for code, title in (("in", "入账"), ("out", "扣款")):
         row = (data.get("bank_notices") or {}).get(code)
         if row:
-            lines.append(f"招行通知{title} {_money(row['amount'])}（{row['count']} 笔）。"
+            lines.append(f"招商银行通知{title} {_money(row['amount'])}（{row['count']} 笔）。"
                          "同一通知按确认锚去重。对手方和用途待核，单列核对，不并入下列小计。")
     for code, title in FLOW_LABELS.items():
         row = observations.get(code)
@@ -167,7 +167,7 @@ def attribution_lines(data):
         lines.append(f"账户条件净收益小计：{_money(data['conditional_gain'])}，金额覆盖 {data['covered']}/6，"
                      f"金额与收益率双覆盖 {data['paired']}/6。")
     if data.get("cash_approximation"):
-        lines.append("招行日常现金管理按零收益近似。余额校准未计入本金或净收益。")
+        lines.append("招商银行日常现金管理按零收益近似。余额校准未计入本金或净收益。")
     lines += [f"正式组合投资收益：{_money(data.get('formal_gain'))}。",
               "自有账户划转和余额校准不列收支。信用卡还款与已核贷款偿还单列，不再算消费；"
               "尚未拆分的本息和费用不相加。账户条件收益只供核对，不能抵减家庭支出，净资产差不用于反推收入。"]

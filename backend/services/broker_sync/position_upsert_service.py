@@ -109,20 +109,30 @@ def _snapshot_classification(
 def _closed_wallet_zero(meta, symbol, security_type):
     """Endpoint coverage is not a security type. Retire only an attested zero."""
     book = meta.get("binance_valuation") or {}
-    if (meta.get("source") != "binance_spot_account" or meta.get("complete") is not True
+    if (not isinstance(book, dict) or not isinstance(book.get("assets"), dict)
+            or meta.get("source") != "binance_spot_account" or meta.get("complete") is not True
             or meta.get("unvalued_assets") != [] or meta.get("outside_scope") != []
             or book.get("scope_completeness") != "REGISTERED_WALLETS_RECONCILED"
             or book.get("status") != "RECONCILED" or book.get("price_complete") is not True
             or book.get("positions_counted_once") is not True
-            or security_type != "SPOT_ASSET" or not symbol or not symbol.endswith(":CRYPTO")):
+            or security_type != "SPOT_ASSET" or not isinstance(symbol, str) or not symbol.endswith(":CRYPTO")):
         return False
     asset = symbol.removesuffix(":CRYPTO")
-    inventory = [r for r in meta.get("balance_inventory", []) if r.get("asset") in (asset, "LD"+asset)]
+    ledger = meta.get("balance_inventory")
+    if (not asset.isalnum() or not asset.isascii() or not isinstance(ledger, list)
+            or not all(isinstance(r, dict) and r.get("asset") for r in ledger)
+            or not isinstance(meta.get("wallet_flexible_positions", {}), dict)):
+        return False
+    inventory = [r for r in ledger if r["asset"] in (asset, "LD" + asset)]
     if (asset in book["assets"] or asset in meta.get("wallet_flexible_positions", {})
             or len(inventory) != 1 or inventory[0]["asset"] != asset):
         return False
     from decimal import Decimal
-    return all(Decimal(inventory[0][field]) == 0 for field in ("quantity", "free", "locked"))
+    try:
+        return all(isinstance(inventory[0].get(field), str) and Decimal(inventory[0][field]) == 0
+                   for field in ("quantity", "free", "locked"))
+    except ArithmeticError:
+        return False
 
 
 class PositionUpsertService:
