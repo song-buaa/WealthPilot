@@ -48,6 +48,11 @@ def prefund_view(session, portfolio_id, account):
     """S2 reserved principal only. M6 still sees ACCEPTED and cannot redispatch."""
     prior, rewards, product, pending = m6_earn.journal(session, portfolio_id, account)
     if pending is None:
+        from .m6_earn_history import bridge_receipt
+        if bridge_receipt(session, [portfolio_id, account]):
+            # Keep the original gross presentation: the manual redemption is
+            # independently verified and subtracted once downstream.
+            return PrincipalView(prior, rewards, product, number(_receipt()["spot_withheld"]), _PIN)
         return PrincipalView(prior, rewards, product, Decimal(0), None)
     proof = _receipt()
     if not proof or proof["schema"] != "wp.s2.single-principal.v1":

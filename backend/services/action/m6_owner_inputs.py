@@ -258,7 +258,7 @@ def evidence_reader(factory, portfolio_id, account, signal, authority, inventory
 
 def read_capital(factory, portfolio_id, account, service, receipt, authority, inventory, *, initialize=False):
     """Original owner cash bridge, with confirmed Earn principal kept outside Spot free."""
-    from .m6_earn import journal
+    from .m6_earn import journal, has_archive
     balances={row["asset"]:row for row in receipt["balance_inventory"]}
     cash,btc=balances["USDT"],balances["BTC"]
     if receipt["orders"] or number(cash["locked"]) or inventory["allocated_btc"]>number(btc["free"]):
@@ -267,9 +267,12 @@ def read_capital(factory, portfolio_id, account, service, receipt, authority, in
     with factory() as session:
         saved=_opening(session,portfolio_id,account)
         earn_principal, spot_rewards, journal_product, pending = journal(session,portfolio_id,account)
-
+        archived = has_archive(session, portfolio_id, account)
     if pending:
         raise ValueError("M6_EARN_SETTLEMENT_PENDING")
+    if archived:
+        from .m6_split_cash import read
+        return read(factory, [portfolio_id, account], service, receipt, inventory)
     prefund_proofs = read_prefund_proofs(portfolio_id, account)
     if not saved:
         if prefund_proofs or not initialize:

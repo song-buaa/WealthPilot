@@ -223,6 +223,12 @@ def journal(session, portfolio_id, account):
     return principal, spot_rewards, next(iter(products), None), next(iter(pending), None)
 
 
+def has_archive(session, portfolio_id, account):
+    from .m6_earn_history import bridge_receipt
+
+    return bridge_receipt(session, [portfolio_id, account]) is not None
+
+
 def trial_state(session, portfolio_id, account, opportunity):
     """Identify the approved test round from its terminal immutable receipts."""
     settled = set()

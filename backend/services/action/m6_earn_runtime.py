@@ -114,6 +114,10 @@ def recover_pending(factory, portfolio_id, account, service, capture, *, now):
         return False
     transfer = Transfer(**pending["transfer"])
     subscribe = transfer.operation == "subscribe"
+    if subscribe:
+        from .m6_earn_history import recover
+        if recover(factory, pending, service, now):
+            return True
     key = "purchaseId" if subscribe else "redeemId"
     start = opening["observed_at"]
     if not start <= now < start+30*86400*1000:
@@ -177,6 +181,11 @@ def idle_tick(factory, portfolio_id, account, *, clock=clock_ms):
     if product_read != config["product"] or product not in (None,product_read):
         raise ValueError("M6_EARN_PRODUCT_UNQUALIFIED")
     if receipt["orders"]:
+        from .m6_earn import has_archive
+        with factory() as session:
+            if has_archive(session, portfolio_id, account):
+                return "EARN_SPOT_RESERVED"
+    if receipt["orders"]:
         # This branch does not create an original M6 opening beside live orders.
         # The separate PO-approved readback fixes the pre-trade allocation.
         if owned["trade_count"] or owned["allocated_btc"]:
@@ -192,6 +201,12 @@ def idle_tick(factory, portfolio_id, account, *, clock=clock_ms):
     else:
         receipt, equity_cash, _, proof = read_capital(factory,portfolio_id,account,service,receipt,config["spot"],owned,initialize=True)
         before = wallet(service.client,receipt,product_read)
+        if "m6_owned_spot" in receipt:
+            if (number(receipt["m6_earn_principal"]) != equity_cash - number(receipt["m6_owned_spot"])
+                    or number(before["spot_free"]) != number(next(
+                        r["free"] for r in receipt["balance_inventory"] if r["asset"] == "USDT"))):
+                raise ValueError("M6_BRIDGE_CHANGED")
+            principal = number(receipt["m6_earn_principal"])
     actual = number(before["earn_total"])
     if actual < principal or (product is None and actual):
         raise ValueError("M6_EARN_PRINCIPAL_UNQUALIFIED")
@@ -201,7 +216,8 @@ def idle_tick(factory, portfolio_id, account, *, clock=clock_ms):
         quote, limits, _, _ = quote_and_limits(service.client,policy_ref=config["policy_ref"],equity=equity_cash,clock=clock)
         reserve = max(number(config["spot_reserve"]),number(quote.min_notional)*(1+number(limits.max_fee_rate)))
         cap = min(number(config["max_transfer"]),max(Decimal(0),number(config["max_principal"])-principal))
-    amount = idle_subscription(band_open=True,spot_free=before["spot_free"],owned_settled=before["spot_free"],
+    amount = idle_subscription(band_open=True,spot_free=before["spot_free"],
+        owned_settled=receipt.get("m6_owned_spot", before["spot_free"]),
         reserve=reserve,venue_minimum=minimum,quota=quota,
         cap=cap)
     amount = amount.quantize(UNIT,rounding=ROUND_DOWN)
@@ -287,11 +303,14 @@ def projected_buy(signal, evidence, result, now):
                             now=now, s2_prefunded=prefunded_cash(events, as_of=now))
     if target["signal"] is None:
         return None
-    projected = replace(snapshot,account_free_usdt=str(number(snapshot.account_free_usdt)+principal))
+    free = number(evidence["account_receipt"].get("m6_owned_spot", snapshot.account_free_usdt))
+    if free > number(snapshot.account_free_usdt):
+        raise ValueError("M6_EARN_CASH_CONFLICT")
+    projected = replace(snapshot,account_free_usdt=str(free+principal))
     intent = calculate_intent(target["signal"],projected,evidence["quote"],bounded,now,reserve_sell_fee=True)["intent"]
     if not intent or intent["side"] != "BUY":
         return None
-    gap = (number(intent["reserve_usdt"])-number(snapshot.account_free_usdt)).quantize(UNIT,rounding=ROUND_CEILING)
+    gap = (number(intent["reserve_usdt"])-free).quantize(UNIT,rounding=ROUND_CEILING)
     return gap if gap > 0 else None
 
 
@@ -313,6 +332,9 @@ def redeem_for_buy(factory, portfolio_id, account, signal, evidence, result, *, 
         principal,_,product,pending = journal(session,portfolio_id,account)
     if pending:
         return "EARN_RECONCILIATION_PENDING"
+    if "m6_owned_spot" in evidence.get("account_receipt", {}):
+        from .m6_split_cash import verified_principal
+        principal = verified_principal(factory, [portfolio_id,account], principal, evidence["account_receipt"])
     if service.account_id != account or product != config["product"]:
         raise ValueError("M6_EARN_OWNER_MISMATCH")
     before = wallet(service.client,capture_spot_account(service),product)

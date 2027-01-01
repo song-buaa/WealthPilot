@@ -130,6 +130,9 @@ def execute_once(factory, portfolio_id, account, *, evidence_reader, adapter_fac
     intent = result.get("intent")
     if intent is None:
         return result["reason"]
+    if (intent["side"] == "BUY" and "m6_owned_spot" in evidence.get("account_receipt", {})
+            and number(intent["reserve_usdt"]) > number(evidence["account_receipt"]["m6_owned_spot"])):
+        return "M6_STRATEGY_SPOT_INSUFFICIENT"
     if (intent["client_id"] != client_id
             or not matches(authority_reader(portfolio_id, account, now_ms=now), intent, now=now)
             or not result.get("risk_result") or not result["risk_result"].passed):
