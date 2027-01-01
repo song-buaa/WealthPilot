@@ -108,6 +108,9 @@ def execute_once(factory, portfolio_id, account, *, evidence_reader, adapter_fac
     if opportunity_now(now) != opportunity:
         return "OUTSIDE_M6_WINDOW"
     result = prepare_monthly_policy(portfolio_id, signal, now=now, **evidence)
+    from .quant_ops import accepts
+    if (result.get("intent") or {}).get("side") == "BUY" and not accepts(portfolio_id, "m6_buy"):
+        return "M6_BUY_PAUSED"
     if fund_buy is not None and number(evidence.get("account_receipt", {}).get("m6_earn_principal", 0)):
         funding = fund_buy(signal, evidence, result)
         if funding is not None:
@@ -130,9 +133,11 @@ def execute_once(factory, portfolio_id, account, *, evidence_reader, adapter_fac
     intent = result.get("intent")
     if intent is None:
         return result["reason"]
-    if (intent["side"] == "BUY" and "m6_owned_spot" in evidence.get("account_receipt", {})
+    if (intent.get("side") == "BUY" and "m6_owned_spot" in evidence.get("account_receipt", {})
             and number(intent["reserve_usdt"]) > number(evidence["account_receipt"]["m6_owned_spot"])):
         return "M6_STRATEGY_SPOT_INSUFFICIENT"
+    if intent.get("side") == "BUY" and not accepts(portfolio_id, "m6_buy"):
+        return "M6_BUY_PAUSED"
     if (intent["client_id"] != client_id
             or not matches(authority_reader(portfolio_id, account, now_ms=now), intent, now=now)
             or not result.get("risk_result") or not result["risk_result"].passed):
@@ -191,8 +196,12 @@ def register_scheduler(scheduler, factory, portfolio_id):
             state = execute_once(factory,portfolio_id,account,
                 evidence_reader=partial(evidence_reader,factory,warm_earn=lambda: earn_recovery(account)),
                 adapter_factory=create_runtime_adapter,fund_buy=partial(redeem_for_buy,factory,portfolio_id,account))
+            from .quant_ops import cycle
+            cycle(portfolio_id,"M6",state)
             logger.info("M6 monthly execution: %s",state)
         except (ValueError, OSError, TypeError, KeyError, ArithmeticError):
+            from .quant_ops import cycle
+            cycle(portfolio_id,"M6","CHECK_FAILED")
             logger.warning("M6 monthly execution refused or reconciliation required")
 
     def earn_recovery(account):
@@ -211,8 +220,13 @@ def register_scheduler(scheduler, factory, portfolio_id):
         account = configured_account()
         if account:
             try:
-                logger.info("M6 Earn idle: %s",idle_tick(factory,portfolio_id,account))
+                from .quant_ops import cycle
+                state=idle_tick(factory,portfolio_id,account)
+                cycle(portfolio_id,"EARN",state)
+                logger.info("M6 Earn idle: %s",state)
             except (ValueError,OSError,TypeError,KeyError,ArithmeticError):
+                from .quant_ops import cycle
+                cycle(portfolio_id,"EARN","CHECK_FAILED")
                 logger.warning("M6 Earn idle refused or reconciliation required")
 
     def recovery():

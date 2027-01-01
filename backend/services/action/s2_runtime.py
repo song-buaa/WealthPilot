@@ -115,7 +115,10 @@ def prepare_batch(factory, owner, plans, *, now, authority, venue, occupied, pri
         return "APPROVED_AFTER_SIGNAL", []
     cash = cash if limit is None else min(cash, number(limit, positive=True))
     if manual:
-        cash = min(cash, MANUAL_PREFUND_CAP)
+        from .quant_ops import accepts, operational_limit
+        if not accepts(owner[0], "astar_entry"):
+            return "PAUSED_RECOVERY_ONLY", []
+        cash = operational_limit(owner[0], min(cash, MANUAL_PREFUND_CAP))
     result=select([p for p in plans if p.sample_id not in used],now=now,principal=principal,
                   eligible_cash=cash,
                   occupied=occupied,venue=venue,
