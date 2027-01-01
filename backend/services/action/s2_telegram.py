@@ -282,6 +282,13 @@ def summarize(batch, now, stale):
         order="开仓已成交，保护未确认；系统只查询，不补发。"
         risk="价格上涨仍会扩大亏损；新增风险已阻断。"
         action="请本人立即处理该笔持仓风险，勿重复下单。"
+    elif (protection and view.get("external_pair") and set(view["external_pair"]) == set(view.get("stops",()))
+          and positions <= set(view["external_pair"])):
+        title = "已见外部止损止盈，自动保护仍待对账"
+        facts = ["、".join(view["external_pair"])+" 最近核查两张条件单均覆盖空仓全量，触发价与原计划一致。"]
+        order = "系统未接管外部委托，原请求只查询。"
+        risk = "新增风险仍阻断，仓位或委托变化需重新核对。"
+        action = "请勿重复挂单。"
     elif protection and view.get("flat") and set(view["flat"])==set(view.get("stops",())) and positions <= set(view["flat"]):
         title="外部平空成交已核，保护原请求仍待对账"
         facts=["、".join(view["flat"])+" 原空头已由外部成交抵清，最新核查未见持仓及挂单。"]
@@ -311,7 +318,7 @@ def context(data):
             return []
         return [name for name in stops if type(readings.get(name)) is dict
                 and readings[name].get("value")==value]
-    return dict(exposed=assets("EXPOSED"),flat=assets("EXTERNAL_FLAT"),
+    return dict(exposed=assets("EXPOSED"),external_pair=assets("EXTERNAL_PAIR"),flat=assets("EXTERNAL_FLAT"),
                 active=set(data.get("incidents", {})) & TITLES.keys(),stops=stops,
                 pending="ENTRY_UNRESOLVED" in data.get("incidents", {}))
 

@@ -207,3 +207,91 @@ def test_reserved_stop_remains_single_when_local_qualification_is_late(factory, 
     assert sum(method == "POST" for method, _ in routes) == (0 if elapsed else 1)
     if not elapsed:
         assert routes[1:3] == [("POST", ALGO), ("GET", ALGO)]
+
+
+@pytest.mark.parametrize("action", ["STOP", "TAKE", "EXIT", "CANCEL_ENTRY", "CANCEL_PROTECTION"])
+@pytest.mark.parametrize("delay", [1, 1018, 2001])
+def test_recovery_reservation_spans_clock_tick(factory, action, delay):
+    """No outbound route. Exercise the actual two-pass proof and durable reservation."""
+    from backend.services.action.s2_private_evidence import ManualEvidence
+    from backend.services.action.spot_sizing import fingerprint
+    from backend.services.action.s2_astar import MANUAL_PREFUND
+
+    cfg = SimpleNamespace(https_connect_port=443, api_key="offline", api_secret="offline", account_id=OWNER[1])
+    native = S2NativeExecution(cfg, lambda: NOW, transport=None)
+    at = [NOW]
+    pending = [None]
+    calls = []
+    leg = plan() | dict(sample_id="c"*64, funding_mode=MANUAL_PREFUND, sequence=1)
+    if action != "CANCEL_ENTRY":
+        leg.update(remaining_short=leg["qty"])
+    if action.startswith("CANCEL"):
+        target = "STOP" if action == "CANCEL_PROTECTION" else "ENTRY"
+        origin = claim(factory, OWNER, leg | dict(quantity=leg["qty"], remaining_short="0", sequence=0),
+                       target, now=NOW, recheck=lambda: True)
+        observe_result(factory, OWNER, origin["key"], client_id=origin["client_id"], state="ACCEPTED",
+                       native_ref="91", proof=dict(client_id=origin["client_id"], native_ref="91"))
+        with factory() as session:
+            leg = leg | dict(cancel_of=ledger(session, OWNER)[origin["key"]], sequence=2)
+    def proof(owner, intent, op, when):
+        if not calls:
+            at[0] += delay
+            when = at[0]
+        calls.append(when)
+        with factory() as session:
+            rows = ledger(session, owner)
+        try:
+            pending[0] = ManualEvidence.recheck(rows,owner,fingerprint(intent),op,when,NOW,pending[0])
+            return True
+        except ValueError:
+            return False
+
+    routed = []
+    def fake(cfg, method, path, *args):
+        if path.endswith("/time"):
+            return 200, {}, json.dumps({"serverTime": at[0]})
+        routed.append(method)
+        raise ConnectionError("offline simulated lost response")
+    native.clock = lambda: at[0]
+    native.transport = fake
+    assert native.execute_once(factory, OWNER, leg, action, qualify=proof) == "QUERY_ONLY_ALERT"
+    assert routed == ([] if delay > 2000 else ["DELETE" if action.startswith("CANCEL") else "POST"])
+    assert native.execute_once(factory, OWNER, leg, action, qualify=proof) == "QUERY_ONLY"
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("fault", ["ok", "size", "side", "type", "symbol", "price", "owner", "role",
+                                    "duplicate", "triggered", "wrong_clock", "extra", "open", "basis"])
+def test_external_pair_is_evidence_only(factory, fixture, fault):
+    native, book, stop, pages, calls = fixture
+    intent = stop["intent"]
+    asset = intent["asset"]
+    symbol = asset+"USDT"
+    pos = dict(symbol=symbol, positionSide="SHORT", positionAmt="-"+intent["qty"])
+    pages[ACCOUNT]["positions"] = [pos]
+    pages["/fapi/v3/positionRisk"] = [pos]
+    legs = pages[CONDITIONAL] = [
+        dict(symbol=symbol, positionSide="SHORT", side="BUY", quantity=intent["qty"], algoId=i,
+             clientAlgoId="external-"+str(i), algoStatus="NEW", algoType="CONDITIONAL",
+             orderType=kind, workingType="CONTRACT_PRICE", priceProtect=True, closePosition=False,
+             reduceOnly=True, actualOrderId="", actualQty="0.0", triggerTime=0,
+             triggerPrice=intent[target], createTime=NOW+25_000)
+        for i,kind,target in [(1,"STOP_MARKET","stop"), (2,"TAKE_PROFIT_MARKET","take")]]
+    faults = dict(size=dict(quantity="0.01"), side=dict(side="SELL"), type=dict(orderType="STOP"),
+                  symbol=dict(symbol="OTHER"), price=dict(triggerPrice="1.111"),
+                  owner=dict(clientAlgoId=stop["client_id"]), role=dict(reduceOnly=False),
+                  duplicate=dict(algoId=2), triggered=dict(triggerTime=NOW),
+                  wrong_clock=dict(createTime=NOW), basis=dict(workingType="MARK_PRICE"))
+    legs[0].update(faults.get(fault, {}))
+    if fault == "extra":
+        legs.append(dict(legs[0]))
+    if fault == "open":
+        pages[REGULAR] = [{}]
+    if fault == "ok":
+        assert exposure(native,book,OWNER,stop) == "EXTERNAL_PAIR"
+    else:
+        with pytest.raises(ValueError):
+            exposure(native,book,OWNER,stop)
+    with factory() as session:
+        assert ledger(session,OWNER) == book
+    assert calls and all(method == "GET" for method,_ in calls)

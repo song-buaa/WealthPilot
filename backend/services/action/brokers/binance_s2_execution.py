@@ -7,7 +7,7 @@ from urllib.parse import urlencode
 
 from backend.services.broker_sync.binance.client import connect_usdm_transport
 from ..s2_entry_recovery import ERRORS, REFUSED, NativeReadError, dispatch, reconcile, finish
-from ..s2_execution import TERMINAL, claim, ledger, observe_result
+from ..s2_execution import RECOVERY, TERMINAL, claim, ledger, observe_result
 from ..s2_runtime import command
 from ..spot_sizing import number
 
@@ -270,8 +270,9 @@ class S2NativeExecution:
             ) is True
 
         fenced = action == "ENTRY" and intent.get("funding_mode") == "MANUAL_PREFUND"
+        stamp_after_proof = fenced or action in RECOVERY
         row = claim(factory, owner, intent, action, now=self.clock(), recheck=authorize,
-                    _fenced=fenced, reservation_clock=self.clock if fenced else None)
+                    _fenced=fenced, reservation_clock=self.clock if stamp_after_proof else None)
         if row is None:
             return "QUERY_ONLY"
         method, path, params = command(row)

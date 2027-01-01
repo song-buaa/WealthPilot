@@ -30,6 +30,28 @@ def check_parent(row, parent):
             and parent.get("algoStatus") in {"NEW","TRIGGERING","TRIGGERED","FINISHED","CANCELED","EXPIRED","REJECTED"})
 
 
+def _external_pair(rows, symbol, size, stop):
+    """Display evidence only. Never adopt, amend, cancel or release a claim."""
+    intent = stop["intent"]
+    require(len(rows) == 2 and size == number(intent["quantity"], positive=True)
+            and len({p["algoId"] for p in rows}) == len({p["clientAlgoId"] for p in rows}) == 2)
+    for kind, target in (("STOP_MARKET", "stop"), ("TAKE_PROFIT_MARKET", "take")):
+        matches = [p for p in rows if p["orderType"] == kind]
+        require(len(matches)==1)
+        leg = matches[0]
+        require(leg["symbol"] == symbol and leg["positionSide"] == "SHORT" and leg["side"] == "BUY"
+                and leg["algoStatus"] == "NEW" and leg["algoType"] == "CONDITIONAL"
+                and type(leg["algoId"]) is int and leg["algoId"] > 0
+                and type(leg["clientAlgoId"]) is str and leg["clientAlgoId"]
+                and not leg["clientAlgoId"].startswith("s2-")
+                and leg["workingType"] == "CONTRACT_PRICE" and type(leg["priceProtect"]) is bool
+                and leg["reduceOnly"] is True and leg["closePosition"] is False
+                and leg["actualOrderId"] in (None, "") and number(leg["actualQty"]) == 0
+                and leg["triggerTime"] == 0 and leg["createTime"] >= stop["claimed_at"]
+                and number(leg["triggerPrice"], positive=True) == number(intent[target], positive=True)
+                and number(leg["quantity"], positive=True) == size)
+
+
 def exposure(client, book, owner, stop):
     """Supplementary observation only. Two-sided fills cannot prove non-dispatch."""
     _bound(stop, owner, "STOP")
@@ -60,12 +82,17 @@ def exposure(client, book, owner, stop):
             return -sum((v for k,v in levels),Decimal(0))
         quantity = amount(account["positions"])
         require(amount(risks)==quantity and all(p["symbol"]==symbol for p in risks))
-        require(_page(client, REGULAR, dict(symbol=symbol)) == [] and
-                _page(client, CONDITIONAL, dict(symbol=symbol)) == [])
+        require(_page(client, REGULAR, dict(symbol=symbol)) == [])
+        parents = _page(client, CONDITIONAL, dict(symbol=symbol))
+        if parents:
+            _external_pair(parents, symbol, quantity, stop)
+            return "EXTERNAL_PAIR"
         return quantity
 
     pos = cut()
     require(0 <= client.clock()-start <= 10_000)
+    if pos == "EXTERNAL_PAIR":
+        return pos
     if pos:
         return "EXPOSED"
     params = dict(symbol=symbol,startTime=root["claimed_at"]-10_000,endTime=client.clock(),limit=1000)

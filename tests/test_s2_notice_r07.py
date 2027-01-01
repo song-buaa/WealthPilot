@@ -262,3 +262,15 @@ def test_nine_am_rollover_after_local_midnight():
     # The marked summary is based on a day key; no user clock input.
     assert notice.digest_date(T+60*M)==datetime.fromtimestamp((T+60*M)/1000,notice.LOCAL).date().isoformat()
     assert notice.digest_date(T+24*60*M) is None
+
+
+def test_external_pair_remains_blocked_and_coverage_loss_is_immediate():
+    state = {}
+    for ms, mode, expected in [(0,"EXPOSED","没有有效"), (1000,"EXTERNAL_PAIR","外部全量"),
+                               (2000,"UNKNOWN","尚未核实"), (3000,"EXPOSED","没有有效")]:
+        doc = view(T+ms,mode=mode)
+        lines = notice.plan(state,doc,[],T+ms)
+        assert len(lines)==1 and expected in lines[0]
+        assert not notice.classify(doc | dict(now=T+ms),[])[3]
+    stale = view(T,mode="EXTERNAL_PAIR")
+    assert "尚未核实" in notice.plan({},stale,[],T+90000)[0]
