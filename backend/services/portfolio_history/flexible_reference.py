@@ -327,7 +327,7 @@ def _observed_ledger(session, pid, native, book, period, folder, boundaries):
         point["earn"] = {a: meta["wallet_flexible_positions"][a]["rows"][0]["totalAmount"] for a in assets}
         point["inventory"] = {a: str(D(point["spot"][a])+D(point["earn"][a])) for a in assets}
         points.append(point)
-    facts = read_registered_activity(folder, book, *points)
+    facts = read_registered_activity(folder, book, *points, session, boundaries)
     if not facts:
         return None
     opening, closing = points

@@ -202,3 +202,90 @@ def test_forged_calendar_card_is_rejected_before_persistence(monkeypatch, field)
     monkeypatch.setattr(summary, "Summary", corrupt)
     with pytest.raises(ValueError, match=summary.MISMATCH):
         render("investment",DAY,doc)
+
+
+def _cross_anchor(monkeypatch, period, *, opening="100", reason=None, evidence=("old-basis",), events=()):
+    from decimal import Decimal as D
+    from types import SimpleNamespace as N
+    from backend.services.portfolio_history import decision_reference as ref
+    from backend.services.portfolio_history.period_performance_contracts import Period
+    from backend.services.portfolio_history.weekly_assets import AssetMark
+    from backend.services.portfolio_history.bank_decision_facts import _result
+    from tests.test_period_performance import cash, inputs
+
+    cmb = "CMB_CHAOCHAOBAO"
+    interval = Period(start=date.fromisoformat(period["start"]), end=date.fromisoformat(period["end"]))
+    data = inputs({"bank1": [cash(opening)]}, {"bank1": [cash(20)]}, events, start=interval.start,
+                  end=interval.end, unknown=(cmb,))
+    monkeypatch.setattr(ref, "read_period_inputs", lambda *_: data)
+    monkeypatch.setattr(ref, "bound_books", lambda *_: {})
+    monkeypatch.setattr(ref, "account_rows", lambda *a, **kw: ([], {}))
+
+    def marks(*args):
+        prior = args[4] == interval.start
+        amount = D(opening if prior else "20")
+        return {cmb: AssetMark(amount, "bank", {}, False, evidence if prior else ("new-basis",),
+                               {"CNY": amount}, {"CNY": D(1)})}
+
+    facts = _result(cmb)
+    facts["reasons"].append("CMB_SAME_ANCHOR_UNAVAILABLE")
+    facts["evidence_refs"].append("new-basis")
+    if reason:
+        facts["reasons"].append(reason)
+    monkeypatch.setattr(ref, "marks", marks)
+    monkeypatch.setattr(ref, "bank_decision_facts", lambda *a, **k: facts)
+    return ref.project(None, 1, None, N(effective_period=interval, evidence_digest="3"*64))
+
+
+def test_bound_cash_reference_covers_the_sixth_account_without_inventing_principal(monkeypatch):
+    doc = investment_document(None)
+    window = doc["metrics"]["report"]
+    ref = feed(doc["metrics"], ["1", "2", "3", "4", "5", "6"])
+    result = _cross_anchor(monkeypatch, ref["period"])
+    original = result["decision_portfolio"]
+    assert original["conditional_six_source_net_gain"]["value"] is None
+    assert original["covered_gain_subtotal"]["value"] is None
+    bank = next(a for a in result["accounts"] if a["source"] == "CMB_CHAOCHAOBAO")
+    assert bank["conditional_estimate"] is None
+    assert bank["bank_approximation"]["principal_flow"] is None
+    assert bank["bank_approximation"]["modified_dietz"] is None
+    assert bank["cash_management_reference"]["evidence_refs"] == ["new-basis", "old-basis"]
+    index = list(ACCOUNTS).index(bank["source"])
+    ref["accounts"][index] = bank
+    ref["coverage"]["conditional_account_refs"].pop(index)
+    ref["coverage"]["conditional_return_sources"].pop(index)
+    seal(ref)
+    before = digest(doc)
+    book = summary.project(window, ref["period"])
+    assert book.amounts == book.paired == 6
+    assert book.subtotal == Decimal(21-index-1)
+    row = book.lines[index]
+    assert row.cash_approximation and row.gain == row.rate == Decimal(0)
+    html = render("investment", DAY, doc).decode()
+    assert "金额覆盖 6/6" in html and "金额和收益率均可估算 6/6" in html
+    assert "零收益近似" in html and "0.00%" in html and "实际本金流" in html
+    assert "组合收益及 Modified Dietz 待核" in html
+    assert digest(doc) == before
+    from copy import deepcopy
+    for key, value in (("gain_cny", "-80"), ("assumed_rate", ".5"), ("period", {}),
+                       ("account_ref", "swapped"), ("qualification", "KNOWN"), ("evidence_refs", [])):
+        wrong = deepcopy(window)
+        frozen = wrong["decision_reference"]
+        frozen["accounts"][index]["cash_management_reference"][key] = value
+        seal(frozen)
+        with pytest.raises(ValueError, match=summary.MISMATCH):
+            summary.project(wrong, ref["period"])
+
+
+def test_cash_reference_is_not_a_missing_value_default(monkeypatch):
+    period = {"start": "2026-11-12", "end": "2026-11-13"}
+    from tests.test_period_performance import event
+    charge = event("fee", "FEE", -3, account="bank1", day=date.fromisoformat(period["start"]), currency="CNY")
+    for kw in ({"reason": "CMB_SOURCE_IDENTITY_CONFLICT"}, {"evidence": ()}, {"events": [charge]}):
+        decision = _cross_anchor(monkeypatch, period, **kw)
+        assert all("cash_management_reference" not in a for a in decision["accounts"])
+    decision = _cross_anchor(monkeypatch, period, opening="0")
+    account = next(a for a in decision["accounts"] if a["source"] == "CMB_CHAOCHAOBAO")
+    assert account["cash_management_reference"]["assumed_rate"] is None
+    metrics = {"effective_period": period, "decision_reference": decision, "evidence_digest": "3"*64}
+    assert summary.project(metrics, period).subtotal is None

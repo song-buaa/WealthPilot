@@ -62,6 +62,39 @@ def _bank_approximation(source, opening, closing, events):
                 "PRINCIPAL_AND_FX_NOT_CERTIFIED_BY_ZERO_APPROXIMATION"]}
 
 
+def _cash_management_reference(account, period, events):
+    """PO cash-only assumption across a CMB reset, never a cash-flow bridge."""
+    approximation = account.get("bank_approximation") or {}
+    facts = account.get("bank_funding_reference") or {}
+    refs = account["account_refs"]
+    if (account["source"] != "CMB_CHAOCHAOBAO" or account.get("conditional_estimate") is not None
+            or len(refs) != 1 or not refs[0] or account.get("reference_account_ref") not in (None, refs[0])
+            or approximation.get("qualification") != "PO_APPROVED_ZERO_RETURN_APPROXIMATION"
+            or approximation.get("currency") != "CNY" or approximation.get("native_investment_gain") != "0"
+            or set(facts.get("reasons", ())) != {"CMB_SAME_ANCHOR_UNAVAILABLE", "BANK_NOTICE_COVERAGE_UNVERIFIED"}
+            or facts.get("source") != account["source"] or not facts.get("evidence_refs")
+            or facts.get("principal_flow") is not None or facts.get("reconciled_observed_flow") is not None
+            or approximation.get("principal_flow") is not None or approximation.get("modified_dietz") is not None
+            or any(e.kind not in {"CASH_TRANSFER", "EXTERNAL_CASH"} or e.currency != "CNY"
+                   or e.quality == "UNKNOWN" or e.issues for e in events)):
+        return None
+    evidence = []
+    for endpoint in (account["opening"], account["closing"]):
+        if (endpoint.get("status") not in ("ESTIMATED", "PARTIAL") or not endpoint.get("evidence_refs")
+                or endpoint.get("currency") != "CNY"
+                or endpoint.get("native_balances") != {"CNY": endpoint.get("value")}
+                or endpoint.get("fx_rates") != {"CNY": "1"}
+                or not Decimal(endpoint["value"]).is_finite() or Decimal(endpoint["value"]) < 0):
+            return None
+        evidence.extend(endpoint["evidence_refs"])
+    # No external leg or Modified Dietz denominator follows from the re-anchor.
+    return dict(qualification=approximation["qualification"], account_ref=refs[0],
+                period=period.model_dump(mode="json"), currency="CNY",
+                gain_cny=approximation["native_investment_gain"],
+                assumed_rate="0" if Decimal(account["opening"]["value"]) > 0 else None,
+                evidence_refs=sorted(set(evidence + facts["evidence_refs"])))
+
+
 def _bank_observed_row(source, before, after, facts):
     """Only observed, reconciled bank legs under the approved interest approximation."""
     if before is None or after is None or facts["reconciled_observed_flow"] is None:
@@ -98,6 +131,10 @@ def _bank_row_with_observations(source, before, after, facts, generic, events):
         # The independently observed late evidence may change the reference
         # opening even when current-period activity is empty.
         return observed
+    if "CMB_SAME_ANCHOR_UNAVAILABLE" in facts.get("reasons", ()):
+        # Even a generic no-event row cannot carry the old account balance
+        # across a manual reset as an economic gain or loss.
+        return None
     if not facts["observed_flows"]:
         return generic
     # The same raw event identity is required to corroborate a formal principal
@@ -255,7 +292,8 @@ def _portfolio_reference(accounts, period, rows, raw, *, scenario_rates=None):
                 and not (account.get("flexible_reference") or {}).get("registered_observation_sides")
                 and gain.get("value") is not None and gain.get("status") == "ESTIMATED"):
             included.append({"source": source, "value": gain["value"], "qualification": "CONDITIONAL_ESTIMATE"})
-        elif source == "CMB_CHAOCHAOBAO" and account.get("bank_approximation") and not account.get("scope_limitation"):
+        elif (source == "CMB_CHAOCHAOBAO" and account.get("bank_approximation") and not account.get("scope_limitation")
+              and ("bank_funding_reference" not in account or account.get("cash_management_reference"))):
             included.append({"source": source, "value": "0", "qualification": "PO_APPROVED_ZERO_RETURN_APPROXIMATION"})
         else:
             excluded.append({"source": source, "reason": account.get("reason") or "CNY_RETURN_OR_PRINCIPAL_UNPROVEN"})
@@ -684,6 +722,9 @@ def project(session, pid, folder, result):
                 owned = [e for e in raw.events if e.account_ref in source_accounts[source]]
                 account["bank_approximation"] = _bank_approximation(source, before, after, owned)
                 account["bank_funding_reference"] = bank_facts.get(source)
+                cash = _cash_management_reference(account, period, owned)
+                if cash is not None:
+                    account["cash_management_reference"] = cash
                 if bank_facts.get(source, {}).get("observed_flows"):
                     observed_activity[source] = {"qualification": "BANK_FLOW_OBSERVATIONS_NOT_FULL_COVERAGE",
                                                  "entries": bank_facts[source]["observed_flows"]}

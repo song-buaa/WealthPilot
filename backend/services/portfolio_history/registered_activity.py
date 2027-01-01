@@ -182,7 +182,32 @@ def _match(point, doc, tag):
     return body
 
 
-def _bridge(doc, book, opening, closing, routes, personal):
+def _check_binding(cut, expected, session, portfolio_id, state):
+    """Only a verified wealth amendment may retain an earlier investment seal."""
+    revision, evidence = cut["revision"], cut["boundary_sha256"]
+    _check(type(revision) is int and revision > 0 and type(expected[0]) is int)
+    if expected == [revision, evidence]:
+        return
+
+    from . import daily_state as daily
+    from .period_inputs import _connection
+
+    day = date.fromisoformat(cut["date"])
+    _check(day == daily.ANNUAL_BOUNDARY_DAY and revision > 1 and 0 < expected[0] < revision
+           and session is not None and state is not None
+           and state["revision"] == revision and state["evidence_sha256"] == evidence)
+    # Re-read the exact version in the same pinned transaction. read_boundary
+    # verifies both U1 digests, the retained B1, and equality of investment facts.
+    conn = _connection(session, portfolio_id).connection.driver_connection
+    saved = daily.read_boundary(conn, portfolio_id, day, revision=revision)
+    _check(saved and saved["evidence_sha256"] == evidence and saved["payload"] == state["payload"])
+    ref = saved["payload"]["reference"]
+    _check(ref.get("wealth_binding") == daily.ANNUAL_BINDING
+           and ref.get("investment_anchor_revision", "1") == str(expected[0])
+           and ref.get("investment_anchor_sha256") == expected[1])
+
+
+def _bridge(doc, book, opening, closing, routes, personal, session, boundaries):
     first, last = (_match(point, doc, tag) for point, tag in ((opening, "opening"), (closing, "closing")))
     start, stop = [date.fromisoformat(point["wallet_cut"]["date"]) for point in (opening, closing)]
     bridge = doc["records"]["chronology"]
@@ -198,7 +223,7 @@ def _bridge(doc, book, opening, closing, routes, personal):
            and doc["tail"]["scope"] == "EARN_HISTORY_ONLY")
     for idx, point in enumerate((opening, closing)):
         cut = point["wallet_cut"]
-        _check(doc["bindings"][idx] == [cut["revision"], cut["boundary_sha256"]])
+        _check_binding(cut, doc["bindings"][idx], session, book.portfolio_id, boundaries[idx])
     lower, upper = _ms(opening["observed_at"]), _ms(closing["observed_at"])
     totals = _cash(doc["cash"], first, last)
     leg, deal = _convert(personal, routes, "USDC", lower, upper)
@@ -213,7 +238,7 @@ def _bridge(doc, book, opening, closing, routes, personal):
                         "ALLOWED_ROUTES_ONLY", "NO_FORMAL_CAPITAL_ASSERTION"])
 
 
-def read_registered_activity(folder, book, opening, closing):
+def read_registered_activity(folder, book, opening, closing, session=None, boundaries=(None, None)):
     """Reject a missing/foreign/altered packet. Only the original observations qualify."""
     try:
         if not (opening.get("wallet_cut") and closing.get("wallet_cut")):
@@ -226,6 +251,6 @@ def read_registered_activity(folder, book, opening, closing):
         _check(window and window["evidence_sha256"] == doc["wallet_sha256"])
         personal = _read(Path(folder) / "s2-personal-convert-r07.json")
         _check(sha256(personal).hexdigest() == doc["personal_sha256"])
-        return _bridge(doc, book, opening, closing, window["rows"], json.loads(personal))
+        return _bridge(doc, book, opening, closing, window["rows"], json.loads(personal), session, boundaries)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, ArithmeticError):
         return None

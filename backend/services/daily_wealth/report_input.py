@@ -2,8 +2,8 @@
 from contextlib import closing
 from datetime import date, datetime, timedelta
 
-from backend.services.weekly_investment.report_workflow import period
-from . import render, service
+from backend.services.weekly_investment.report_workflow import period, digest
+from . import render, service, daily_sources
 
 
 TEMPLATE = "wealth-period-2.0"
@@ -20,7 +20,7 @@ AMOUNTS = {
 }
 
 
-def _observe(archive, day, *, html=False):
+def _observe(archive, day, *, html=False, database=None, contract=None):
     key = day.isoformat()
     record = archive.read_record(key)
     if record is None:
@@ -31,7 +31,12 @@ def _observe(archive, day, *, html=False):
     if (view.get("portfolio_id") != archive.portfolio_id or view.get("state") != "ready"
             or observed.utcoffset() is None or not service.pending_window(day, observed)):
         raise service.ReportError("DAILY_WEALTH_INVALID_OBSERVATION")
-    result = record if record["status"] == "ARCHIVED" else render.build(view, key, capture["history"])
+    overlay = {}
+    if day == service.ANNUAL_BOUNDARY_DAY and database and contract and view.get("annual_report_scope") is not None:
+        from .opening_reference import bound_scope
+        overlay = bound_scope(database, contract, archive.portfolio_id, day, view)
+        view = {**view, "annual_report_scope": {**view["annual_report_scope"], **overlay}}
+    result = record if record["status"] == "ARCHIVED" else render.build(capture["view"], key, capture["history"])
     summary = dict(result["summary"])
     wealth = view.get("views", {}).get("wealth_summary", {})
     # Use the already adjusted WealthService category values, never raw holding sums.
@@ -50,6 +55,9 @@ def _observe(archive, day, *, html=False):
     if html:
         views = view.get("views", {})
         manual = views.get("get_manual_wealth_items", {}).get("items", [])
+        # Compare only anchor clocks; never expose account keys or derive a flow from a reset.
+        observation["anchors"] = {r["id"]: (r.get("bank_balance") or {}).get("confirmed_at") for r in manual
+                                  if r.get("item_type") == "bank_cash" and r.get("id") is not None}
         retirement = views.get("get_retirement_overview", {})
         investment = views.get("get_investment_details", {})
         pension = [{"label": f"第{pillar.get('pillar')}支柱", "value": pillar.get("registered_amount_cny_minor"),
@@ -98,10 +106,19 @@ def _observe(archive, day, *, html=False):
             presentation["denominator_gap"] = scope.get("gap")
             presentation["annual_revision"] = scope.get("revision")
             presentation["denominator_issues"] = scope.get("issues", [])
+            if (scope.get("revision") in {1, 2}
+                    and scope.get("denominator") == render.REGISTERED_LIQUID_ASSETS):
+                for field in ("investment_anchor_revision", "reference_amount_cny_minor", "reference_basis", "reference_components",
+                              "reference_limitations", "reference_wealth_gap_cny_minor"):
+                    if field in scope:
+                        presentation[field] = scope[field]
             presentation["bank_fx"] = render.bank_rates(manual)
             presentation["liability_groups"] = render.liability_groups(
                 [row for row in manual if row.get("kind", "").lower() == "liability"],
                 summary.get("liabilities_cny_minor"))
+    if overlay:
+        from .opening_reference import apply_review
+        apply_review(observation, overlay)
     return observation
 
 
@@ -111,7 +128,7 @@ def _comparable(left, right):
                 and left["scope_signature"] == right.get("scope_signature"))
 
 
-def read_report_input(folder, portfolio_id, cutoff: date, *, html=False):
+def read_report_input(folder, portfolio_id, cutoff: date, *, html=False, database=None, contract=None):
     """Return a deterministic candidate document; Sunday replaces the daily report.
 
     A weekly period has seven closing observations and a distinct opening
@@ -122,8 +139,13 @@ def read_report_input(folder, portfolio_id, cutoff: date, *, html=False):
         raise ValueError("REPORT_HTML_TEMPLATE_INVALID")
     start = date.fromisoformat(selected["start"])
     days = [start + timedelta(days=i) for i in range((cutoff - start).days + 1)]
+    observations = {}
     with closing(service.open_archive(folder, portfolio_id)) as archive:
-        observations = {day: (_observe(archive, day, html=True) if html else _observe(archive, day)) for day in days}
+        for day in days:
+            options = {"html": True} if html else {}
+            if database and contract and day == service.ANNUAL_BOUNDARY_DAY:
+                options.update(database=database, contract=contract)
+            observations[day] = _observe(archive, day, **options)
     closing_observation = observations[cutoff]
     missing = [day.isoformat() for day in days if observations[day] is None]
     evidence = [observations[day]["reference"] for day in days if observations[day] is not None]
@@ -134,10 +156,12 @@ def read_report_input(folder, portfolio_id, cutoff: date, *, html=False):
     opening = observations[start]["summary"] if observations[start] else None
     comparable = _comparable(opening, end)
     changes = {}
+    adjustment = any(ref.get("late_pension_cny_minor") for ref in evidence)
     for key in AMOUNTS:
         before = opening.get(key) if opening else None
         after = end.get(key)
-        changes[key] = after - before if comparable and before is not None and after is not None else None
+        amended = adjustment and key in {"pension_benefit_cny_minor", "extended_net_worth_cny_minor"}
+        changes[key] = after - before if comparable and not amended and before is not None and after is not None else None
     points = []
     for day in days[1:]:
         obs = observations[day]
@@ -155,9 +179,25 @@ def read_report_input(folder, portfolio_id, cutoff: date, *, html=False):
                    investment_return_cny_minor=None)
     charts = [dict(kind="line", title="核心净资产观察趋势", unit="CNY_MINOR", connect_gaps=False,
                    points=points)]
+    if closing_observation["reference"].get("annual_revision"):
+        metrics["annual_wealth_revision"] = closing_observation["reference"]["annual_revision"]
+        metrics["annual_anchor_basis"] = "BOUND_SOURCE_ESTIMATE"
     if html:
         presentation = closing_observation["html_presentation"]
         metrics["html_presentation"] = presentation
+        if database and contract:
+            opening_metrics = {key: opening.get(key) if opening else None for key in AMOUNTS}
+            metrics["opening"] = opening_metrics
+            metrics["attribution"] = daily_sources.read_period(
+                database, contract, portfolio_id, folder, start, cutoff)
+            metrics["investment_return_cny_minor"] = metrics["attribution"].get("formal_gain")
+            if observations[start]:
+                left, right = observations[start]["anchors"], closing_observation["anchors"]
+                metrics["attribution"]["anchor_changes"] = sum(
+                    bool(right[k] and left[k] != right[k]) for k in left.keys() & right.keys())
+            evidence.append(dict(kind="wealth_period_attribution", start=start.isoformat(),
+                                 end_exclusive=cutoff.isoformat(), sha256=digest(metrics["attribution"])))
+            metrics["quality"] = quality = "PARTIAL"  # observed events are never full cash coverage
     weekly = selected["frequency"] == "weekly"
     title = "财富周报" if weekly else "财富日报"
     lines = [f"# {title} V2.0", "", f"统计周期（北京时间）：{selected['start']} 00:00 至 {selected['end_exclusive']} 00:00（末端不含）",
@@ -166,13 +206,22 @@ def read_report_input(folder, portfolio_id, cutoff: date, *, html=False):
              "## 期末财富与期间变化", "", "| 指标 | 期末观察 | 期间观察差 |", "| --- | --- | --- |"]
     lines.extend(f"| {label} | {render._money(end.get(key))} | {render._money(changes[key])} |"
                  for key, label in AMOUNTS.items())
-    lines.extend(["", "期间差为同口径端点观察差，不等同收益、还款或资金流。收入、支出、偿债额、投资收益及原因：UNKNOWN（无同周期已核证据）。",
+    notice = ("同口径观察差不能推算收支、还款或收益。详见同期可核事实。" if "attribution" in metrics else
+              "期间差为同口径端点观察差，不等同收益、还款或资金流。收入、支出、偿债额、投资收益及原因：UNKNOWN（无同周期已核证据）。")
+    lines.extend(["", notice,
                   "", "## 期间趋势与覆盖", "", "| 截止日 | 核心净资产 | 质量 |", "| --- | --- | --- |"])
     lines.extend(f"| {point['date']} | {render._money(point['value'])} | {point['quality']} |" for point in points)
     lines.extend(["", "缺失边界：" + ("、".join(missing) or "无") + "。缺失或不可比点不连线。",
                   "期初、期末范围" + ("可比。" if comparable else "不可比或缺失，期间变化保留 UNKNOWN。"),
                   "", "## 期末原冻结明细与资格", "", "以下为期末单日原系统证据；其中相邻日/7日/30日观察差保留原语义，不是本报告期间归因。", "",
+                  "本节仅转录首版观察，期后补登采用上方经审核的年度修订金额。" if closing_observation["reference"].get("late_pension_cny_minor") else "",
                   closing_observation["markdown"]])
+    if closing_observation["reference"].get("late_pension_cny_minor"):
+        lines.extend(["", "## 年度补登", "", "第一支柱个人账户按有证补登。补登金额 " +
+                      render._money(closing_observation["reference"]["late_pension_cny_minor"])
+                      + "，不计当日收入，不动原核心及投资锚。"])
+    if metrics.get("attribution"):
+        lines.extend(["", "## 同期可核事实", "", *daily_sources.attribution_lines(metrics["attribution"])])
     document = dict(markdown="\n".join(lines), metrics=metrics, charts=charts, evidence=evidence,
                     template_version=TEMPLATE)
     return dict(status="READY", period=selected, document=document)
