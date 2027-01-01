@@ -45,6 +45,8 @@ WP-286 R03 修订同一入口的[钱包估值口径](BINANCE_SPOT.md#登记钱�
 
 ## MCP 工具清单
 
+4.4 运营候选 WP-QUANT-CHAT R01（私有实名源，默认关闭，未纳入已发布数量）见[操作合同、验收及恢复](v4.4/QUANT_CHAT_R01.md)。4.0 共用原 MCP 服务和独立业务子进程，4.3 保留 Policy 全部正式资格。读模式仅增加 `get_strategy_status`（M6、Astar 双顶做空策略、Earn、GLDM，缺证保留 PARTIAL）和 `preview_strategy_config`（配置变更前后及影响，无订单）。Owner 模式可注册 `commit_strategy_config`，核验本人独立签署的单字段运营限制并追加私域版本，交易与资金操作权限增量为零。查询与预览不发单、不刷新账户；读者模式无签发能力。实现见[注册入口](../pocs/chatgpt_skills/quant_chat.py)、[策略原链消费](../backend/services/action/quant_ops.py)、[月检提醒](../backend/services/action/quant_review.py)。历史基数和实际已发现工具分别留证，启用须走 PM 受保护发布。
+
 历史首次盘点以主线 `5237a890768be24f0d52d3ce5464e1f7e15e4356` 的注册代码为准。生产启用状态来自 2026-12-01 #170 生产读回与私有 ChatGPT 工具发现，共确认 29 项。2026-12-02 的 #181 发布读回为 35 项；行情与消费已进入生产注册清单，实际业务与定时运行资格按交付收据判定。数量用于追溯读回。公开 Schema、描述、参数、注解及错误码以代码为唯一权威。下表保留原技术 Owner；括号内为正式业务归属。
 
 **2026-12-20 全局 MCP 审计：PASS_WITH_LIMITS（PO 已批准）。** 审计主线 `44f03c78ed37d7fe4a3d58b85a5a0c58e24dd363`；[#295/#297 生产注册回执](https://github.com/song-buaa/WealthPilot/issues/295#issuecomment-7860660837) 为 52 项，[#300 生产回执](https://github.com/song-buaa/WealthPilot/pull/300#issuecomment-7863461759) 未改变注册。本轮实际客户端发现 52 项，与原登记 54 项逐名对账：52 项正式生产发现、2 项恒生条件注册候选未发现，后者单列；不计隔离测试或历史 PoC。全量分类 A 独有核心 40、B 官方覆盖主要交互用途 1、C 部分重复 10、D 已证低价值且无有效消费者 0、E 证据不足 1。**全部 52 项保留，不启动退役或重构。** 该数量仅为审计时间点证据，不是运行时恒定值或新增门禁。

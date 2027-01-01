@@ -215,6 +215,12 @@ async def lifespan(app: FastAPI):
             from backend.services.action.s2_host import bind_observation
             register_observation(scheduler, inspect=bind_observation(app, m6_portfolio_id, factory=get_session))
         print("[scheduler] daily_portfolio_asset_state registered (00:10 Asia/Shanghai, gated)", flush=True)
+    if daily_state_contract and (_os.environ.get("WEALTHPILOT_QUANT_OPS_DIR")
+                                 or _os.environ.get("WEALTHPILOT_QUANT_CHAT") == "read"):
+        from backend.services.action.quant_review import register_monthly
+        register_monthly(scheduler, m6_portfolio_id)
+        from backend.services.action.quant_ops import register_receipt
+        register_receipt(scheduler, m6_portfolio_id)
     scheduler.start()
     print("[scheduler] 定时同步(22:00) + 触发评估(每15分钟) 已启动")
 

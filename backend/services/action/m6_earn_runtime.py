@@ -143,6 +143,10 @@ def recover_pending(factory, portfolio_id, account, service, capture, *, now):
 
 def send(factory, adapter, transfer, config, opening, read_wallet, *, clock=clock_ms):
     def qualify(candidate):
+        if candidate.operation == "subscribe":
+            from .quant_ops import accepts
+            if not accepts(candidate.portfolio_id, "earn_subscribe"):
+                return False
         current = authority(candidate.portfolio_id,candidate.account,clock())
         return (current is not None and current["digest"] == config["digest"] == candidate.authority_ref
                 and current["product"] == candidate.product
@@ -172,6 +176,9 @@ def idle_tick(factory, portfolio_id, account, *, clock=clock_ms):
         principal,spot_rewards,product,pending = journal(session,portfolio_id,account)
     if pending:
         return "EARN_RECONCILED" if recover_pending(factory,portfolio_id,account,service,capture_spot_account,now=now) else "EARN_RECONCILIATION_PENDING"
+    from .quant_ops import accepts
+    if not accepts(portfolio_id, "earn_subscribe"):
+        return "EARN_SUBSCRIBE_PAUSED"
     receipt = capture_spot_account(service)
     product_read, minimum, quota = subscription_terms(service.client)
     if product_read != config["product"] or product not in (None,product_read):
