@@ -133,6 +133,9 @@ def execute_once(factory, portfolio_id, account, *, evidence_reader, adapter_fac
     intent = result.get("intent")
     if intent is None:
         return result["reason"]
+    if (intent.get("side") == "BUY" and "m6_owned_spot" in evidence.get("account_receipt", {})
+            and number(intent["reserve_usdt"]) > number(evidence["account_receipt"]["m6_owned_spot"])):
+        return "M6_STRATEGY_SPOT_INSUFFICIENT"
     if intent.get("side") == "BUY" and not accepts(portfolio_id, "m6_buy"):
         return "M6_BUY_PAUSED"
     if (intent["client_id"] != client_id
