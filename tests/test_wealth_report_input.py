@@ -324,7 +324,7 @@ def test_gain_observation_requires_same_window_and_preserves_zero(monkeypatch):
                    opening_boundary={"business_date": start.isoformat(), "evidence_sha256": "b" * 64},
                    portfolio={"net_investment_gain": dict(value="0", status="UNKNOWN")})
     monkeypatch.setattr(investment, "_performance", lambda *a, **kw: payload)
-    summary = SimpleNamespace(subtotal=None, paired=0, amounts=0)
+    summary = SimpleNamespace(subtotal=None, paired=0, amounts=0, lines=[])
     monkeypatch.setattr(account_summary, "project", lambda *a, **kw: summary)
 
     def result():
@@ -340,3 +340,56 @@ def test_gain_observation_requires_same_window_and_preserves_zero(monkeypatch):
     payload["closing_boundary"]["business_date"] = end.isoformat()
     payload["effective_period"] = None
     assert not result()
+
+
+def test_owner_bridge_calls_actual_investment_calculator_readonly(tmp_path, monkeypatch):
+    from backend.services.portfolio_history import report_input as investment, period_performance, decision_reference
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from backend.services.daily_wealth import daily_sources
+    from tests.test_period_performance import inputs, cash
+
+    def formal(session, pid, start, end):
+        return inputs({"a": [cash(100)]}, {"a": [cash(113)]}, start=start, end=end,
+                      unknown=("TIGER", "GUOJIN", "BINANCE_SPOT", "CMB_CHAOCHAOBAO", "HSBC_ONE"))
+
+    monkeypatch.setattr(period_performance, "_period_source", lambda: SimpleNamespace(read_period_inputs=formal))
+    monkeypatch.setattr(investment, "read_period_inputs", formal)
+    monkeypatch.setattr(investment, "_account_aliases", lambda *_: {})
+    monkeypatch.setattr(decision_reference, "bound_books", lambda *_: {})
+    monkeypatch.setattr(decision_reference, "marks", lambda *_: {})
+    engine = create_engine("sqlite://")
+    with engine.connect() as conn, Session(bind=conn, join_transaction_mode="rollback_only") as session:
+        conn.exec_driver_sql("PRAGMA query_only=ON")
+        conn.exec_driver_sql("BEGIN")
+        a, b = date(2026, 12, 18), date(2026, 12, 19)
+        projection = daily_sources._gains(session, 1, tmp_path, a, b)
+        assert projection["boundary_sha256"]
+        assert projection["formal_gain"] is None
+        assert projection == daily_sources._gains(session, 1, tmp_path, a, b)
+    engine.dispose()
+
+
+def test_bound_cmb_single_intake_is_never_promoted_to_expense_or_income():
+    from backend.services.daily_wealth.daily_sources import _bank_notices, attribution_lines
+    fact = dict(business_date="2026-12-19", currency="CNY", cny_amount="-3.47", event_ref="e1")
+    events = dict(source="CMB_CHAOCHAOBAO", observed_flows=[fact, dict(fact)], evidence_refs=["e1"])
+    data = dict(accounts=[dict(source="CMB_CHAOCHAOBAO", account_refs=["test"], bank_funding_reference=events)])
+
+    def read():
+        return _bank_notices(data, "2026-12-19", "2026-12-20")
+
+    assert read() == {"out": dict(count=1, amount=347)}
+    proof = "\n".join(attribution_lines(dict(observations={}, bank_notices=read())))
+    assert "3.47" in proof and "收入：UNKNOWN" in proof and "净消费：UNKNOWN" in proof
+    events["observed_flows"][1]["cny_amount"] = "-3.46"
+    assert not read()
+    events["observed_flows"] = [fact]
+    events["reasons"] = ["CMB_SOURCE_IDENTITY_CONFLICT"]
+    assert not read()
+    events["reasons"] = []
+    fact["business_date"] = "2026-12-20"
+    assert not read()
+    fact["business_date"] = "2026-12-19"
+    events["evidence_refs"] = []
+    assert not read()

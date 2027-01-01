@@ -4,7 +4,7 @@ These disclosures cannot prove cash-flow coverage or explain a residual.
 """
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_EVEN
 from pathlib import Path
 
 from backend.services.weekly_investment.daily_html import ACCOUNTS
@@ -17,7 +17,7 @@ REFERENCE_LABELS = {**ACCOUNTS, "BINANCE_SPOT": "币安（登记钱包）", "CMB
 # Source-specific observations; never added together or posted to net worth.
 FLOW_LABELS = {
     "income": "收入",
-    "expense": "已分类净消费",
+    "expense": "已核净消费",
     "debt": "贷款偿还（账单记录）",
     "card": "信用卡还款",
     "service": "手续费及利息",
@@ -46,6 +46,7 @@ def _observations(rows):
 
 
 def _observed_flows(session, start, cutoff):
+    from sqlalchemy import or_
     from backend.services.consumption.analytics import ConsumptionAnalyticsQueryAdapter
     from backend.services.consumption.models import Account, EconomicEvent
 
@@ -59,15 +60,42 @@ def _observed_flows(session, start, cutoff):
         active, start, cutoff - timedelta(days=1), include_unassigned=False)
     if not pairs:
         return {}
-    from sqlalchemy import or_
-
+    # Count only the paying leg; a credit to the card account is not a second payment.
     settled = {key for key, in session.query(EconomicEvent.id).filter(
         or_((EconomicEvent.event_type == "INCOME") & (EconomicEvent.economic_direction == "INFLOW"),
             (EconomicEvent.event_type != "INCOME") & (EconomicEvent.economic_direction == "OUTFLOW")),
         EconomicEvent.id.in_([event.event_id for event, _ in pairs]),
         EconomicEvent.resolution_status == "RESOLVED", EconomicEvent.is_active.is_(True))}
-    # Do not count an incoming statement leg as a second payment by the borrower.
     return _observations((row, label) for row, label in pairs if row.event_id in settled)
+
+
+def _bank_notices(reference, start, cutoff):
+    # The bank owner has already selected the closing anchor and collapsed
+    # duplicate receipts. Never visit all anchors or add these legs to spending.
+    seen = {}
+    for account in reference.get("accounts", ()):
+        if account.get("source") != "CMB_CHAOCHAOBAO":
+            continue
+        facts = account.get("bank_funding_reference") or {}
+        if (facts.get("source") != account["source"] or "CMB_SOURCE_IDENTITY_CONFLICT" in facts.get("reasons", ())
+                or len(account.get("account_refs", [])) != 1):
+            return {}
+        for flow in facts.get("observed_flows", ()):
+            ref = flow.get("event_ref")
+            value = flow.get("cny_amount")
+            if (not ref or ref not in facts.get("evidence_refs", ()) or flow.get("currency") != "CNY"
+                    or not start <= flow.get("business_date", "") < cutoff or value is None):
+                return {}
+            key = flow["business_date"], Decimal(str(value))
+            if not key[1].is_finite() or (ref in seen and seen[ref] != key):
+                return {}
+            seen[ref] = key
+    result = {}
+    for sign, leg in ((1, "in"), (-1, "out")):
+        items = [amount * sign for day, amount in seen.values() if sign * amount > 0]
+        if items:
+            result[leg] = dict(count=len(items), amount=minor(sum(items)))
+    return result
 
 
 def _gains(session, pid, folder, start, cutoff):
@@ -85,10 +113,14 @@ def _gains(session, pid, folder, start, cutoff):
         return {}
     accounts = project(window, expected)
     metric = (window.get("portfolio") or {}).get("net_investment_gain") or {}
-    return dict(formal_gain=minor(metric.get("value")) if metric.get("status") == "KNOWN" else None,
-                conditional_gain=minor(accounts.subtotal.quantize(CENT)) if accounts.subtotal is not None else None, covered=accounts.amounts, paired=accounts.paired,
-                period_digest=window.get("evidence_digest"), opening_sha256=opening["evidence_sha256"], boundary_sha256=bound["evidence_sha256"],
-                reference_digest=(window.get("decision_reference") or {}).get("evidence_digest"))
+    facts = window.get("decision_reference") or {}
+    return dict(bank_notices=_bank_notices(facts, expected["start"], expected["end"]),
+                formal_gain=minor(metric.get("value")) if metric.get("status") == "KNOWN" else None,
+                conditional_gain=minor(accounts.subtotal.quantize(CENT)) if accounts.subtotal is not None else None,
+                covered=accounts.amounts, paired=accounts.paired, period_digest=window.get("evidence_digest"),
+                opening_sha256=opening["evidence_sha256"], boundary_sha256=bound["evidence_sha256"],
+                cash_approximation=any(getattr(item, "cash_approximation", False) for item in accounts.lines),
+                reference_digest=facts.get("evidence_digest"))
 
 
 def read_period(database, contract, pid, folder, start, cutoff):
@@ -123,12 +155,19 @@ def attribution_lines(data):
     lines = ["账单仅列已确认归属账户的有效事件小计。期间总收支、完整偿债额与未覆盖项保留 UNKNOWN。"]
     if data.get("anchor_changes"):
         lines.append(f"本期 {data['anchor_changes']} 户银行更新了确认余额。校准差排除在收支、净入金和收益之外。")
+    for code, title in (("in", "入账"), ("out", "扣款")):
+        row = (data.get("bank_notices") or {}).get(code)
+        if row:
+            lines.append(f"招行通知{title} {_money(row['amount'])}（{row['count']} 笔）。"
+                         "同一通知按确认锚去重。对手方和用途待核，单列核对，不并入下列小计。")
     for code, title in FLOW_LABELS.items():
         row = observations.get(code)
         lines.append(f"{title}：{_money(row['amount'])}（{row['count']} 笔）" if row else f"{title}：UNKNOWN")
     if data.get("conditional_gain") is not None:
         lines.append(f"账户条件净收益小计：{_money(data['conditional_gain'])}，金额覆盖 {data['covered']}/6，"
                      f"金额与收益率双覆盖 {data['paired']}/6。")
+    if data.get("cash_approximation"):
+        lines.append("招行日常现金管理按零收益近似。余额校准未计入本金或净收益。")
     lines += [f"正式组合投资收益：{_money(data.get('formal_gain'))}。",
               "自有账户划转和余额校准不列收支。信用卡还款与已核贷款偿还单列，不再算消费；"
               "尚未拆分的本息和费用不相加。账户条件收益只供核对，不能抵减家庭支出，净资产差不用于反推收入。"]
