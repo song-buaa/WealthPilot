@@ -89,6 +89,16 @@ def execute_once(factory, portfolio_id, account, *, evidence_reader, adapter_fac
             return "POLICY_FULL_INVESTABLE_DENOMINATOR_UNVERIFIED"
         prior = inventory(session, portfolio_id, account)
     evidence = evidence_reader(portfolio_id, account, signal, authority, prior)
+    from .m6_owner_inputs import FlatReview
+    if type(evidence) is FlatReview:
+        if signal.long is not False or prior["allocated_btc"] != 0 or prior["trade_count"] != 0:
+            raise ValueError("M6_INVALID_FLAT_REVIEW")
+        end = clock()
+        if opportunity_now(end) != opportunity:
+            return "OUTSIDE_M6_WINDOW"
+        if not now <= evidence.observed_at <= evidence.orders_at <= end <= evidence.observed_at + 60_000:
+            return "M6_OWNER_EVIDENCE_UNAVAILABLE"
+        return "M6_TARGET_ZERO_ALREADY_FLAT_EARN_UNRESOLVED"
     if evidence is None:
         return "M6_OWNER_EVIDENCE_UNAVAILABLE"
     if (number(evidence["snapshot"].allocated_btc) != prior["allocated_btc"]
