@@ -175,6 +175,14 @@ def project_entry_book(owner, *, now, authority, native, allocation):
         if idle > min(um_free, sleeves["um"]):
             raise ValueError("S2_PREFUND_RETURN_UNQUALIFIED")
         provenance["m6_idle_returnable"] = str(min(idle, number(cap), MANUAL_PREFUND_CAP))
+    # Shared cash is spendable for ENTRY only after native UM settlement.
+    # Keep the older attribution and signal gates even with the new receipt.
+    import os
+    from .s2_shared_entry import PIN, FIELD, settled
+    if manual and os.environ.get(PIN) and not occupied:
+        seal = settled(owner,now,authority,native,allocation)
+        book["eligible_cash"] = book["available_after_reservations"] = seal["cap"]
+        provenance[FIELD] = seal
     return book, provenance
 
 

@@ -109,8 +109,12 @@ def private_services(factory, owner, readers, *, clock, batch_read, position_rea
                 if not accepts(scope[0], "astar_entry", intent=intent) or not can_enter(scope, at):
                     return False
                 doc = readers.authority_read(scope.copy(), at)
+                if "shared_release" in intent:
+                    from .s2_shared_entry import check_entry
+                    check_entry(scope, at, intent)
                 if (doc["authorization_ref"] != intent["authority"]
-                        or number(intent["liquid_cap"], positive=True) > number(doc["cap_usdt"], positive=True)
+                        or ("shared_release" not in intent and number(intent["liquid_cap"], positive=True)
+                            > number(doc["cap_usdt"], positive=True))
                         or not intent["ready"] <= at < min(intent["ready"]+60_000, intent["expiry"])):
                     return False
             # The scope owner must independently verify the same durable claim,
