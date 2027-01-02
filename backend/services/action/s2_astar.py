@@ -138,7 +138,7 @@ def grid(value, step, rounding):
 
 
 def select(plans, *, now, principal, eligible_cash, occupied, venue, fee_slip="0.0014",
-           available_after_reservations=None, _shared_preview=False):
+           available_after_reservations=None, _shared_preview=False, _settled_release=False):
     """Single-clock FCFS. Existing reservations are counted once against gross cash.
 
     eligible_cash covers the disjoint authorized strategy wallet *including*
@@ -148,7 +148,11 @@ def select(plans, *, now, principal, eligible_cash, occupied, venue, fee_slip="0
     rate = max(number(fee_slip), D(".0014"))
     if rate >= 1 or not set(occupied) <= POOL or len(occupied)>4:
         raise ValueError("S2_EXPOSURE_UNQUALIFIED")
-    utilization = D(1) if _shared_preview else D(".9")
+    if _settled_release is not False and (_settled_release is not True or _shared_preview
+                                         or occupied or available_after_reservations is None):
+        raise ValueError("S2_AMBIGUOUS_SETTLED_CASH")
+    full_budget = _shared_preview or _settled_release
+    utilization = D(1) if full_budget else D(".9")
     locked = sum((number(r, positive=True) for r in occupied.values()), D(0))
     room = number(eligible_cash) * utilization - locked
     if available_after_reservations is not None:
@@ -190,7 +194,7 @@ def select(plans, *, now, principal, eligible_cash, occupied, venue, fee_slip="0
         with localcontext() as context:
             context.prec = 60
             target=min(principal*D(".25"),principal*D(".005")*entry/(stop-entry))
-            if _shared_preview:
+            if full_budget:
                 # Cap the last lot by remaining settled cash including execution cost.
                 # Cash can only reduce the original notional and stop-distance bounds.
                 spend = max(D(0), room).quantize(D(".00000001"), rounding=ROUND_FLOOR)
@@ -200,7 +204,7 @@ def select(plans, *, now, principal, eligible_cash, occupied, venue, fee_slip="0
                 reject("NUMERIC_BOUNDARY")
                 continue
         notional=quantity*entry
-        exposure = notional if _shared_preview else target
+        exposure = notional if full_budget else target
         reserve=(exposure*(1+rate)).quantize(D(".00000001"),rounding=ROUND_CEILING)
         if (not quantity or quantity<number(spec["minimum"],positive=True) or quantity>number(spec["maximum"],positive=True)
                 or notional<number(spec["min_notional"],positive=True)):

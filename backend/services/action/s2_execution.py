@@ -56,7 +56,13 @@ def claim(factory, owner, intent, action, *, now, recheck, _fenced=False, reserv
     mode = intent.get("funding_mode")
     if mode not in (None, MANUAL_PREFUND) or (mode == MANUAL_PREFUND and action in FLOW):
         raise ValueError("S2_FUNDING_OPERATION_NOT_AUTHORIZED")
-    if mode == MANUAL_PREFUND and action == "ENTRY" and number(intent["liquid_cap"]) > MANUAL_PREFUND_CAP:
+    shared_entry = action=="ENTRY" and "shared_release" in intent
+    if shared_entry:
+        from .s2_shared_entry import check_entry
+        if (mode != MANUAL_PREFUND or _fenced is not True or reservation_clock is None
+                or check_entry(owner, now, intent) != 1):
+            raise ValueError("S2_SHARED_ENTRY_SCOPE")
+    if mode == MANUAL_PREFUND and action == "ENTRY" and not shared_entry and number(intent["liquid_cap"]) > MANUAL_PREFUND_CAP:
         raise ValueError("S2_PREFUND_CAP_EXCEEDED")
     if action=="ENTRY" and (number(intent.get("quantity",intent["qty"]),positive=True)!=number(intent["qty"],positive=True)
             or number(intent.get("remaining_short","0"))):
@@ -74,6 +80,8 @@ def claim(factory, owner, intent, action, *, now, recheck, _fenced=False, reserv
         if expected_cash is not None:
             if action not in FLOW or prior != expected_cash or any(r["state"] not in FINAL for r in prior.values()):
                 raise ValueError("S2_CASH_CUT_MOVED")
+        if shared_entry and any(item["state"] not in FINAL for item in prior.values()):
+            raise ValueError("S2_SHARED_FLAT_CUT_REQUIRED")
         if action == "ENTRY" and any(item["state"]== "R07_LATE_EVIDENCE" for item in prior.values()):
             raise ValueError("S2_LATE_PARENT_REVIEW_REQUIRED")
         if key in prior:
@@ -99,7 +107,8 @@ def claim(factory, owner, intent, action, *, now, recheck, _fenced=False, reserv
         if action=="ENTRY":
             committed=sum((number(r["intent"]["reserve"],positive=True) for r in prior.values()
                             if r["action"]=="ENTRY" and r["state"] not in FINAL),ZERO)
-            if committed+number(intent["reserve"],positive=True)>number(intent["liquid_cap"])*Decimal(".90"):
+            utilization = Decimal(1) if shared_entry else Decimal(".90")
+            if committed+number(intent["reserve"],positive=True)>number(intent["liquid_cap"])*utilization:
                 raise ValueError("S2_CONCURRENT_BUDGET_CONFLICT")
         if action == "ENTRY":
             if (intent["sequence"] != 0 or any(
@@ -126,6 +135,8 @@ def claim(factory, owner, intent, action, *, now, recheck, _fenced=False, reserv
                     or (cash and committed_at >= intent["expiry"])
                     or (entry and committed_at >= min(intent["expiry"], intent["ready"] + 60_000))):
                 raise ValueError("S2_RESERVATION_CLOCK_UNQUALIFIED")
+            if shared_entry:
+                check_entry(owner, committed_at, intent)
             now = committed_at
         row = dict(owner=owner, key=key, action=action, intent=intent,
                    client_id="s2-"+key[:29], state="CLAIMED", claimed_at=now)

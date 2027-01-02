@@ -140,10 +140,17 @@ class ManualEvidence:
         # the only document difference permitted since then is the clock.
         prior = self.readers.authority_read(owner.copy(), stamp)
         _require_authority(owner, prior, stamp)
+        if "shared_release" in leg:
+            from .s2_shared_entry import verify
+            prior_cap = verify(owner,prior,stamp,leg["shared_release"],active=False)
+        else:
+            prior_cap = number(prior["cap_usdt"],positive=True)
+            if prior_cap > MANUAL_PREFUND_CAP:
+                raise ValueError("S2_ORIGINAL_MANDATE_CONFLICT")
         if (prior["authorization_ref"] != leg["authority"]
                 or prior["funding_mode"] != MANUAL_PREFUND
                 or prior["operations"] != list(ORDER_OPERATIONS)
-                or not number(leg["liquid_cap"],positive=True) <= number(prior["cap_usdt"],positive=True) <= MANUAL_PREFUND_CAP):
+                or not number(leg["liquid_cap"],positive=True) <= prior_cap):
             raise ValueError("S2_ORIGINAL_MANDATE_CONFLICT")
         return leg["authority"]
 
@@ -175,6 +182,8 @@ class ManualEvidence:
                                                         book["occupied"], proof])
                 or number(intent["reserve"], positive=True) > number(book["eligible_cash"])):
             raise ValueError("S2_FUNDS_CUT_CONFLICT")
+        if intent.get("shared_release") != proof.get("shared_release"):
+            raise ValueError("S2_SETTLED_CAPITAL_CHANGED")
         if (book["venue"][intent["asset"]]["gate"] != "QUALIFIED"
                 or number(intent["reserve"], positive=True) > number(book["available_after_reservations"])
                 or not 0 <= self.clock()-proof["as_of_ms"] <= FUNDING_WINDOW_MS):

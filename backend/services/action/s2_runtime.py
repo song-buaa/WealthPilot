@@ -113,16 +113,27 @@ def prepare_batch(factory, owner, plans, *, now, authority, venue, occupied, pri
     plans=list(plans)
     if any(authority["approved_at"]>p.observed for p in plans):
         return "APPROVED_AFTER_SIGNAL", []
-    cash = cash if limit is None else min(cash, number(limit, positive=True))
+    from .s2_shared_entry import FIELD, stamp
+    grant = stamp(owner, authority, now, owner_evidence) if manual else None
+    if grant is not None:
+        if any(r["state"] not in FINAL for r in existing.values()):
+            return "RECONCILE_FIRST", []
+        if (occupied or grant != cash or grant != number(available_after_reservations)
+                or owner_evidence["method"] != METHOD):
+            raise ValueError("S2_CHANGED_SETTLED_CASH")
+    elif limit is not None:
+        cash = min(cash, number(limit, positive=True))
     if manual:
         from .quant_ops import accepts, operational_limit
         if not accepts(owner[0], "astar_entry"):
             return "PAUSED_RECOVERY_ONLY", []
-        cash = operational_limit(owner[0], min(cash, MANUAL_PREFUND_CAP))
+        if grant is None:
+            cash = operational_limit(owner[0], min(cash, MANUAL_PREFUND_CAP))
     result=select([p for p in plans if p.sample_id not in used],now=now,principal=principal,
                   eligible_cash=cash,
                   occupied=occupied,venue=venue,
-                  available_after_reservations=available_after_reservations if manual else None)
+                  available_after_reservations=available_after_reservations if manual else None,
+                  _settled_release=grant is not None)
     for row in result:
         if row["reason"]=="PLANNED":
             row.update(method=METHOD,owner=owner,authority=authority["authorization_ref"],
@@ -131,6 +142,8 @@ def prepare_batch(factory, owner, plans, *, now, authority, venue, occupied, pri
                        funds_digest=fingerprint([str(principal),str(eligible_cash),occupied,owner_evidence]))
             if manual:
                 row["funding_mode"] = MANUAL_PREFUND
+                if grant is not None:
+                    row[FIELD] = owner_evidence[FIELD].copy()
     return "PREVIEW_ONLY", result
 
 
