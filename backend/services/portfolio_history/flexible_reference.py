@@ -313,7 +313,7 @@ def _observed_ledger(session, pid, native, book, period, folder, boundaries):
     if (not boundaries or not folder or period.end != period.start + DAY
             or len(boundaries) != 2 or not all(boundaries)):
         return None
-    points = []
+    points, contexts = [], []
     for state, day in zip(boundaries, (period.start, period.end), strict=True):
         point, meta, spot = _position(session, pid, native, book, state, day, {})
         proof = point.get("wallet_cut") or {}
@@ -327,9 +327,21 @@ def _observed_ledger(session, pid, native, book, period, folder, boundaries):
         point["earn"] = {a: meta["wallet_flexible_positions"][a]["rows"][0]["totalAmount"] for a in assets}
         point["inventory"] = {a: str(D(point["spot"][a])+D(point["earn"][a])) for a in assets}
         points.append(point)
+        contexts.append(meta)
     facts = read_registered_activity(folder, book, *points, session, boundaries)
     if not facts:
-        return None
+        from .um_bridge import wallet_activity
+        window = read_wallet_window(folder, book, period.start-DAY, period.end)
+        if not window:
+            return None
+        try:
+            funding = _registered_funding(window, period, dict(zip(("opening", "closing"), points)))
+            if funding["facts"]:
+                return None
+            facts = wallet_activity(folder, book, native, period, points, contexts, window,
+                                    funding.get("wallet_legs", []))
+        except (OSError, FileNotFoundError):
+            return None
     opening, closing = points
     return dict(opening=opening, closing=closing, bound_activity=True, activity_start=period.start.isoformat(),
                 qualification="CONDITIONAL_NATIVE_REFERENCE",
@@ -357,11 +369,31 @@ def _window_routes(window, ref, period):
     return funding
 
 
+def _registered_funding(window, period, ref):
+    from .spot_wallet_archive import _activity_index
+    # A rolling file also contains previous days. Reject every non-paired
+    # activity on either clock, not a settled leg outside both cuts.
+    prior = window["rows"]["MAIN_FUNDING"]
+    if any(r["type"] != "MAIN_FUNDING" or type(r["timestamp"]) is not int
+           or r["status"] != "CONFIRMED" or r["timestamp"] >= min(
+               boundary(period.start), _instant(ref["opening"]["observed_at"])).timestamp()*1000 for r in prior):
+        raise ValueError("SPOT_ACTIVITY_ROUTE_CONFLICT")
+    _activity_index(dict(window, rows={k:v for k, v in window["rows"].items() if k != "MAIN_FUNDING"}))
+    only = {r: rows if r in ("MAIN_UMFUTURE", "UMFUTURE_MAIN") else []
+            for r, rows in window["rows"].items()}
+    return _scope_funding(dict(window, rows=only), period.start, period.end, ref)
+
+
 def _closed_activity(ref, facts, folder, book, period):
     """Reject unaccounted routes, unknown principal or unmatched native units."""
     window = read_wallet_window(folder, book, period.start-DAY, period.end)
-    if not (window and window["evidence_sha256"] in ref["evidence_refs"]
-            and _window_routes(window, ref, period) == [facts["funding_leg"]]):
+    if not (window and window["evidence_sha256"] in ref["evidence_refs"]):
+        raise ValueError("SPOT_ACTIVITY_WINDOW_CONFLICT")
+    if "um_ledger" in facts:
+        funding = _registered_funding(window, period, ref)
+        ref["um_ledger"] = facts["um_ledger"]
+        ref["activity"] = facts["activity"]
+    elif _window_routes(window, ref, period) != [facts["funding_leg"]]:
         raise ValueError("SPOT_ACTIVITY_ROUTE_CONFLICT")
     for field, key in (("spot", "spot_delta"), ("earn", "flexible_delta")):
         if set(facts[key]) != set(ref["assets"]):
@@ -375,6 +407,8 @@ def _closed_activity(ref, facts, folder, book, period):
             raise ValueError("SPOT_ACTIVITY_SCOPE_CONFLICT")
     # Terminal history proves the internal conversion. No synthetic trade,
     # no residual cash adjustment and no second credit of rewards or P&L.
+    if "um_ledger" in facts:
+        return funding
     ref["limits"] = sorted(set(ref["limits"]) | {"NATIVE_PRODUCT_AND_CONVERSION_RECONCILED"})
     return dict(facts=[], evidence_sha256=window["evidence_sha256"])
 
@@ -392,7 +426,8 @@ def combined_reference(session, pid, native, book, period, events, rates, folder
         activity = None
         if not ref or ref["qualification"] != "CONDITIONAL_NATIVE_REFERENCE":
             if (not ref or ref.get("qualification") != "PARTIAL"
-                    or ref.get("limits") != ["FLEXIBLE_BOUND_PRODUCT_OR_HISTORY_MISSING"]):
+                    or ref.get("limits") not in (["FLEXIBLE_BOUND_PRODUCT_OR_HISTORY_MISSING"],
+                                                 ["ENDPOINT_CLOCK_OWNER_PRODUCT_OR_LEDGER_UNVERIFIED"])):
                 return None, ref
             bound = _observed_ledger(session, pid, native, book, period, folder, boundaries)
             if not bound:
@@ -432,14 +467,14 @@ def combined_reference(session, pid, native, book, period, events, rates, folder
                     side for side, cut in zip(("opening", "closing"), cuts, strict=True) if cut is not None]
             else:
                 if activity:
-                    if legs or not all(cuts):
+                    if (legs and "um_ledger" not in activity) or not all(cuts):
                         raise ValueError("BINANCE_NATIVE_ACTIVITY_SCOPE_CONFLICT")
                     move = -activity["um_native_change"]
                 else:
                     move = sum((D(leg["native_amount"]) for leg in legs), ZERO)
                 registered = _registered_marks(ref, cuts, move, legs)
         scope_flows = []
-        if activity and (not registered or legs or owned or funding["facts"]):
+        if activity and (not registered or (legs and "um_ledger" not in activity) or owned or funding["facts"]):
             raise ValueError("BINANCE_NATIVE_EVENT_CONFLICT")
         if legs:
             # This leg closes the native Spot balance. Only the wider paired
@@ -492,7 +527,9 @@ def combined_reference(session, pid, native, book, period, events, rates, folder
         ref["currency"] = "CNY"
         ref["funding_evidence"] = "VERIFIED_ALLOWED_ROUTES" if funding.get("evidence_sha256") else "QUANTITY_REFERENCE"
         caveat = ""
-        if activity:
+        if activity and "um_ledger" in activity:
+            caveat = "同户现货、活期、合约按净权益合并；成交核已实现损益、手续费，资金费按原账，浮盈仅计两端之差，内划抵销。按实测时点条件估算。"
+        elif activity:
             caveat = "同户赎回、经资金钱包兑换均属内部。合约已结损益、费用、资金费只核对钱包变化，不再加至净权益。"
 
         if ref.get("other_product_legs"):
@@ -522,6 +559,7 @@ def combined_reference(session, pid, native, book, period, events, rates, folder
         if isinstance(ref, dict):
             ref["account_gain"] = None
             ref.pop("registered_wallets_consumed", None)
+            ref.pop("um_ledger", None)
             ref.pop("quantity_bridge", None)
             ref["bridge_issue"] = "SPOT_EARN_QUANTITY_OR_FUNDING_UNVERIFIED"
         return None, ref

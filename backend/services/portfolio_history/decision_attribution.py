@@ -50,7 +50,7 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
     if (opening is None or closing is None or not row.evidence_refs
             or not set(opening.evidence_refs+closing.evidence_refs).issubset(row.evidence_refs)):
         return {"quality": "UNKNOWN", "reason": "RETURN_ENDPOINT_EVIDENCE_NOT_BOUND"}
-    if flexible and row.source == "BINANCE_SPOT" and flexible.get("bound_activity"):
+    if flexible and row.source == "BINANCE_SPOT" and flexible.get("bound_activity") and not flexible.get("um_ledger"):
         # The conversion is already in the account endpoints, not a listed
         # execution. Never allocate its residual to a market price change.
         return {"quality": "UNKNOWN", "reason": "NATIVE_CONVERSION_ATTRIBUTION_UNVERIFIED"}
@@ -65,6 +65,7 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
     # Receipt totals already include reinvested interest. Separate its
     # valuation from price movements without adding it to the account gain.
     accrual = {}
+    derivatives = {}
     if (flexible and row.source == "BINANCE_SPOT"
             and flexible["quantity_bridge"] == "RECONCILED_CONDITIONAL_SCOPE"):
         cash_legs = list(flexible["deposit_legs"])
@@ -212,6 +213,18 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
             # unresolved settled movements already deny this estimate.
             margin = D(flexible["closing"]["registered_wallet"]["unrealized_pnl"])
             margin -= D(flexible["opening"]["registered_wallet"]["unrealized_pnl"])
+            um = flexible.get("um_ledger")
+            if um:
+                # Decompose the already marked equity. Do not append these
+                # components to account gain or commission events a second time.
+                settled = {k: D(um["settled"][k]) for k in ("REALIZED_PNL", "COMMISSION", "FUNDING_FEE")}
+                if (D(um["floating_change"]) != margin or sum(settled.values(), margin) != D(um["native_gain"])
+                        or D(um["internal_change"]) != -sum(
+                            (D(r["native_amount"]) for r in flexible.get("internal_wallet_legs", [])), ZERO)):
+                    return {"quality": "UNKNOWN", "reason": "UM_ATTRIBUTION_UNRECONCILED"}
+                derivatives = {k: str(v*closing.fx_rates["USDT"])
+                               for k, v in dict(settled, UNREALIZED_CHANGE=margin).items()}
+                margin += sum(settled.values(), ZERO)
             categories["OTHER"] += margin*closing.fx_rates["USDT"]
         # Separately receipted transfers across the Spot/Earn mark boundary
         # affect this scope's cash FX only. Earn subscriptions stay internal.
@@ -244,6 +257,7 @@ def aligned_attribution(row, opening, closing, events, *, bank_detail=None, cash
             "evidence_refs":list(row.evidence_refs)+proof,"opening_value":str(row.opening),"closing_value":str(row.closing),
             "net_investment_gain":str(gain), "instruments":parts,
             "categories":{k:str(v) for k,v in sorted(categories.items())},
+            **({"um_contribution_cny_at_closing_fx": derivatives} if derivatives else {}),
             **({"flexible_cash_reward_contribution": str(accrual["USDT"]*closing.fx_rates["USDT"])}
                if accrual else {}),
             "cash_fx_contribution":str(cash_fx) if cash_fx is not None else None,

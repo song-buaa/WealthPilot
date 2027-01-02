@@ -19,6 +19,7 @@ def close_wallet(database, contract, folder, pid, cutoff):
     from services.broker_sync.binance.client import configuration, BinanceReadonlyClient, verify_spot_identity
     from sqlalchemy.orm import Session
     from .weekly_returns import bound_books
+    from .um_income_archive import needed, collect, publish
 
     if datetime.now(BJT).date() != cutoff or not enabled(database, contract):
         return "OUTSIDE_ACTIVE_SCOPE"
@@ -28,10 +29,12 @@ def close_wallet(database, contract, folder, pid, cutoff):
                 name.strip() for name in os.getenv("WEALTHPILOT_ENABLED_SYNC_BROKERS", "").split(",")}:
             return "DISABLED"
         account = bound_books(session, pid, folder).get("BINANCE_SPOT")
+        ledger_missing = bool(account and needed(session, folder, account, cutoff))
     if not account:
         return "UNBOUND"
     native, book = account
-    if read_wallet_window(folder, book, cutoff - DAY, cutoff):
+    covered = read_wallet_window(folder, book, cutoff - DAY, cutoff)
+    if covered and not ledger_missing:
         return "ALREADY_COVERED"
     config = configuration()
     if config.account_id != native:
@@ -39,5 +42,8 @@ def close_wallet(database, contract, folder, pid, cutoff):
     client = BinanceReadonlyClient(config, attempts=1)
     client.server_time()
     verify_spot_identity(client.get("/api/v3/account", {"omitZeroBalances": "false"}), native)
-    archive(folder, book, client, end=cutoff)
+    if not covered:
+        archive(folder, book, client, end=cutoff)
+    if ledger_missing:
+        publish(folder, book, native, cutoff, collect(client, book, cutoff))
     return "CLOSED" if read_wallet_window(folder, book, cutoff - DAY, cutoff) else "NO_TERMINAL_EVIDENCE"
