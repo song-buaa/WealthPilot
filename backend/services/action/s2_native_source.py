@@ -133,6 +133,9 @@ def bind_read_once(owner, *, clock, authority_read, opening_at, history_client,
                      and isinstance(proof["manual_redemptions"], list))
             source.update(complete=True, um_exclusive=proof["um_exclusive"],
                           manual_redemptions=proof.pop("manual_redemptions"))
+            if "shared_legs" in proof:
+                _require("shared_legs" not in source)
+                source["shared_legs"] = proof.pop("shared_legs")
             if "r07_close" in proof:
                 source["r07_close"] = proof.pop("r07_close")
             proof.update(batch_id=batch_id, receipts_digest=fingerprint(receipts), history_digest=fingerprint(source))

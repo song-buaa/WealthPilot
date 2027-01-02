@@ -40,6 +40,7 @@ class ManualEvidence:
 
     def batch(self):
         from .s2_allocation import bind_dynamic_readers
+        self._current = None
         self._cut = self._receipt = self._plan = self._reservation = None
         at = self.clock()
         owner = self.owner.copy()
@@ -55,6 +56,7 @@ class ManualEvidence:
         if (m6_priority(now, book["m6_gap"], book["m6_pending"])
                 or self.readers.authority_read(owner, now) != auth or not 0 <= now-native["observed_at"] <= FUNDING_WINDOW_MS):
             raise ValueError("S2_READBACK_UNSETTLED")
+        self._current = native, allocation, original
         self._cut = book, source
         return original
 
@@ -65,6 +67,20 @@ class ManualEvidence:
         active = [r for r in rows.values() if r["state"] not in FINAL]
         if not active:
             return False
+        from .s2_execution import FLOW
+        if len(active) == 1 and active[0]["action"] in FLOW:
+            leg, = active
+            intent = leg["intent"]
+            key = fingerprint([self.owner, METHOD, intent["sample_id"], leg["action"], 0])
+            if (leg["owner"] != intent["owner"] or leg["owner"] != self.owner
+                    or intent["method"] != METHOD or not intent["cash_pin"]
+                    or leg["state"] not in {"ACCEPTED","CLAIMED"}
+                    or leg["key"] != key or leg["client_id"] != "s2-"+key[:29]
+                    or type(leg["claimed_at"]) is not int or not 0 < leg["claimed_at"] <= now):
+                raise ValueError("S2_WALLET_RESTART_CONFLICT")
+            self.recovery_only = True
+            self._entry_recovery = {key}
+            return True
         self._entry_recovery = {r["key"] for r in active if r["action"] == "ENTRY" and r["state"] == "CLAIMED"}
         if len(self._entry_recovery) != len(active):
             self._entry_recovery.clear()
@@ -99,7 +115,7 @@ class ManualEvidence:
             recovering = getattr(self, "_entry_recovery", set())
             if (not recovering or not recovering <= rows.keys()
                     or any(r["state"] not in FINAL for r in rows.values())
-                    or any(rows[k]["state"] == "RECONCILED" for k in recovering)):
+                    or any(rows[k]["state"] == "RECONCILED" and rows[k]["action"] == "ENTRY" for k in recovering)):
                 return False
             if len(recovering) == 2 and all(rows[k]["state"] == "ZERO_FILL" for k in recovering):
                 from .s2_cancel_receipt import verify_closed
@@ -154,6 +170,13 @@ class ManualEvidence:
             raise ValueError("S2_ORIGINAL_MANDATE_CONFLICT")
         return leg["authority"]
 
+    def shared_idle_ready(self, auth, source, now):
+        from .s2_shared_entry import FIELD, verify
+        if FIELD not in source:
+            return False
+        verify(self.owner, auth, now, source[FIELD])
+        return True
+
     def check_startup(self):
         try:
             self.batch()
@@ -163,11 +186,12 @@ class ManualEvidence:
             if (not 0 <= end - source["as_of_ms"] <= FUNDING_WINDOW_MS
                     or not self.entry_gate(self.owner, auth["authorization_ref"], end)
                     or not number(book["principal"], positive=True)
-                    or not number(book["eligible_cash"], positive=True)
-                    or not number(book["available_after_reservations"], positive=True)
+                    or ((not number(book["available_after_reservations"]) or not number(book["eligible_cash"]))
+                        and not self.shared_idle_ready(auth, source, end))
                     or book["occupied"] or not any(v["gate"] == "QUALIFIED" for v in book["venue"].values())):
                 raise ValueError("S2_STARTUP_CUT_UNQUALIFIED")
         finally:
+            self._current = None
             self._cut = self._receipt = self._plan = self._reservation = None
 
     def funding_receipt(self, scope, intent):

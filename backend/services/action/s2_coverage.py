@@ -92,6 +92,13 @@ def _movement(owner, opening, chain, view, claimed, proofs, reds, history, data,
     """Replay both native wallet changes, settlement windows and actual transfer IDs."""
     start, end = opening["event"]["effective_at"], history["end"]
     _require(start == history["start"] and history["owner"] == owner and history["manual_redemptions"] == reds)
+    if history.get("shared_legs"):
+        from .s2_native_cash import settled_legs
+        with factory() as session:
+            legs = settled_legs(session, owner, end)
+        _require(legs == history["shared_legs"])
+        return s2_allocation.projection_current(factory, owner, legs, opening, chain, view, claimed,
+                                                proofs, reds, history, data)["digest"]
     pages = history["pages"]
     _require(set(pages) == {key for key, _, _ in m6_capital._routes()})
     transfers, deposits = [], {}
@@ -171,6 +178,9 @@ def _start(factory, bound, region_read, scope, cut):
     region = _region(region_read, bound, cut)
     proofs, reds = _private_legs(bound)
     snapshot = s2_allocation._ledger(factory, bound, flat=True)
+    from .s2_native_cash import settled_legs
+    with factory() as session:
+        legs_before = settled_legs(session, bound, cut)
 
     def finish(auth, receipts, history):
         _require_authority(bound, auth, cut)
@@ -214,6 +224,10 @@ def _start(factory, bound, region_read, scope, cut):
                      and auth.get("funding_mode")==MANUAL_PREFUND and auth.get("source")==MANUAL_PREFUND_SOURCE
                      and auth.get("authorization_ref")==entry["intent"]["authority"])
             history["r07_close"] = read_settlement(bound, entry, proofs[0]["closing_at"], cut)
+        with factory() as session:
+            _require(settled_legs(session, bound, cut) == legs_before)
+        if legs_before:
+            history["shared_legs"] = legs_before
         legs = _movement(bound, opening, chain, view, claimed, proofs, reds, history, data, factory=factory)
         reply = dict(schema=SCHEMA, issuer="4.1", method=METHOD, owner=bound.copy(),
                     policy_ref=auth["policy_ref"], authority_ref=auth["authorization_ref"],
@@ -226,6 +240,8 @@ def _start(factory, bound, region_read, scope, cut):
 
         if entry is not None:
             reply["r07_close"] = history["r07_close"]
+        if legs_before:
+            reply["shared_legs"] = legs_before
         return reply
 
     return finish
