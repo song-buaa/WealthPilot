@@ -148,10 +148,10 @@ def project(factory, owner, proofs, through, original, excluded, balance, availa
             and original==number(proofs[0]["amount"],positive=True)
             and excluded==number(proofs[0]["before"]["um"]) and balance==available)
     start=proofs[0]["closing_at"]
-    delta=ledger_delta(owner,entry,start,through,history["r07_close"])
+    delta, tracked=ledger_delta(owner,entry,start,through,history["r07_close"],close_factory=factory)
     free=original+delta
-    require(0 < free and balance==excluded+free)
+    require(0 < free and balance==excluded+free+tracked)
     # Never assign the excluded wallet or net profit above the sole
     # prefunding leg to the strategy. Keep the original loss-only case.
     require("external_exit" in entry or free < original)
-    return min(original,free)
+    return number(min(original,free)+min(0,tracked))

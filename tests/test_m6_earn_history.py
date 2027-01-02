@@ -91,7 +91,7 @@ def test_unique_locked_append_duplicates_and_later_claim(case, monkeypatch):
     case.install()
     accepted, owner = case.accepted, case.owner
     doc = dict(cut=300)
-    proofs, reds = [{"amount":"2"}], [{"amount":"2"}]
+    proofs, reds = [{"amount":"2"}], [{"amount":"2","native_ref":"101","closing_at":301}]
     monkeypatch.setattr(archive.s2_personal_convert, "_receipt", lambda: doc)
     monkeypatch.setattr(archive.s2_coverage, "_private_legs", lambda scope: (proofs, reds))
     def checked(session, scope, pending, pages):
@@ -110,6 +110,25 @@ def test_unique_locked_append_duplicates_and_later_claim(case, monkeypatch):
         assert m6_split_cash.verified_principal(case.factory, owner, Decimal(8), {"m6_earn_principal":"8"}) == 8
         with pytest.raises(ValueError):
             m6_split_cash.verified_principal(case.factory, owner, Decimal(8), {"m6_earn_principal":"10"})
+        from backend.services.action import s2_native_cash
+        from tests.test_s2_settled_sleeves import proof
+        product = accepted["transfer"]["product"]
+        booked = proof("REDEEM", at=450)
+        booked["intent"].update(product=product, opening_at=448)
+        booked["proof"]["records"][0]["productId"] = product
+        with monkeypatch.context() as scoped:
+            scoped.setattr(s2_native_cash, "settled_legs", lambda *args: [booked])
+            assert m6_earn.journal(db, *owner)[:2] == (4, 0)
+            assert archive.s2_principal_only.prefund_view(db, *owner).principal == 10
+            assert m6_split_cash.verified_principal(case.factory, owner, 4, {"m6_earn_principal":"4"})==4
+            with pytest.raises(ValueError):
+                m6_split_cash.verified_principal(case.factory, owner, 8, {"m6_earn_principal":"8"})
+            for fault in (booked | {"native_ref":reds[0]["native_ref"]},
+                          booked | {"intent":booked["intent"] | {"product":"other"}},
+                          booked | {"intent":booked["intent"] | {"opening_at":reds[0]["closing_at"]}}):
+                scoped.setattr(s2_native_cash, "settled_legs", lambda *args: [fault])
+                with pytest.raises(ValueError, match="M6_EARN_RECEIPT_CONFLICT"):
+                    m6_earn.journal(db,*owner)
         more = accepted | dict(key="future", state="CLAIMED")
         del more["broker_id"]
         db.add(AuditLog(event_type=m6_earn.EVENT, payload=canonical(more)))
