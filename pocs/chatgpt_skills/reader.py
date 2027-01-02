@@ -73,6 +73,20 @@ def read_investment_performance(path, portfolio_id, arguments, *, database_contr
 
 
 
+def read_wealth_report_input(path, portfolio_id, arguments, *, database_contract):
+    from pathlib import Path
+    from backend.services.daily_wealth.report_input import read_report_input
+
+    if set(arguments) != {"cutoff"} or not isinstance(arguments["cutoff"], str) or not database_contract:
+        raise ReadError("INVALID_PERIOD")
+    cutoff = date.fromisoformat(arguments["cutoff"])
+    if cutoff.isoformat() != arguments["cutoff"]:
+        raise ReadError("INVALID_PERIOD")
+    contract = Path(database_contract)
+    return read_report_input(contract.parent, portfolio_id, cutoff, html=True,
+                             database=Path(path), contract=contract)
+
+
 def read_investment_report_input(path, portfolio_id, arguments, *, database_contract):
     from backend.services.portfolio_history.report_input import read_report_inputs
 

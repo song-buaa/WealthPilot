@@ -398,3 +398,96 @@ def test_bound_cmb_single_intake_is_never_promoted_to_expense_or_income():
     fact["business_date"] = "2026-12-19"
     events["evidence_refs"] = []
     assert not read()
+
+
+def test_verified_late_pension_aligns_opening_only_and_never_relaxes_core_gates():
+    from backend.services.daily_wealth import render
+
+    def frozen(rows):
+        return dict(scope_version=render.SCOPE, scope_signature=render._signature(rows))
+
+    cash = dict(kind="asset", id=1, item_type="bank_cash", included_in_net_worth=True)
+    pension = dict(kind="asset", id=2, item_type="basic_pension", category="retirement_long_term",
+                   included_in_net_worth=False, already_investment_accounted=False,
+                   effective_included_in_net_worth=False)
+
+    def scoped(rows, *additions):
+        summary = frozen(rows)
+        overlay = dict(reviewed_pensions=[dict(scope_row=r) for r in additions])
+        return {**summary, **report_input._comparison_scope(summary, rows, overlay)}
+
+    unadjusted = scoped([cash])
+    revised = scoped([cash], pension)
+    actual = scoped([cash, pension])
+    assert report_input._comparable(unadjusted, actual)
+    assert not report_input._comparable(unadjusted, actual, field="reviewed_scope")
+    assert report_input._comparable(revised, actual, field="reviewed_scope")
+    assert not report_input._comparable(revised, unadjusted, field="reviewed_scope")
+    assert not report_input._comparable(revised, scoped([dict(cash, id=7), pension]))
+    assert not report_input._comparable(revised, dict(actual, scope_version="foreign"))
+    assert not report_input._scope(frozen([cash]), [pension])
+    for edit in (dict(included_in_net_worth=True), dict(already_investment_accounted=True),
+                 dict(effective_included_in_net_worth=None), dict(kind="liability"), dict(item_type="bank_cash")):
+        assert not report_input._comparable(revised, scoped([cash, dict(pension, **edit)]))
+    with pytest.raises(service.ReportError):
+        scoped([cash], dict(pension, id=cash["id"]))
+
+
+def test_day_after_approved_opening_and_later_frozen_trend(archive, monkeypatch):
+    import datetime
+    from backend.services.daily_wealth import opening_reference
+
+    folder, _ = archive
+    base = service.ANNUAL_BOUNDARY_DAY
+    added = dict(id=88, kind="asset", item_type="basic_pension", category="retirement_long_term",
+                 included_in_net_worth=False, already_investment_accounted=False,
+                 effective_included_in_net_worth=False, current_value=1)
+    with closing(service.open_archive(folder, 7)) as store:
+        for offset in (-1, 0, 1, 2):
+            day = (base + datetime.timedelta(days=offset)).isoformat()
+            snap = source(day)
+            if not offset:
+                snap["annual_report_scope"] = {}
+            if offset >= 0:
+                snap["views"]["get_manual_wealth_items"]["items"][0]["id"] = 42
+            if offset > 0:
+                snap["views"]["get_manual_wealth_items"]["items"].append(added)
+                snap["views"]["wealth_summary"]["pension_benefit"] = 13.35
+            store.capture(day, snap)
+            store.publish(day)
+        original = store.read_capture(base.isoformat())
+
+    monkeypatch.setattr(opening_reference, "bound_scope", lambda *a: dict(
+        revision=2, evidence_sha256="a"*64, reviewed_pensions=[dict(scope_row=added, value=100)]))
+    final = base + datetime.timedelta(days=1)
+    options = dict(database="db", contract="contract")
+    data = report_input.read_report_input(folder, 7, final, **options)["document"]["metrics"]
+    assert data["endpoint_comparable"]
+    assert data["changes"]["core_net_worth_cny_minor"] == 0
+    assert data["changes"]["pension_benefit_cny_minor"] == 0
+    assert data["changes"]["extended_net_worth_cny_minor"] == 0
+    assert data["changes"]["ordinary_investable_cny_minor"] is None
+    with closing(service.open_archive(folder, 7)) as store:
+        assert original == store.read_capture(base.isoformat())
+        for offset in (1, 2):
+            obs = report_input._observe(store, base + datetime.timedelta(days=offset), html=True)
+            points = obs["html_presentation"]["charts"][2]["points"]
+            assert [p["date"] for p in points if p.get("break_before")] == [base.isoformat()]
+
+
+def test_business_reader_only_accepts_bound_daily_source(tmp_path, monkeypatch):
+    from pocs.chatgpt_skills import reader
+
+    def read(folder, pid, day, **options):
+        assert folder == tmp_path and pid == 7 and day == date(2027, 1, 1)
+        assert options == dict(html=True, database=tmp_path / "private.db",
+                               contract=tmp_path / "database-contract.json")
+        return {"status": "READY"}
+
+    monkeypatch.setattr(report_input, "read_report_input", read)
+    contract = tmp_path / "database-contract.json"
+    reader.read_wealth_report_input(tmp_path / "private.db", 7, dict(cutoff="2027-01-01"),
+                                    database_contract=contract)
+    for args in (dict(cutoff="2027-01-01", portfolio_id=8), dict(cutoff="20270101"), {}):
+        with pytest.raises(reader.ReadError):
+            reader.read_wealth_report_input("private.db", 7, args, database_contract=contract)

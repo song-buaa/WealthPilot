@@ -111,16 +111,12 @@ def report_input(folder, service, kind, cutoff, client, *, html=False):
     if kind == "investment":
         return client.call("read_investment_report_input", {"cutoff": cutoff.isoformat(), **({"html": True} if html else {})})
     if kind == "wealth":
-        from backend.services.daily_wealth.report_input import read_report_input
-
-        options = {}
         if html:
-            options["html"] = True
-            contract = Path(folder) / "database-contract.json"
-            if contract.is_file():
-                from app.shared_sqlite import load_contract
-                options.update(database=Path(load_contract(contract)["database_path"]), contract=contract)
-        return read_report_input(folder, service.portfolio_id, cutoff, **options)
+            # The same business interpreter as the scheduler owns annual references
+            # and the read-only period projection. The connector has no ORM.
+            return client.call("read_wealth_report_input", {"cutoff": cutoff.isoformat()})
+        from backend.services.daily_wealth.report_input import read_report_input
+        return read_report_input(folder, service.portfolio_id, cutoff)
     if kind in {"review", "plan"}:
         from backend.services.weekly_investment.weekly_context import weekly_context
 

@@ -29,6 +29,10 @@ def test_verified_external_evidence_and_terminal_empty(tmp_path):
     assert not archive.import_observed_wallet(tmp_path, book, account, bundle)
     assert archive.read_wallet_window(tmp_path, book, date(2026, 11, 30), end) is None
     window = archive.read_wallet_window(tmp_path, book, date(2026, 12, 13), date(2026, 12, 20))
+    # A wider verified archive is not the exact committed wallet witness.
+    assert archive.read_wallet_window(tmp_path, book, start, end, exact_close=True) == window
+    with pytest.raises(OSError):
+        archive.read_wallet_window(tmp_path, book, start, date(2026, 12, 20), exact_close=True)
     funding = archive.spot_account_funding(window, date(2026, 12, 13), date(2026, 12, 20))
     assert len(funding['facts']) == 1 and funding['facts'][0]['native_amount'] == '360'
     assert funding['portfolio_transfer_scope'] == 'UNKNOWN'
