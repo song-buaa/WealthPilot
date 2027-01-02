@@ -1,4 +1,4 @@
-"""Single PO disposition #27 R07. No dispatch, retry, operator switch or synthetic native result."""
+"""Two separately sealed dispositions #27 R07. No dispatch, retry, operator switch or synthetic native result."""
 import json
 from decimal import Decimal
 
@@ -110,6 +110,10 @@ def verify_cash(events, trades, symbol):
 
 
 def attestation(client, book, owner, legs):
+    return _cut(client, book, owner, legs, PAIR, FILLS)
+
+
+def _cut(client, book, owner, legs, claims, fills, *, conditional=False):
     from .brokers.binance_s2_execution import ORDER
     entry, stop = legs
     symbol = entry["intent"]["asset"]+"USDT"
@@ -140,58 +144,76 @@ def attestation(client, book, owner, legs):
     orders=sorted(_page(client,HISTORY,args),key=lambda x:x["orderId"])
     trades=sorted(_page(client,TRADES,args),key=lambda x:x["id"])
     cash=sorted(_page(client,INCOME,args),key=lambda x:(x["incomeType"],x["tranId"]))
-    require(seal([orders,trades,cash])==FILLS and not _page(client, ALGOS, args))
+    parents=_page(client, ALGOS, args)
+    require(seal([orders,trades,cash])==fills)
+    if conditional:
+        from .s2_external_exit import verify_terminal
+        verify_terminal(parents, orders, trades, symbol, stop, args["endTime"])
+    else:
+        require(not parents)
     verify_cash(cash, trades, symbol)
     for order in orders:
         direct=client._request("GET",ORDER,dict(symbol=symbol,orderId=order["orderId"]))
         require(all(direct[k]==order[k] for k in ("orderId","clientOrderId","side","status",
                 "symbol","positionSide","type","origQty","executedQty","reduceOnly")))
     # Discover any child even if it carried a different client id.
-    require(not _page(client, ALGOS, dict(symbol=symbol,limit=100)))
+    recent = _page(client, ALGOS, dict(symbol=symbol,limit=100))
+    require(len(recent)<100 and seal(sorted(recent,key=lambda x:x["algoId"]))
+            ==seal(sorted(parents,key=lambda x:x["algoId"])))
     absent(client, stop)
     clear()
     end=server()
     require(begin<end and 0<=client.clock()-start<=30_000 and 0<=client.clock()-end<=2000)
-    return dict(from_ms=begin, through_ms=end, fills=FILLS, claims=PAIR, disposition="EXTERNAL_FLAT",
+    return dict(from_ms=begin, through_ms=end, fills=fills, claims=claims, disposition="EXTERNAL_FLAT",
                 original_dispatch="UNKNOWN", exchange_outcome="UNKNOWN", open_effects=0)
 
 
-def _commit(client, factory, owner, legs, baseline, first, last, authorized):
+def _commit(client, factory, owner, legs, baseline, first, last, authorized, *, external=False):
+    reservation, receipt, mandate = RELEASED, FILLS, AUTHORIZATION
+    validate, snapshot, claims = validate_pair, archive, PAIR
+    if external:
+        from . import s2_external_exit as ext
+        reservation, receipt, mandate = ext.RETIRED, ext.SETTLEMENT, ext.MANDATE
+        validate, snapshot, claims = ext.confirm, ext.original, ext.CLAIMS
     """Add one pair in the original transaction. The second claim stays spent."""
     entry, stop = legs
     with factory() as db:
         db.execute(text("BEGIN IMMEDIATE"))
         book=ledger(db,owner)
-        if all(book[r["key"]]["state"]==RELEASED for r in legs):
-            validate_pair(book,owner)
+        if all(book[r["key"]]["state"]==reservation for r in legs):
+            validate(book,owner)
             return
-        require(archive(db,owner,legs)==baseline and first["through_ms"]+MINUTE<=last["from_ms"]
+        require(snapshot(db,owner,legs)==baseline and first["through_ms"]+MINUTE<=last["from_ms"]
                 and last["through_ms"]-first["through_ms"]<=10*MINUTE
                 and first["from_ms"]<first["through_ms"] and last["from_ms"]<last["through_ms"]
                 and first | {"from_ms":last["from_ms"],"through_ms":last["through_ms"]} == last
-                and last["claims"]==PAIR and last["fills"]==FILLS and last["open_effects"]==0
+                and last["claims"]==claims and last["fills"]==receipt and last["open_effects"]==0
                 and last["disposition"]=="EXTERNAL_FLAT" and last["original_dispatch"]=="UNKNOWN"
                 and last["exchange_outcome"]=="UNKNOWN" and authorized() is True)
         stamp=client.clock()
         require(0<=stamp-last["through_ms"]<=5000)
-        proof=dict(auth=AUTHORIZATION,history=baseline[1],scope="LOCAL_RESERVATION_ONLY",
+        proof=dict(auth=mandate,history=baseline[1],scope="LOCAL_RESERVATION_ONLY",
                    evidence=[first,last], recorded_at=stamp)
         for r in legs:
-            db.add(AuditLog(event_type=EVENT,payload=canonical(r | dict(state=RELEASED,review=proof,
-                proof_digest=fingerprint([r,RELEASED,proof])))))
+            db.add(AuditLog(event_type=EVENT,payload=canonical(r | dict(state=reservation,review=proof,
+                proof_digest=fingerprint([r,reservation,proof])))))
         db.commit()
 
 
 def validate_pair(book, owner):
-    rows=[r for r in book.values() if r["state"]==RELEASED]
+    return _validate(book, owner, RELEASED, PAIR, FILLS, AUTHORIZATION)
+
+
+def _validate(book, owner, state_tag, claims, fills, mandate):
+    rows=[r for r in book.values() if r["state"]==state_tag]
     root,stop=sorted(rows,key=lambda r:r["action"])
     require(root["action"]=="ENTRY" and stop["action"]=="STOP" and root["review"]==stop["review"])
     original=[]
     for row,state in ((root,"ACCEPTED"),(stop,"CLAIMED")):
         prior={k:v for k,v in row.items() if k not in ("proof_digest","review")} | dict(state=state)
-        require(row["owner"]==owner and row["proof_digest"]==fingerprint([prior,RELEASED,row["review"]]))
+        require(row["owner"]==owner and row["proof_digest"]==fingerprint([prior,state_tag,row["review"]]))
         original.append(prior)
-    require(seal(original)==PAIR and stop["review"]["auth"]==AUTHORIZATION)
+    require(seal(original)==claims and stop["review"]["auth"]==mandate)
     require(all(set(r["review"])=={"auth","history","scope","evidence","recorded_at"} for r in rows))
     review=stop["review"]
     a,b=review["evidence"]
@@ -200,7 +222,7 @@ def validate_pair(book, owner):
             and b["from_ms"] < b["through_ms"] <= a["through_ms"] + 10*MINUTE
             and 0<=review["recorded_at"]-b["through_ms"]<=5000
             and a | {"from_ms":b["from_ms"],"through_ms":b["through_ms"]} == b
-            and b["claims"]==PAIR and b["fills"]==FILLS and b["open_effects"]==0
+            and b["claims"]==claims and b["fills"]==fills and b["open_effects"]==0
             and b["disposition"]=="EXTERNAL_FLAT"
             and b["original_dispatch"]==b["exchange_outcome"]=="UNKNOWN")
     require(a["from_ms"] > stop["claimed_at"]+MINUTE*60
@@ -211,6 +233,22 @@ def validate_pair(book, owner):
 
 def watcher():
     """One existing scheduler. Two fresh cuts after restart; no free-standing writer."""
+    historic = _watch_case()
+    followup = _watch_case(external=True)
+
+    def check(client, factory, owner, book, authorized):
+        if not historic(client,factory,owner,book,authorized):
+            return False
+        return followup(client,factory,owner,book,authorized)
+    return check
+
+
+def _watch_case(*, external=False):
+    if external:
+        from . import s2_external_exit as ext
+        marker, scoped, verify, snapshot = ext.RETIRED, ext.match, ext.confirm, ext.original
+    else:
+        marker, scoped, verify, snapshot = RELEASED, pair, validate_pair, archive
     first = None
     due=0
     verified=False
@@ -220,13 +258,13 @@ def watcher():
         nonlocal first,due,verified,last_verified
         if any(r["state"]==CONFLICT for r in book.values()):
             return False
-        done=[r for r in book.values() if r["state"]==RELEASED]
+        done=[r for r in book.values() if r["state"]==marker]
         if done:
             try:
-                validate_pair(book, owner)
+                verify(book, owner)
             except (TypeError, ValueError, LookupError):
                 return False
-        legs=pair(book)
+        legs=scoped(book)
         if legs is None and not done:
             stable = first is None
             first = None
@@ -240,7 +278,7 @@ def watcher():
         verified=False
         try:
             if done:  # Monitor independently, including after a process restart.
-                item=validate_pair(book,owner)
+                item=verify(book,owner)
                 require(now >= item["review"]["recorded_at"])
                 require(client.config.account_id==owner[1])
                 try:
@@ -268,15 +306,18 @@ def watcher():
                 return True
             entry, stop=legs
             with factory() as db:
-                before=archive(db,owner,legs)
+                before=snapshot(db,owner,legs)
             require(authorized(entry) is True)
             if first and now-first[1]["through_ms"] < MINUTE:
                 return False
-            current=attestation(client,before[0],owner,legs)
+            if external:
+                current=_cut(client,before[0],owner,legs,ext.CLAIMS,ext.SETTLEMENT,conditional=True)
+            else:
+                current=attestation(client,before[0],owner,legs)
             if first and current["from_ms"]-first[1]["through_ms"]<MINUTE:
                 return False
             if first and first[0]==before and current["through_ms"]-first[1]["through_ms"]<=10*MINUTE:
-                _commit(client,factory,owner,legs,before,first[1],current,lambda:authorized(entry))
+                _commit(client,factory,owner,legs,before,first[1],current,lambda:authorized(entry),external=external)
                 first=None
             else:
                 first=before,current
