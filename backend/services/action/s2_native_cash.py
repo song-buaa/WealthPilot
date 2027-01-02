@@ -73,3 +73,32 @@ def native_cash_record(owner, row, *, native, history, viewer, clock):
     _require(type(record[field]) is int and row["claimed_at"] <= record[field] < cut)
     _native(row, proof, record)
     return record.copy()
+
+
+def settled_legs(session, owner, cut):
+    """Exact replay for the owner readers. No projection of an unresolved claim."""
+    from .s2_execution import FLOW, ledger
+    from .s2_wallet_roll import replay
+    rows = ledger(session, owner)
+    legs = sorted((r for r in rows.values() if r["action"] in FLOW), key=lambda r:r["claimed_at"])
+    if not legs:
+        return []
+    by_sample = {}
+    prior = 0
+    for row in legs:
+        intent = row["intent"]
+        proof = row["receipt"]
+        _require(intent["cash_pin"] and row["state"] == "RECONCILED"
+                 and intent["history_digest"] == proof["history_digest"]
+                 and intent["before"] == proof["before"]
+                 and prior < intent["opening_at"] == proof["opening_at"] and proof["closing_at"] < cut)
+        prior = proof["closing_at"]
+        by_sample.setdefault(intent["sample_id"], {})[row["key"]] = proof
+    for sample, evidence in by_sample.items():
+        last = max(evidence.values(),key=lambda proof: proof["closing_at"])
+        first = rows[next(iter(evidence))]
+        replay(owner, rows, observed=cut, wallets=last["after"], sample_id=sample,
+               authority=first["intent"]["authority"], receipts=evidence)
+    return [dict(key=row["key"], action=row["action"], native_ref=row["native_ref"],
+                 claimed_at=row["claimed_at"], intent={k:row["intent"][k] for k in
+                 ("amount","product","opening_at","before")}, proof=row["receipt"]) for row in legs]

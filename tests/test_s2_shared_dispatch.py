@@ -214,6 +214,13 @@ def test_no_spend_until_dual_evidence(rig,factory,edit):
         return cash.close_leg(factory,OWNER,key,clock=lambda:NOW+100,evidence_read=lambda *_:proof)
     if edit=="ok":
         assert consume()["state"]=="RECONCILED"
+        from backend.services.action.s2_native_cash import settled_legs
+        with factory() as db:
+            settled,=settled_legs(db,OWNER,NOW+100)
+            assert settled["proof"]==proof
+            assert settled["key"]==key and settled["native_ref"]=="415"
+            with pytest.raises(ValueError):
+                settled_legs(db,OWNER,NOW+99)
     else:
         with pytest.raises(ValueError):
             consume()
