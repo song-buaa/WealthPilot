@@ -247,7 +247,7 @@ def read_registered_activity(folder, book, opening, closing, session=None, bound
         _check(sha256(stored).hexdigest() == _SEAL)
         doc = json.loads(stored)
         start, stop = (date.fromisoformat(p["wallet_cut"]["date"]) for p in (opening, closing))
-        window = read_wallet_window(folder, book, start - timedelta(days=1), stop)
+        window = read_wallet_window(folder, book, start - timedelta(days=1), stop, exact_close=True)
         _check(window and window["evidence_sha256"] == doc["wallet_sha256"])
         personal = _read(Path(folder) / "s2-personal-convert-r07.json")
         _check(sha256(personal).hexdigest() == doc["personal_sha256"])

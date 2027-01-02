@@ -386,7 +386,11 @@ def _registered_funding(window, period, ref):
 
 def _closed_activity(ref, facts, folder, book, period):
     """Reject unaccounted routes, unknown principal or unmatched native units."""
-    window = read_wallet_window(folder, book, period.start-DAY, period.end)
+    if "um_ledger" in facts:
+        window = read_wallet_window(folder, book, period.start-DAY, period.end)
+    else:
+        from .spot_wallet_archive import read_wallet_window as read_sealed_window
+        window = read_sealed_window(folder, book, period.start-DAY, period.end, exact_close=True)
     if not (window and window["evidence_sha256"] in ref["evidence_refs"]):
         raise ValueError("SPOT_ACTIVITY_WINDOW_CONFLICT")
     if "um_ledger" in facts:
