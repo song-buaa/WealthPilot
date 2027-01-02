@@ -92,6 +92,18 @@ def run_cycle(factory, owner, venue, *, clock, enabled, input_at, restore, quali
     now = clock()
     with factory() as db:
         existing = tuple(ledger(db, owner).values())
+    from .s2_cancel_receipt import pair, reconcile
+    canceled = pair(existing, owner)
+    if canceled:
+        # Both legs were acknowledged. Query only; never execute another
+        # cancellation, restore a signal or use this tick to admit an entry.
+        try:
+            reconcile(venue, factory, owner, canceled)
+        except NativeReadError as exc:
+            return status("S2_LOOKUP_" + exc.reason)
+        except (OSError, LookupError, ArithmeticError, ValueError, TypeError, RuntimeError, AttributeError):
+            return status("QUERY_ONLY_ALERT")
+        return status("ZERO_FILL")
     unresolved = [row for row in existing if row["state"] == "CLAIMED"]
     missing = []
     for row in unresolved:

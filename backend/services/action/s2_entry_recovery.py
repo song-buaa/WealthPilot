@@ -187,6 +187,10 @@ def negative_cut(client, owner, row):
 
 
 def zero_fill(client, owner, row, order):
+    return _flat_cut(client, owner, row, order, accepted_cancel=None)
+
+
+def _flat_cut(client, owner, row, order, *, accepted_cancel):
     symbol = validate(row, owner)
     leg = row["intent"]
     start = row["claimed_at"]
@@ -203,8 +207,16 @@ def zero_fill(client, owner, row, order):
             and number(order["price"], positive=True) == number(leg["entry"], positive=True)
             and number(order["executedQty"]) == 0 and number(order["cumQuote"]) == 0)
     args = dict(symbol=symbol, startTime=start-MINUTE, endTime=now, limit=1000)
-    require(0 <= now-start < 48*60*MINUTE and _page(client, HISTORY, args) == [order]
-            and not _page(client, TRADES, args) and not _page(client, ALGOS, args)
+    require(0 <= now-start < 48*60*MINUTE)
+    orders = _page(client, HISTORY, args)
+    if accepted_cancel is None:
+        require(orders == [order])
+    else:
+        # Order query and allOrders can use different decimal scales and
+        # optional response fields. Never relax the original lost-ACK path.
+        from .s2_cancel_receipt import crosscheck
+        crosscheck(order, orders, accepted_cancel, now)
+    require(not _page(client, TRADES, args) and not _page(client, ALGOS, args)
             and not _page(client, REGULAR, {}) and not _page(client, CONDITIONAL, {}))
     require(client._request("GET", MODE, {}).get("dualSidePosition") is True)
     snapshot = client._request("GET", ACCOUNT, {})
