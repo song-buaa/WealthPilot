@@ -25,6 +25,8 @@ Binance Spot 只读账户接入复用[原同步](../backend/services/restricted_
 
 WP-286 R03 修订同一入口的[钱包估值口径](BINANCE_SPOT.md#登记钱包估值)。原 Spot 库存仍供策略取可用量。账户估值沿同户 [Run 钱包核对](../backend/services/broker_sync/binance/wallet_valuation.py)按底层币种汇总现货、活期及 U 本位净权益，LD 只作凭证。原 MCP 查询按账户引用与全量共用该账本。分类、策略资金归属、期间本金和正式收益仍需各自独立证据。
 
+WP-335 日报在[原收证窗口](../backend/services/portfolio_history/wallet_close.py)核验同户 U 本位权益。[收支和成交原件](../backend/services/portfolio_history/um_income_archive.py)供[按原币核对持仓与损益](../backend/services/portfolio_history/um_bridge.py)，消费及缺证规则见[合约收益](BINANCE_SPOT.md#同户合约收益)。沿用原条件参考及日报，无新调度或交易入口。
+
 历史 S3 P2 本地研究候选沿[原Financial Research](../backend/services/market_data/financial_research.py)增加显式同EPS窗口的经营流量桥，复用[原估值/排序](../backend/services/market_data/quality_valuation.py)和[归档](../backend/services/quality_valuation_research.py)；[薄研究适配](../backend/services/s3_operating_research.py)消费公司特定经营dossier，提供五年收入/利润率/below-line/股份路径、联合敏感性、反推和新旧对照，不改变原事实信任Owner、四底线或旧方法。仅显式内部CLI，非生产MCP；实装边界、独立复算和未知见[S3 P2说明](v4.3/S3_P2_OPERATING_RESEARCH.md)。P2.1增量在原SEC Owner增加opt-in `asfiled_annual_eps()`及原S3适配中的披露时钟/稀疏年度PE校准，已知未桥接跨类别权益事件拒绝可比回报，默认财务事实链不变；沿同一说明与CLI，不新增入口平台。本地工程和专业评分单独留证，不表示完整盈利预测、8分达标或交易资格。
 
 ### 4.1 Data Center 能力建设原则

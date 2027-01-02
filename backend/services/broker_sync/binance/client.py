@@ -163,12 +163,31 @@ def _connect_transport(config, host, method, path, query, headers, timeout):
 CONVERT_HISTORY = "/sapi/v1/convert/tradeFlow"
 WALLET_DETAILS = "/sapi/v1/asset/wallet/balance"
 UM_ACCOUNT = "/fapi/v3/account"
+UM_INCOME = "/fapi/v1/income"
+UM_TRADES = "/fapi/v1/userTrades"
+
+
+def valid_um_symbol(symbol):
+    return isinstance(symbol, str) and re.fullmatch(r"[A-Z0-9]{1,22}USDT", symbol) is not None
+
+
+def _um_window(path, params):
+    if path not in (UM_INCOME, UM_TRADES):
+        return True
+    expected = {"startTime", "endTime", "limit"}
+    if path == UM_TRADES:
+        expected.add("symbol")
+        if not valid_um_symbol(params.get("symbol")):
+            return False
+    return (set(params) == expected and params["limit"] == 1000
+            and all(type(params[k]) is int for k in ("startTime", "endTime", "limit"))
+            and 0 < params["startTime"] <= params["endTime"] < params["startTime"] + 7 * 86400000)
 
 
 class BinanceReadonlyClient:
     HOST = "https://api.binance.com"
     PUBLIC = {"/api/v3/time", "/api/v3/ticker/price", "/api/v3/aggTrades", "/api/v3/ticker/24hr", "/api/v3/klines", "/api/v3/ticker/bookTicker", "/api/v3/exchangeInfo"}
-    SIGNED = {"/api/v3/account", "/api/v3/account/commission", "/api/v3/myTrades", "/api/v3/openOrders"} | HISTORY_PARAMS.keys() | EARN_PARAMS.keys() | {HELD_CREDIT_PATH, WALLET_DETAILS, UM_ACCOUNT, CONVERT_HISTORY}
+    SIGNED = {"/api/v3/account", "/api/v3/account/commission", "/api/v3/myTrades", "/api/v3/openOrders"} | HISTORY_PARAMS.keys() | EARN_PARAMS.keys() | {HELD_CREDIT_PATH, WALLET_DETAILS, UM_ACCOUNT, UM_INCOME, UM_TRADES, CONVERT_HISTORY}
 
     def __init__(self, config, *, transport=None, clock=time.time, sleep=time.sleep, timeout=6, attempts=2):
         self.config = config
@@ -189,10 +208,10 @@ class BinanceReadonlyClient:
         return cls(Configuration("", "", "", connect_port()), timeout=timeout, attempts=1)
 
     def _send(self, path, query, headers):
-        if path == UM_ACCOUNT:
+        if path in (UM_ACCOUNT, UM_INCOME, UM_TRADES):
             if not self.config.https_connect_port:
                 raise ValueError("BINANCE_CONNECTION_UNAVAILABLE")
-            return connect_usdm_transport(self.config, "GET", UM_ACCOUNT, query, headers, timeout=self.timeout)
+            return connect_usdm_transport(self.config, "GET", path, query, headers, timeout=self.timeout)
         if self.config.https_connect_port is not None:
             return self._send_via_connect(path, query, headers)
         # urllib's non-debug transport does not log authenticated request URLs.
@@ -294,11 +313,17 @@ class BinanceReadonlyClient:
             "/api/v3/exchangeInfo": {"symbol"},
             "/api/v3/klines": {"symbol", "interval", "limit", "startTime", "endTime"},
             WALLET_DETAILS: {"needBalanceDetail"}, UM_ACCOUNT: set(),
+            UM_INCOME: {"startTime", "endTime", "limit"},
+            UM_TRADES: {"startTime", "endTime", "limit", "symbol"},
             CONVERT_HISTORY: {"startTime", "endTime", "limit"},
             HELD_CREDIT_PATH: {"asset", "startTime", "endTime", "limit"},
             **HISTORY_PARAMS,
             **EARN_PARAMS,
         }[path]
+        if path in (UM_INCOME, UM_TRADES) and (
+                not self.owner_verified or not _um_window(path, params)
+                or params["endTime"] >= self.exchange_time_ms()):
+            raise ValueError("BINANCE_PARAMETER_REJECTED")
         if path == CONVERT_HISTORY and not (
                 self.owner_verified and set(params) == allowed
                 and all(type(v) is int for v in params.values()) and params["limit"] == 1000
@@ -315,7 +340,7 @@ class BinanceReadonlyClient:
             raise ValueError("BINANCE_PARAMETER_REJECTED")
         if path in {"/api/v3/openOrders","/api/v3/account/commission"} and params.get("symbol") != "BTCUSDT":
             raise ValueError("BINANCE_SYMBOL_UNSUPPORTED")
-        if "symbol" in params:
+        if "symbol" in params and path != UM_TRADES:
             symbol = params["symbol"]
             allowed_symbol = isinstance(symbol, str) and (
                 (symbol.endswith("USDT") and valid_asset_code(symbol[:-4])) if path == "/api/v3/aggTrades"

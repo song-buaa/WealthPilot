@@ -139,6 +139,13 @@ def inventory(client, balances, received, meta):
             directory_basis="WALLET_BALANCE" if _value(future["totalWalletBalance"]) == directory.get("USDT", 0)
                             else "MARGIN_BALANCE",
             positions_open=any(_value(p["positionAmt"],signed=True) for p in future["positions"]))
+        # Preserve the same signed contract units already used above. They
+        # explain exposure and P&L, never another instrument or asset value.
+        legs = [{k: p[k] for k in ("symbol", "positionSide", "positionAmt", "unrealizedProfit")}
+                for p in future["positions"] if _value(p["positionAmt"], signed=True)
+                and all(k in p for k in ("symbol", "positionSide", "unrealizedProfit"))]
+        if len(legs) == sum(bool(_value(p["positionAmt"], signed=True)) for p in future["positions"]):
+            meta["um_observation"]["contracts"] = legs
     positions = {}
     for asset, summary in sorted(earn.items()):
         obs = meta.get(asset.lower()+"_flexible_observation")

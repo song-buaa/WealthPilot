@@ -533,9 +533,22 @@ def investment(document, cutoff):
         if missing_names:quality_note+="当日期间收益缺证："+ "、".join(missing_names)+"。"
     spot = ac.get("BINANCE_SPOT", {})
     if (spot.get("flexible_reference") or {}).get("quantity_bridge") == "RECONCILED_CONDITIONAL_SCOPE":
-        quality_note += (" 币安按现货与同户已核活期底层余额估算，申赎抵销，奖励已含在余额中。"
-                         "份额与价格取样时间有差异，假设无遗漏净本金；独立合约账户未纳入。")
         flexible = spot["flexible_reference"]
+        quality_note += (" 币安按现货与同户已核活期底层余额估算，申赎抵销，奖励已含在余额中。"
+                         "份额与价格取样时间有差异，假设无遗漏净本金。")
+        if flexible.get("registered_wallets_consumed"):
+            quality_note += "合约按两端净权益计一次，同户内划抵销。"
+            ledger = flexible.get("um_ledger")
+            if ledger:
+                settled = ledger["settled"]
+                labels = (("已实现损益", settled["REALIZED_PNL"]), ("手续费", settled["COMMISSION"]),
+                          ("资金费", settled["FUNDING_FEE"]), ("浮盈变化", ledger["floating_change"]))
+                quality_note += "合约收益拆分（USDT，已含在账户内）" + "、".join(
+                    f"{title} {Decimal(value):+.8f}" for title, value in labels) + "。"
+                if ledger["position_coverage"] != "PAIR_RECONCILED":
+                    quality_note += "历史持仓只有账户级证据，逐仓数量未全核。"
+        else:
+            quality_note += "独立合约账户未纳入。"
         quality_note += " USDT 采用美元平价参考，其他底层资产使用独立交易对报价。"
         if spot.get("scope_limitation") == "SPOT_AND_BOUND_FLEXIBLE_ONLY":
             quality_note += " 仅两端共同范围，非完整钱包收益。"
