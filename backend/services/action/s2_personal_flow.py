@@ -120,6 +120,33 @@ def _prefix(doc, pages, end):
     return prefix, moves
 
 
+def _isolated_round_trip(doc, appendix, moves, cash):
+    """Two certified native legs, temporarily carrying already excluded Spot BONUS.
+
+    A balanced endpoint alone is insufficient. No trading principal, predicted
+    income, provisional credit or later wallet transfer can fund the outbound leg.
+    """
+    if len(moves) != 2 or doc["wallets"]["Funding"] != []:
+        return False
+    (out, direction, asset, debit, _), (back, reverse, other, returned, _) = moves[:2]
+    if not (direction == "MAIN_FUNDING" and reverse == "FUNDING_MAIN"
+            and asset == other == "USDT" and debit == -returned and debit > cash
+            and doc["cut"] < out < back):
+        return False
+    # The immutable anchor has no Funding balance. Never net across a Convert,
+    # another movement, or a reward posted during this interval. _bonus has
+    # verified this precise prefix and every new paid page in the same cut.
+    paid = number(doc["product"]["cumulativeBonusRewards"])
+    for page in appendix.get("paid", []):
+        for row in page["rows"]:
+            stamp = row["time"]
+            _require(stamp < out or stamp > back)
+            if stamp < out:
+                paid += number(row["rewards"], positive=True)
+    _require(debit == cash + paid)
+    return True
+
+
 def _personal(doc, appendix, moves, end, observed, bonus):
     """Spot + Funding is one personal envelope. Internal transfers cancel.
 
@@ -174,7 +201,12 @@ def _personal(doc, appendix, moves, end, observed, bonus):
     _require(len({m[0] for m in moves}) == len(moves))
     states = {(Decimal(0), Decimal(0))}
     cash = base
-    for _, route, asset, qty, credit in sorted(moves):
+    ordered = sorted(moves)
+    if _isolated_round_trip(doc, appendix, ordered, cash):
+        # No change to either excluded sleeve at the end of the second
+        # receipt. Still perform both wallet checks and the gross identity.
+        ordered = []
+    for _, route, asset, qty, credit in ordered:
         usd = asset == "USDT"
         next_states = set()
         if route in ROUTES:

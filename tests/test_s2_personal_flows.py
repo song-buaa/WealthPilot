@@ -380,3 +380,98 @@ def test_paid_reward_api_queried_on_both_increasing_and_flat_spot(fresh):
         flow.projection([2,owner[1]],history,[proof],args[3],args[4],product,settled_strategy_spot=0)
     with pytest.raises(ValueError):
         flow.projection(owner,history,[proof],args[3],args[4],product,settled_strategy_spot="-1")
+
+
+def _sweep(data, *, size="4.05", back=None, tick=None):
+    args, doc, pages = data
+    at = doc["cut"]+flow.DAY if tick is None else tick
+    routes = args[1]["pages"]
+    legs = routes["MAIN_FUNDING"][0]
+    legs["rows"].insert(0, _transfer("MAIN_FUNDING", 301, "USDT", size, at))
+    legs["total"] += 1
+    routes["FUNDING_MAIN"] = [dict(total=1, rows=[
+        _transfer("FUNDING_MAIN",302,"USDT",size if back is None else back,at+26000)])]
+    return legs["rows"][0], routes["FUNDING_MAIN"][0]["rows"][0]
+
+
+def test_paid_bonus_roundtrip_no_new_principal(fresh):
+    args, doc, pages = fresh
+    _sweep(fresh)
+    value, seen = replay(fresh)
+    assert value==4 and len(seen)==3
+    # M6 uses the same projection; no extra credit, no second exclusion.
+    split = flow.replay(doc,*args[:4],args[4],args[5])
+    assert split.personal_spot==value and split.paid_bonus==D(".06")
+    assert D(args[4])-split.personal_spot-split.paid_bonus==0
+    assert replay(fresh)[0]==value
+
+
+@pytest.mark.parametrize("fault", ["float","incomplete","future","reverse","collision","order","same_tick",
+                                    "currency","status","duplicate","extra","before_paid","reward_inside",
+                                    "settlement","other_asset","side","gross","short_return","residual"])
+def test_personal_wallet_passage_does_not_borrow(fresh,fault):
+    args, doc, pages = fresh
+    out, back = _sweep(fresh)
+    if fault=="float":out["amount"]=4.05
+    if fault=="incomplete":args[1]["pages"]["FUNDING_MAIN"][0].update(rows=[],total=0)
+    if fault=="future":back["timestamp"]=args[1]["end"]
+    if fault=="reverse":out["timestamp"],back["timestamp"]=back["timestamp"],out["timestamp"]
+    if fault=="collision":out["tranId"]=str(back["tranId"])
+    if fault=="order":out["type"]="FUNDING_MAIN"
+    if fault=="same_tick":back["timestamp"]=out["timestamp"]
+    if fault=="currency":back["asset"]="USDC"
+    if fault=="status":back["status"]="PENDING"
+    if fault=="duplicate":
+        dup=args[1]["pages"]["FUNDING_MAIN"][0]
+        dup.update(total=2,rows=[back,back.copy()])
+    if fault=="extra":
+        pages[CONVERT_HISTORY].update(list=[_order(22,out["timestamp"]+1)])
+    if fault=="before_paid":out["timestamp"]=doc["cut"]+10
+    if fault=="reward_inside":pages[EARN_PREFIX+"history/rewardsRecord"]["rows"][1]["time"]=out["timestamp"]+1
+    if fault=="settlement":pages[WALLET_DETAILS][-1]=_wallet("Funding","0.00000001")
+    if fault=="other_asset":out["asset"]=back["asset"]="BTC"
+    if fault=="side":out["status"]="UNCONFIRMED"
+    if fault=="residual":out["amount"]=back["amount"]="4.049"
+    if fault=="gross":out["amount"]=back["amount"]="4.05000001"
+    if fault=="short_return":back["amount"]="4.04999999"
+    with pytest.raises((ValueError,TypeError)):
+        replay(fresh)
+
+
+def test_prior_cut_coupon_in_wallet_pair_no_new_page(fresh):
+    args, doc, native = fresh
+    bonus=doc["product"]["cumulativeBonusRewards"]
+    args[-1].update(cumulativeBonusRewards=bonus, cumulativeTotalRewards=str(D(bonus)+D(args[-1]['cumulativeRealTimeRewards'])))
+    native.pop(EARN_PREFIX+"history/rewardsRecord")
+    args[4] = str(D(4)+D(bonus))
+    native[WALLET_DETAILS] = [_wallet("Spot",args[4]),_wallet("Funding",0)]
+    _sweep(fresh,size=args[4],tick=doc["cut"]+1)
+    assert replay(fresh)[0]==4
+    s = flow.replay(doc,*args)
+    assert s.paid_bonus==D(bonus) and s.personal_spot==4
+
+
+@pytest.mark.parametrize("broken",["same_debit","same_credit","future_credit","mid_flow","misclassified_m6"])
+def test_wallet_receipt_cannot_be_repaid_from_a_different_cut(fresh, broken):
+    args, doc, native = fresh
+    out, back = _sweep(fresh)
+    rewards=native[EARN_PREFIX+"history/rewardsRecord"]["rows"]
+    if broken=="same_debit":rewards[1]["time"]=out["timestamp"]
+    elif broken=="same_credit":rewards[1]["time"]=back["timestamp"]
+    elif broken=="future_credit":rewards[1]["time"]=back["timestamp"]+1
+    elif broken=="mid_flow":
+        page=args[1]["pages"]["MAIN_FUNDING"][0]
+        page["rows"].insert(0,_transfer("MAIN_FUNDING",303,"USDC",".001",out["timestamp"]+2))
+        page["total"]+=1
+    else:
+        # Cash belonging to M6 is never a source, even when it also returns.
+        args[4] = "5.06"
+        native[WALLET_DETAILS]=[_wallet("Spot","5.06"),_wallet("Funding",0)]
+        out["amount"] = back["amount"] = "5.05"
+        args[1]["personal"] = dict(trades=[native[CONVERT_HISTORY]],wallets=native[WALLET_DETAILS],
+                                    paid=[native[EARN_PREFIX+"history/rewardsRecord"]])
+        with pytest.raises(ValueError):
+            flow.replay(doc,*args,settled_strategy_spot=D(1))
+        return
+    with pytest.raises(ValueError):
+        replay(fresh)
