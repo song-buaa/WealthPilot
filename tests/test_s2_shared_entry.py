@@ -88,3 +88,26 @@ def test_no_extension_without_settled_owner_budget(factory,fresh,conflict,monkey
         batch(factory,fresh,{"eligible_cash":"160"} if conflict=="cash" else {"available_after_reservations":"135"} if conflict=="cut" else None)
     with factory() as db:
         assert not s2_execution.ledger(db,OWNER)
+
+
+@pytest.mark.parametrize("installed", [True,False])
+def test_installed_default_requires_real_release_and_honors_controls(fresh,factory,monkeypatch,installed):
+    if installed:
+        monkeypatch.setenv(quant_ops.ENV,"private")
+    else:
+        monkeypatch.delenv(quant_ops.ENV,raising=False)
+    row=batch(factory,fresh)
+    def check(leg):
+        return quant_ops.accepts(OWNER[0],"astar_entry",intent=leg,at=NOW)
+    assert check(row) and gate.check_entry(OWNER,NOW,row)==1
+    if installed:
+        assert not check({k:v for k,v in row.items() if k!=gate.FIELD})
+        assert not check(row|{"liquid_cap":"300"})
+        assert not check(row|{"owner":[OWNER[0]+1,OWNER[1]]})
+        assert not check(row|{gate.FIELD:row[gate.FIELD]|{"pin":"d"*64}})
+    for override in (dict(astar_entry=False),dict(astar_limit_usdt=84)):
+        monkeypatch.setattr(quant_ops,"operations",lambda *a,**kw:quant_ops.DEFAULT|override)
+        with pytest.raises(ValueError):
+            gate.check_entry(OWNER,NOW,row)
+        if installed:
+            assert not check(row)
