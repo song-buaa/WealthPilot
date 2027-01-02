@@ -89,6 +89,10 @@ class ManualEvidence:
         from .s2_cancel_receipt import pair as canceled_pair
         if len(active)==2 and (pair(rows) or match(rows) or canceled_pair(active, self.owner)):
             self._entry_recovery = {r["key"] for r in active}
+        if (len(active)==3 and {r["action"] for r in active}=={"ENTRY","STOP","TAKE"}
+                and len({r["intent"]["sample_id"] for r in active})==1
+                and all(r["state"]=="ACCEPTED" and r["intent"].get("shared_release") for r in active)):
+            self._entry_recovery={r["key"] for r in active}
         self.recovery_only = True
         # Unknown results go to the venue's original query-only recovery.
         # No trade is authorized by registration. New risk stays latched off
@@ -115,9 +119,17 @@ class ManualEvidence:
             recovering = getattr(self, "_entry_recovery", set())
             if (not recovering or not recovering <= rows.keys()
                     or any(r["state"] not in FINAL for r in rows.values())
-                    or any(rows[k]["state"] == "RECONCILED" and rows[k]["action"] == "ENTRY" for k in recovering)):
+                    or any(rows[k]["state"] == "RECONCILED" and rows[k]["action"] == "ENTRY" and "round_trip" not in rows[k] for k in recovering)):
                 return False
-            if len(recovering) == 2 and all(rows[k]["state"] == "ZERO_FILL" for k in recovering):
+            if any("round_trip" in rows[k] for k in recovering):
+                root, = [rows[k] for k in recovering if "round_trip" in rows[k]]
+                if len(recovering)!=3 or set(root["accepted_legs"])!=recovering:
+                    return False
+                # Before the normal independent flat startup, repeat only the
+                # case-specific journal correlation, with no transport.
+                from .s2_shared_close import replay_entry
+                replay_entry(scope,rows,root)
+            elif len(recovering) == 2 and all(rows[k]["state"] == "ZERO_FILL" for k in recovering):
                 from .s2_cancel_receipt import verify_closed
                 verify_closed(db, scope, [rows[k] for k in recovering])
             elif any(rows[k]["state"]=="R07_EXTERNAL_ONLY" for k in recovering):

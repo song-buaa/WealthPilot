@@ -70,3 +70,25 @@ def test_signal_qualified_stub_without_paid_trade_is_never_returnable(factory,mo
     assert not host.eligible_parent(OWNER,{"entry":row},row,{"authorization_ref":"case"})
     assert host._sweep(factory,OWNER,{"entry":row},{"authorization_ref":"case"},
                        {},{"m6_gap":"0"},lambda:NOW) is None
+
+
+@pytest.mark.parametrize("pnl,expected",[("5","50"),("0","50"),("-1.23","48.77"),("-50",None),("-51",None)])
+def test_return_cannot_sweep_preset_or_profit(monkeypatch,pnl,expected):
+    parent = dict(action="ENTRY",state="RECONCILED",key="root",claimed_at=NOW-2000,
+                  intent=dict(sample_id="funded"),round_trip=dict(delta=pnl,closed_at=NOW-1))
+    book=dict(entry=parent)
+    native=dict(observed_at=NOW,um_available="145",occupied_s2=False,non_s2_um_positions=False,
+                inflight=False,orders_complete=True,position_complete=True)
+    allocation=dict(m6_gap="0",shared_sleeves=dict(um="140"),settled_complete=True,withheld="0",
+                    occupied_s2=False,m6_pending=False)
+    monkeypatch.setattr(host,"eligible_parent",lambda *_:True)
+    monkeypatch.setattr(host,"project_entry_book",lambda *a,**kw:(dict(occupied=False,m6_gap="0"),{}))
+    def evaluate():
+        return host._sweep(None,OWNER,book,dict(authorization_ref="auth"),native,allocation,lambda:NOW)
+    assert evaluate() is None
+    book["leg"]=dict(action="SPOT_TO_UM",state="RECONCILED",claimed_at=NOW-3000,
+                     intent=dict(sample_id="funded",amount="50"))
+    back=evaluate()
+    assert (back and back["owned_idle"])==expected
+    book["leg"]["intent"]["sample_id"]="older"
+    assert evaluate() is None

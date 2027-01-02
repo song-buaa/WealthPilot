@@ -104,10 +104,7 @@ def test_denied_not_flat_by_local_result(monkeypatch,kind):
         assert not calls
 
 
-@pytest.mark.parametrize("bad",["", "legacy", "swapped", "missing", "sibling", "unknown",
-                                "fee", "cash", "halt", "foreign", "trigger", "late", "duplicate"])
-def test_correlate_protected_round_trip(monkeypatch,bad):
-    from backend.services.action.s2_shared_close import project_close, read_round_trip
+def _protected(monkeypatch):
     from backend.services.action.s2_astar import MANUAL_PREFUND,SHARED_METHOD
     row, table, _, _=capture(monkeypatch)
     case=dict(authorization_ref="auth",policy_ref="v13",funding_mode=MANUAL_PREFUND,
@@ -126,6 +123,16 @@ def test_correlate_protected_round_trip(monkeypatch,bad):
         p.update(clientAlgoId=leg["client_id"],closePosition=False,priceProtect=False,
                  workingType="CONTRACT_PRICE",algoType="CONDITIONAL")
         book[k]=leg
+    return row,book,case
+
+
+@pytest.mark.parametrize("bad",["", "legacy", "swapped", "missing", "sibling", "unknown",
+                                "fee", "cash", "halt", "foreign", "trigger", "late", "duplicate"])
+def test_correlate_protected_round_trip(monkeypatch,bad):
+    from backend.services.action.s2_shared_close import project_close, read_round_trip
+    row,book,case=_protected(monkeypatch)
+    intent=row["intent"]
+    k=list(book)[-1]
     raw=reader.read_close(OWNER,row,start=START,end=NOW,clock=lambda:NOW+2)
     stop,take=raw["parents"]
     if bad=="legacy": intent.pop("shared_release")
@@ -148,3 +155,68 @@ def test_correlate_protected_round_trip(monkeypatch,bad):
         assert second==raw
         assert out["delta"]=="1.96" and out["trigger"]=="STOP" and out["filled"]=="2"
         assert row["state"]=="ACCEPTED" and "round_trip" not in row
+
+
+def test_close_replay_and_restart(monkeypatch):
+    from types import SimpleNamespace
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from backend.services.action import s2_shared_close as close, s2_runtime, s2_execution as journal
+    row,book,case=_protected(monkeypatch)
+    engine=create_engine("sqlite://")
+    journal.AuditLog.__table__.create(engine)
+    factory=sessionmaker(bind=engine)
+    with factory() as db:
+        for leg in book.values():
+            db.add(journal.AuditLog(event_type=journal.EVENT,payload=journal.canonical(leg)))
+        db.commit()
+    auth=lambda *_:case
+    monkeypatch.setattr(s2_runtime,"read_authority",auth)
+    host=SimpleNamespace(owner=OWNER,clock=lambda:NOW+2,connected=lambda *_:True,
+                         readers=SimpleNamespace(authority_read=auth),factory=factory,original_entry=lambda *_:"auth")
+    close.reconcile_close(host,OWNER,row)
+    with factory() as db:
+        final=journal.ledger(db,OWNER)
+    assert len(final)==3 and all(x["state"]=="RECONCILED" for x in final.values())
+    root=final[row["key"]]
+    income=root["close_evidence"]["events"]
+    assert close.replay_closes(factory,OWNER,income,START,NOW+3)==([],reader.Decimal("1.96"))
+    for corrupt in (income[:-1],income+income, [income[0]|dict(income="-1")]+income[1:]):
+        with pytest.raises(ValueError):
+            close.replay_closes(factory,OWNER,corrupt,START,NOW+3)
+    with pytest.raises(ValueError):
+        close.reconcile_close(host,OWNER,row)
+    with factory() as db:
+        assert journal.ledger(db,OWNER)==final
+    engine.dispose()
+
+
+@pytest.mark.parametrize("reason,shared,fail,expected",[
+    ("S2_RESTORE_PROTECTION_TRIGGERED",True,False,1),
+    ("S2_RESTORE_PROTECTION_TRIGGERED",True,True,1),
+    ("S2_RESTORE_PROTECTION_TRIGGERED",False,False,0),
+    ("S2_TIMEOUT",True,False,0)])
+def test_no_dispatch_in_close_cycle(monkeypatch,reason,shared,fail,expected):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from backend.services.action import s2_scheduler as cycle
+    row,book,_=_protected(monkeypatch)
+    if not shared:
+        row["intent"].pop("shared_release")
+    monkeypatch.setattr(cycle,"ledger",lambda *_:book)
+    alerts=[]
+    calls=[]
+    def query(leg):
+        raise ValueError(reason)
+    def reconcile(scope,parent):
+        assert scope==OWNER and parent==row
+        calls.append(parent["key"])
+        if fail:
+            raise ValueError("unattributed")
+    result=cycle.run_cycle(nullcontext,OWNER,object(),clock=lambda:NOW,enabled=True,
+                            input_at=lambda *_:pytest.fail("no entry on settlement tick"),
+                            restore=query,qualify=lambda *_:pytest.fail("no write"),
+                            status=lambda code:alerts.append(code) or code,wallet=SimpleNamespace(reconcile_flat=reconcile))
+    assert len(calls)==expected
+    assert result=="RECONCILE_BEFORE_NEW_RISK"
+    assert ("S2_PROTECTION_RECONCILIATION_BLOCKED" in alerts)==(fail or not expected)
