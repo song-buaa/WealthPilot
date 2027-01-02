@@ -11,7 +11,10 @@ from sqlalchemy.orm import Session
 
 from app.shared_sqlite import private_file
 from .native_bank_binding import record_fact
-from .native_bank_notices import observe_credit_card, parse_ccb_draw, parse_cmb_cash, parse_loan_notice
+from .native_card_payment import apply_card_payment
+from .native_bank_notices import (
+    cmb_payment, observe_credit_card, parse_ccb_draw, parse_cmb_cash, parse_cmb_purchase, parse_loan_notice,
+)
 from backend.services.consumption.gmail_auth import private_directory, write_private
 from .hang_seng_cn import apply_sms
 from .hang_seng_cn_sms import Template, parse_sms
@@ -47,13 +50,15 @@ class Rule(BaseModel):
 def _parse(row, rule, at, source):
     if rule.bank == "CMB" and rule.card:
         return parse_cmb_cash(row.body, at, source, rule.account_ref, rule.card)
+    if rule.bank == "CMB_CARD" and rule.card and rule.bank_marker == "【招商银行】":
+        return parse_cmb_purchase(row.body, at, source, rule.account_ref, rule.card)
     if rule.bank == "CCB" and rule.contract:
         return parse_ccb_draw(row.body, at, source, rule.account_ref, rule.contract)
     return parse_loan_notice(row.body, at, source, rule.account_ref,
                              bank=rule.bank, contract=rule.contract, card=rule.card)
 
 
-def poll_spool(engine, path, rules, *, now=None, archive=None):
+def poll_spool(engine, path, rules, *, now=None, archive=None, installment=None, statements=None):
     """One bounded pass. Source receipts handle retries after partial commits.
 
     Invalid or ambiguous messages remain visible in the private spool. A
@@ -102,6 +107,14 @@ def poll_spool(engine, path, rules, *, now=None, archive=None):
             if len(choices) != 1:
                 raise ValueError("NATIVE_BANK_AMBIGUOUS_SOURCE")
             rule, fact = choices[0]
+            # Keep GUID conflict checking. Only posted notices with an explicit
+            # running balance have an extra retransmission discriminator.
+            proof = None
+            if ((rule.bank == "CMB" and rule.card and cmb_payment(row.body, rule.card))
+                    or (rule.bank == "NJ" and fact.kind == "DRAW" and "摘要：贷款发放" in row.body)):
+                proof = sha256(json.dumps([rule.bank, fact.business_at.isoformat(), row.body]).encode()).hexdigest()
+            if rule.bank == "CMB_CARD" and (not rule.baseline_ref or not rule.account_ref.startswith("wealth:")):
+                raise ValueError("CARD_BINDING_REQUIRED")
             if folder is not None:
                 raw = json.dumps(row.model_dump(), ensure_ascii=False, sort_keys=True).encode()
                 digest = sha256(raw).hexdigest()
@@ -125,9 +138,14 @@ def poll_spool(engine, path, rules, *, now=None, archive=None):
                                                  sort_keys=True).encode()).hexdigest()
                     fact = replace(fact, observed_at=received, obligation_ref=identity)
                     result = record_fact(db, portfolio_id=rule.portfolio_id,
-                                         baseline_ref=rule.baseline_ref, fact=fact)
+                                         baseline_ref=rule.baseline_ref, fact=fact, posting_proof=proof)
+                    if rule.bank == "CMB" and rule.card and cmb_payment(row.body, rule.card):
+                        link = apply_card_payment(db, rules, rule, fact, row.body, result,
+                                                  installment=installment, folder=statements)
+                        if link:
+                            counts[link] = counts.get(link, 0) + 1
             counts["replayed" if result["replayed"] else "recorded"] += 1
-        except (ValueError, KeyError, TypeError, OverflowError):
+        except (ValueError, KeyError, TypeError, OverflowError, OSError, ArithmeticError):
             counts["rejected"] += 1
     return dict(counts, spool_stale=stale,
-                state="PARTIAL" if stale or counts["rejected"] or counts["unmatched"] else "OK")
+                state="PARTIAL" if stale or counts["rejected"] or counts["unmatched"] or counts.get("pending") else "OK")

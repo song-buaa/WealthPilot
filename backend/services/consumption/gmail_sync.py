@@ -380,7 +380,9 @@ class SyncRuntime:
             try:
                 folder = private_directory(self.archive / "native-sms-evidence")
                 originals = private_directory(folder / "originals")
-                result = poll_spool(engine, source["spool"], rules, archive=originals)
+                terms = self._native_source("native_installment_source", getattr(self, "installment_source", None))
+                result = poll_spool(engine, source["spool"], rules, archive=originals,
+                                    installment=terms, statements=self.archive / "native-installment-evidence")
             finally:
                 engine.dispose()
             folder = private_directory(self.archive / "native-sms-evidence")
