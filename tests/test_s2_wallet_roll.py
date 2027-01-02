@@ -4,6 +4,8 @@ from decimal import Decimal as D
 
 import pytest
 
+from tests.test_s2_cash_scope import trace  # noqa: F401
+
 from backend.services.action import s2_execution as journal, s2_wallet_roll as roll
 from tests.test_s2_shared_r07 import (NOW, OWNER, plan, intent, factory, cut, dynamic_case, case,
                                       private_case, native_batch, prefund_receipts, owner_receipts)  # noqa: F401
@@ -159,3 +161,124 @@ def test_replay_rejects_unrelated_receipt_and_wrong_direction(factory,cut):
     balance=record(factory,auth,"SPOT_TO_UM","2",NOW+2,balances,evidence,"924")
     with pytest.raises(ValueError):
         replay(factory,auth,balance,evidence)
+
+@pytest.fixture
+def role(tmp_path, monkeypatch):
+    import json
+    from backend.services.action import s2_cash_scope as scope
+    from backend.services.action.brokers import binance_spot_execution as spot
+    from backend.services.broker_sync.binance import client
+    from tests.test_s2_cash_scope import READ, QUANT
+    folder = tmp_path.resolve()
+    folder.chmod(0o700)
+    monkeypatch.setenv("WEALTHPILOT_SQLITE_CONTRACT", str(folder/"local-db.json"))
+    monkeypatch.setattr(client,"configuration",lambda:READ)
+    monkeypatch.setattr(spot,"quant_configuration",lambda:QUANT)
+    path = folder / scope.FILE
+    def put(obj):
+        path.write_text(json.dumps(obj))
+        path.chmod(0o600)
+    put(dict(BINANCE_S8_CASH_KEY="K"*44,BINANCE_S8_CASH_SECRET="s"*44))
+    return path,put
+
+
+def test_role_must_still_be_narrow_at_runtime(role, trace):
+    files, edit=role
+    assert roll.verify_installed_role(OWNER) is None
+    trace[1]["/sapi/v1/account/apiRestrictions"]["enableWithdrawals"]=True
+    with pytest.raises(ValueError):
+        roll.verify_installed_role(OWNER)
+    assert len(trace[0])==6
+    files.chmod(0o644)
+    with pytest.raises(ValueError):
+        roll.verify_installed_role(OWNER)
+    edit(dict(BINANCE_S8_CASH_KEY="K"*44,BINANCE_S8_CASH_SECRET="s"*44,
+              private_key="not a private key"))
+    with pytest.raises(ValueError):
+        roll.verify_installed_role(OWNER)
+    files.write_text('{"private_key":"x", "private_key":"y"}')
+    with pytest.raises(ValueError):
+        roll.verify_installed_role(OWNER)
+    assert len(trace[0])==6
+
+
+def test_get_preflight_never_activates_or_renews(factory,dynamic_case,cut,role,trace,monkeypatch):
+    from types import SimpleNamespace
+    from backend.services.action import s2_runtime as original
+    from backend.services.action.s2_astar import MANUAL_PREFUND_SOURCE, ORDER_OPERATIONS
+    from backend.services.action import s2_readiness as gates
+    monkeypatch.setattr(gates, "preflight", lambda *_: "LOCAL_ONLY")
+    _, batch, sample=cut
+    mandate = sample | dict(operations=list(ORDER_OPERATIONS), source=MANUAL_PREFUND_SOURCE)
+    del mandate["authorization_ref"]
+    mandate["authorization_ref"] = roll.fingerprint(mandate)
+    monkeypatch.setattr(original,"read_authority", lambda *_:mandate.copy())
+    bound = SimpleNamespace(authority_read=lambda *_:mandate.copy(), signal_read=lambda *_:[plan()])
+    def screen(**edit):
+        return roll.readiness(factory,OWNER,**(dict(readers=bound,snapshot=lambda:batch,clock=lambda:NOW,
+            decision=plan().decision, history_read=lambda *_:{},redemption_quota="200",redemption_minimum=".01",
+            transfer_limit="200")|edit))
+    assert screen(clock=lambda:NOW+60000) == ("SIGNAL_EXPIRED","0")
+    bound.signal_read=lambda *_:[]
+    assert screen()==("IDLE","0")
+    assert trace[0]==[]
+    bound.signal_read=lambda *_:[plan()]
+    # Supply fresh sealed reports with the same authority hash as the original projection.
+    with pytest.raises(ValueError):
+        screen()
+    assert trace[0][-1:] == ["/sapi/v1/account/apiRestrictions"]
+    batch["risk"]["authority_ref"]=mandate["authorization_ref"]
+    batch["coverage"]["authority_ref"]=mandate["authorization_ref"]
+    assert screen()["status"] == "ROLE_AND_CUT_ONLY"
+    # A new signal during a GET, clock rollback, or a stale batch must invalidate the cut.
+    changed = iter([[plan()], [plan("SOL")], [plan("SOL")], [plan()]])
+    bound.signal_read = lambda *_:next(changed)
+    with pytest.raises(ValueError):
+        screen()
+    bound.signal_read = lambda *_:[plan()]
+    for invalid in (NOW-1, NOW+10001):
+        ticks=iter([NOW,invalid])
+        with pytest.raises(ValueError):
+            screen(clock=lambda:next(ticks))
+    with pytest.raises(ValueError):
+        screen(return_proof={})
+    with monkeypatch.context() as local:
+        checks=iter(["LOCAL_ONLY","INFLIGHT"])
+        local.setattr(gates,"preflight",lambda *_:next(checks))
+        with pytest.raises(ValueError):
+            screen()
+    def revoked(*a,**k):
+        mandate["enabled"]=False
+        return "REDEEM","4"
+    monkeypatch.setattr(roll,"inspect_cycle",revoked)
+    with pytest.raises(ValueError):
+        screen()
+    with factory() as db:
+        assert journal.ledger(db,OWNER)=={}
+
+def test_private_pair_at_runtime_matches_console_without_retention(role, trace, monkeypatch):
+    import json
+    from cryptography.hazmat.primitives import serialization as enc
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from backend.services.action import s2_cash_scope as scope
+    path, install = role
+    pem = Ed25519PrivateKey.generate().private_bytes(
+        enc.Encoding.PEM, enc.PrivateFormat.PKCS8, enc.NoEncryption()).decode()
+    install(dict(BINANCE_S8_CASH_KEY="K"*44, private_key=pem))
+    trace[1]["/sapi/v1/account/apiRestrictions"]["ipRestrict"]=False
+    def send(config, method, target, *a, **kw):
+        assert method=="GET"
+        return 200, {}, json.dumps(trace[1][target]).encode()
+    monkeypatch.setattr(scope,"connect_spot_transport",send)
+    assert roll.verify_installed_role(OWNER) is None
+    with pytest.raises(ValueError):
+        roll.verify_installed_role([OWNER[0],"different"])
+    trace[1]["/api/v3/account"]["uid"]=9999
+    with pytest.raises(ValueError):
+        roll.verify_installed_role(OWNER)
+    trace[1]["/api/v3/account"]["uid"]=123
+    def swapped(*a,**k):
+        install(dict(BINANCE_S8_CASH_KEY="J"*44, private_key=pem))
+    monkeypatch.setattr(scope,"verify_role",swapped)
+    with pytest.raises(ValueError):
+        roll.verify_installed_role(OWNER)
