@@ -150,6 +150,46 @@ def test_cross_window_private_shared_cut(case, dynamic_case, native_batch, facto
     assert a["capital_events"][0]["kind"] == "OPENING_ALLOCATION"
     assert len(a["capital_events"]) == 2
     if shift != "baseline":
+        from backend.services.action import m6_split_cash as account, m6_earn
+        from backend.services.action.s2_native_reader import _wallets
+        opening, chain, inventory, view, used = s2_allocation._ledger(factory, OWNER)
+        proofs, reds = s2_coverage._private_legs(OWNER)
+        product["canRedeem"] = True
+        wallets, _ = _wallets(bodies)
+        cash = {"asset": "USDT", "free": usdt, "locked": "0", "quantity": usdt}
+        receipt = dict(observed_at=NOW, orders=[], balance_inventory=[cash], account=OWNER[1])
+        stem = data["history"]
+        source = {k:stem[k] for k in ("start","end","pages","segments","personal")}
+        monkeypatch.setattr(account, "_observe", lambda *_:(source, product, receipt))
+        from backend.services.action import m6_earn_history
+        monkeypatch.setattr(m6_earn_history,"bridge_receipt",lambda *_:{"offline":True})
+        with factory() as db:
+            anchor = m6_earn.journal(db,*OWNER)
+        correction = m6_earn._shared_principal(legs, view.product, [], reds[0])
+        assert correction == expected[1] - 170
+        monkeypatch.setattr(m6_earn,"journal",lambda *args,**kw: (
+            anchor if kw.get("before_manual") else (170 + correction, Decimal(0), view.product, None)))
+        result, usable, events, pending = account.read(factory, OWNER, None, receipt, inventory)
+        assert pending is None and usable == sum(expected[:2])
+        assert Decimal(result["m6_owned_spot"]) == expected[0]
+        assert Decimal(result["m6_earn_principal"]) == expected[1]
+        assert receipt["balance_inventory"][0]["free"] == usdt
+        assert len(events) == 2
+        with pytest.raises(ValueError):
+            account._settled_bridge(OWNER, opening, chain, inventory, view, used, proofs, reds,
+                        source, wallets | {"spot": str(Decimal(usdt)+1)}, product, legs)
+        with pytest.raises(ValueError):
+            account._settled_bridge(OWNER, opening, chain, inventory, view, used, proofs, reds,
+                        source, wallets, product, legs + [legs[-1]])
+        spans = iter([legs, legs[:-1]])
+        monkeypatch.setattr(s2_native_cash, "settled_legs", lambda *_: next(spans))
+        with pytest.raises(ValueError, match="M6_SPLIT_CAPITAL_CONFLICT"):
+            account.read(factory, OWNER, None, receipt, inventory)
+        for bad in (product | {"autoSubscribe":True}, product | {"collateralAmount":".1"},
+                    product | {"canRedeem":False}, product | {"cumulativeRealTimeRewards":".11"}):
+            with pytest.raises(ValueError):
+                account._settled_bridge(OWNER, opening, chain, inventory, view, used, proofs, reds,
+                                        source, wallets, bad, legs)
         # A fresh private batch cannot hide the second receipt.
         monkeypatch.setattr(s2_native_cash, "settled_legs", lambda *_: legs[:-1])
         with pytest.raises(ValueError):
