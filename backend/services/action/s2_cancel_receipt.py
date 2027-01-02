@@ -141,3 +141,71 @@ def reconcile(client, factory, owner, legs):
         book = ledger(db, owner)
         verify_closed(db, owner, [book[row["key"]] for row in legs])
         db.commit()
+
+
+def pinned_only(factory, owner, clock):
+    """No current grant. An exact historical pair may only retire itself via GETs.
+
+    Do not synthesize policy context, use current case readers for an old
+    receipt, or return the archived document to any trading component.
+    """
+    import os
+    from types import SimpleNamespace
+
+    def pending():
+        with factory() as db:
+            rows = ledger(db, owner)
+            current = pair(rows.values(),owner)
+            if current:
+                _scope(db, owner, current)
+            return current
+
+    legs = pending()
+    if not legs:
+        return None
+
+    def review(at):
+        from .s2_readiness import _pinned_review, _verify_bound_review
+        from .s2_allocation import _unique_fields
+        from .s2_astar import MANUAL_PREFUND, MANUAL_PREFUND_SOURCE, MANUAL_PREFUND_CAP, ORDER_OPERATIONS
+        from app.shared_sqlite import private_file
+        from pathlib import Path
+        entry, _ = legs
+        mandate = entry["intent"]["authority"]
+        require(type(at) is int and owner[1] == os.environ["BINANCE_UID"].strip() and type(owner[0]) is int and owner[0] > 0)
+        region, wire = _pinned_review()
+        require(region["schema"] == "wp.s2.verified-scope.v2" and region["authorization_ref"] == mandate)
+        original = private_file(Path(os.environ["WEALTHPILOT_SQLITE_CONTRACT"]).parent /
+                                "s2-astar-authorization.json", 0o600)
+        doc = json.loads(original.read_bytes(), object_pairs_hook=_unique_fields)
+        require(fingerprint(doc) == mandate and doc["account"] == owner[1] and doc["portfolio_id"] == owner[0]
+                and doc["method"] == METHOD and doc["enabled"] is True
+                and doc["operations"] == list(ORDER_OPERATIONS)
+                and doc["source"] == MANUAL_PREFUND_SOURCE and doc["funding_mode"] == MANUAL_PREFUND
+                and number(entry["intent"]["liquid_cap"], positive=True)
+                <= number(doc["cap_usdt"],positive=True) <= MANUAL_PREFUND_CAP
+                and doc["approved_at"] <= entry["claimed_at"] <= legs[1]["claimed_at"] <= at < doc["expires_at"])
+        _verify_bound_review(region, wire, owner, at, doc | dict(authorization_ref=mandate))
+
+    review(clock())
+    from .brokers.binance_spot_execution import quant_configuration
+    from .brokers.binance_s2_execution import S2NativeExecution
+    from .s2_heartbeat import Heartbeat
+
+    class ReadOnly(S2NativeExecution):
+        def _request(self, method, path, params, **kwargs):
+            require(method == "GET")
+            return super()._request(method,path,params,**kwargs)
+
+    def tick(*, status):
+        current = pending()
+        if current is None:
+            return status("S2_CURRENT_CASE_REQUIRED")
+        require(current == legs)
+        review(clock())
+        venue = ReadOnly(quant_configuration(),clock)
+        require(venue.config.account_id == owner[1])
+        reconcile(venue, factory, owner, legs)
+        return status("S2_CURRENT_CASE_REQUIRED")
+
+    return SimpleNamespace(tick=tick,health=Heartbeat(factory,owner.copy(),clock))

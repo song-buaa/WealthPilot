@@ -1,5 +1,5 @@
-import json
 """Two acknowledged local rows, native GETs only, isolated SQLite."""
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -22,7 +22,11 @@ def read(factory):
 
 @pytest.fixture
 def acknowledged(factory):
-    root = claim(factory, OWNER, plan(), "ENTRY", now=NOW, recheck=lambda:True, _fenced=True)
+    return build(factory, plan())
+
+
+def build(factory, request):
+    root = claim(factory, OWNER, request, "ENTRY", now=NOW, recheck=lambda:True, _fenced=True)
     assert dispatch(factory, OWNER, root, lambda: NOW+10, lambda: True, [])
 
     def accept(row):
@@ -129,7 +133,6 @@ def test_commit_rollback_and_no_foreign_revision(factory, acknowledged, monkeypa
     from sqlalchemy import event
     from backend.services.action.s2_execution import EVENT
     from backend.services.action.models import AuditLog
-    import json
     tape, legs = acknowledged
     original = tuple(read(factory).values())
     seen = []
@@ -182,3 +185,63 @@ def test_cancel_does_not_consume_other_known_risk(factory, acknowledged):
     assert pair([entry,cancel | dict(state="CLAIMED")], OWNER) is None
     assert pair([entry,cancel | dict(intent=cancel["intent"] | dict(cancel_of=entry|dict(proof="e"*64)))],OWNER) is None
     assert not tape.calls
+
+
+
+@pytest.mark.parametrize("fault", ["ok", "tamper", "different_leg", "expired", "unreviewed", "permission", "uid"])
+def test_private_host_stale_case_only_pinned_get(factory, monkeypatch, tmp_path, fault):
+    from types import SimpleNamespace
+    from backend.services.action import s2_readiness, s2_manual_host, s2_runtime, s2_observation
+    from backend.services.action.s2_astar import METHOD, MANUAL_PREFUND_SOURCE, MANUAL_PREFUND, ORDER_OPERATIONS
+    from backend.services.action.spot_sizing import fingerprint
+    from backend.services.action.brokers import binance_spot_execution as spot, binance_s2_execution as native
+    from tests.test_s2_closed_review import joint_material
+    from tests.test_s8_s2_astar import T
+    previous = dict(account=OWNER[1], portfolio_id=OWNER[0], funding_mode=MANUAL_PREFUND,
+                  method=METHOD, policy_ref="a"*64, approval_ref="pm-po-sha256:"+"b"*64,
+                  approved_at=T-1, expires_at=NOW+90000, enabled=True, cap_usdt="105",
+                  source=MANUAL_PREFUND_SOURCE, operations=list(ORDER_OPERATIONS))
+    if fault == "expired":
+        previous["expires_at"] = NOW
+    mandate = fingerprint(previous)
+    joint_material(tmp_path, monkeypatch,
+                            {"permission":"transfer","uid":"uid","unreviewed":"unreviewed"}.get(fault,"ok"),
+                            previous)
+    path = tmp_path/"s2-astar-authorization.json"
+    path.write_text(json.dumps(previous))
+    path.chmod(0o600)
+    if fault=="tamper":
+        path.write_text(json.dumps(previous|dict(enabled=False)))
+    tape,legs = build(factory, plan()|dict(authority="0"*64 if fault=="different_leg" else mandate))
+    tape.now = NOW+30000
+    monkeypatch.setenv("BINANCE_UID",OWNER[1])
+    monkeypatch.setattr(s2_runtime, "read_authority",lambda *_:None)
+    monkeypatch.setattr(s2_observation, "milliseconds", lambda:tape.now)
+    with pytest.raises(ValueError):
+        s2_readiness.region_original(OWNER,tape.now)
+    monkeypatch.setattr(native.S2NativeExecution,"execute_once",Mock(side_effect=AssertionError()))
+    monkeypatch.setattr(spot,"quant_configuration",lambda:tape.client.config)
+    original = native.S2NativeExecution.__init__
+
+    def offline(self,config,clock,**kw):
+        original(self,config,clock,transport=tape)
+
+    monkeypatch.setattr(native.S2NativeExecution,"__init__",offline)
+    app=SimpleNamespace(state=SimpleNamespace())
+    start = s2_manual_host.install_private_host(app, factory, OWNER[0], enabled=True)
+    assert start is (fault=="ok")
+    if start:
+        runtime = app.state.s2_private_runtime
+        assert set(vars(runtime)) == {"tick","health"}
+        assert runtime.tick(status=lambda s:s)=="S2_CURRENT_CASE_REQUIRED"
+        assert all(r["state"]=="ZERO_FILL" for r in read(factory).values())
+        paths = list(tape.calls)
+        assert paths and all(m=="GET" for m,_ in paths)
+        assert runtime.tick(status=lambda s:s)=="S2_CURRENT_CASE_REQUIRED"
+        assert tape.calls==paths
+        with pytest.raises(ValueError):
+            s2_readiness.region_original(OWNER,tape.now)
+        assert not s2_manual_host.install_private_host(SimpleNamespace(state=SimpleNamespace()),factory,OWNER[0],enabled=True)
+    else:
+        assert not tape.calls and not hasattr(app.state,"s2_private_runtime")
+        assert tuple(read(factory).values())==legs
