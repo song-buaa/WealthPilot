@@ -82,7 +82,6 @@ def projection_current(factory, owner, legs, opening, chain, view, claimed, proo
     from .s2_allocation import _flows, _redeemed
     from .s2_native_reader import _wallets
     from .s2_principal_only import _PIN
-    from .s2_personal_flow import projection
 
     with localcontext() as ctx:
         ctx.prec = 64
@@ -140,14 +139,34 @@ def projection_current(factory, owner, legs, opening, chain, view, claimed, proo
         _check(old_earn >= 0 and not number(view.spot_rewards))
         principal = net_principal([m6_capital.CapitalMovement(**opening["event"]),*events], as_of=end)
         old_spot = number(principal + inventory["net_trade_usdt"] - old_earn - manual)
-        m6_capital.reconciled_capital(opening,events,inventory,account=owner[1],now=end,
+        events = m6_capital.reconciled_capital(opening,events,inventory,account=owner[1],now=end,
                                       cash_total=old_spot,earn_principal=old_earn)
         spot = number(old_spot + delta["spot"])
-        side = projection(owner,history,proofs,view,wallets["spot"],row,settled_strategy_spot=spot)
+        # Replay the original personal seal with only the manual UM prefix.
+        # _fold checked every later UM row against the native receipt and
+        # removed it exactly once. Never discard a row by time or amount.
+        from .s2_personal_convert import _receipt
+        doc = _receipt()
+        _check(legs[0]["intent"]["opening_at"] > doc["cut"])
+        pages = history["pages"].copy()
+        for route in PREFUND_ROUTES:
+            rows = [r for r in original if r["type"] == route]
+            if rows:
+                pages[route] = [dict(total=len(rows),rows=rows)]
+            elif fingerprint(pages[route]) != doc["page_digests"][route]:
+                pages[route] = [dict(total=0)]
+                if fingerprint(pages[route]) != doc["page_digests"][route]:
+                    pages[route] = [dict(total=0,rows=[])]
+            _check(fingerprint(pages[route]) == doc["page_digests"][route])
+        from .s2_personal_flow import replay
+        side = replay(doc, owner,history | {"pages":pages},proofs,view,wallets["spot"],row,
+                      settled_strategy_spot=spot)
         _check(number(wallets["spot"]) == spot + side.personal_spot + side.paid_bonus)
         _check(spot + earn + um == old_spot + old_earn + base and not number(inventory["allocated_btc"]))
         _check(legs[0]["intent"]["opening_at"] > max(p["closing_at"] for p in proofs + reds))
+        _check(number(row["cumulativeBonusRewards"]) == side.paid_bonus)
         return dict(events=events, spot=str(spot), earn=str(earn), um=str(um), settled=str(spot+earn+um),
+                    manual_remaining=str(number(manual+delta["um"])), personal=side, accrual=number(row["cumulativeRealTimeRewards"]),
                     digest=fingerprint([owner,history,view.evidence,inventory["receipt_sha256"],wallets,
                                         str(spot),str(earn),str(um)]))
 
