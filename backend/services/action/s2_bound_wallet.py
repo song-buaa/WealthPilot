@@ -21,18 +21,50 @@ def _receipts(rows, sample):
             if r["action"] in FLOW and r["intent"]["sample_id"] == sample and r["state"] == "RECONCILED"}
 
 
+def eligible_parent(owner, rows, parent, authority):
+    """Historical releases and manual capital carry no right to sweep idle funds."""
+    from .s2_shared_entry import verify
+    from .s2_astar import METHOD
+    leg = parent["intent"]
+    seal = leg.get(FIELD)
+    if not seal or parent["action"] != "ENTRY" or parent["state"] != "RECONCILED":
+        return False
+    start = parent["claimed_at"]
+    # A journaled release of space proves neither a round trip nor the right
+    # to sweep the manual reserve. Only a native close in this exact sleeve
+    # can make cash returnable. No projection has this field for a legacy case.
+    close = parent.get("round_trip")
+    if (not close or parent["proof"] != fingerprint(close) or close.get("filled") is None
+            or not number(close["filled"]) or close["parent"] != parent["key"]
+            or close["native_ref"] != parent["native_ref"] or close["owner"] != owner
+            or close["client_id"] != parent["client_id"] or close["asset"] != leg["asset"]
+            or close["sample_id"] != leg["sample_id"] or close["pin"] != seal["pin"]
+            or type(close["closed_at"]) is not int or not start < close["closed_at"]
+            or not all(close[k] is True for k in ("flat","no_siblings","terminal","reconciled",
+                       "orders_complete","trades_complete","income_complete","fees_matched","funding_matched"))):
+        return False
+    return (rows.get(parent["key"]) == parent and parent["owner"] == owner == leg["owner"]
+            and leg["method"] == METHOD and leg["authority"] == authority["authorization_ref"]
+            and parent["key"] == fingerprint([owner, METHOD, leg["sample_id"], "ENTRY", 0])
+            and parent["client_id"] == "s2-"+parent["key"][:29]
+            and parent.get("native_ref") and parent.get("proof") and leg["sequence"] == 0
+            and leg["ready"] <= start < min(leg["expiry"],leg["ready"]+60_000)
+            and seal["pin"] == os.environ.get(PIN)
+            and verify(owner,authority,start,seal,active=False) == number(leg["liquid_cap"],positive=True)
+            and all(r["state"] in FINAL for r in rows.values()))
+
+
 def _sweep(factory, owner, rows, case, native, allocation, clock):
     """Only after the full native flat projection. No pending claim, no assumed joint UM."""
     with_gap = number(allocation["m6_gap"] or 0)
-    parents = [r for r in rows.values() if r["action"]=="ENTRY" and r["state"]=="RECONCILED"
-               and r["intent"]["authority"]==case["authorization_ref"] and r.get("proof")]
-    from .s2_realized_bridge import released_entry
-    sealed = released_entry(factory,owner)
-    if sealed and sealed["intent"]["authority"]==case["authorization_ref"]:
-        parents.append(sealed)
+    # The last real opening wins, including canceled or manual generations.
+    # Never fall back to a previous reviewed round trip on an empty signal set.
+    parents = [r for r in rows.values() if r["action"] == "ENTRY"]
     if not parents:
         return None
-    last = max(parents,key=lambda row:row["claimed_at"])
+    last = max(parents, key=lambda r:r["claimed_at"])
+    if not eligible_parent(owner, rows, last, case):
+        return None
     # The paid return uses a child namespace. Replaying the inbound sample
     # against a later post-fill balance would require the pre-fill wallet.
     sample = fingerprint(["S2_CLOSED_RETURN",owner,last["key"]])
@@ -46,7 +78,7 @@ def _sweep(factory, owner, rows, case, native, allocation, clock):
              and native["orders_complete"] and native["position_complete"]
              and allocation["settled_complete"] is True and not number(allocation["withheld"])
              and not allocation["occupied_s2"] and not allocation["m6_pending"]
-             and last["claimed_at"] < observed and allocation["m6_gap"] is not None)
+             and last["round_trip"]["closed_at"] < observed and allocation["m6_gap"] is not None)
     book, proof = project_entry_book(owner, now=clock(), authority=case, native=native, allocation=allocation)
     _require(not book["occupied"] and book["m6_gap"] is not None and number(book["m6_gap"]) == with_gap)
     # Native coverage includes all positions, both conditional/order namespaces,

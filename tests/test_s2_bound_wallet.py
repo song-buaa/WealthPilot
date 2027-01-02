@@ -45,3 +45,28 @@ def test_original_clock_and_cut_only(rig,factory,dynamic_case,monkeypatch):
         wallet.advance(OWNER,plan1.decision,[plan1],state)
     assert len(sent)==1
     assert wallet.reconcile(OWNER,sent[0])=="QUERY_ONLY_ALERT"
+
+
+@pytest.mark.parametrize("terminal",["RECONCILED","ZERO_FILL","R07_RISK_ONLY","R07_EXTERNAL_ONLY","ACCEPTED"])
+def test_history_or_resolved_digest_cannot_release_preset(factory,terminal):
+    prior=dict(action="ENTRY",state=terminal,owner=OWNER,key="h",proof="sealed",
+               intent={"authority":"legacy","sample_id":"old"},claimed_at=NOW-555)
+    assert host._sweep(factory,OWNER,{"h":prior},{"authorization_ref":"legacy"},
+                       {},{"m6_gap":"0"},lambda:NOW) is None
+
+
+def test_previous_entry_is_never_a_fallback(factory):
+    old=dict(action="ENTRY",state="RECONCILED",owner=OWNER,key="1",proof="sealed",
+             intent={host.FIELD:{"pin":"pin"}},claimed_at=NOW-500)
+    recent=dict(action="ENTRY",state="ZERO_FILL",owner=OWNER,key="2",claimed_at=NOW-200,intent={})
+    assert host._sweep(factory,OWNER,{"1":old,"2":recent},{},{},{"m6_gap":"0"},lambda:NOW) is None
+
+
+def test_signal_qualified_stub_without_paid_trade_is_never_returnable(factory,monkeypatch):
+    monkeypatch.setenv(host.PIN,"d"*64)
+    intent={host.FIELD:{"pin":"d"*64},"authorization_ref":"case","sample_id":"closed"}
+    row=dict(action="ENTRY",state="RECONCILED",owner=OWNER,key="entry",proof="sealed",
+             intent=intent,claimed_at=NOW-500,native_ref="10")
+    assert not host.eligible_parent(OWNER,{"entry":row},row,{"authorization_ref":"case"})
+    assert host._sweep(factory,OWNER,{"entry":row},{"authorization_ref":"case"},
+                       {},{"m6_gap":"0"},lambda:NOW) is None

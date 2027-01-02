@@ -106,21 +106,14 @@ def _fresh(factory, owner, *, clock, parent, sample_id, read_cut, receipts, limi
         asset, ready, expiry=signal.asset,signal.decision+180000,signal.decision+240000
         _require(ready<=at<expiry and action in {"REDEEM","SPOT_TO_UM"})
     else:
-        if "parent_key" in back:
-            from .s2_realized_bridge import released_entry
-            key = back["parent_key"]
-            _require(sample_id == fingerprint(["S2_CLOSED_RETURN",owner,key]))
-            with factory() as db:
-                origin = ledger(db,owner)[key]
-            _require(origin["action"]=="ENTRY" and (origin["state"]=="RECONCILED"
-                     or (released_entry(factory,owner) or {}).get("key")==key))
-            parents=[origin]
-        else:
-            with factory() as db:
-                parents=[r for r in ledger(db,owner).values() if r["action"]=="ENTRY"
-                         and r["intent"]["sample_id"]==sample_id and r["state"]=="RECONCILED"]
-        _require(len(parents)==1 and parents[0]["intent"]["authority"]==parent["authorization_ref"])
-        asset,ready,expiry=parents[0]["intent"]["asset"],back["observed"],back["observed"]+FUNDING_WINDOW_MS
+        from .s2_bound_wallet import eligible_parent
+        key = back["parent_key"]
+        _require(sample_id == fingerprint(["S2_CLOSED_RETURN",owner,key]))
+        with factory() as db:
+            prior = ledger(db,owner)
+        latest = max((r for r in prior.values() if r["action"]=="ENTRY"),key=lambda r:r["claimed_at"])
+        _require(latest["key"] == key and eligible_parent(owner,prior,latest,parent))
+        asset,ready,expiry=latest["intent"]["asset"],back["observed"],back["observed"]+FUNDING_WINDOW_MS
         _require(action in {"UM_TO_SPOT","SUBSCRIBE"} and not memo["signals"])
     _require(type(sample_id) is str and sample_id and type(memo["observed"]) is int
              and 0 <= at-memo["observed"] < FUNDING_WINDOW_MS and 0 <= at-ready
