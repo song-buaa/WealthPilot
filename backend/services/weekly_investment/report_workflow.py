@@ -170,11 +170,34 @@ class ReportWorkflow(Archive):
         if kind not in SOURCE_KINDS:
             return None
         qualified = self.qualify_source(kind, cutoff, html=document.get("template_version") in HTML_TEMPLATES)
-        if digest(document["evidence"]) != digest(qualified["required_evidence"]):
-            raise ReportWorkflowError("REPORT_SOURCE_BINDING_MISMATCH")
-        if digest(document["metrics"]) != digest(qualified["required_metrics"]):
-            raise ReportWorkflowError("REPORT_SOURCE_METRICS_MISMATCH")
+        mismatch = self._binding_error(document, qualified)
+        if mismatch:
+            raise ReportWorkflowError(mismatch)
         return qualified["binding"]
+
+    @staticmethod
+    def _binding_error(document, qualified):
+        if digest(document["evidence"]) != digest(qualified["required_evidence"]):
+            return "REPORT_SOURCE_BINDING_MISMATCH"
+        if digest(document["metrics"]) != digest(qualified["required_metrics"]):
+            return "REPORT_SOURCE_METRICS_MISMATCH"
+        return None
+
+    def investment_draft_check(self, cutoff, qualified):
+        """Explain a stale preview against this exact read. Confirmation always reads again."""
+        head = self.latest("investment", cutoff)
+        if not head or head["status"] != "REVIEWING":
+            return None
+        doc = head["document"]
+        if doc.get("template_version") not in HTML_TEMPLATES:
+            return None
+        error = self._binding_error(doc, qualified)
+        old, new = doc["metrics"], qualified["required_metrics"]
+        changed = [key for key in investment_windows(cutoff, html=True)[1]
+                   if digest(old.get(key)) != digest(new.get(key))]
+        return dict(revision=head["revision"], fingerprint=head["fingerprint"],
+                    status="NEW_PREVIEW_REQUIRED" if error else "SOURCE_MATCH",
+                    reason=error, changed_metric_windows=changed)
 
     @contextmanager
     def _files(self, kind, cutoff, revision, create=False):
