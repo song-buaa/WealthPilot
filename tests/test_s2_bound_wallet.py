@@ -8,7 +8,8 @@ from tests.test_s2_shared_dispatch import (NOW, OWNER, factory, dynamic_case, cu
                                      private_case, prefund_receipts, owner_receipts)
 
 
-def test_original_clock_and_cut_only(rig,factory,dynamic_case,monkeypatch):
+def test_original_clock_and_cut_only(rig,factory,dynamic_case,monkeypatch,caplog):
+    caplog.set_level("INFO", logger="uvicorn.error.s2_health")
     run,sent,venue,pin,batch=rig
     from backend.services.action import quant_ops
     from backend.services.action import s2_shared_dispatch, s2_runtime
@@ -38,6 +39,11 @@ def test_original_clock_and_cut_only(rig,factory,dynamic_case,monkeypatch):
     with pytest.raises(ValueError):
         wallet.advance(OWNER,plan1.decision,[plan1],state)
     assert sent==[]
+    assert not any("SHARED_IDLE_CUT" in rec.getMessage() for rec in caplog.records)
+    assert wallet.advance(OWNER,plan1.decision,[],state) is None
+    receipts = [rec.getMessage() for rec in caplog.records if "SHARED_IDLE_CUT" in rec.getMessage()]
+    assert receipts == [f"component=s2_health decision={plan1.decision} code=SHARED_IDLE_CUT"]
+    assert not sent
     readers.signal_read=lambda *_:[plan1]
     assert wallet.advance(OWNER,plan1.decision,[plan1],state)=="RECONCILE_BEFORE_NEW_RISK"
     assert len(sent)==1 and sent[0]["action"]=="REDEEM"

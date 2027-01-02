@@ -1,4 +1,5 @@
 """Private R07.3 consumer. One qualified leg per existing S2 cycle, no new job."""
+import logging
 import os
 from datetime import datetime, timezone
 
@@ -160,6 +161,10 @@ def bind_wallet(release, wallet):
         if not signals:
             back=_sweep(factory,owner,rows,parent,native,allocation,clock)
             if not back:
+                # Private, same-cycle admission only. The health observer can report
+                # NO_SETUP even when the execution host never consumed that sample.
+                logging.getLogger("uvicorn.error.s2_health").info(
+                    "component=s2_health decision=%d code=SHARED_IDLE_CUT", decision)
                 return None
         limits,minimum,quota=_terms(owner,product,batch,allocation)
         if back:
