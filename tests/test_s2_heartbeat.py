@@ -134,3 +134,12 @@ def test_writer_missed_previously_qualified_window(tmp_path,factory):
     data=json.loads((tmp_path/"s2-health.json").read_bytes())
     assert data["last_scan_completed_at"]==first and not data["scan_pending"]
     assert "SCAN_MISSING" in data["active_faults"]
+
+
+def test_historical_reader_does_not_advertise_next_window(tmp_path, factory):
+    monitor = Heartbeat(factory, OWNER, lambda: NOW, root=tmp_path,
+                        market=lambda _: None, scan=lambda *_: [], receiver=lambda *_: False)
+    monitor.completed("S2_CURRENT_CASE_REQUIRED")
+    beat = json.loads((tmp_path / "s2-health.json").read_bytes())
+    assert "ENTRY_GATE_BLOCKED" in beat["active_faults"]
+    assert beat["admission"] == "阻断"

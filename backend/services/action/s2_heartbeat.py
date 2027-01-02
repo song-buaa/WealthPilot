@@ -300,7 +300,7 @@ class Heartbeat:
             faults["PAUSED"] = at
         if result in {"M6_PRIORITY","M6_BLOCKED","RISK_PAUSE","QUERY_ONLY_ALERT",
                       "S2_CLOCK_MISMATCH","S2_WALLET_OWNER_UNAVAILABLE","S2_FUNDING_OR_EXECUTION_UNQUALIFIED",
-                      "S2_SOURCE_OR_LEDGER_UNAVAILABLE"}:
+                      "S2_SOURCE_OR_LEDGER_UNAVAILABLE", "S2_CURRENT_CASE_REQUIRED"}:
             faults["ENTRY_GATE_BLOCKED"] = at
         window = at // obs.HOUR * obs.HOUR
         healthy = False
