@@ -201,6 +201,37 @@ def settle(factory, transfer, *, native_record, opening, closing, rewards=()):
         return settled
 
 
+def _shared_principal(legs, product, settled, debit):
+    """Internal wallet deltas only. Never append journal rows or credit rewards."""
+    from decimal import localcontext, Inexact, Rounded
+    if not legs:
+        return Decimal(0)
+    seen = {("REDEEM", str(debit["native_ref"]))}
+    for row in settled:
+        action = {"subscribe":"SUBSCRIBE", "redeem":"REDEEM"}[row["transfer"]["operation"]]
+        key = (action, str(row["broker_id"]))
+        if key in seen:
+            raise ValueError("M6_EARN_RECEIPT_CONFLICT")
+        seen.add(key)
+    with localcontext() as ctx:
+        ctx.prec = 64
+        ctx.traps[Inexact] = ctx.traps[Rounded] = True
+        delta = Decimal(0)
+        for leg in legs:
+            op = leg["action"]
+            if op not in ("SUBSCRIBE", "REDEEM"):
+                continue
+            scope = (op, str(leg["native_ref"]))
+            if (scope in seen or leg["intent"]["product"] != product
+                    or leg["proof"]["records"][0]["productId"] != product
+                    or leg["intent"]["opening_at"] <= debit["closing_at"]):
+                raise ValueError("M6_EARN_RECEIPT_CONFLICT")
+            seen.add(scope)
+            amount = number(leg["intent"]["amount"], positive=True)
+            delta += amount if op == "SUBSCRIBE" else -amount
+        return delta
+
+
 def journal(session, portfolio_id, account, *, before_manual=False):
     """Current internal principal, independently identified Spot rewards and the outstanding claim."""
     rows = {}
@@ -227,6 +258,12 @@ def journal(session, portfolio_id, account, *, before_manual=False):
         if not before_manual:
             debit, = _private_legs(owner)[1]
             principal -= number(debit["amount"], positive=True)
+            # Replay only terminal same-owner receipts. Leave the historical
+            # gross view unchanged: S2 applies these same movements in _fold.
+            from .s2_native_cash import settled_legs
+            from time import time_ns
+            legs = settled_legs(session, owner, time_ns() // 1_000_000)
+            principal += _shared_principal(legs, next(iter(products)), settled, debit)
     if principal < 0:
         raise ValueError("M6_EARN_PRINCIPAL_CONFLICT")
     spot_rewards = sum((Decimal(row["spot_delta"]) + number(row["transfer"]["amount"]) *
