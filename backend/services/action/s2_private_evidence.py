@@ -69,7 +69,8 @@ class ManualEvidence:
         if len(self._entry_recovery) != len(active):
             self._entry_recovery.clear()
         from .s2_protection_case import pair
-        if pair(rows) and len(active) == 2:
+        from .s2_external_exit import match
+        if len(active)==2 and (pair(rows) or match(rows)):
             self._entry_recovery = {r["key"] for r in active}
         self.recovery_only = True
         # Unknown results go to the venue's original query-only recovery.
@@ -99,7 +100,12 @@ class ManualEvidence:
                     or any(r["state"] not in FINAL for r in rows.values())
                     or any(rows[k]["state"] == "RECONCILED" for k in recovering)):
                 return False
-            if any(rows[k]["state"]=="R07_RISK_ONLY" for k in recovering):
+            if any(rows[k]["state"]=="R07_EXTERNAL_ONLY" for k in recovering):
+                from .s2_external_exit import confirm
+                confirm(rows, self.owner)
+                if recovering != {k for k,v in rows.items() if v["state"]=="R07_EXTERNAL_ONLY"}:
+                    return False
+            elif any(rows[k]["state"]=="R07_RISK_ONLY" for k in recovering):
                 from .s2_protection_case import validate_pair
                 validate_pair(rows, scope)
                 if recovering != {r["key"] for r in rows.values() if r["state"]=="R07_RISK_ONLY"}:

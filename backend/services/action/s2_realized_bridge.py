@@ -1,4 +1,4 @@
-"""Read-only, one previously authenticated flat S2 round trip. No reset or owner override."""
+"""Replay two individually committed S2 flat round trips. No reset or override."""
 from decimal import Decimal
 from .s2_execution import FINAL, ledger
 from .s2_protection_case import (
@@ -22,11 +22,18 @@ def released_entry(factory, owner):
     with factory() as db:
         book=ledger(db,owner)
     if not any(r["state"]==RELEASED for r in book.values()):
+        require(not any(r["state"]=="R07_EXTERNAL_ONLY" for r in book.values()))
         return None
     stop=validate_pair(book,owner)
     require(all(r["state"] in FINAL for r in book.values()))
     entry,=[r for r in book.values() if r["state"]==RELEASED and r["action"]=="ENTRY"]
     require(entry["review"]==stop["review"])
+    from .s2_external_exit import applied
+    followup = applied(book, owner)
+    if followup is not None:
+        require(entry["review"]["recorded_at"] < followup["claimed_at"]
+                and entry["intent"]["authority"] == followup["intent"]["authority"])
+        return entry | {"external_exit": followup}
     return entry
 
 
@@ -36,13 +43,18 @@ def ledger_delta(owner, entry, start, end, proof):
     fields = {"owner","start","end","orders","trades","events"}
     if end - start > MAX_CHUNK_MS:
         fields.add("income_pages")
+    if "external_exit" in entry:
+        fields.add("external")
     require(type(proof) is dict and set(proof)==fields
             and type(proof["owner"][0]) is int and type(proof["start"]) is int and type(proof["end"]) is int)
     require(entry["owner"]==owner and proof["owner"]==owner and proof["start"]==start
             and proof["end"]==end and start < entry["claimed_at"]
             < entry["review"]["recorded_at"] < end)
     orders,trades,postings=proof["orders"],proof["trades"],proof["events"]
-    require(seal([orders,trades,postings])==FILLS and entry["review"]["evidence"][1]["fills"]==FILLS)
+    require(type(postings) is list and type(trades) is list and type(orders) is list)
+    first_end = entry["review"]["recorded_at"]
+    prior=[r for r in postings if r["time"]<=first_end]
+    require(seal([orders,trades,prior])==FILLS and entry["review"]["evidence"][1]["fills"]==FILLS)
     if "income_pages" in fields:
         # A short legacy proof with just an edited end cannot extend coverage.
         # Require all original pages, including empty intervals, in order.
@@ -52,10 +64,28 @@ def ledger_delta(owner, entry, start, end, proof):
     symbol=entry["intent"]["asset"]+"USDT"
     require(all(start < r["time"] < end for r in postings+trades)
             and all(t["positionSide"]=="SHORT" and t["symbol"]==symbol for t in trades))
-    verify_cash(postings,trades,symbol)
-    delta=sum((signed(row["income"]) for row in postings),Decimal(0))
-    require(delta.is_finite() and delta < 0)
-    return delta
+    verify_cash(prior,trades,symbol)
+    loss=sum((signed(row["income"]) for row in prior),Decimal(0))
+    require(loss.is_finite() and loss < 0)
+    if "external_exit" not in entry:
+        require(prior==postings)
+        return loss
+    from .s2_external_exit import SETTLEMENT
+    leg = entry["external_exit"]
+    since = leg["claimed_at"] - 60*MINUTE
+    until = leg["review"]["recorded_at"]
+    require(leg["owner"]==owner and first_end < since < leg["claimed_at"] < until < end
+            and leg["review"]["evidence"][1]["fills"]==SETTLEMENT)
+    extra = proof["external"]
+    scoped = [v for v in postings if since <= v["time"] <= until]
+    require(type(extra) is dict and set(extra)=={"orders","trades"} and len(prior)+len(scoped)==len(postings)
+            and seal([extra["orders"],extra["trades"],scoped])==SETTLEMENT)
+    other = leg["intent"]["asset"]+"USDT"
+    require(other!=symbol and type(extra["orders"]) is list and type(extra["trades"]) is list)
+    require(all(since < t["time"] < until and t["positionSide"]=="SHORT" and t["symbol"]==other
+                for t in extra["trades"]))
+    verify_cash(scoped,extra["trades"],other)
+    return loss + sum((signed(r["income"]) for r in scoped),Decimal(0))
 
 
 def read_settlement(owner, entry, start, end):
@@ -86,6 +116,15 @@ def read_settlement(owner, entry, start, end):
     proof = dict(owner=owner.copy(),start=start,end=end,orders=orders,trades=trades,events=events)
     if end - start > MAX_CHUNK_MS:
         proof["income_pages"] = pages
+    if "external_exit" in entry:
+        leg=entry["external_exit"]
+        require(leg["owner"]==owner and entry["review"]["recorded_at"] < leg["claimed_at"]-60*MINUTE
+                and leg["claimed_at"] < leg["review"]["recorded_at"] < end)
+        scoped=dict(symbol=leg["intent"]["asset"]+"USDT", startTime=leg["claimed_at"]-60*MINUTE,
+                    endTime=leg["review"]["recorded_at"], limit=1000)
+        proof["external"] = dict(
+            orders=sorted(_page(client,HISTORY,scoped),key=lambda r:r["orderId"]),
+            trades=sorted(_page(client,TRADES,scoped),key=lambda r:r["id"]))
     return proof
 
 
@@ -101,5 +140,8 @@ def project(factory, owner, proofs, through, original, excluded, balance, availa
     start=proofs[0]["closing_at"]
     delta=ledger_delta(owner,entry,start,through,history["r07_close"])
     free=original+delta
-    require(0<free<original and balance==excluded+free)
-    return free
+    require(0 < free and balance==excluded+free)
+    # Never assign the excluded wallet or net profit above the sole
+    # prefunding leg to the strategy. Keep the original loss-only case.
+    require("external_exit" in entry or free < original)
+    return min(original,free)
