@@ -37,7 +37,7 @@ def released_entry(factory, owner):
     return entry
 
 
-def ledger_delta(owner, entry, start, end, proof):
+def ledger_delta(owner, entry, start, end, proof, *, shared_moves=()):
     """Reverify the case seal, not a balance difference, a local flag or a P&L estimate."""
     require(type(start) is int and type(end) is int and 0 < start < end)
     fields = {"owner","start","end","orders","trades","events"}
@@ -64,6 +64,11 @@ def ledger_delta(owner, entry, start, end, proof):
     symbol=entry["intent"]["asset"]+"USDT"
     require(all(start < r["time"] < end for r in postings+trades)
             and all(t["positionSide"]=="SHORT" and t["symbol"]==symbol for t in trades))
+    if shared_moves:
+        # Verify the complete pages before projecting the independently closed
+        # transfers. Both original case digests remain mandatory.
+        from .s2_settled_sleeves import split_income
+        postings = split_income(postings, shared_moves, entry.get("external_exit",entry)["review"]["recorded_at"])
     verify_cash(prior,trades,symbol)
     loss=sum((signed(row["income"]) for row in prior),Decimal(0))
     require(loss.is_finite() and loss < 0)
