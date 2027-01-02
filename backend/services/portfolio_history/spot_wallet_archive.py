@@ -180,11 +180,17 @@ def import_observed_wallet(folder, book, native_account, bundle):
     return True
 
 
-def read_wallet_window(folder, book, start, end):
+def read_wallet_window(folder, book, start, end, *, exact_close=False):
     """Return a single spanning verified page set and its explicit limited route scope."""
     if book.source != "BINANCE_SPOT" or end <= start:
         return None
-    for path in sorted(Path(folder).glob(f"binance-spot-wallet-{book.owner_digest}-*.json"), reverse=True):
+    # A sealed activity packet binds a specific closing page. A later rolling
+    # page can span the same dates but cannot satisfy that commitment.
+    if exact_close:
+        paths = [_path(folder, book, end)]
+    else:
+        paths = sorted(Path(folder).glob(f"binance-spot-wallet-{book.owner_digest}-*.json"), reverse=True)
+    for path in paths:
         outer = json.loads(_read(path))
         payload = outer['payload']
         digest = sha256(payload.encode()).hexdigest()
@@ -194,6 +200,8 @@ def read_wallet_window(folder, book, start, end):
         if (data['owner'] != book.owner_digest or data['account_ref'] != book.account_ref
                 or data['portfolio_id'] != book.portfolio_id):
             raise ValueError("SPOT_WALLET_OWNER_MISMATCH")
+        if exact_close and data["end"] != end.isoformat():
+            raise ValueError("SPOT_WALLET_WINDOW_INVALID")
         if not data['start'] <= start.isoformat() < end.isoformat() <= data['end']:
             continue
         if datetime.fromisoformat(data['fetched_at']) < boundary(end):

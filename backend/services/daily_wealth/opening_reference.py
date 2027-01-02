@@ -370,6 +370,9 @@ def bound_scope(database, contract, pid, day, view):
                     and minor(item["current_value"]) == reviewed["value"]
                     and item["value_as_of"] == reviewed["effective_at"]
                 )
+                reviewed["scope_row"] = {key: item.get(key) for key in (
+                    "id", "kind", "item_type", "category", "included_in_net_worth",
+                    "already_investment_accounted", "effective_included_in_net_worth")}
                 reviewed["label"] = item["name"] + "（期后补登）"
         return extra
 

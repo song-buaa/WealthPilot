@@ -453,11 +453,12 @@ def main():
                             config['portfolio_id'] if config else args.portfolio_id,a,
                             database_contract=config.get('database_contract_path') if config else None,
                             synthetic=args.synthetic_input or config is None)
-                    elif operation == "read_investment_report_input" and args.real_config and not (
+                    elif operation in ("read_investment_report_input", "read_wealth_report_input") and args.real_config and not (
                         workflow or args.synthetic_input or args.single_analysis
                     ):
-                        from pocs.chatgpt_skills.reader import read_investment_report_input
-                        result = read_investment_report_input(
+                        from pocs.chatgpt_skills.reader import read_investment_report_input, read_wealth_report_input
+                        reader = read_wealth_report_input if operation == "read_wealth_report_input" else read_investment_report_input
+                        result = reader(
                             config["database_path"], config["portfolio_id"], a,
                             database_contract=config.get("database_contract_path"),
                         )

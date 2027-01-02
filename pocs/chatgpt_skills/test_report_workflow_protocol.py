@@ -146,6 +146,15 @@ seed_period_contract(Path(sys.argv[1]), qualified_account=True)
 
     async def run():
         async with Client(create_server(settings), mode="legacy") as client:
+            (folder / "daily-wealth-enabled.json").write_text(json.dumps(dict(
+                enabled=True, portfolio_id=7, first_business_date="2026-12-01",
+                root=str(folder.parent / "data/daily-wealth"), quota_bytes=64*1024**2)))
+            (folder / "daily-wealth-enabled.json").chmod(0o600)
+            (folder.parent / "data/daily-wealth").mkdir(mode=0o700)
+            missing = await client.call_tool("get_report_workflow", dict(
+                kind="wealth", cutoff="2027-01-02", view="html_input"))
+            assert not missing.is_error
+            assert (missing.structured_content or json.loads(missing.content[0].text))["status"] == "MISSING"
             arguments = dict(kind="investment", cutoff="2026-01-11", view="input")
             result = await client.call_tool("get_report_workflow", arguments)
             assert not result.is_error, result.content
@@ -350,3 +359,14 @@ def test_backend_daily_draft_mcp_read_without_preview(tmp_path, kind):
             formal = await client.call_tool("get_report_workflow_html", location)
             assert (formal.structured_content or json.loads(formal.content[0].text))["status"] == "MISSING"
     asyncio.run(run())
+
+
+def test_wealth_html_requalification_uses_configured_business_reader(tmp_path):
+    from pocs.chatgpt_skills import report_workflow
+
+    def call(op, arguments):
+        assert op == "read_wealth_report_input" and arguments == {"cutoff": "2027-01-01"}
+        return {"status": "READY"}
+
+    assert report_workflow.report_input(tmp_path, SimpleNamespace(portfolio_id=7), "wealth",
+        date(2027, 1, 1), SimpleNamespace(call=call), html=True) == {"status": "READY"}

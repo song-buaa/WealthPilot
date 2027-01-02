@@ -20,6 +20,42 @@ AMOUNTS = {
 }
 
 
+def _scope(summary, rows):
+    """Prove the original signature before projecting any narrower comparison."""
+    if (summary.get("scope_version") != render.SCOPE or not isinstance(rows, list)
+            or any(row.get("id") is None for row in rows)
+            or len({str(row["id"]) for row in rows}) != len(rows)
+            or render._signature(rows) != summary.get("scope_signature")):
+        return {}
+    return _project_scope(rows)
+
+
+def _project_scope(rows):
+    def independent(row):
+        return (row.get("kind") == "asset" and row.get("category") == "retirement_long_term"
+                and row.get("item_type") in render.PENSION_TYPES
+                and row.get("included_in_net_worth") is False
+                and row.get("already_investment_accounted") is False
+                and row.get("effective_included_in_net_worth") is False)
+
+    return dict(core_scope=render._signature([row for row in rows if not independent(row)]),
+                reviewed_scope=render._signature(rows))
+
+
+def _comparison_scope(summary, rows, overlay):
+    shape = _scope(summary, rows)
+    additions = [item.pop("scope_row") for item in overlay.get("reviewed_pensions", ())]
+    if shape and additions:
+        effective = [*rows, *additions]
+        if len({str(item["id"]) for item in effective}) != len(effective):
+            raise service.ReportError("DAILY_WEALTH_INVALID_OBSERVATION")
+        revised = _project_scope(effective)
+        if revised["core_scope"] != shape["core_scope"]:
+            raise service.ReportError("DAILY_WEALTH_INVALID_OBSERVATION")
+        shape = revised
+    return shape
+
+
 def _observe(archive, day, *, html=False, database=None, contract=None):
     key = day.isoformat()
     record = archive.read_record(key)
@@ -52,9 +88,11 @@ def _observe(archive, day, *, html=False, database=None, contract=None):
     if record["status"] == "ARCHIVED":
         reference.update(record_id=record["record_id"], report_sha256=record["report_sha256"])
     observation = dict(summary=summary, reference=reference, markdown=result["markdown"], issues=result["issues"])
+    views = view.get("views", {})
+    manual = views.get("get_manual_wealth_items", {}).get("items", [])
+    if overlay or day != service.ANNUAL_BOUNDARY_DAY:
+        summary.update(_comparison_scope(summary, manual, overlay))
     if html:
-        views = view.get("views", {})
-        manual = views.get("get_manual_wealth_items", {}).get("items", [])
         # Compare only anchor clocks; never expose account keys or derive a flow from a reset.
         observation["anchors"] = {r["id"]: (r.get("bank_balance") or {}).get("confirmed_at") for r in manual
                                   if r.get("item_type") == "bank_cash" and r.get("id") is not None}
@@ -64,7 +102,9 @@ def _observe(archive, day, *, html=False, database=None, contract=None):
                     "items": [{"label": item.get("name"), "value": item.get("registered_amount_cny_minor"),
                                "semantics": item.get("amount_semantics")} for item in pillar.get("items", [])]}
                    for pillar in retirement.get("pillars", [])]
-        history = render._history(capture["history"])
+        history = {k: dict(v) for k, v in render._history(capture["history"]).items()}
+        if day > service.ANNUAL_BOUNDARY_DAY:
+            _bind_history(archive, day, history, summary)
         trend = _observed_points(day, history, summary)
         observation["html_presentation"] = {
             "pension": pension,
@@ -115,6 +155,33 @@ def _observe(archive, day, *, html=False, database=None, contract=None):
     return observation
 
 
+def _bind_history(archive, day, history, summary):
+    # History contains summaries, not item classifications. Resolve only
+    # mismatched adjacent cuts and require the exact archived report identity.
+    for key in sorted(history):
+        row = history[key]
+        if not max(service.ANNUAL_BOUNDARY_DAY, day - timedelta(days=30)).isoformat() <= key < day.isoformat():
+            continue
+        following = summary if key == (day - timedelta(days=1)).isoformat() else history.get(
+            (date.fromisoformat(key) + timedelta(days=1)).isoformat())
+        if following and not _comparable(row, following):
+            _bind_frozen_row(archive, row)
+            if following is not summary:
+                _bind_frozen_row(archive, following)
+
+
+def _bind_frozen_row(archive, row):
+    if "core_scope" in row:
+        return
+    key = row["business_date"]
+    original = archive.read_record(key)
+    if (original and original["status"] == "ARCHIVED"
+            and row.get("report_sha256") == original["report_sha256"]
+            and row.get("scope_signature") == original["summary"].get("scope_signature")):
+        rows = original["snapshot"]["views"]["get_manual_wealth_items"]["items"]
+        row.update(_scope(row, rows))
+
+
 def _observed_points(day, history, summary):
     """HTML shows original frozen observations. Period deltas still require comparable endpoints."""
     points = []
@@ -136,10 +203,13 @@ def _observed_points(day, history, summary):
     return points
 
 
-def _comparable(left, right):
-    return bool(left and right and left.get("scope_version") and left.get("scope_signature")
-                and left["scope_version"] == right.get("scope_version")
-                and left["scope_signature"] == right.get("scope_signature"))
+def _comparable(left, right, *, field="core_scope"):
+    if not (left and right and left.get("scope_version") and left.get("scope_signature")
+            and left["scope_version"] == right.get("scope_version") and right.get("scope_signature")):
+        return False
+    if left.get(field) and right.get(field):
+        return left[field] == right[field]
+    return left["scope_signature"] == right["scope_signature"]
 
 
 def read_report_input(folder, portfolio_id, cutoff: date, *, html=False, database=None, contract=None):
@@ -168,9 +238,12 @@ def read_report_input(folder, portfolio_id, cutoff: date, *, html=False, databas
                     missing_dates=missing, evidence=evidence)
     end = closing_observation["summary"]
     opening = observations[start]["summary"] if observations[start] else None
-    comparable = _comparable(opening, end)
+    crosses = start < service.ANNUAL_BOUNDARY_DAY <= cutoff
+    comparable = not crosses and _comparable(opening, end)
+    full_scope = _comparable(opening, end, field="reviewed_scope")
     changes = {}
-    adjustment = any(ref.get("late_pension_cny_minor") for ref in evidence)
+    adjustment = not full_scope or any(ref.get("late_pension_cny_minor") for ref in evidence
+                                       if ref["business_date"] != start.isoformat())
     for key in AMOUNTS:
         before = opening.get(key) if opening else None
         after = end.get(key)
@@ -180,7 +253,7 @@ def read_report_input(folder, portfolio_id, cutoff: date, *, html=False, databas
     for day in days[1:]:
         obs = observations[day]
         summary = obs["summary"] if obs else None
-        same_scope = _comparable(summary, end)
+        same_scope = not (day < service.ANNUAL_BOUNDARY_DAY <= cutoff) and _comparable(summary, end)
         points.append(dict(date=day.isoformat(), captured_at=summary.get("captured_at") if summary else None,
                            value=(summary.get("core_net_worth_cny_minor") if same_scope else None),
                            comparable=same_scope, quality=obs["reference"]["quality"] if obs else "MISSING"))

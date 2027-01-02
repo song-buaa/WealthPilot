@@ -161,7 +161,8 @@ def test_verified_native_activity_is_not_an_external_deposit(monkeypatch, error)
                         dict(mark=bridge._mark(v, ()), wallet_balance="0", equity="0",
                              unrealized_pnl="0", observed_at=v["observed_at"]))
     movement = {"type":"MAIN_FUNDING"}
-    monkeypatch.setattr(bridge, "read_wallet_window", lambda *a: dict(evidence_sha256="a"*64,
+    from backend.services.portfolio_history import spot_wallet_archive
+    monkeypatch.setattr(spot_wallet_archive, "read_wallet_window", lambda *a, **kw: dict(evidence_sha256="a"*64,
         rows=dict(MAIN_FUNDING=[movement], deposit=[dict(id="old",insertTime=0,completeTime=1)] if error=="extra" else [])))
     def material(*args):
         if error in ("owner","absent"):
