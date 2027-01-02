@@ -1,5 +1,6 @@
 """R2 draft inputs from immutable daily observations; no publication or refresh."""
 from contextlib import closing
+from copy import deepcopy
 from datetime import date, datetime, timedelta
 
 from backend.services.weekly_investment.report_workflow import period, digest
@@ -73,6 +74,17 @@ def _observe(archive, day, *, html=False, database=None, contract=None):
         overlay = bound_scope(database, contract, archive.portfolio_id, day, view)
         view = {**view, "annual_report_scope": {**view["annual_report_scope"], **overlay}}
     result = record if record["status"] == "ARCHIVED" else render.build(capture["view"], key, capture["history"])
+    supplemental = None
+    if html and database and contract and day == date(2027, 1, 2):
+        from . import bank_review
+        if capture["sha256"] == bank_review.FROZEN:
+            view = deepcopy(view)
+            rows = view["views"]["get_manual_wealth_items"]["items"]
+            updates, events, proof = bank_review.correction(
+                database, contract, archive.portfolio_id, capture, {r["id"]: r for r in rows})
+            bank_review.apply_closing(view, updates)
+            result = render.build(view, key, capture["history"])
+            supplemental = events, proof
     summary = dict(result["summary"])
     wealth = view.get("views", {}).get("wealth_summary", {})
     # Use the already adjusted WealthService category values, never raw holding sums.
@@ -149,6 +161,8 @@ def _observe(archive, day, *, html=False, database=None, contract=None):
             presentation["liability_groups"] = render.liability_groups(
                 [row for row in manual if row.get("kind", "").lower() == "liability"],
                 summary.get("liabilities_cny_minor"))
+    if supplemental:
+        observation["bank_supplement"] = supplemental
     if overlay:
         from .opening_reference import apply_review
         apply_review(observation, overlay)
@@ -227,7 +241,7 @@ def read_report_input(folder, portfolio_id, cutoff: date, *, html=False, databas
     with closing(service.open_archive(folder, portfolio_id)) as archive:
         for day in days:
             options = {"html": True} if html else {}
-            if database and contract and day == service.ANNUAL_BOUNDARY_DAY:
+            if database and contract and (day == service.ANNUAL_BOUNDARY_DAY or (html and day == cutoff)):
                 options.update(database=database, contract=contract)
             observations[day] = _observe(archive, day, **options)
     closing_observation = observations[cutoff]
@@ -277,6 +291,11 @@ def read_report_input(folder, portfolio_id, cutoff: date, *, html=False, databas
             metrics["opening"] = opening_metrics
             metrics["attribution"] = daily_sources.read_period(
                 database, contract, portfolio_id, folder, start, cutoff)
+            if "bank_supplement" in closing_observation:
+                from .bank_review import reconcile
+                events, proof = closing_observation["bank_supplement"]
+                reconcile(metrics["attribution"], events)
+                evidence.append(proof)
             metrics["investment_return_cny_minor"] = metrics["attribution"].get("formal_gain")
             if observations[start]:
                 left, right = observations[start]["anchors"], closing_observation["anchors"]
