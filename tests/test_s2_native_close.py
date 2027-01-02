@@ -102,3 +102,49 @@ def test_denied_not_flat_by_local_result(monkeypatch,kind):
         reader.read_close(OWNER,row,start=START,end=NOW,clock=lambda:NOW+2)
     if kind in {"legacy","foreign","old_case","client","stale"}:
         assert not calls
+
+
+@pytest.mark.parametrize("bad",["", "legacy", "swapped", "missing", "sibling", "unknown",
+                                "fee", "cash", "halt", "foreign", "trigger", "late", "duplicate"])
+def test_correlate_protected_round_trip(monkeypatch,bad):
+    from backend.services.action.s2_shared_close import project_close, read_round_trip
+    from backend.services.action.s2_astar import MANUAL_PREFUND,SHARED_METHOD
+    row, table, _, _=capture(monkeypatch)
+    case=dict(authorization_ref="auth",policy_ref="v13",funding_mode=MANUAL_PREFUND,
+              approved_at=START-10,expires_at=NOW+3600000)
+    intent=row["intent"]
+    intent.update(ready=START,expiry=START+60000,liquid_cap="100",authority="auth",
+                  funding_mode=MANUAL_PREFUND,stop="15",take="11")
+    intent["shared_release"].update(policy="v13",authority="auth",cap="100",method=SHARED_METHOD,
+                                    expires=NOW+60000,settled_at=START+19999,snapshot="3"*64,allocation="4"*64)
+    book={row["key"]:row}
+    for i,p in enumerate(table[reader.ALGOS],1):
+        op="STOP" if i==1 else "TAKE"
+        k=reader.fingerprint([OWNER,reader.METHOD,"synthetic",op,i])
+        leg=row|dict(key=k,client_id="s2-"+k[:29],action=op,native_ref=str(p["algoId"]),claimed_at=START+20999,
+                     intent=intent|dict(sequence=i,quantity="2",remaining_short="2"))
+        p.update(clientAlgoId=leg["client_id"],closePosition=False,priceProtect=False,
+                 workingType="CONTRACT_PRICE",algoType="CONDITIONAL")
+        book[k]=leg
+    raw=reader.read_close(OWNER,row,start=START,end=NOW,clock=lambda:NOW+2)
+    stop,take=raw["parents"]
+    if bad=="legacy": intent.pop("shared_release")
+    if bad=="swapped": stop["actualOrderId"]="71"
+    if bad=="missing": book.pop(k)
+    if bad=="sibling": take["algoStatus"]="NEW"
+    if bad=="unknown": book[k]["state"]="UNKNOWN"
+    if bad=="fee": raw["events"].pop(0)
+    if bad=="cash": raw["events"][0]["income"]="-7"
+    if bad=="halt": row["state"]="RECONCILED"
+    if bad=="foreign": raw["owner"]=[4,"other"]
+    if bad=="trigger": stop["triggerPrice"]="14"
+    if bad=="late": raw["end"]+=1
+    if bad=="duplicate": raw["trades"].append(raw["trades"][0])
+    if bad:
+        with pytest.raises((ValueError,KeyError)):
+            project_close(OWNER,book,row,raw,case=case,start=START,end=NOW)
+    else:
+        out,second=read_round_trip(OWNER,book,row,case=case,start=START,end=NOW,clock=lambda:NOW+2)
+        assert second==raw
+        assert out["delta"]=="1.96" and out["trigger"]=="STOP" and out["filled"]=="2"
+        assert row["state"]=="ACCEPTED" and "round_trip" not in row
