@@ -186,6 +186,35 @@ MANUAL_GUIDANCE = {
 }
 
 
+# Reviewed, directional pairs of SHA-256 over both complete Markdown sections.
+# Never infer an equivalent grant from keywords, headings or an editing role.
+REVIEW_GUIDANCE_REVISIONS = frozenset({
+    # #408: exact PO text, Delivery #34 round 02. Private sources stay off Git.
+    ("d7e13686177cfcd673650adbabe98a5095b682d57daddd102fee9029fca5c7c2",
+     "10e2406bd124ba4c43bdd3616986e3160a242646eb1ee2564ba3b0d0a623c7b1"),
+})
+
+
+def _review_guidance(previous, proposed, old, new):
+    def parts(raw, doc):
+        lines = raw.splitlines(keepends=True)
+        first, middle = doc.sections["7.1"]
+        second, end = doc.sections["7.2"]
+        if middle != second or "7.3" not in doc.sections or end != doc.sections["7.3"][0]:
+            raise PolicyError("REVIEW_GUIDANCE_BOUNDARY_MISMATCH")
+        block = b"".join(lines[first:end])
+        body = block.rstrip(b"\n")
+        return b"".join(lines[:first]), sha256(body).hexdigest(), block[len(body):] + b"".join(lines[end:])
+
+    prefix, before, suffix = parts(previous, old)
+    next_prefix, after, next_suffix = parts(proposed, new)
+    if (prefix != next_prefix or suffix != next_suffix
+            or (before, after) not in REVIEW_GUIDANCE_REVISIONS):
+        raise PolicyError("REVIEW_GUIDANCE_REVISION_MISMATCH")
+    return {label: {"before": old.ref(key).text, "after": new.ref(key).text}
+            for key, label in (("7.1", "research_and_pending_review"), ("7.2", "pretrade_checklist"))}
+
+
 def _manual_ranges(raw, document, changed):
     lines = raw.decode("utf-8").splitlines(keepends=True)
     result = {}
@@ -277,6 +306,10 @@ def derive_revision(base, previous_philosophy, previous_policy, philosophy, poli
         if philosophy!=previous_philosophy or policy!=spot_revision(old_raw) or not hasattr(base,"btc_governance"):
             raise PolicyError("INDEPENDENT_SPOT_SCOPE_MUST_BE_STANDALONE")
         independent_change=True
+    elif denominator == REGISTERED_LIQUID_ASSETS and changed == {"7.1", "7.2"}:
+        if philosophy != previous_philosophy or previous_policy != old_raw:
+            raise PolicyError("REVIEW_GUIDANCE_MUST_BE_STANDALONE")
+        manual_guidance = _review_guidance(old_raw, policy, old, new)
     elif denominator == REGISTERED_LIQUID_ASSETS and changed and changed <= MANUAL_GUIDANCE.keys():
         if philosophy != previous_philosophy:
             raise PolicyError("MANUAL_GUIDANCE_MUST_BE_STANDALONE")
