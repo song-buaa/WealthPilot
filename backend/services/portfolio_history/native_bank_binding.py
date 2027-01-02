@@ -20,7 +20,7 @@ PREFIX = "native-bank-baseline:"
 def confirm_baseline(session, *, portfolio_id, item_id, expected_identity, expected_version,
                      amount, confirmed_at, confirmation_ref, scope="REFERENCE_ONLY"):
     """Keep the existing wealth row/history and record the approved boundary."""
-    if confirmed_at.utcoffset() is None or not confirmation_ref or amount < 0 or scope not in {"REFERENCE_ONLY", "CMB_COMBINED", "LOAN_PRINCIPAL", "LOAN_ESTIMATE", "PENSION_PREMIUM"}:
+    if confirmed_at.utcoffset() is None or not confirmation_ref or amount < 0 or scope not in {"REFERENCE_ONLY", "CARD_OUTSTANDING", "CMB_COMBINED", "LOAN_PRINCIPAL", "LOAN_ESTIMATE", "PENSION_PREMIUM"}:
         raise ValueError("NATIVE_BANK_BASELINE_INVALID")
     if session.in_transaction():
         raise ValueError("NATIVE_BANK_STORAGE_UNAVAILABLE")
@@ -39,6 +39,7 @@ def confirm_baseline(session, *, portfolio_id, item_id, expected_identity, expec
                 or registered_bank_identity(item) != expected_identity):
             raise ValueError("NATIVE_BANK_IDENTITY_UNVERIFIED")
         if (scope == "CMB_COMBINED" and (item.id != 6 or item.kind != "ASSET" or item.item_type != "bank_cash")
+                or scope == "CARD_OUTSTANDING" and (item.kind != "LIABILITY" or item.item_type != "credit_card")
                 or scope == "LOAN_PRINCIPAL" and item.kind != "LIABILITY"
                 or scope == "LOAN_ESTIMATE" and (item.id != 14 or item.kind != "LIABILITY")
                 or scope == "PENSION_PREMIUM" and (item.kind != "ASSET" or item.item_type != "pension_insurance"
@@ -76,7 +77,8 @@ def confirm_baseline(session, *, portfolio_id, item_id, expected_identity, expec
 EVENT_PREFIX = "native-bank-event:"
 
 
-def record_fact(session, *, portfolio_id, baseline_ref, fact, premium_cash_ref=None, premium_confirmation_ref=None):
+def record_fact(session, *, portfolio_id, baseline_ref, fact, premium_cash_ref=None, premium_confirmation_ref=None,
+                funding_ref=None, posting_proof=None):
     """Append a normalized observation to the existing audit journal.
 
     Only an established confirmation and matching registered identity can
@@ -117,6 +119,18 @@ def record_fact(session, *, portfolio_id, baseline_ref, fact, premium_cash_ref=N
             content.update(premium_cash_ref=premium_cash_ref, premium_confirmation_ref=premium_confirmation_ref)
         elif premium_cash_ref is not None or premium_confirmation_ref is not None:
             raise ValueError("PENSION_PREMIUM_SCOPE_INVALID")
+        card = base["scope"] == "CARD_OUTSTANDING"
+        if card != (fact.kind in {"CARD_CHARGE", "CARD_PAYMENT"}):
+            raise ValueError("CARD_SCOPE_MISMATCH")
+        if card and (fact.time_precision != "MINUTE" or not fact.observed_at or fact.business_at > fact.observed_at):
+            raise ValueError("CARD_CLOCK_UNVERIFIED")
+        if funding_ref is not None or fact.kind == "CARD_PAYMENT":
+            _validate_funding(session, portfolio_id, base, fact, funding_ref)
+            content["funding_ref"] = funding_ref
+        if posting_proof is not None:
+            if fact.kind not in {"EXTERNAL_OUT", "DRAW"} or fact.time_precision != "MINUTE":
+                raise ValueError("POSTING_SCOPE_INVALID")
+            content["posting_proof"] = posting_proof
         fingerprint = sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
         key = EVENT_PREFIX + sha256(json.dumps([baseline_ref, fact.source_ref]).encode()).hexdigest()
         args = dict(pid=portfolio_id, key=key)
@@ -126,6 +140,11 @@ def record_fact(session, *, portfolio_id, baseline_ref, fact, premium_cash_ref=N
                 raise ValueError("NATIVE_BANK_SOURCE_CONFLICT")
             session.rollback()
             return {**json.loads(saved[1]), "replayed": True}
+        if posting_proof and session.execute(text(
+                "SELECT 1 FROM manual_wealth_receipts WHERE portfolio_id=:pid AND preview_id LIKE :prefix "
+                "AND json_extract(receipt_json,'$.posting_proof')=:proof AND json_extract(receipt_json,'$.item_id')=:item"),
+                dict(pid=portfolio_id, prefix=EVENT_PREFIX+"%", item=item.id, proof=posting_proof)).first():
+            raise ValueError("BANK_DUPLICATE_POSTING_REVIEW")
         if base.get("scope") == "PENSION_PREMIUM":
             _validate_premium(session, portfolio_id, base, fact, premium_cash_ref)
         record = dict(content, key=key, status="OBSERVED", items=[])
@@ -139,6 +158,45 @@ def record_fact(session, *, portfolio_id, baseline_ref, fact, premium_cash_ref=N
     except Exception:
         session.rollback()
         raise
+
+
+def _validate_funding(db, pid, base, fact, ref):
+    """One outgoing cash fact, at most one linked liability per portfolio."""
+    if (not ref or not ref.startswith(EVENT_PREFIX) or not fact.observed_at
+            or fact.business_at <= datetime.fromisoformat(base["boundary"])):
+        raise ValueError("CASH_RECEIPT_REQUIRED")
+
+    def read(key):
+        data = db.execute(text("SELECT receipt_json FROM manual_wealth_receipts "
+                               "WHERE portfolio_id=:pid AND preview_id=:key"), dict(pid=pid, key=key)).scalar()
+        return json.loads(data) if data else {}
+
+    cash = read(ref)
+    origin = read(cash.get("baseline_ref", ""))
+    if (origin.get("scope") != "CMB_COMBINED" or cash.get("kind") != "EXTERNAL_OUT"
+            or cash.get("status") != "OBSERVED" or cash.get("source_ref") != fact.source_ref
+            or cash.get("business_at") != fact.business_at.isoformat()
+            or not cash.get("observed_at") or cash["observed_at"] != fact.observed_at.isoformat()
+            or fact.business_at <= datetime.fromisoformat(origin["boundary"])
+            or fact.business_at > fact.observed_at or fact.time_precision != "MINUTE"
+            or cash.get("time_precision") != "MINUTE" or cash.get("balance_after") is None):
+        raise ValueError("CASH_RECEIPT_CONFLICT")
+    if base["scope"] == "CARD_OUTSTANDING":
+        if fact.kind != "CARD_PAYMENT" or fact.amount != Decimal(cash["amount"]):
+            raise ValueError("CARD_FUNDING_CONFLICT")
+    elif (base["scope"] != "LOAN_ESTIMATE" or fact.kind != "REPAYMENT_PRINCIPAL"
+          or not fact.obligation_ref or fact.amount > Decimal(cash["amount"])):
+        raise ValueError("LOAN_FUNDING_CONFLICT")
+    for raw, in db.execute(text(
+            "SELECT receipt_json FROM manual_wealth_receipts WHERE portfolio_id=:pid "
+            "AND preview_id LIKE :prefix AND json_extract(receipt_json,'$.funding_ref') IS NOT NULL"),
+            dict(pid=pid, prefix=EVENT_PREFIX+"%")):
+        other = json.loads(raw)
+        if other["source_ref"] == fact.source_ref and other["baseline_ref"] == base["key"]:
+            continue  # exact replay and conflicting content are checked by the journal
+        if (other["source_ref"] == fact.source_ref or
+                base["scope"] == "LOAN_ESTIMATE" and other.get("obligation_ref") == fact.obligation_ref):
+            raise ValueError("PAYMENT_ALREADY_LINKED")
 
 
 def _validate_premium(session, portfolio_id, base, fact, cash_ref):
@@ -211,11 +269,17 @@ def read_reference(session, item, baseline_ref):
                              row.get("obligation_ref")))
     projection = project_amount(Decimal(base["amount"]), datetime.fromisoformat(base["boundary"]),
                                 events, liability=item.kind == "LIABILITY")
+    used = set(projection["applied"])
+    posted = [fact.business_at for fact in events if fact.source_ref in used]
+    settled = {fact.obligation_ref for fact in events if fact.kind == "REPAYMENT_PRINCIPAL"
+               and fact.source_ref in used and fact.obligation_ref}
     # A new reminder for the same obligation and due date supersedes an
     # earlier reminder; separate loan contracts are never collapsed.
     upcoming = {}
     for fact in events:
         if fact.kind not in {"DUE", "EXPECTED_INTEREST"} or fact.observed_at is None or not fact.obligation_ref:
+            continue
+        if fact.source_ref in settled:
             continue
         key = (fact.obligation_ref, fact.business_at.date())
         if key not in upcoming or upcoming[key].observed_at < fact.observed_at:
@@ -225,7 +289,8 @@ def read_reference(session, item, baseline_ref):
                   observed_at=fact.observed_at.isoformat())
              for (_, due), fact in sorted(upcoming.items(), key=lambda item: item[0][1]) if due >= today]
     return dict(projection, calculation_quality=projection["quality"], quality="REFERENCE_PARTIAL",
-                upcoming=plans,
+                upcoming=plans, pending_count=len(projection["pending"]),
+                last_activity_at=max(posted).isoformat() if posted else None,
                 confirmed_at=base["boundary"], observation_count=len(events),
                 scope=base.get("scope", "REFERENCE_ONLY"), baseline_amount=Decimal(base["amount"]),
                 registered_amount=Decimal(base.get("registered_amount", base["amount"])))

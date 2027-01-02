@@ -6,7 +6,7 @@ import re
 from typing import Literal
 
 Kind = Literal["EXTERNAL_IN", "EXTERNAL_OUT", "INTERNAL", "DRAW", "REPAYMENT_TOTAL",
-               "REPAYMENT_PRINCIPAL", "DUE", "EXPECTED_INTEREST", "FAILED", "OBSERVATION"]
+               "REPAYMENT_PRINCIPAL", "DUE", "EXPECTED_INTEREST", "FAILED", "OBSERVATION", "CARD_CHARGE", "CARD_PAYMENT"]
 _MONEY = r"([0-9]+(?:\.[0-9]{1,2})?)"
 
 
@@ -31,12 +31,41 @@ def _day_clock(month, day, hour, minute, received):
     return value
 
 
+def cmb_payment(body, suffix):
+    if not re.fullmatch(r"[0-9]{4}", suffix):
+        return None
+    return re.fullmatch(
+        rf"【招商银行】您账户{suffix}于([0-9]{{2}})月([0-9]{{2}})日([0-9]{{2}}):([0-9]{{2}})"
+        rf"向尾号为([0-9]{{4}})的信用卡还款人民币{_MONEY}元，余额{_MONEY}元。", body)
+
+
+def parse_cmb_purchase(body, received, source_ref, account_ref, suffix):
+    # The issuing-bank authorization is only a provisional outstanding amount.
+    if not re.fullmatch(r"[0-9]{4}", suffix) or received.utcoffset() is None:
+        return None
+    m = re.fullmatch(
+        rf"【招商银行】您尾号{suffix}的招行信用卡(\d{{2}})月(\d{{2}})日(\d{{2}}):(\d{{2}})"
+        rf"消费{_MONEY}人民币。(?:★本提醒服务由用卡安全增值服务专属提供★)?", body)
+    if not m:
+        return None
+    at = _day_clock(*m.groups()[:4], received)
+    if at > received or Decimal(m[5]) <= 0:
+        return None
+    return Notice("CARD_CHARGE", Decimal(m[5]), at, source_ref, account_ref)
+
+
 def parse_cmb_cash(body, received, source_ref, account_ref, suffix):
     """Only explicit CMB cash notices qualify; product instructions stay observations."""
     if not body.startswith("【招商银行】") or received.utcoffset() is None:
         return None
     account = re.escape(suffix)
     prefix = rf"【招商银行】您账户{account}于(\d{{2}})月(\d{{2}})日(\d{{2}}):(\d{{2}})"
+    # One outgoing leg even if the destination card is not bound.
+    if m := cmb_payment(body, suffix):
+        at = _day_clock(*m.groups()[:4], received)
+        if at > received or Decimal(m[6]) <= 0:
+            return None
+        return Notice("EXTERNAL_OUT", Decimal(m[6]), at, source_ref, account_ref, Decimal(m[7]))
     # A named insurer debit is cash evidence only. The bank notice does not
     # identify an individual policy, so it cannot establish premium ownership.
     insurance = (rf"【招商银行】您账户{account}于(\d{{4}})年(\d{{2}})月(\d{{2}})日"
@@ -159,6 +188,8 @@ def project_amount(initial, boundary, notices, *, liability):
     notices = list(notices)
     if len({fact.account_ref for fact in notices}) > 1:
         raise ValueError("MIXED_ACCOUNT_PROJECTION")
+    delta = ({"DRAW": 1, "REPAYMENT_PRINCIPAL": -1, "CARD_CHARGE": 1, "CARD_PAYMENT": -1}
+             if liability else {"EXTERNAL_IN": 1, "EXTERNAL_OUT": -1})
     amount = initial
     applied, pending, seen = [], [], {}
     for fact in notices:
@@ -172,11 +203,11 @@ def project_amount(initial, boundary, notices, *, liability):
     estimated = set() if liability else _same_day_realtime_credits(boundary, seen.values())
     for fact in sorted(seen.values(), key=lambda n: (n.business_at, n.source_ref)):
         if fact.business_at <= boundary and fact.source_ref not in estimated:
-            if (fact.business_at == boundary or fact.time_precision in {"DATE", "DATE_REALTIME"} and fact.business_at.date() == boundary.date()) and fact.kind in {"DRAW", "REPAYMENT_PRINCIPAL",
-                                                                           "EXTERNAL_IN", "EXTERNAL_OUT"}:
+            ambiguous = (fact.business_at == boundary or
+                         fact.time_precision in {"DATE", "DATE_REALTIME"} and fact.business_at.date() == boundary.date())
+            if ambiguous and fact.kind in delta:
                 pending.append(fact.source_ref)
             continue
-        delta = {"DRAW": 1, "REPAYMENT_PRINCIPAL": -1} if liability else {"EXTERNAL_IN": 1, "EXTERNAL_OUT": -1}
         if fact.kind not in delta:
             if fact.kind == "REPAYMENT_TOTAL":
                 pending.append(fact.source_ref)
@@ -214,6 +245,15 @@ def parse_loan_notice(body, received, source_ref, account_ref, *, bank, contract
             ("REPAYMENT_TOTAL", prefix + rf"我行已于{date_pattern}从您的还款银行卡{card_pattern}成功扣款归还您本期应还的个贷款项人民币{_MONEY}元，谢谢。"),
         ]
     elif bank == "NJ":
+        if card and re.fullmatch(r"[0-9]{4}", card) and (m := re.fullmatch(
+                rf"【南京银行】您尾号{card_pattern}的账号于{date_pattern}(\d{{1,2}})时(\d{{1,2}})分"
+                rf"收到由[^，。\r\n]{{1,48}}汇入的{_MONEY}元，余额{_MONEY}，摘要：贷款发放", body)):
+            at = received.replace(year=int(m[1]), month=int(m[2]), day=int(m[3]),
+                                  hour=int(m[4]), minute=int(m[5]), second=0, microsecond=0)
+            if at > received or Decimal(m[6]) <= 0:
+                return None
+            # The displayed balance belongs to the disbursement deposit.
+            return Notice("DRAW", Decimal(m[6]), at, source_ref, account_ref)
         if card and (m := re.fullmatch(
                 rf"【南京银行】您尾号{card_pattern}的账号于{date_pattern}(\d{{1,2}})时(\d{{1,2}})分支出{_MONEY}元，余额{_MONEY}元，对方户名：[^，]+，摘要：归还贷款", body)):
             year, month, day, hour, minute, amount, balance = m.groups()

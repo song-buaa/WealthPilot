@@ -227,6 +227,11 @@ def _hsbc_balance(session, item):
     return None
 
 
+NATIVE_PROJECTION_SCOPES = frozenset({
+    "CMB_COMBINED", "LOAN_PRINCIPAL", "LOAN_ESTIMATE", "CARD_OUTSTANDING", "PENSION_PREMIUM",
+})
+
+
 def _native_bank_reference(session, item):
     if session is None or (item.id != 6 and item.kind != "LIABILITY" and item.item_type != "pension_insurance"):
         return None
@@ -311,6 +316,11 @@ def _item_to_dict(item: WealthItem, session=None) -> dict[str, Any]:
         amount = reference.get("amount")
         details = {k: reference[k] for k in ("quality", "audit_ref", "scope", "confirmed_at",
                                                "observation_count", "upcoming") if k in reference}
+        if "pending_count" in reference:
+            details["pending_count"] = reference["pending_count"]
+        if reference.get("last_activity_at"):
+            # Business time of the latest observed activity is not a new confirmation.
+            details.update(original_registered_date=result["value_as_of"], last_activity_at=reference["last_activity_at"])
         if amount is not None:
             details.update(reference_amount=float(amount), registered_amount=float(reference["registered_amount"]))
             if reference.get("scope") == "PENSION_PREMIUM":
@@ -325,7 +335,7 @@ def _item_to_dict(item: WealthItem, session=None) -> dict[str, Any]:
                 result["updated_at"] = reference["confirmed_at"]
         result.update(bank_balance=details, balance_quality=reference["quality"], review_required=True,
                       quality_issues=[*result["quality_issues"], "BANK_EVENT_COVERAGE_PARTIAL"])
-        if amount is not None and reference.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL", "LOAN_ESTIMATE", "PENSION_PREMIUM"}:
+        if amount is not None and reference.get("scope") in NATIVE_PROJECTION_SCOPES:
             # The single existing row represents the amount; keep its separately
             # confirmed principal or source-currency basis available.
             result.update(current_value=float(amount), stored_current_value=item.current_value,
@@ -577,7 +587,7 @@ def update_item(portfolio_id: int, item_id: int, payload: dict[str, Any]) -> dic
             raise ValueError("PENSION_PREMIUM_MANAGED")
 
         if reference := _native_bank_reference(session, item):
-            if reference.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL", "LOAN_ESTIMATE", "PENSION_PREMIUM"} and reference.get("amount") is not None:
+            if reference.get("scope") in NATIVE_PROJECTION_SCOPES and reference.get("amount") is not None:
                 proposed = payload.get("original_value", payload.get("current_value"))
                 if (proposed is not None and round(float(proposed), 2) == round(float(reference["amount"]), 2)
                         and round(float(proposed), 2) != round(float(item.current_value), 2)):
@@ -676,7 +686,7 @@ def _manual_totals(portfolio_id: int) -> dict[str, float]:
                 bank_quality = {k: bank[k] for k in ("quality", "statement_date", "issues")}
             if reference := _native_bank_reference(session, item):
                 native_quality.append(dict(asset_ref=f"wealth:{item.id}", quality=reference["quality"]))
-                if reference.get("scope") in {"CMB_COMBINED", "LOAN_PRINCIPAL", "LOAN_ESTIMATE", "PENSION_PREMIUM"} and reference.get("amount") is not None:
+                if reference.get("scope") in NATIVE_PROJECTION_SCOPES and reference.get("amount") is not None:
                     adjustment = float(reference["amount"]) - float(value or 0)
                     if reference.get("scope") == "PENSION_PREMIUM":
                         native_pension_adjustment += adjustment
