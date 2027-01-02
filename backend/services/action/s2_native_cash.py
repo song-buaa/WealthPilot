@@ -34,6 +34,12 @@ def native_cash_record(owner, row, *, native, history, viewer, clock):
              and type(opening) is int and type(cut) is int and type(row["claimed_at"]) is int
              and 0 < history["start"] <= opening <= row["claimed_at"] < cut == history["end"]
              and cut - opening < 30 * 86400000 and 0 <= clock() - cut < FUNDING_WINDOW_MS)
+    return _single_movement(owner, row, native["wallet_settled"], history, viewer, clock)
+
+
+def _single_movement(owner, row, after, history, viewer, clock):
+    intent = row["intent"]
+    opening, cut = intent["opening_at"], history["end"]
     pages = history["pages"]
     verify_history(history["start"], cut, pages, history.get("segments"))
     found = []
@@ -68,11 +74,83 @@ def native_cash_record(owner, row, *, native, history, viewer, clock):
                 "SUBSCRIBE": "SUBSCRIBE", "REDEEM": "REDEEM"}
     _require(direction == expected[action] and viewer.config.account_id == owner[1]
              and 0 <= clock() - cut <= FUNDING_WINDOW_MS)
-    proof = dict(before=intent["before"], after=native["wallet_settled"], closing_at=cut-1)
+    proof = dict(before=intent["before"], after=after, closing_at=cut-1)
     field = "time" if action in {"REDEEM", "SUBSCRIBE"} else "timestamp"
     _require(type(record[field]) is int and row["claimed_at"] <= record[field] < cut)
     _native(row, proof, record)
     return record.copy()
+
+
+def bind_evidence_read(owner, *, clock, history_client, quant_read=None):
+    """Query a pending leg only. No strategy snapshot, allocation, or eligibility grant."""
+    from concurrent.futures import ThreadPoolExecutor
+    from backend.services.broker_sync.binance.client import BinanceReadonlyClient, verify_spot_identity
+    from .s2_native_source import _capture, _history
+    from .s2_native_reader import _ROUTES, _check_body, _wallets
+    from .s2_execution import verify_transfer
+    from .spot_sizing import number
+    if quant_read is None:
+        from .brokers.binance_spot_execution import quant_configuration
+        quant_read = quant_configuration
+    _require(type(owner) is list and len(owner) == 2 and type(owner[0]) is int and owner[0] > 0
+             and isinstance(owner[1], str) and owner[1] and callable(clock)
+             and isinstance(history_client, BinanceReadonlyClient))
+    bound = owner.copy()
+    routes = ("spot", "earn", "um", "orders", "um_orders", "algo", "mode")
+
+    def evidence_read(scope, row):
+        try:
+            intent = row["intent"]
+            begin, cut = intent["opening_at"], clock()
+            _require(scope == bound == row["owner"] == intent["owner"] and type(scope[0]) is int
+                     and type(row["owner"][0]) is int and type(intent["owner"][0]) is int
+                     and row["state"] == "ACCEPTED" and row["native_ref"] and intent["cash_pin"]
+                     and row["action"] in {"REDEEM","SUBSCRIBE","UM_TO_SPOT","SPOT_TO_UM"}
+                     and row["client_id"] == "s2-"+row["key"][:29]
+                     and type(begin) is type(cut) is type(row["claimed_at"]) is int
+                     and 0 < begin <= row["claimed_at"] < cut < begin+30*86400000
+                     and row["claimed_at"]-begin <= FUNDING_WINDOW_MS)
+            config, reader = quant_read(), history_client.config
+            _require(config.account_id == reader.account_id == bound[1] and config.https_connect_port
+                     and config.https_connect_port == reader.https_connect_port
+                     and config.api_key != reader.api_key and config.api_secret != reader.api_secret)
+            tag = fingerprint([bound, row["key"], row["native_ref"], cut])
+            with ThreadPoolExecutor(max_workers=len(routes)+6) as pool:
+                jobs = {k: pool.submit(_capture, config, k, clock, cut, bound.copy(), tag) for k in routes}
+                pages = _history(history_client, bound[1], begin, cut, clock, pool)
+                receipts = {k: job.result() for k, job in jobs.items()}
+            observed = clock()
+            data = {}
+            for name, receipt in receipts.items():
+                _require(receipt["owner"] == bound and type(receipt["owner"][0]) is int
+                         and receipt["method"] == "GET" and receipt["unfiltered"] is True
+                         and receipt["batch_id"] == tag and type(receipt["start"]) is int
+                         and type(receipt["end"]) is int and cut <= receipt["start"] <= receipt["end"] <= observed)
+                data[name] = _check_body(receipt, _ROUTES[name])
+            verify_spot_identity(data["spot"], bound[1])
+            _require(data["mode"]["dualSidePosition"] is True and data["mode"]["multiAssetsMargin"] is False
+                     and data["um"]["positions"] == [] and all(data[k] == [] for k in ("orders","um_orders","algo")))
+            after, free = _wallets(data)
+            _require(number(after["um"]) == number(free) == number(data["um"]["totalWalletBalance"]))
+            if data["earn"]["rows"]:
+                _require(data["earn"]["rows"][0]["productId"] == intent["product"])
+            history = dict(owner=bound, start=begin, end=cut, pages=pages)
+            record = _single_movement(bound, row, after, history, history_client, clock)
+            _require(config == quant_read() and reader == history_client.config and scope == bound
+                     and 0 <= clock()-cut <= FUNDING_WINDOW_MS)
+            proof = dict(client_id=row["client_id"], native_ref=row["native_ref"], owner=bound.copy(),
+                         operation=row["action"], asset="USDT", status="SETTLED", history_complete=True,
+                         other_activity=False, amount=record["amount"], history_digest=intent["history_digest"],
+                         matched_count=1, records=[record], opening_at=begin, closing_at=cut,
+                         before=intent["before"].copy(), after=after, closing_history=fingerprint(history),
+                         closing_receipts=fingerprint(receipts))
+            verify_transfer(row["action"], intent["amount"], proof, owner=bound,
+                            native_ref=row["native_ref"], client_id=row["client_id"])
+            return proof
+        except (LookupError, TypeError, ArithmeticError, AttributeError, OSError, ValueError, RuntimeError):
+            raise ValueError("S2_NATIVE_CASH_QUERY_ONLY") from None
+
+    return evidence_read
 
 
 def settled_legs(session, owner, cut):
