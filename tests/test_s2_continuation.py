@@ -80,6 +80,17 @@ def test_continuation(tmp_path, monkeypatch, fault):
         current = read(*OWNER,NOW)
         assert current == signed | {"policy_ref":bridge.ACTIVE}
         assert s2_readiness.region_original(OWNER,NOW) == native
+        from backend.services.action.s2_wallet_roll import _scope
+        from backend.services.action.s2_native_reader import quant_transfer_bit
+        rights = dict(enableReading=True, enableFutures=True, enableSpotAndMarginTrading=True,
+                      permitsUniversalTransfer=True, enableWithdrawals=False, enableInternalTransfer=False,
+                      ipRestrict=False)
+        assert quant_transfer_bit(rights, OWNER, current, NOW) is True
+        assert _scope(OWNER, NOW, current) != _scope(OWNER, NOW, signed)
+        with pytest.raises(ValueError):
+            _scope(OWNER, NOW, current | {"cap_usdt": "104"})
+        with pytest.raises(ValueError):
+            quant_transfer_bit(rights, OWNER, signed, NOW)
         assert read(*OWNER,auth["expires_at"]) is None
         pm.unlink()
         with pytest.raises(OSError):
