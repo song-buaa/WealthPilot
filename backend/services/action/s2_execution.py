@@ -183,6 +183,13 @@ def observe_result(factory, owner, key, *, client_id, state, native_ref, proof):
                   or proof.get("owner") != owner or proof.get("asset") != row["intent"]["asset"]):
                 raise ValueError("S2_ORDER_RECONCILIATION_REQUIRED")
         record = row | {"state":state,"native_ref":native_ref,"proof":digest}
+        if state == "RECONCILED" and row["action"] in FLOW and row["intent"].get("cash_pin"):
+            # Keep the exact bounded wallet proof in the original durable claim.
+            # A crash cannot separate the terminal transition from its evidence.
+            from .s2_wallet_roll import _native
+            raw, = proof["records"]
+            _native(record, proof, raw)
+            record["receipt"] = json.loads(canonical(proof))
         session.add(AuditLog(event_type=EVENT,payload=canonical(record)))
         session.commit()
         return record

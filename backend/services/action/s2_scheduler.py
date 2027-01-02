@@ -104,6 +104,12 @@ def run_cycle(factory, owner, venue, *, clock, enabled, input_at, restore, quali
         except (OSError, LookupError, ArithmeticError, ValueError, TypeError, RuntimeError, AttributeError):
             return status("QUERY_ONLY_ALERT")
         return status("ZERO_FILL")
+    # A native ACK is not a credit. Never restore it through a position reader.
+    pending = [r for r in existing if r["action"] in FLOW and r["state"] not in FINAL]
+    if pending and all(r["state"] in FINAL or r["action"] in FLOW for r in existing):
+        if len(pending) != 1 or not callable(getattr(wallet, "reconcile", None)):
+            return status("QUERY_ONLY_ALERT")
+        return status(wallet.reconcile(owner, pending[0]))
     unresolved = [row for row in existing if row["state"] == "CLAIMED"]
     missing = []
     for row in unresolved:
@@ -166,7 +172,7 @@ def run_cycle(factory, owner, venue, *, clock, enabled, input_at, restore, quali
                 status("S2_LOOKUP_"+error.reason)
             except (OSError, ArithmeticError, ValueError, TypeError, LookupError, RuntimeError):
                 status("QUERY_ONLY_ALERT")
-    if unresolved or new_risk_blocked:
+    if unresolved or new_risk_blocked or pending:
         return status("RECONCILE_BEFORE_NEW_RISK")
     # Recovery, cancellation and protection above always precede the operational overlay.
     from .quant_ops import accepts
@@ -182,6 +188,11 @@ def run_cycle(factory, owner, venue, *, clock, enabled, input_at, restore, quali
     plans = list(plans)
     if any(plan.decision != decision for plan in plans):
         return status("S2_CLOCK_MISMATCH")
+    advance = getattr(type(wallet), "advance", None)
+    if callable(advance) and not occupied:
+        result = wallet.advance(owner, decision, plans, book)
+        if result is not None:
+            return status(result)
     state, preview = prepare_batch(factory, owner, plans, now=clock(), **book)
     if book["authority"].get("funding_mode") == MANUAL_PREFUND and state in {"M6_PRIORITY", "PREVIEW_ONLY"}:
         gap = book["m6_gap"]

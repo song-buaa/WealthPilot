@@ -24,6 +24,12 @@ from .s2_owner_inputs import _bind, _require_authority, project_entry_book
 from .spot_sizing import fingerprint, number
 
 
+def projection_current(factory, owner, legs, opening, chain, view, claimed, proofs, reds, history, data):
+    """Owner projection shared by 4.1 qualification and the independent 4.5 read."""
+    from .s2_settled_sleeves import projection_current as project
+    return project(factory, owner, legs, opening, chain, view, claimed, proofs, reds, history, data)
+
+
 def _ledger(factory, owner, *, flat=False):
     with factory() as session, session.no_autoflush:
         conn = session.connection()
@@ -264,11 +270,23 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
         at, digest = native["observed_at"], fingerprint(native)
         opening, history, inventory, view, claimed = _ledger(factory, owner, flat=_batch is not None)
         earn, rewards, product = view.principal, view.spot_rewards, view.product
+        projection = None
         if _batch is not None:
             if _batch["risk"].get("principal_evidence_sha256") != view.evidence:
                 raise ValueError("S2_PRINCIPAL_VIEW_CHANGED")
             proofs = m6_capital.read_prefund_proofs(*owner)
-            facts, earn_row = _dynamic_facts(owner, native, _batch, opening, history, inventory, view, proofs)
+            source = _batch["history"]
+            if source.get("shared_legs"):
+                from .s2_native_reader import _ROUTES, _check_body, _wallets
+                data = {k:_check_body(_batch["receipts"][k],route) for k,route in _ROUTES.items()}
+                if _wallets(data) != (native["wallet_settled"],native["um_available"]):
+                    raise ValueError("S2_SHARED_WALLETS_CHANGED")
+                projection = projection_current(factory, owner, source["shared_legs"], opening,
+                        history, view, claimed, proofs, source["manual_redemptions"], source, data)
+                if _batch["coverage"]["legs_digest"] != projection["digest"]:
+                    raise ValueError("S2_SHARED_SNAPSHOT_CHANGED")
+            facts, earn_row = _dynamic_facts(owner, native, _batch, opening, history, inventory,
+                                              view, proofs, projection=projection)
         elif evidence_read is None:
             facts, proofs = _private_evidence(owner, authority, native)
             if (facts["opening_evidence_sha256"] != opening["receipt_sha256"]
@@ -282,55 +300,63 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
                 or facts["settled_complete"] is not True or facts["risk_passed"] is not True
                 or facts["m6_pending"] is not False or native["inflight"] is not False):
             raise ValueError("S2_UNQUALIFIED_ALLOCATION_FACTS")
-        start = opening["event"]["effective_at"]
-        flows = _flows(owner, start, at, history, facts, proofs)
-        wallet = native["wallet_settled"]
-        earn -= _redeemed(owner, start, at, product, facts["manual_redemptions"], claimed,
-                          principal_only=bool(view.evidence))
-        if _batch is not None and view.evidence:
-            realtime = number(facts["earn_excluded_rewards"])
-            if (any(realtime < number(r["native"]["closing"]["cumulativeRealtimeRewards"])
-                    for r in facts["manual_redemptions"])
-                    or any(realtime < number(p["earn_realtime_at_close"])
-                           for p in proofs if "earn_realtime_at_close" in p)):
-                raise ValueError("S2_REALTIME_COUNTER_ROLLBACK")
-        observed_spot = number(wallet["spot"])
-        if _batch is not None and "personal_exclusion" in facts:
-            observed_spot = number(observed_spot - facts["personal_exclusion"])
-        qualified_spot = spot_without_bonus(view, observed_spot, earn_row if _batch is not None else None)
-        if _batch is not None and view.evidence:
-            last = max(proofs, key=lambda p: p["closing_at"])
-            if (number(wallet["spot"]) < number(last["after"]["spot"])
-                    or (qualified_spot != view.qualified_spot(wallet["spot"])
-                        and "m6_target_digest" in _batch["risk"])):
-                raise ValueError("S2_BONUS_RESERVE_CONFLICT")
-        spot = qualified_spot - rewards
-        if spot < 0 or earn < 0 or earn + number(facts["earn_excluded_rewards"]) != number(wallet["earn"]):
-            raise ValueError("S2_REWARD_OR_PRINCIPAL_CONFLICT")
-        events = m6_capital.reconciled_capital(
-            opening, flows, inventory, account=owner[1], cash_total=qualified_spot, now=at,
-            earn_principal=earn, earn_spot_rewards=rewards)
-        if _batch is not None:
-            risk = _batch["risk"]
-            if "m6_target_digest" in risk and (risk["m6_events_digest"] != fingerprint([asdict(e) for e in events])
-                    or number(risk["m6_cash"]) != spot + earn):
-                raise ValueError("S2_M6_TARGET_NOT_RECONCILED")
-            # _flows already verified the same-owner, native-ID transfer and
-            # both wallet legs. Never derive the opening balance from the end.
-            owned = prefunded_cash(events, as_of=at)
-            first = min(proofs, key=lambda p: p["opening_at"])
-            excluded = number(first["before"]["um"])
-            if excluded and (len(proofs) != 1 or first["operation"] != "SPOT_TO_UM"
-                             or owned != number(first["amount"], positive=True)
-                             or native["non_s2_um_positions"] != []):
+        if projection is not None:
+            events = projection["events"]
+            spot, earn, um = (number(projection[k]) for k in ("spot", "earn", "um"))
+            if native["non_s2_um_positions"] or number(native["um_available"]) < um:
+                raise ValueError("S2_SHARED_NATIVE_SCOPE")
+            if "m6_target_digest" in _batch["risk"]:
+                raise ValueError("S2_SHARED_M6_WINDOW_REQUIRES_SETTLED_BASIS")
+        else:
+            start = opening["event"]["effective_at"]
+            flows = _flows(owner, start, at, history, facts, proofs)
+            wallet = native["wallet_settled"]
+            earn -= _redeemed(owner, start, at, product, facts["manual_redemptions"], claimed,
+                              principal_only=bool(view.evidence))
+            if _batch is not None and view.evidence:
+                realtime = number(facts["earn_excluded_rewards"])
+                if (any(realtime < number(r["native"]["closing"]["cumulativeRealtimeRewards"])
+                        for r in facts["manual_redemptions"])
+                        or any(realtime < number(p["earn_realtime_at_close"])
+                               for p in proofs if "earn_realtime_at_close" in p)):
+                    raise ValueError("S2_REALTIME_COUNTER_ROLLBACK")
+            observed_spot = number(wallet["spot"])
+            if _batch is not None and "personal_exclusion" in facts:
+                observed_spot = number(observed_spot - facts["personal_exclusion"])
+            qualified_spot = spot_without_bonus(view, observed_spot, earn_row if _batch is not None else None)
+            if _batch is not None and view.evidence:
+                last = max(proofs, key=lambda p: p["closing_at"])
+                if (number(wallet["spot"]) < number(last["after"]["spot"])
+                        or (qualified_spot != view.qualified_spot(wallet["spot"])
+                            and "m6_target_digest" in _batch["risk"])):
+                    raise ValueError("S2_BONUS_RESERVE_CONFLICT")
+            spot = qualified_spot - rewards
+            if spot < 0 or earn < 0 or earn + number(facts["earn_excluded_rewards"]) != number(wallet["earn"]):
+                raise ValueError("S2_REWARD_OR_PRINCIPAL_CONFLICT")
+            events = m6_capital.reconciled_capital(
+                opening, flows, inventory, account=owner[1], cash_total=qualified_spot, now=at,
+                earn_principal=earn, earn_spot_rewards=rewards)
+            if _batch is not None:
+                risk = _batch["risk"]
+                if "m6_target_digest" in risk and (risk["m6_events_digest"] != fingerprint([asdict(e) for e in events])
+                        or number(risk["m6_cash"]) != spot + earn):
+                    raise ValueError("S2_M6_TARGET_NOT_RECONCILED")
+                # _flows already verified the same-owner, native-ID transfer and
+                # both wallet legs. Never derive the opening balance from the end.
+                owned = prefunded_cash(events, as_of=at)
+                first = min(proofs, key=lambda p: p["opening_at"])
+                excluded = number(first["before"]["um"])
+                if excluded and (len(proofs) != 1 or first["operation"] != "SPOT_TO_UM"
+                                 or owned != number(first["amount"], positive=True)
+                                 or native["non_s2_um_positions"] != []):
+                    raise ValueError("S2_UNATTRIBUTED_UM")
+                from .s2_realized_bridge import project
+                owned = project(factory, owner, proofs, at, owned, excluded,
+                                number(wallet["um"]), number(native["um_available"]), _batch["history"])
+                facts["s2_um_owned"] = str(owned)
+            um = number(facts["s2_um_owned"])
+            if um > prefunded_cash(events, as_of=at) or (_batch is None and number(native["um_available"]) > um):
                 raise ValueError("S2_UNATTRIBUTED_UM")
-            from .s2_realized_bridge import project
-            owned = project(factory, owner, proofs, at, owned, excluded,
-                            number(wallet["um"]), number(native["um_available"]), _batch["history"])
-            facts["s2_um_owned"] = str(owned)
-        um = number(facts["s2_um_owned"])
-        if um > prefunded_cash(events, as_of=at) or (_batch is None and number(native["um_available"]) > um):
-            raise ValueError("S2_UNATTRIBUTED_UM")
         if ((facts["m6_gap"] is None and facts["m6_gap_status"] != "NOT_DUE")
                 or (facts["m6_gap"] is not None and facts["m6_gap_status"] != "KNOWN")):
             raise ValueError("S2_M6_GAP_UNKNOWN")
@@ -352,7 +378,7 @@ def bind_allocation_read(factory, *, clock, evidence_read=None, proofs_read=None
     return allocation_read
 
 
-def _dynamic_facts(owner, native, batch, opening, history, inventory, view, proofs):
+def _dynamic_facts(owner, native, batch, opening, history, inventory, view, proofs, *, projection=None):
     """Project the original private batch, never a client payload or a balance-derived risk verdict."""
     from .s2_native_reader import _check_body, _ROUTES
 
@@ -381,6 +407,10 @@ def _dynamic_facts(owner, native, batch, opening, history, inventory, view, proo
         raise ValueError("S2_DYNAMIC_HISTORY_UNQUALIFIED")
     if set(source["pages"]) != {key for key, _, _ in m6_capital._routes()}:
         raise ValueError("S2_DYNAMIC_ROUTE_SCOPE")
+    if projection is not None:
+        facts.update(native_digest=fingerprint(native), settled_complete=batch["coverage"]["settled_complete"],
+                     shared_digest=projection["digest"], risk_digest=fingerprint(risk))
+        return facts, None
     moves = []
     deposits = {}
     for label, _, transfer in m6_capital._routes():

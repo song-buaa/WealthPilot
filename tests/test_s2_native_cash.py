@@ -149,3 +149,55 @@ def test_inconclusive_identity_or_an_expired_cut_stops_before_the_next_endpoint(
     with pytest.raises(ValueError):
         native_cash_record(OWNER,row,**opts)
     assert len(viewer.gets)==1
+
+@pytest.mark.parametrize("bad", ["ok","uid","stale","amount","blocked","foreign","cross","side","unknown","offset"])
+def test_evidence_read_uses_no_coverage_projection_and_no_writes(monkeypatch,bad):
+    from backend.services.action import s2_native_source as src
+    from backend.services.action.s2_native_cash import bind_evidence_read
+    from backend.services.broker_sync.binance.client import BinanceReadonlyClient, Configuration, EARN_PREFIX
+    from backend.services.action.spot_sizing import canonical
+    row, opts, item = data()
+    row.update(key="d"*64,client_id="s2-"+"d"*29)
+    row["intent"].update(cash_pin="a"*64,history_digest="8"*64)
+    client = BinanceReadonlyClient(Configuration(OWNER[1],"read","unused",1234),attempts=1)
+    quant = Configuration(OWNER[1],"quant","dummy",1234)
+    spot = dict(uid=OWNER[1],accountType="SPOT",canTrade=True,balances=[dict(asset="USDT",free="5",locked="0")])
+    data_ = dict(spot=spot,earn=dict(total=1,rows=[dict(asset="USDT",productId=PRODUCT,totalAmount="10",
+                            canRedeem=True,collateralAmount="0")]),
+                 um=dict(positions=[],totalWalletBalance="20",totalInitialMargin="0",
+                         assets=[dict(asset="USDT",walletBalance="20",availableBalance="20",initialMargin="0")]),
+                 mode=dict(canTrade=True,dualSidePosition=True,multiAssetsMargin=False),orders=[],um_orders=[],algo=[])
+    if bad=="uid": spot.update(uid="912")
+    if bad=="amount": spot["balances"][0]["free"]="5.00000001"
+    if bad=="blocked": data_["um_orders"]=[{}]
+    if bad=="foreign": row["owner"]=[10,"999"]
+    if bad=="cross": data_["mode"]["multiAssetsMargin"]=True
+    if bad=="side": item.update(destAccount="FUNDING")
+    if bad=="unknown": row["state"]="CLAIMED"
+    if bad=="offset": data_["um"]["totalWalletBalance"]="21"
+    def get(path,params):
+        if path=="/api/v3/account":
+            return spot
+        if path=="/sapi/v1/asset/transfer":
+            return dict(total=0)
+        if path.startswith(EARN_PREFIX):
+            return opts["viewer"].get(path,params)
+        assert "capital/" in path
+        return []
+    def raw(config,method,path,*args,**kw):
+        assert config==quant and method=="GET"
+        k,=[key for key,route in src._ROUTES.items() if path==route]
+        return 200,{},canonical(data_[k]).encode()
+    monkeypatch.setattr(client,"get",get)
+    monkeypatch.setattr(src,"connect_spot_transport",raw)
+    monkeypatch.setattr(src,"connect_usdm_transport",raw)
+    reader=bind_evidence_read(OWNER,clock=lambda:START+100,history_client=client,quant_read=lambda:quant)
+    if bad=="ok":
+        result=reader(OWNER,row)
+        assert result["records"]==[item] and result["native_ref"]=="171"
+        assert result["history_digest"]==row["intent"]["history_digest"]
+    else:
+        if bad=="stale":
+            item["time"]=START+181
+        with pytest.raises(ValueError, match="QUERY_ONLY"):
+            reader(OWNER,row)

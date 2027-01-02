@@ -221,6 +221,9 @@ def install_private_host(app, factory, portfolio_id, *, enabled=False):
                     pending.retry_scope = (owner.copy(), fingerprint(trusted.authority_read(owner.copy(), now)))
                 raise
         from .s2_heartbeat import Heartbeat
+        from .s2_bound_wallet import bind_wallet
+        services["wallet"] = bind_wallet(release, services["wallet"])
+        services["recover_cash"] = lambda owner, row, _at: services["wallet"].reconcile(owner, row)
         services["health"] = Heartbeat(factory, owner.copy(), obs.milliseconds)
         return bind_quant_runtime(app, factory, owner.copy(), enabled=enabled, **services)
     except (AttributeError, LookupError, TypeError, OSError, ValueError, RuntimeError, ArithmeticError, SQLAlchemyError):
