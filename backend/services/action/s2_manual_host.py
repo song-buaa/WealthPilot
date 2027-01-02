@@ -106,7 +106,7 @@ def private_services(factory, owner, readers, *, clock, batch_read, position_rea
         try:
             if action == "ENTRY":
                 from .quant_ops import accepts
-                if not accepts(scope[0], "astar_entry", intent=intent) or not can_enter(scope, at):
+                if not accepts(scope[0], "astar_entry", intent=intent, at=at) or not can_enter(scope, at):
                     return False
                 doc = readers.authority_read(scope.copy(), at)
                 if "shared_release" in intent:
@@ -131,7 +131,7 @@ def private_services(factory, owner, readers, *, clock, batch_read, position_rea
                     or not connected(scope, end)):
                 return False
             if action == "ENTRY":
-                return (accepts(scope[0], "astar_entry", intent=intent)
+                return (accepts(scope[0], "astar_entry", intent=intent, at=end)
                         and can_enter(scope,end) and end < min(intent["ready"]+60_000,intent["expiry"])
                         and readers.authority_read(scope.copy(), end) == doc
                         and proof["funds_digest"] == intent["funds_digest"]

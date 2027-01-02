@@ -142,15 +142,20 @@ def record_reader(root, portfolio, version,consumer):
         pass
 
 
-def accepts(portfolio, field, *, intent=None):
+def accepts(portfolio, field, *, intent=None, at=None):
     values = operations(portfolio, consumer=NAMES[field])
     if values[field] is not True:
         return False
     if field == "astar_entry" and intent is not None and ENV in os.environ:
         try:
             cap = Decimal(intent["liquid_cap"])
-            return cap.is_finite() and 0 < cap <= values["astar_limit_usdt"]
-        except (KeyError, TypeError, ArithmeticError, ValueError):
+            limit = values["astar_limit_usdt"]
+            if cap.is_finite() and cap > limit and limit == MANUAL_PREFUND_CAP and type(at) is int:
+                from .s2_shared_entry import FIELD, check_entry
+                if FIELD in intent and intent["owner"][0] == portfolio:
+                    return check_entry(intent["owner"], at, intent) == 1
+            return cap.is_finite() and 0 < cap <= limit
+        except (KeyError, TypeError, ArithmeticError, ValueError, IndexError, OSError):
             return False
     return True
 

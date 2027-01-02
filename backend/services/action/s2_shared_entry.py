@@ -78,12 +78,15 @@ def stamp(owner, parent, now, source):
 
 def check_entry(owner, at, intent):
     from .s2_runtime import read_authority
-    from .quant_ops import accepts
+    from .quant_ops import operations
+    controls = operations(owner[0], consumer="ASTAR")
+    limit = number(controls["astar_limit_usdt"], positive=True)
     source = intent[FIELD]
     parent = read_authority(*owner,at)
     _check(parent and type(owner[0]) is int and parent["portfolio_id"] == owner[0] and parent["account"] == owner[1])
     _check(intent["owner"]==owner and intent["method"]==METHOD
            and intent["funding_mode"]==MANUAL_PREFUND and intent["authority"]==parent["authorization_ref"]
            and number(intent["liquid_cap"],positive=True)==verify(owner,parent,at,source)
-           and accepts(owner[0],"astar_entry",intent=intent) is True)
+           and controls["astar_entry"] is True
+           and (limit == MANUAL_PREFUND_CAP or number(intent["liquid_cap"]) <= limit))
     return Decimal(1)
