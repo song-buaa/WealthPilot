@@ -17,20 +17,7 @@ def region_original(owner, observed):
     applicability, not a local flag, account-configuration response or country guess.
     Neither pin nor bytes are entry authority. Missing verification stays UNKNOWN.
     """
-    from app.shared_sqlite import private_file
-
-    contract = os.environ.get("WEALTHPILOT_SQLITE_CONTRACT")
-    commitment = os.environ.get("WEALTHPILOT_S2_VERIFIED_SCOPE_SHA256", "")
-    if not contract or len(commitment) != 64:
-        raise ValueError("S2_REGION_SOURCE_MISSING")
-    root = Path(contract).parent
-    raw = private_file(root / "s2-product-original.bin", 0o600).read_bytes()
-    meta = private_file(root / "s2-product-scope.json", 0o600).read_bytes()
-    if (not raw.strip() or not hmac.compare_digest(sha256(meta).hexdigest(), commitment)):
-        raise ValueError("S2_REGION_CONFLICT")
-    doc = json.loads(meta, object_pairs_hook=s2_allocation._unique_fields)
-    if not isinstance(doc, dict):
-        raise ValueError("S2_REGION_SCOPE_MISMATCH")
+    doc, raw = _pinned_review()
     if doc["schema"] == "wp.s2.verified-scope.v2":
         try:
             _check_joint_review(doc, raw, owner, observed)
@@ -49,6 +36,24 @@ def region_original(owner, observed):
     return raw
 
 
+def _pinned_review():
+    from app.shared_sqlite import private_file
+
+    contract = os.environ.get("WEALTHPILOT_SQLITE_CONTRACT")
+    commitment = os.environ.get("WEALTHPILOT_S2_VERIFIED_SCOPE_SHA256", "")
+    if not contract or len(commitment) != 64:
+        raise ValueError("S2_REGION_SOURCE_MISSING")
+    root = Path(contract).parent
+    raw = private_file(root / "s2-product-original.bin", 0o600).read_bytes()
+    meta = private_file(root / "s2-product-scope.json", 0o600).read_bytes()
+    if (not raw.strip() or not hmac.compare_digest(sha256(meta).hexdigest(), commitment)):
+        raise ValueError("S2_REGION_CONFLICT")
+    doc = json.loads(meta, object_pairs_hook=s2_allocation._unique_fields)
+    if not isinstance(doc, dict):
+        raise ValueError("S2_REGION_SCOPE_MISMATCH")
+    return doc, raw
+
+
 def _check_joint_review(doc, raw, owner, observed):
     """One release-reviewed personal confirmation AND the matching authenticated GETs.
 
@@ -56,14 +61,21 @@ def _check_joint_review(doc, raw, owner, observed):
     This is not a jurisdiction determination by the account API. Live technical
     permissions still have to pass on the entry batch; a denial blocks.
     """
-    from backend.services.broker_sync.binance.client import verify_spot_identity
-    from .s2_native_reader import _check_body, _require, _ROUTES
-    from .s2_runtime import contract_grid, read_authority
-    from .spot_sizing import fingerprint
-    from .s2_owner_inputs import _digest, _require_authority
+    from .s2_runtime import read_authority
+    from .s2_owner_inputs import _require_authority
 
     auth = read_authority(*owner, observed)
     _require_authority(owner, auth, observed)
+    _verify_bound_review(doc, raw, owner, observed, auth)
+
+
+def _verify_bound_review(doc, raw, owner, observed, auth):
+    from backend.services.broker_sync.binance.client import verify_spot_identity
+    from .s2_native_reader import _check_body, _require, _ROUTES
+    from .s2_runtime import contract_grid
+    from .spot_sizing import fingerprint
+    from .s2_owner_inputs import _digest
+
     _require(auth.get("funding_mode") == MANUAL_PREFUND and type(owner[1]) is str and owner[1])
     _require(type(observed) is int and type(owner[0]) is int
              and doc["owner"] == owner and type(doc["owner"][0]) is int

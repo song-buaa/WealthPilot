@@ -182,6 +182,20 @@ def install_private_host(app, factory, portfolio_id, *, enabled=False):
                                     batch_read=release.batch, position_read=exposure, release=release)
         services["qualify"] = _with_entry_feed(services["qualify"], obs)
         now = obs.milliseconds()
+        # An old confirmation cannot qualify the live host under a new
+        # policy. Bind only the GET-only journal consumer, never a venue
+        # writer, when the prior opening and its own cancel are the sole risk.
+        from .s2_runtime import read_authority
+        from .s2_execution import FINAL
+        with factory() as db:
+            active = [r for r in ledger(db,owner).values() if r["state"] not in FINAL]
+        if (len(active) == 2 and {r["action"] for r in active} == {"ENTRY","CANCEL_ENTRY"}
+                and read_authority(*owner, now) is None):
+            from .s2_cancel_receipt import pinned_only
+            reader = pinned_only(factory, owner.copy(), obs.milliseconds)
+            if reader is not None:
+                app.state.s2_private_runtime = reader
+                return True
         if not services["connection_ready"](owner, now):
             raise ValueError("S2_STARTUP_OWNER_UNQUALIFIED")
         # No mutable app.state release object, no independent writer switch.

@@ -276,6 +276,16 @@ def test_region_original_must_be_verified_and_exactly_scoped(tmp_path, monkeypat
                                    "future", "stale", "contract", "leverage", "other_case", "revoked",
                                    "transfer", "wrong_route", "incomplete", "duplicated", "usdm_only", "restricted", "missing_applicability", "key_only"])
 def test_owner_and_bound_gets_need_both_sources(tmp_path, monkeypatch, fault):
+    raw,_ = joint_material(tmp_path, monkeypatch, fault)
+    from backend.services.action import s2_readiness
+    if fault=="ok":
+        assert s2_readiness.region_original(OWNER,NOW)==raw
+    else:
+        with pytest.raises(ValueError):
+            s2_readiness.region_original(OWNER,NOW)
+
+
+def joint_material(tmp_path, monkeypatch, fault, mandate=None):
     from base64 import b64encode
     from hashlib import sha256
     from backend.services.action import s2_runtime, s2_readiness
@@ -288,6 +298,8 @@ def test_owner_and_bound_gets_need_both_sources(tmp_path, monkeypatch, fault):
     auth = dict(account=OWNER[1], portfolio_id=OWNER[0], funding_mode=MANUAL_PREFUND,
                 method=METHOD, policy_ref="a"*64, approval_ref="pm-po-sha256:"+statement,
                 approved_at=T-1, expires_at=NOW+9999, enabled=True)
+    if mandate is not None:
+        auth=mandate.copy()
     auth["authorization_ref"] = fingerprint(auth)
     monkeypatch.setattr(s2_runtime, "read_authority", lambda *_: None if fault=="revoked" else auth)
     batch = fingerprint([OWNER,T,auth["policy_ref"],auth["authorization_ref"]])
@@ -318,7 +330,7 @@ def test_owner_and_bound_gets_need_both_sources(tmp_path, monkeypatch, fault):
     scope = dict(owner=OWNER,schema="wp.s2.verified-scope.v2",method=METHOD,venue="BINANCE",
                  product="USDT_PERPETUAL",disposition="OWNER_CONFIRMED",source="OWNER_AND_NATIVE_GET",
                  original_sha256=sha256(raw).hexdigest(),captured_at=T,verified_at=T+100,
-                 expires_at=NOW+5000,review_ref="a"*64,authorization_ref=auth["authorization_ref"],
+                 expires_at=NOW+(50000 if mandate else 5000),review_ref="a"*64,authorization_ref=auth["authorization_ref"],
                  owner_statement_sha256=statement)
     if fault=="owner_missing":scope.update(disposition="UNKNOWN")
     if fault=="missing_applicability":scope.update(review_ref="")
@@ -334,11 +346,7 @@ def test_owner_and_bound_gets_need_both_sources(tmp_path, monkeypatch, fault):
     monkeypatch.setenv("WEALTHPILOT_SQLITE_CONTRACT",str(tmp_path/"contract"))
     if fault!="unreviewed":
         monkeypatch.setenv("WEALTHPILOT_S2_VERIFIED_SCOPE_SHA256",sha256(meta).hexdigest())
-    if fault=="ok":
-        assert s2_readiness.region_original(OWNER,NOW)==raw
-    else:
-        with pytest.raises(ValueError):
-            s2_readiness.region_original(OWNER,NOW)
+    return raw,auth
 
 
 def test_release_unavailable_does_not_construct_runtime(factory,monkeypatch):

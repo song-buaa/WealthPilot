@@ -70,7 +70,8 @@ class ManualEvidence:
             self._entry_recovery.clear()
         from .s2_protection_case import pair
         from .s2_external_exit import match
-        if len(active)==2 and (pair(rows) or match(rows)):
+        from .s2_cancel_receipt import pair as canceled_pair
+        if len(active)==2 and (pair(rows) or match(rows) or canceled_pair(active, self.owner)):
             self._entry_recovery = {r["key"] for r in active}
         self.recovery_only = True
         # Unknown results go to the venue's original query-only recovery.
@@ -100,7 +101,10 @@ class ManualEvidence:
                     or any(r["state"] not in FINAL for r in rows.values())
                     or any(rows[k]["state"] == "RECONCILED" for k in recovering)):
                 return False
-            if any(rows[k]["state"]=="R07_EXTERNAL_ONLY" for k in recovering):
+            if len(recovering) == 2 and all(rows[k]["state"] == "ZERO_FILL" for k in recovering):
+                from .s2_cancel_receipt import verify_closed
+                verify_closed(db, scope, [rows[k] for k in recovering])
+            elif any(rows[k]["state"]=="R07_EXTERNAL_ONLY" for k in recovering):
                 from .s2_external_exit import confirm
                 confirm(rows, self.owner)
                 if recovering != {k for k,v in rows.items() if v["state"]=="R07_EXTERNAL_ONLY"}:
