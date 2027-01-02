@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -64,6 +65,10 @@ def classify_source(
         return Evidence(EventType.OTHER, RuleSource.DESCRIPTION_RULE, "INCOMING_SOURCE_UNPROVEN")
 
     text = "".join(raw_description.casefold().split())
+    # The loan statement has its own repayment, separate from the card bill.
+    # Match a whole bank label before generic 自动还款 and signed card fallbacks.
+    if text == "归还贷款" or re.fullmatch(r"[eｅ]招贷(?:(?:自动)?还款|本金第[1-9][0-9]?/[1-9][0-9]?期)", text):
+        return Evidence(EventType.DEBT_REPAYMENT, RuleSource.DESCRIPTION_RULE)
     exact_rules = (
         (("贷款利息", "贷款手续费", "分期手续费", "分期利息"), EventType.FEE_INTEREST),
         ((
