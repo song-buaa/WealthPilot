@@ -114,3 +114,35 @@ def test_legacy_and_weekly_are_unchanged(workflow):
     assert item["document"] == doc
     with pytest.raises(ReportWorkflowError, match="REPORT_HTML_TEMPLATE_INVALID"):
         workflow.preview("wealth", date(2026, 12, 20), document(workflow, "wealth"))
+
+
+def test_daily_investment_late_window_rebind_requires_distinct_review(workflow):
+    kind = "investment"
+    old = workflow.preview(kind, DAY, document(workflow, kind))
+    fresh = _source(kind, DAY)
+    fresh["metrics"]["week_to_date"] = {"coverage": "PARTIAL"}
+    fresh["evidence"].append(dict(kind="investment_performance", window="week_to_date", digest="f" * 64))
+    fresh["input_digest"] = digest({key: val for key, val in fresh.items() if key != "input_digest"})
+    workflow.source_reader_html = lambda *_: fresh
+    q = workflow.qualify_source(kind, DAY, html=True)
+    check = workflow.investment_draft_check(DAY, q)
+    assert check == dict(revision=1, fingerprint=old["fingerprint"], status="NEW_PREVIEW_REQUIRED",
+                         reason="REPORT_SOURCE_BINDING_MISMATCH", changed_metric_windows=["week_to_date"])
+    with pytest.raises(ReportWorkflowError, match=check["reason"]):
+        workflow.confirm(kind, DAY, 1, old["fingerprint"], confirmed=True, confirmation="Only version one")
+    assert workflow.latest(kind, DAY) == old
+    assert workflow.latest(kind, DAY, formal_only=True) is None
+    revised = workflow.preview(kind, DAY, document(workflow, kind), expected_parent=old["fingerprint"])
+    assert revised["parent"] == old["fingerprint"] and revised["status"] == "REVIEWING"
+    assert workflow.read(kind, DAY, 1) == old
+    assert workflow.investment_draft_check(DAY, q)["status"] == "SOURCE_MATCH"
+    with pytest.raises(ReportWorkflowError, match="CONFIRMATION_REQUIRED"):
+        workflow.publish_confirmed(kind, DAY, revised["revision"], revised["fingerprint"])
+    # Even a positive preflight is not an authorization or a reusable proof.
+    fresh["evidence"][-1]["digest"] = "a" * 64
+    fresh["input_digest"] = digest({key: val for key, val in fresh.items() if key != "input_digest"})
+    again = workflow.investment_draft_check(DAY, workflow.qualify_source(kind, DAY, html=True))
+    assert again["reason"] == "REPORT_SOURCE_BINDING_MISMATCH" and not again["changed_metric_windows"]
+    with pytest.raises(ReportWorkflowError, match=again["reason"]):
+        workflow.confirm(kind, DAY, 2, revised["fingerprint"], confirmed=True, confirmation="Changed again")
+    assert workflow.latest(kind, DAY, formal_only=True) is None

@@ -292,6 +292,13 @@ def test_daily_html_attachment_exact(tmp_path, monkeypatch, kind, version):
             assert not response.is_error, response.content
             draft = response.structured_content or json.loads(response.content[0].text)
             assert "base64" not in draft["document"]["html_artifact"]
+            if kind == "investment":
+                result = await client.call_tool("get_report_workflow", dict(location, view="html_input"))
+                check = (result.structured_content or json.loads(result.content[0].text))["source_qualification"]
+                assert check.pop("draft_source_check") == dict(
+                    revision=draft["revision"], fingerprint=draft["fingerprint"], status="SOURCE_MATCH",
+                    reason=None, changed_metric_windows=[])
+                assert check == qualified
             args = dict(location, revision=draft["revision"])
             missing = await client.call_tool("get_report_workflow_html", args)
             assert (missing.structured_content or json.loads(missing.content[0].text))["status"] == "MISSING"
