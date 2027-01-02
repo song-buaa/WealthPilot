@@ -236,11 +236,13 @@ def verify_installed_role(owner):
 def _scope(owner, at, parent):
     """Rebind only the approved delta. This is not an entry grant or an activation flag."""
     from .s2_astar import MANUAL_PREFUND, MANUAL_PREFUND_CAP, ORDER_OPERATIONS, MANUAL_PREFUND_SOURCE
+    from .s2_continuation import original_review_case
     _require_authority(owner, parent, at)
+    original = original_review_case(parent)
     _require(parent.get("funding_mode") == MANUAL_PREFUND and parent.get("source") == MANUAL_PREFUND_SOURCE
              and parent["operations"] == list(ORDER_OPERATIONS)
              and number(parent["cap_usdt"], positive=True) <= MANUAL_PREFUND_CAP
-             and fingerprint({k:v for k,v in parent.items() if k!="authorization_ref"}) == parent["authorization_ref"])
+             and fingerprint({k:v for k,v in original.items() if k!="authorization_ref"}) == parent["authorization_ref"])
     # No new profile, expiry extension, risk multiplier, move scope or capital source.
     return fingerprint(["bc3a4597fa4644aadfcccf1181ad5ac29d3df038", owner, parent["authorization_ref"], parent["policy_ref"],
                         parent["expires_at"], SHARED_METHOD, "M6_FIRST", "USDT", "SHARED_SETTLED",

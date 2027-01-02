@@ -135,3 +135,7 @@ PM 使用原 r36/env/bin/python -I -B 和同树 scripts/s2_market_guard.py 在�
 PM 将本人恢复依据和正式发布回执留在原合同目录的 s2-astar-resumption.bin，另将同户、原件、产品确认、前后正式版本、批准引用和时效按 s2_continuation.continuation 的精确结构留在 s2-astar-continuation.json。两件均为私有 0600。
 宿主经原受保护配置 WEALTHPILOT_S2_CONTINUATION_SHA256 核对完整 JSON 文件的字节 SHA-256。移除该钉定并按原流程重载、禁用或撤去承接件、任一凭证失效或有后续版本均拒绝新增。
 原授权指纹和历史资格批次保持原始绑定，新风险读数使用当期正式政策。产品、独立个案、资金及开仓前实时核验照常逐项执行。承接件不能改额度、自动申赎或划款。仅能读旧单时心跳标明新开阻断。
+
+### 原 #304 · M6 Earn 独立延续
+
+原 Earn 持续闲资授权和现货父审批独立核对。仅相同的正式 12 → 13 发布链、原产品及本人原范围可使用 m6-earn-continuation.json 与 m6-earn-resumption.bin，私域 0600，以宿主 WEALTHPILOT_M6_EARN_CONTINUATION_SHA256 独立钉定。无 S2 授权继承。承接条件仅缩短当次调度有效期，当前策略风险输入必须是当期政策。原审计和未决动作沿原 digest 消费，绝不据此重发。删除钉定并重载、撤销承接、过期或后续版本拒绝新增。恢复前复验资金归属、暂停状态和待核。无新资金类型。

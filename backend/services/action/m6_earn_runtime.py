@@ -25,7 +25,9 @@ def authority(portfolio_id, account, now):
     path = Path(contract).parent / "m6-earn-authorization.json"
     if not path.exists() and not path.is_symlink():
         return None
-    config = json.loads(private_file(path, 0o600).read_bytes())
+    from .s2_allocation import _unique_fields
+    raw = private_file(path, 0o600).read_bytes()
+    config = json.loads(raw, object_pairs_hook=_unique_fields)
     if not isinstance(config, dict) or config.get("enabled") is not True:
         return None
     spot = runtime_reader(portfolio_id, account, now_ms=now)
@@ -34,7 +36,6 @@ def authority(portfolio_id, account, now):
     if (not spot or not active or getattr(active[1], "strategy_earn", None) is None
             or type(config.get("portfolio_id")) is not int or config["portfolio_id"] != portfolio_id
             or config.get("account") != account or config.get("spot_authorization_ref") != spot["authorization_ref"]
-            or config.get("policy_ref") != active[0]["policy_reference"]["bundle_sha256"]
             or config.get("mode") not in {"TRIAL","AUTO"}
             or not isinstance(config.get("approval_ref"), str) or not config["approval_ref"].strip()
             or not re_product(config.get("product"))):
@@ -53,7 +54,46 @@ def authority(portfolio_id, account, now):
             raise ValueError("M6_EARN_AUTHORITY_UNQUALIFIED")
     if type(start) is not int or now < start or (stop is not None and now >= stop):
         return None
-    return config | {"digest": fingerprint(config), "spot": spot}
+    original = fingerprint(config)
+    if config.get("policy_ref") != active[0]["policy_reference"]["bundle_sha256"]:
+        config = _continued_earn(path.parent, raw, config, active[0], original, now)
+    return config | {"digest": original, "spot": spot}
+
+
+def _continued_earn(root, raw, config, context, original, now):
+    """Same Earn mandate and Spot parent. Never inherit a short or wallet permit."""
+    import hmac
+    from hashlib import sha256
+    from .s2_allocation import _unique_fields
+    from .s2_continuation import OLD, ACTIVE, _release_pair
+
+    def require(ok):
+        if not ok:
+            raise ValueError("M6_EARN_AUTHORITY_UNQUALIFIED")
+
+    scope = f"portfolio:{config['portfolio_id']}"
+    pin = os.environ.get("WEALTHPILOT_M6_EARN_CONTINUATION_SHA256", "")
+    require(config["policy_ref"] == OLD and context["policy_reference"]["bundle_sha256"] == ACTIVE
+            and context["policy_reference"]["scope"] == scope and context["mode"] == "POLICY_ACTIVE"
+            and context["status"] == "ACTIVE" and sweeps_all_idle(config) and pin)
+    record = private_file(root / "m6-earn-continuation.json", 0o600).read_bytes()
+    require(hmac.compare_digest(sha256(record).hexdigest(), pin))
+    meta = json.loads(record, object_pairs_hook=_unique_fields)
+    proof = private_file(root / "m6-earn-resumption.bin", 0o600).read_bytes()
+    require(proof.strip() and isinstance(meta, dict) and type(now) is int
+            and type(meta.get("issued_at")) is int and type(meta.get("expires_at")) is int)
+    receipt, start = _release_pair(scope, context)
+    expected = dict(schema="wp.m6.earn.continuation.v1", owner=[config["portfolio_id"], config["account"]],
+                    enabled=True, source_sha256=sha256(raw).hexdigest(), authorization_ref=original,
+                    spot_authorization_ref=config["spot_authorization_ref"], approval_ref=config["approval_ref"],
+                    old_bundle=OLD, active_bundle=ACTIVE, release_sha256=receipt,
+                    pm_receipt_sha256=sha256(proof).hexdigest(), issued_at=meta["issued_at"],
+                    expires_at=meta["expires_at"])
+    require(fingerprint(meta) == fingerprint(expected)
+            and config["not_before_ms"] < start <= meta["issued_at"] <= now < meta["expires_at"])
+    # Only shorten this read's dispatch horizon. Never mutate the original
+    # document, audit fingerprint or identity used to settle an older claim.
+    return config | {"policy_ref": ACTIVE, "expires_at_ms": meta["expires_at"], "continuation_pin": pin}
 
 
 def sweeps_all_idle(config):
@@ -154,6 +194,9 @@ def send(factory, adapter, transfer, config, opening, read_wallet, *, clock=cloc
         current = authority(candidate.portfolio_id,candidate.account,clock())
         return (current is not None and current["digest"] == config["digest"] == candidate.authority_ref
                 and current["product"] == candidate.product
+                and current.get("continuation_pin") == config.get("continuation_pin")
+                and current["policy_ref"] == config["policy_ref"]
+                and current["expires_at_ms"] == config["expires_at_ms"]
                 and (sweeps_all_idle(current) or number(candidate.amount) <= number(current["max_transfer"])))
     return adapter.transfer_earn_cash(factory,transfer,qualify=qualify,opening=opening,
         verify_wallet=lambda: read_wallet() == {k:v for k,v in opening.items() if k != "observed_at"})
