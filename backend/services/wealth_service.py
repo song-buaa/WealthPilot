@@ -318,6 +318,11 @@ def _item_to_dict(item: WealthItem, session=None) -> dict[str, Any]:
                                                "observation_count", "upcoming") if k in reference}
         if "pending_count" in reference:
             details["pending_count"] = reference["pending_count"]
+        if reference.get("scope") == "CARD_OUTSTANDING":
+            # This is a liability projection only. A card alert is not a
+            # posted consumption row and a debit is not another purchase.
+            details.update(amount_semantics="SMS_OUTSTANDING_REFERENCE",
+                           posting_status="PENDING_STATEMENT_REVIEW")
         if reference.get("last_activity_at"):
             # Business time of the latest observed activity is not a new confirmation.
             details.update(original_registered_date=result["value_as_of"], last_activity_at=reference["last_activity_at"])
