@@ -92,11 +92,12 @@ def _check_joint_review(doc, raw, owner, observed):
     verify_spot_identity(data["spot"], owner[1])
     _require(data["spot"]["canTrade"] is True and data["rights"]["enableSpotAndMarginTrading"] is True)
     key, mode = data["rights"], data["mode"]
-    _require("enableUniversalTransfer" not in key or key["enableUniversalTransfer"] is False)
+    from .s2_native_reader import quant_transfer_bit
+    quant_transfer_bit(key, owner, auth, observed)
     _require(not any(mode.get(k) is True for k in ("restricted", "isRestricted", "tradingDisabled")))
     _require(key["enableFutures"] is True and key["enableReading"] is True
              and key["enableWithdrawals"] is False and key["enableInternalTransfer"] is False
-             and key["permitsUniversalTransfer"] is False and mode["canTrade"] is True
+             and mode["canTrade"] is True
              and mode["dualSidePosition"] is True and mode["multiAssetsMargin"] is False)
     grid = contract_grid(data["venue"]["symbols"], data["config"], identity=True,
                          hedge=mode["dualSidePosition"], multi_asset=mode["multiAssetsMargin"],

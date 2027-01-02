@@ -33,6 +33,20 @@ def _require_authority(owner, authority, now):
         raise ValueError("S2_INDEPENDENT_AUTHORITY_REQUIRED")
 
 
+def quant_receipt_ref(native):
+    """Bind the observed extra bit to the existing native evidence, never to a UI input."""
+    return fingerprint(["R07.3_QUANT_GET", native["owner"], native["authority_ref"], native["policy_ref"],
+                        native["observed_at"], native["receipts_digest"], native["history_digest"], True])
+
+
+def verified_quant_cut(native):
+    if native["transfer_allowed"] is False:
+        return "quant_scope_ref" not in native
+    return (native["transfer_allowed"] is True and _digest(native.get("quant_scope_ref"))
+            and native["quant_scope_ref"] == quant_receipt_ref(native)
+            and native["credential_source"] == "BINANCE_QUANT" and native["credential_source_verified"] is True)
+
+
 def project_entry_book(owner, *, now, authority, native, allocation):
     """Bind the same account, policy, approval, clock and native snapshot in both books."""
     _require_authority(owner, authority, now)
@@ -50,12 +64,20 @@ def project_entry_book(owner, *, now, authority, native, allocation):
     if (allocation["native_digest"] != native_digest or allocation["observed_at"] < native["observed_at"]
             or allocation["native_at"] != native["observed_at"] or native["denomination"] != "USDT"):
         raise ValueError("S2_CROSS_OWNER_SNAPSHOT_MISMATCH")
-    required_transfer_permission = not manual
+    transfer = native["transfer_allowed"]
+    if manual:
+        if not verified_quant_cut(native):
+            raise ValueError("S2_QUANT_SCOPE_NOT_VERIFIED")
+        if transfer:
+            from .s2_wallet_roll import _scope
+            _scope(owner, now, authority)
+    elif transfer is not True or "quant_scope_ref" in native:
+        raise ValueError("S2_VENUE_QUALIFICATION_MISSING")
     if (native["identity_verified"] is not True or native.get("credential_source") != "BINANCE_QUANT"
             or native.get("credential_source_verified") is not True
             or native.get("connect_reachable") is not True or native.get("region_product_eligible") is not True
             or native["withdrawals_enabled"] is not False
-            or native["futures_allowed"] is not True or native["transfer_allowed"] is not required_transfer_permission
+            or native["futures_allowed"] is not True
             or native["hedge"] is not True or native["multi_asset"] is not False
             or native["orders_complete"] is not True or native["position_complete"] is not True
             or native["history_complete"] is not True):

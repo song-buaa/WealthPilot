@@ -35,6 +35,34 @@ def _usdt(rows):
     return row
 
 
+def quant_transfer_bit(rights, owner, authority, at, *, legacy=False):
+    """A same-account Quant capability is a venue fact, never a wallet mandate."""
+    primary = rights.get("permitsUniversalTransfer")
+    alias = rights.get("enableUniversalTransfer", primary)
+    if legacy and "permitsUniversalTransfer" not in rights and alias is False:
+        return False
+    _require(type(primary) is bool and alias is primary)
+    if not primary:
+        return False
+    from .s2_runtime import read_authority
+    from .s2_wallet_roll import _scope
+
+    # R07.3 only: the exact active host authority, same UID, unchanged trading scope.
+    # No IP condition and no account-wide promotion for another module.
+    _scope(owner, at, authority)
+    _require(read_authority(*owner, at) == authority)
+    _require(all(rights[k] is True for k in (
+        "enableReading", "enableSpotAndMarginTrading", "enableFutures")))
+    _require(rights["enableWithdrawals"] is False and rights["enableInternalTransfer"] is False)
+    _require(type(rights["ipRestrict"]) is bool)
+    for field, value in rights.items():
+        if field not in {"enableReading", "enableSpotAndMarginTrading", "enableFutures",
+                         "permitsUniversalTransfer", "enableUniversalTransfer", "ipRestrict",
+                         "createTime", "tradingAuthorityExpirationTime"}:
+            _require(value is False)
+    return True
+
+
 def _wallets(data):
     spot = _usdt(data["spot"]["balances"])
     _require(not number(spot["locked"]) and data["spot"]["canTrade"] is True)
@@ -78,10 +106,7 @@ def _project(owner, authority, batch, now):
         data[name] = _check_body(row, route)
     verify_spot_identity(data["spot"], owner[1])
     rights, mode = data["rights"], data["mode"]
-    # The official key-restrictions GET spells this permitsUniversalTransfer.
-    # Accept the previous normalized name, never conflicting values.
-    transfers = [rights[k] for k in ("permitsUniversalTransfer", "enableUniversalTransfer") if k in rights]
-    _require(transfers and all(value is False for value in transfers))
+    universal = quant_transfer_bit(rights, owner, authority, now, legacy=True)
     _require(rights["enableReading"] is True and rights["enableWithdrawals"] is False
              and rights["enableFutures"] is True
              and rights["enableInternalTransfer"] is False and mode["canTrade"] is True
@@ -103,17 +128,21 @@ def _project(owner, authority, batch, now):
     configs = [c for c in configs if c["symbol"] in pool]
     _require(symbols and len(symbols) == len(configs) == len({s["symbol"] for s in symbols})
              and {s["symbol"] for s in symbols} == {c["symbol"] for c in configs})
-    return dict(schema=proof["schema"], issuer="4.1", owner=owner, method=proof["method"],
+    result = dict(schema=proof["schema"], issuer="4.1", owner=owner, method=proof["method"],
                 policy_ref=proof["policy_ref"], authority_ref=proof["authority_ref"],
                 observed_at=cut, venue_observed_at=cut, complete=True, denomination="USDT",
                 receipts_digest=proof["receipts_digest"], history_digest=proof["history_digest"],
                 wallet_settled=wallets, um_available=free,
                 identity_verified=True, credential_source="BINANCE_QUANT", credential_source_verified=True,
                 connect_reachable=True, region_product_eligible=True, withdrawals_enabled=False,
-                futures_allowed=True, transfer_allowed=False, hedge=True, multi_asset=False,
+                futures_allowed=True, transfer_allowed=universal, hedge=True, multi_asset=False,
                 orders_complete=True, position_complete=True, history_complete=True, inflight=False,
                 occupied_s2={}, non_s2_um_excluded=True, non_s2_um_positions=[],
                 symbols=symbols, configurations=configs)
+    if universal:
+        from .s2_owner_inputs import quant_receipt_ref
+        result["quant_scope_ref"] = quant_receipt_ref(result)
+    return result
 
 
 def bind_native_reader(owner, *, clock, read_once):
