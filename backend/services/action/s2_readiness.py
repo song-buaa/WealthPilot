@@ -66,7 +66,10 @@ def _check_joint_review(doc, raw, owner, observed):
 
     auth = read_authority(*owner, observed)
     _require_authority(owner, auth, observed)
-    _verify_bound_review(doc, raw, owner, observed, auth)
+    # Replay the sealed GET batch against the exact document it observed.
+    # The current policy proof stays on this cut and on live risk inputs.
+    from .s2_continuation import original_review_case
+    _verify_bound_review(doc, raw, owner, observed, original_review_case(auth))
 
 
 def _verify_bound_review(doc, raw, owner, observed, auth):

@@ -88,7 +88,9 @@ def case_authority(folder, *, portfolio_id, account, policy, now):
     path = Path(folder)/"s2-astar-authorization.json"
     if not path.exists() and not path.is_symlink():
         return None
-    doc = json.loads(private_file(path, 0o600).read_bytes())
+    from .s2_allocation import _unique_fields
+    raw = private_file(path, 0o600).read_bytes()
+    doc = json.loads(raw, object_pairs_hook=_unique_fields)
     context, snapshot = policy
     ref = context["policy_reference"]["bundle_sha256"]
     expected = dict(schema="wp.s2.astar.v1", account=account, portfolio_id=portfolio_id,
@@ -97,6 +99,10 @@ def case_authority(folder, *, portfolio_id, account, policy, now):
                     side="SHORT", source="INDEPENDENT_SETTLED_USDT", enabled=True,
                     operations=[*ORDER_OPERATIONS, "EARN_GAP", "SPOT_TO_UM", "UM_TO_SPOT", "IDLE_RETURN"])
     manual = isinstance(doc, dict) and doc.get("funding_mode") == MANUAL_PREFUND
+    rollover = manual and doc.get("policy_ref") != ref
+    if rollover:
+        from .s2_continuation import OLD
+        expected["policy_ref"] = OLD
     if manual:
         expected.update(funding_mode=MANUAL_PREFUND, source=MANUAL_PREFUND_SOURCE,
                         operations=list(ORDER_OPERATIONS))
@@ -119,6 +125,11 @@ def case_authority(folder, *, portfolio_id, account, policy, now):
         return None
     if not dynamic or doc["cap_usdt"] is not None:
         number(doc["cap_usdt"],positive=True)
+    if rollover:
+        if dynamic:
+            return None
+        from .s2_continuation import continuation
+        return continuation(folder, raw, doc, context, now)
     return doc | {"authorization_ref":fingerprint(doc)}
 
 
