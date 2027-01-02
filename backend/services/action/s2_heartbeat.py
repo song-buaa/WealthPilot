@@ -223,7 +223,7 @@ class Heartbeat:
                 transition(data, {event:at}, at)
                 positions.add(asset)
             elif (asset in positions and entries and all(r["state"] in FINAL for r in entries)
-                  and any(r["state"] in {"RECONCILED","R07_RISK_ONLY"} for r in entries)):
+                  and any(r["state"] in {"RECONCILED","R07_RISK_ONLY","R07_EXTERNAL_ONLY"} for r in entries)):
                 transition(data, {}, at, clear={event})
                 positions.discard(asset)
         observations, self.protection_checks = self.protection_checks, {}
@@ -255,9 +255,9 @@ class Heartbeat:
         self.seen_fill.clear()
         # A local slot release is never a native rejection or a strategy stop.
         verified_exit = [r for r in book.values() if r["action"]=="STOP"
-                         and r["state"]=="R07_RISK_ONLY"]
+                         and r["state"] in {"R07_RISK_ONLY","R07_EXTERNAL_ONLY"}]
         if verified_exit:
-            review = verified_exit[0]["review"]
+            review = max((r["review"] for r in verified_exit),key=lambda v:v["recorded_at"])
             data["external_exit_review"] = dict(at=review["recorded_at"], original_dispatch="UNKNOWN",
                                                 native_terminal="UNKNOWN", local_risk="RETIRED")
         data["live_positions"] = sorted(positions)
@@ -270,9 +270,9 @@ class Heartbeat:
         data["fill_notes"] = dict(list(notes.items())[-64:])
         data["watch_facts"] = {}
         data["retired_scopes"] = {r["intent"]["asset"]:r["key"] for r in book.values()
-                                   if r["state"]=="R07_RISK_ONLY" and r["action"]=="ENTRY"}
+                                   if r["state"] in {"R07_RISK_ONLY","R07_EXTERNAL_ONLY"} and r["action"]=="ENTRY"}
         data["retired_assets"] = sorted({r["intent"]["asset"] for r in book.values()
-                                         if r["state"] == "R07_RISK_ONLY"})
+                                         if r["state"] in {"R07_RISK_ONLY","R07_EXTERNAL_ONLY"}})
         for leg in active:
             if leg["action"]=="ENTRY":
                 name = leg["intent"]["asset"]

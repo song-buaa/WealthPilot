@@ -22,7 +22,7 @@ RECOVERY = {*CLOSE, "CANCEL_ENTRY", "CANCEL_PROTECTION"}
 OPS = {*FLOW, *RECOVERY, "ENTRY"}
 TERMINAL = {"FILLED", "CANCELED", "EXPIRED", "REJECTED"}
 OPEN = {"NEW", "PARTIALLY_FILLED"}
-FINAL = {"RECONCILED", "EXPIRED_UNSENT", "NATIVE_REJECTION", "ZERO_FILL", "R05_LOCAL_RISK_RETIRED", "R07_RISK_ONLY"}
+FINAL = {"RECONCILED", "EXPIRED_UNSENT", "NATIVE_REJECTION", "ZERO_FILL", "R05_LOCAL_RISK_RETIRED", "R07_RISK_ONLY", "R07_EXTERNAL_ONLY"}
 
 
 def ledger(session, owner):
@@ -35,6 +35,10 @@ def ledger(session, owner):
             row["state"]=="R07_LATE_EVIDENCE" for row in rows.values()):
         from .s2_protection_case import validate_pair
         validate_pair(rows, owner)
+    if any(row["state"]=="R07_EXTERNAL_ONLY" for row in rows.values()) and not any(
+            row["state"]=="R07_LATE_EVIDENCE" for row in rows.values()):
+        from .s2_external_exit import verify_archive
+        verify_archive(session, rows, owner)
     return rows
 
 

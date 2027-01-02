@@ -335,3 +335,73 @@ def test_external_conditional_exit_is_observation_only(factory, fixture, fault):
     with factory() as db:
         assert ledger(db,OWNER)==book
     assert all(m=="GET" for m,_ in calls)
+
+
+@pytest.mark.parametrize("fault",["ok","lost_stop","wrong_stop","wrong_take","missing_take","late"])
+def test_protected_pair_only_after_both_native_parents(factory,fault):
+    """No network. Cross a transaction clock boundary on each of two independent protection legs."""
+    from urllib.parse import parse_qs
+    from backend.services.action.s2_private_evidence import ManualEvidence
+    from backend.services.action.spot_sizing import fingerprint
+    from backend.services.action.s2_astar import MANUAL_PREFUND
+    cfg = SimpleNamespace(https_connect_port=443, api_key="offline", api_secret="offline", account_id=OWNER[1])
+    venue = S2NativeExecution(cfg, lambda: NOW, transport=None)
+    leg=plan() | dict(signal_hash="a"*64)
+    reserved=dict(intent=leg | dict(remaining_short=leg["qty"]))
+    at=[NOW]
+    venue.clock=lambda:at[0]
+    routed=[]
+    parents={}
+    def offline(config,verb,path,query,headers):
+        info={k:v[0] for k,v in parse_qs(query).items()}
+        if path.endswith("/time"):
+            assert verb=="GET"
+            return 200,{},json.dumps(dict(serverTime=at[0]))
+        assert path==ALGO
+        ref=info["clientAlgoId"]
+        routed.append((verb,ref))
+        if verb=="POST":
+            assert ref not in parents
+            parents[ref]=info | dict(algoId=len(parents)+40,orderType=info["type"],
+                                     algoStatus="NEW",closePosition=False,priceProtect=False)
+            if fault=="lost_stop":raise TimeoutError()
+        observed=parents[ref].copy()
+        if verb=="GET":
+            if fault=="wrong_stop" and observed["orderType"]=="STOP_MARKET":
+                observed["positionSide"]="LONG"
+            if fault=="missing_take" and observed["orderType"]=="TAKE_PROFIT_MARKET":
+                return 400,{},json.dumps(dict(code=-2013))
+            if fault=="wrong_take" and observed["orderType"]=="TAKE_PROFIT_MARKET":
+                observed["triggerPrice"]="0"
+        return 200,{},json.dumps(observed)
+    venue.transport=offline
+    legs=[]
+    for seq,action in enumerate(("STOP","TAKE"),1):
+        requested=reserved["intent"]|dict(sequence=seq,sample_id="9"*64,funding_mode=MANUAL_PREFUND)
+        pending=[None]
+        observed=at[0]
+        def proof(who,body,op,at_ms):
+            if pending[0] is None:
+                at[0]+=2001 if fault=="late" else 1097
+                at_ms=at[0]
+            with factory() as db:
+                rows=ledger(db,who)
+            try:
+                pending[0]=ManualEvidence.recheck(rows,who,fingerprint(body),op,at_ms,observed,pending[0])
+                return True
+            except ValueError:
+                return False
+        result=venue.execute_once(factory,OWNER,requested,action,qualify=proof)
+        assert venue.execute_once(factory,OWNER,requested,action,qualify=proof)=="QUERY_ONLY"
+        if result!="ACCEPTED_VERIFY":
+            break
+        legs.append(action)
+    assert legs=={"ok":["STOP","TAKE"],"wrong_take":["STOP"],"missing_take":["STOP"]}.get(fault,[])
+    assert len({key for verb,key in routed if verb=="POST"})==sum(verb=="POST" for verb,key in routed)
+    if fault=="ok":
+        assert [method for method,_ in routed]==["POST","GET","POST","GET"]
+        assert [p["orderType"] for p in parents.values()]==["STOP_MARKET","TAKE_PROFIT_MARKET"]
+        assert all(p["side"]=="BUY" and p["positionSide"]=="SHORT"
+                   and p["quantity"]==reserved["intent"]["qty"] for p in parents.values())
+    if fault=="late":
+        assert not routed
