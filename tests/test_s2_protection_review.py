@@ -295,3 +295,43 @@ def test_external_pair_is_evidence_only(factory, fixture, fault):
     with factory() as session:
         assert ledger(session,OWNER) == book
     assert calls and all(method == "GET" for method,_ in calls)
+
+
+@pytest.mark.parametrize("fault", ["ok","still_live","parent","missing","third","repeat","wrong_amount",
+                                   "wrong_basis","strategy","extra_fill","earlier","orphan","after_cut","wrong_leg",
+                                   "wrong_stop","second_child","both_dead","partial","reverse","open"])
+def test_external_conditional_exit_is_observation_only(factory, fixture, fault):
+    client, book, stop, pages, calls = fixture
+    intent = stop["intent"]
+    symbol = intent["asset"] + "USDT"
+    common = dict(symbol=symbol, positionSide="SHORT", side="BUY", quantity=intent["qty"],
+                  algoType="CONDITIONAL", workingType="CONTRACT_PRICE", priceProtect=True,
+                  closePosition=False, reduceOnly=True, createTime=NOW+25000, updateTime=NOW+55010)
+    dead = dict(common, algoId=1, clientAlgoId="external-a", algoStatus="EXPIRED", triggerTime=0,
+                actualOrderId="", orderType="STOP_MARKET", triggerPrice=intent["stop"])
+    fired = dict(common, algoId=2, clientAlgoId="external-b", algoStatus="FINISHED", triggerTime=NOW+54999,
+                 actualOrderId="6", actualType="MARKET", actualQty=intent["qty"],
+                 orderType="TAKE_PROFIT_MARKET", triggerPrice=intent["take"])
+    pages[HISTORY][-1]["time"] = NOW+55000
+    pages[ALGOS] = [fired, dead]
+    dead.update({"still_live":dict(algoStatus="NEW"), "repeat":dict(algoId=2),
+                 "wrong_stop":dict(triggerPrice="1.111"), "second_child":dict(actualOrderId="7"),
+                 "extra_fill":dict(actualQty="1")}.get(fault,{}))
+    fired.update({"parent":dict(actualOrderId="7"), "wrong_amount":dict(actualQty="0.01"),
+                  "wrong_basis":dict(workingType="MARK_PRICE"), "strategy":dict(clientAlgoId=stop["client_id"]),
+                  "earlier":dict(createTime=NOW+300), "orphan":dict(actualOrderId=""),
+                  "after_cut":dict(updateTime=NOW+62000), "wrong_leg":dict(side="SELL"),
+                  "both_dead":dict(algoStatus="EXPIRED",actualOrderId="",actualQty="0",triggerTime=0),
+                  "reverse":dict(triggerTime=NOW+55005)}.get(fault,{}))
+    if fault=="missing": pages[ALGOS].pop()
+    if fault=="third": pages[ALGOS].append(dead.copy())
+    if fault=="partial": pages[TRADES][-1]["qty"]="0.01"
+    if fault=="open": pages[REGULAR]=[{}]
+    if fault=="ok":
+        assert client.protection_review(factory,OWNER,stop)=="EXTERNAL_FLAT"
+    else:
+        with pytest.raises(ValueError):
+            client.protection_review(factory,OWNER,stop)
+    with factory() as db:
+        assert ledger(db,OWNER)==book
+    assert all(m=="GET" for m,_ in calls)
