@@ -505,3 +505,53 @@ BTC投资现阶段仅允许原有工具资格。
         assert candidate != proposed
         with pytest.raises(PolicyError):
             derive_revision(base, ph, policy, ph, candidate, 8, source_bindings(base))
+
+
+def test_review_pair_is_exact_standalone_and_inheritable(isolated, monkeypatch):
+    from backend.services.investment_policy import external_content as ext
+    from backend.services.investment_policy.configuration import compile_config, inherited_policy
+    from backend.services.investment_policy.contracts import REGISTERED_LIQUID_ASSETS
+    from backend.services.investment_policy.parser import Document
+
+    publisher = isolated[0]
+    ph, seed = sources_for(publisher)
+    base = parse_snapshot(current(publisher)["snapshot"])
+    base = base.model_copy(update={"allocation": base.allocation.model_copy(
+        update={"denominator": REGISTERED_LIQUID_ASSETS})})
+    doc = Document(seed, sha256(seed).hexdigest(), "policy")
+    lines = seed.splitlines(keepends=True)
+    before = b"### 7.1 Research\n\nOriginal.\n\n### 7.2 Checklist\n\n3. Cash.\n4. Scope."
+    after = b"### 7.1 Research\n\nReview pending orders.\n\n### 7.2 Checklist\n\n3. Check.\n4. Scope.\n\nReview."
+    start = min((doc.sections[key][0] for key in ("7.1", "7.2", "7.3") if key in doc.sections), default=len(lines))
+    end = doc.sections.get("7.3", (start,))[0]
+    prefix = b"".join(lines[:start]) + b"\n"
+    suffix = b"\n\n" + (b"".join(lines[end:]) if "7.3" in doc.sections else b"### 7.3 Protected\n")
+    old, new = (prefix + block + suffix for block in (before, after))
+
+    def revise(source, target, philosophy=ph):
+        return ext.derive_revision(base, ph, source, philosophy, target, 13, ext.source_bindings(base))
+
+    with pytest.raises(PolicyError):
+        revise(old, new)
+    monkeypatch.setattr(ext, "REVIEW_GUIDANCE_REVISIONS", {(sha256(before).hexdigest(), sha256(after).hexdigest())})
+    snapshot, changes = revise(old, new)
+    assert set(changes["manual_guidance"]) == {"research_and_pending_review", "pretrade_checklist"}
+    assert not changes["executable_thresholds"] and not changes["descriptive_diff"]
+    assert snapshot.source_hashes["philosophy"] == sha256(ph).hexdigest()
+    assert snapshot.source_hashes["policy"] == sha256(new).hexdigest()
+    assert len(snapshot.rules) == 8
+    assert inherited_policy(base) | {"source_hashes":snapshot.source_hashes} == inherited_policy(snapshot)
+    for bad in (new + b" ", new.replace(b"Review.", b"Auto."), new.replace(b"Check.", b"Check!"),
+                new.replace(b"\n\n### 7.3", b"\n### 7.3"), threshold_patch(new)):
+        assert bad != new
+        with pytest.raises(PolicyError):
+            revise(old, bad)
+    with pytest.raises(PolicyError):
+        revise(old, new, ph+b" ")
+    with pytest.raises(PolicyError):
+        revise(old.replace(b"Original.", b"Original!"), new)
+    l1, _ = compile_config(snapshot, ph, new, from_snapshot(snapshot), [], version=14, created_at=utc_now(),
+                          bindings={"labels":snapshot.target_issuers, "symbols":snapshot.target_symbols})
+    assert after in l1
+    assert changes["manual_guidance"]["research_and_pending_review"]["after"] == snapshot.contextual_clauses["7.1"].text
+    assert changes["manual_guidance"]["pretrade_checklist"]["before"] == Document(old, sha256(old).hexdigest(), "policy").ref("7.2").text
