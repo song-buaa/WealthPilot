@@ -18,7 +18,8 @@ EVENT = "s2_astar_claim"
 ZERO = Decimal(0)
 FLOW = ("REDEEM", "SPOT_TO_UM", "UM_TO_SPOT", "SUBSCRIBE")
 CLOSE = ("STOP", "TAKE", "EXIT")
-OPS = {*FLOW, *CLOSE, "ENTRY", "CANCEL_ENTRY", "CANCEL_PROTECTION"}
+RECOVERY = {*CLOSE, "CANCEL_ENTRY", "CANCEL_PROTECTION"}
+OPS = {*FLOW, *RECOVERY, "ENTRY"}
 TERMINAL = {"FILLED", "CANCELED", "EXPIRED", "REJECTED"}
 OPEN = {"NEW", "PARTIALLY_FILLED"}
 FINAL = {"RECONCILED", "EXPIRED_UNSENT", "NATIVE_REJECTION", "ZERO_FILL", "R05_LOCAL_RISK_RETIRED", "R07_RISK_ONLY"}
@@ -108,9 +109,13 @@ def claim(factory, owner, intent, action, *, now, recheck, _fenced=False, reserv
         # after that proof, without extending the original placement window.
         if reservation_clock is not None:
             committed_at = reservation_clock()
-            if (not _fenced or action != "ENTRY" or mode != MANUAL_PREFUND
-                    or type(committed_at) is not int or not now <= committed_at
-                    < min(intent["expiry"], intent["ready"] + 60_000)):
+            # Recovery uses the same two-pass owner check as entry. A stamp
+            # from before the first check makes this call look like a replay.
+            entry = (_fenced and action == "ENTRY" and mode == MANUAL_PREFUND)
+            recovery = not _fenced and action in RECOVERY
+            if (type(committed_at) is not int or committed_at < now
+                    or not (entry or recovery)
+                    or (entry and committed_at >= min(intent["expiry"], intent["ready"] + 60_000))):
                 raise ValueError("S2_RESERVATION_CLOCK_UNQUALIFIED")
             now = committed_at
         row = dict(owner=owner, key=key, action=action, intent=intent,

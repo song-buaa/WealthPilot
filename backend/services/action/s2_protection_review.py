@@ -30,6 +30,48 @@ def check_parent(row, parent):
             and parent.get("algoStatus") in {"NEW","TRIGGERING","TRIGGERED","FINISHED","CANCELED","EXPIRED","REJECTED"})
 
 
+def _external_pair(rows, symbol, size, stop, *, closed_order=None, through=None):
+    """Display evidence only. Never adopt, amend, cancel or release a claim."""
+    intent = stop["intent"]
+    require(len(rows) == 2 and size == number(intent["quantity"], positive=True)
+            and len({p["algoId"] for p in rows}) == len({p["clientAlgoId"] for p in rows}) == 2)
+    winner = None
+    for kind, target in (("STOP_MARKET", "stop"), ("TAKE_PROFIT_MARKET", "take")):
+        matches = [p for p in rows if p["orderType"] == kind]
+        require(len(matches)==1)
+        leg = matches[0]
+        require(leg["symbol"] == symbol and leg["positionSide"] == "SHORT" and leg["side"] == "BUY"
+                and leg["algoType"] == "CONDITIONAL"
+                and type(leg["algoId"]) is int and leg["algoId"] > 0
+                and type(leg["clientAlgoId"]) is str and leg["clientAlgoId"]
+                and not leg["clientAlgoId"].startswith("s2-")
+                and leg["workingType"] == "CONTRACT_PRICE" and type(leg["priceProtect"]) is bool
+                and leg["reduceOnly"] is True and leg["closePosition"] is False
+                and type(leg["createTime"]) is int and leg["createTime"] >= stop["claimed_at"]
+                and number(leg["triggerPrice"], positive=True) == number(intent[target], positive=True)
+                and number(leg["quantity"], positive=True) == size)
+        if closed_order is None:
+            require(leg["algoStatus"] == "NEW" and leg["actualOrderId"] in (None, "")
+                    and number(leg["actualQty"]) == 0 and leg["triggerTime"] == 0)
+            continue
+        # The external conditional parent is historical. Only its own child
+        # may explain the entire closing order, with the sibling already dead.
+        require(type(leg["updateTime"]) is int and type(leg["triggerTime"]) is int
+                and leg["createTime"] <= leg["updateTime"] <= through)
+        if leg["algoStatus"] == "EXPIRED":
+            require(leg["actualOrderId"] in (None, "") and leg["triggerTime"] == 0
+                    and (leg.get("actualQty") is None or number(leg["actualQty"]) == 0)
+                    and leg["updateTime"] >= closed_order["time"])
+        else:
+            require(winner is None and leg["algoStatus"] == "FINISHED" and leg["actualType"] == "MARKET"
+                    and leg["actualOrderId"] == str(closed_order["orderId"])
+                    and number(leg["actualQty"], positive=True) == size
+                    and leg["createTime"] <= leg["triggerTime"] <= closed_order["time"] <= leg["updateTime"])
+            winner = leg
+    if closed_order is not None:
+        require(winner is not None and all(r["createTime"] <= winner["triggerTime"] for r in rows))
+
+
 def exposure(client, book, owner, stop):
     """Supplementary observation only. Two-sided fills cannot prove non-dispatch."""
     _bound(stop, owner, "STOP")
@@ -60,16 +102,21 @@ def exposure(client, book, owner, stop):
             return -sum((v for k,v in levels),Decimal(0))
         quantity = amount(account["positions"])
         require(amount(risks)==quantity and all(p["symbol"]==symbol for p in risks))
-        require(_page(client, REGULAR, dict(symbol=symbol)) == [] and
-                _page(client, CONDITIONAL, dict(symbol=symbol)) == [])
+        require(_page(client, REGULAR, dict(symbol=symbol)) == [])
+        parents = _page(client, CONDITIONAL, dict(symbol=symbol))
+        if parents:
+            _external_pair(parents, symbol, quantity, stop)
+            return "EXTERNAL_PAIR"
         return quantity
 
     pos = cut()
     require(0 <= client.clock()-start <= 10_000)
+    if pos == "EXTERNAL_PAIR":
+        return pos
     if pos:
         return "EXPOSED"
     params = dict(symbol=symbol,startTime=root["claimed_at"]-10_000,endTime=client.clock(),limit=1000)
-    require(not _page(client, ALGOS, params))
+    parents = _page(client, ALGOS, params)
     history = _page(client,HISTORY,params)
     trades = _page(client,TRADES,params)
     # Only an exact SHORT round trip through a separately attributed market close.
@@ -98,6 +145,13 @@ def exposure(client, book, owner, stop):
         require(total==qty)
     require(len(seen)==len(trades) and max(x["time"] for x in trades if x["side"]=="SELL")
             < min(x["time"] for x in trades if x["side"]=="BUY"))
+    if parents:
+        require(len(parents)==2 and type(close.get("time")) is int
+                and all(type(r.get("createTime")) is int for r in parents)
+                and max(t["time"] for t in trades if t["side"]=="SELL")
+                <= min(r["createTime"] for r in parents) <= close["time"]
+                <= min(t["time"] for t in trades if t["side"]=="BUY"))
+        _external_pair(parents, symbol, qty, stop, closed_order=close, through=params["endTime"])
     require(cut()==0 and 0<=client.clock()-start<=10_000)
     # Project the two already matched fills only after the second zero-risk cut.
     # No extra requests. No promotion to a native stop execution.

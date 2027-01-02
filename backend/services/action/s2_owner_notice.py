@@ -126,9 +126,14 @@ def classify(data, extra):
                 and sample.get("protected") is True and not active & {"PROTECTION_UNKNOWN","UNGUARDED","PROTECTION_RESIZE_REQUIRED"}):
             protected.add(asset)
             continue
-        exposed = (recent and observation.get("value")=="EXPOSED" and asset in pending
-                   and type(sample.get("stop_at")) is int and observation["claimed"]==sample["stop_at"]
-                   and 0<=data["now"]-observation["at"]<90_000)
+        fresh = (recent and asset in pending and type(sample.get("stop_at")) is int
+                 and observation.get("claimed")==sample["stop_at"]
+                 and 0<=data["now"]-observation["at"]<90_000)
+        if fresh and observation.get("value")=="EXTERNAL_PAIR":
+            risks[identity] = (1, asset+" 已见外部全量止损和止盈，自动保护仍待对账",
+                               "请勿重复挂单。新增开仓仍暂停，保护单变化后需复核。")
+            continue
+        exposed = fresh and observation.get("value")=="EXPOSED"
         risks[identity] = (3 if exposed else 2,asset+(" 空头没有有效止损" if exposed else " 止损及持仓状态尚未核实"),
                            "请立即关注风险。系统只核查原请求，请勿重复下单。")
     material_unknown = active & UNKNOWN or any(c.startswith("LOOKUP_") for c in active)
@@ -210,7 +215,8 @@ def plan(state, data, extra, now):
         if not level:
             if elapsed<=15*MINUTE or prior:
                 continue
-        elif prior and level<=prior["level"] and now<prior["due"]:
+        elif prior and level<=prior["level"] and now<prior["due"] and not (
+                "/" in k and level == 1 < prior["level"]):
             continue
         stage="再次提醒" if prior else ("紧急" if level else "运行提醒")
         messages.append(f"{stage}：{label}。{action}")

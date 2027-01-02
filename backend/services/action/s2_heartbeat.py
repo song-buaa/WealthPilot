@@ -229,7 +229,7 @@ class Heartbeat:
         observations, self.protection_checks = self.protection_checks, {}
         # Promote an external exit to a notification fact, never to local
         # settlement. Do not infer that a missing claim is terminal.
-        states = {"EXPOSED":"UNGUARDED", "EXTERNAL_FLAT":"FLAT_HELD"}
+        states = {"EXPOSED":"UNGUARDED", "EXTERNAL_FLAT":"FLAT_HELD", "EXTERNAL_PAIR":DANGER}
         notes = {}
         for item in active:
             if item["action"] != "STOP" or item["state"] != "CLAIMED":

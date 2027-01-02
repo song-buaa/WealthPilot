@@ -241,10 +241,15 @@ class ManualEvidence:
             prior, before, recorded, captured, thread = pending
             current = claims[0]
             key = fingerprint([owner, METHOD, current["intent"]["sample_id"], action, current["intent"]["sequence"]])
+            if (type(current["claimed_at"]) is not int or not recorded <= current["claimed_at"] <= at):
+                if action in {"STOP", "TAKE"}:
+                    import logging
+                    logging.getLogger("uvicorn.error.s2_wire").error(
+                        "component=s2_wire code=PROTECTION_RESERVATION_TIME_INVALID")
+                raise ValueError("S2_PRIOR_CLAIM_UNRESOLVED")
             if (prior != digest or captured != observed or current["action"] != action or current["owner"] != owner
                     or current["key"] != key or current["client_id"] != "s2-"+key[:29]
                     or fingerprint(current["intent"]) != digest or thread != get_ident()
-                    or type(current["claimed_at"]) is not int or not recorded <= current["claimed_at"] <= at
                     or not 0 <= at-observed <= (FUNDING_WINDOW_MS if action == "ENTRY" else 2000)
                     or fingerprint({k:v for k,v in rows.items() if k != key}) != before):
                 raise ValueError("S2_PRIOR_CLAIM_UNRESOLVED")
