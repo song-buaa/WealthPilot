@@ -383,6 +383,9 @@ class SyncRuntime:
                 terms = self._native_source("native_installment_source", getattr(self, "installment_source", None))
                 result = poll_spool(engine, source["spool"], rules, archive=originals,
                                     installment=terms, statements=self.archive / "native-installment-evidence")
+                if any(rule.bank == "CMB_CARD" for rule in rules):
+                    from backend.services.portfolio_history.native_card_statement import review_status
+                    result.update(review_status(engine, rules, self.archive, terms, datetime.now(SHANGHAI)))
             finally:
                 engine.dispose()
             folder = private_directory(self.archive / "native-sms-evidence")

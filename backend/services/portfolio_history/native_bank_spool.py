@@ -102,6 +102,14 @@ def poll_spool(engine, path, rules, *, now=None, archive=None, installment=None,
                 elif rule.baseline_ref and (fact := _parse(row, rule, received, source)):
                     choices.append((rule, fact))
             if not choices:
+                # Unclassified real card alerts are kept by the original spool;
+                # never infer direction, account, fees, category or principal.
+                for rule in rules:
+                    if (rule.bank == "CMB_CARD" and rule.sender == row.sender and rule.card
+                            and rule.bank_marker == "【招商银行】" and "信用卡" in row.body):
+                        if observe_credit_card(row.body, bank_marker=rule.bank_marker, suffix=rule.card):
+                            counts["card_review_only"] = counts.get("card_review_only", 0) + 1
+                            break
                 counts["unmatched"] += 1
                 continue
             if len(choices) != 1:
