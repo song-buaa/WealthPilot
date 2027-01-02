@@ -271,10 +271,17 @@ def readiness(factory, owner, *, readers, snapshot, clock, decision, history_rea
     if not marks:
         return "IDLE", "0"
     _require(all(plan.decision == decision for plan in marks))
-    verify_installed_role(owner)
+    def same_cut():
+        from .s2_native_reader import _check_body, _ROUTES, quant_transfer_bit
+        batch = snapshot()
+        rights = _check_body(batch["receipts"]["rights"], _ROUTES["rights"])
+        if not quant_transfer_bit(rights, owner, source, clock(), legacy=True):
+            verify_installed_role(owner)
+        return batch
+
     checked = clock()
     _require(at <= checked < min(decision+240_000, source["expires_at"]) and checked-at <= FUNDING_WINDOW_MS)
-    result = inspect_cycle(factory, owner, readers=readers, snapshot=snapshot, clock=clock,
+    result = inspect_cycle(factory, owner, readers=readers, snapshot=same_cut, clock=clock,
                            decision=decision, history_read=history_read, expected_signals=marks, **terms)
     stop = clock()
     with factory() as session:

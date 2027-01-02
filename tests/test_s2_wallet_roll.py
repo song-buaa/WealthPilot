@@ -282,3 +282,42 @@ def test_private_pair_at_runtime_matches_console_without_retention(role, trace, 
     monkeypatch.setattr(scope,"verify_role",swapped)
     with pytest.raises(ValueError):
         roll.verify_installed_role(OWNER)
+
+
+def test_same_quant_unrestricted_without_any_extra_key(factory, dynamic_case, cut, native_batch, monkeypatch):
+    from types import SimpleNamespace
+    from backend.services.action import s2_runtime as original, s2_readiness as gates
+    from backend.services.action.s2_astar import MANUAL_PREFUND_SOURCE, ORDER_OPERATIONS
+    _, batch, sample = cut
+    _, _, raw, _, capture = native_batch
+    mandate = sample | dict(operations=list(ORDER_OPERATIONS), source=MANUAL_PREFUND_SOURCE)
+    del mandate["authorization_ref"]
+    mandate["authorization_ref"] = roll.fingerprint(mandate)
+    monkeypatch.setattr(gates, "preflight", lambda *_: "LOCAL_ONLY")
+    monkeypatch.setattr(original, "read_authority", lambda *_: mandate.copy())
+    def no_extra(*_):
+        raise AssertionError("a Quant GET with transfer must not load a second credential")
+    monkeypatch.setattr(roll,"verify_installed_role",no_extra)
+    readers = SimpleNamespace(authority_read=lambda *_:mandate.copy(), signal_read=lambda *_:[plan()])
+    batch["risk"]["authority_ref"] = batch["coverage"]["authority_ref"] = mandate["authorization_ref"]
+    rights = raw["rights"]
+    del rights["enableUniversalTransfer"]
+    rights.update(enableSpotAndMarginTrading=True, permitsUniversalTransfer=True, ipRestrict=False)
+    def check():
+        fresh = capture()
+        digest = fresh["coverage"]["receipts_digest"]
+        batch.update(receipts=fresh["receipts"])
+        batch["coverage"]["receipts_digest"] = batch["risk"]["receipts_digest"] = digest
+        return roll.readiness(factory,OWNER,readers=readers,snapshot=lambda:batch,clock=lambda:NOW,
+            decision=plan().decision, history_read=lambda *_:{},redemption_quota="200",redemption_minimum=".01",
+            transfer_limit="200")
+    for restricted in (False, True):
+        rights["ipRestrict"]=restricted
+        assert check()["status"] == "ROLE_AND_CUT_ONLY"
+    for name in ("enableWithdrawals", "enableInternalTransfer", "enableMargin", "enableVanillaOptions"):
+        with monkeypatch.context() as edit:
+            edit.setitem(rights, name, True)
+            with pytest.raises(ValueError):
+                check()
+    with factory() as session:
+        assert journal.ledger(session, OWNER) == {}

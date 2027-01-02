@@ -472,10 +472,11 @@ def flat_current(owner, at, *, native, history, inventory):
     """
     from .s2_runtime import m6_priority
 
+    from .s2_owner_inputs import verified_quant_cut
     if (m6_priority(at, "0", False) or inventory["allocated_btc"]
             or history["complete"] is not True or history["um_exclusive"] is not True
             or native["venue_observed_at"] != at or native["denomination"] != "USDT"
-            or native["non_s2_um_positions"] != [] or native["transfer_allowed"] is not False
+            or native["non_s2_um_positions"] != [] or not verified_quant_cut(native)
             or native["withdrawals_enabled"] is not False or native["multi_asset"] is not False
             or native["credential_source"] != "BINANCE_QUANT"
             or any(native[k] is not True for k in (

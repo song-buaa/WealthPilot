@@ -14,7 +14,7 @@ from pathlib import Path
 from . import m6_capital, s2_allocation
 from .m6_monthly import PREFUND_ROUTES, prefunded_cash
 from .s2_astar import METHOD, MANUAL_PREFUND, MANUAL_PREFUND_SOURCE, ORDER_OPERATIONS
-from .s2_native_reader import _check_body, _require, _ROUTES, _wallets
+from .s2_native_reader import _check_body, _require, _ROUTES, _wallets, quant_transfer_bit
 from .s2_owner_inputs import FUNDING_WINDOW_MS, SCHEMA, _require_authority
 from .spot_sizing import fingerprint, number
 
@@ -195,9 +195,8 @@ def _start(factory, bound, region_read, scope, cut):
         # every native leg before risk consumption. Validate full scope here.
         _require(all(number(p["positionAmt"]) == 0 for p in data["um"]["positions"]))
         # The public symbol list alone says nothing about this key or account.
-        # Require the documented permission on the live batch, not just an alias.
-        _require(data["rights"]["permitsUniversalTransfer"] is False
-                 and data["rights"]["enableWithdrawals"] is False
+        quant_transfer_bit(data["rights"], bound, auth, cut)
+        _require(data["rights"]["enableWithdrawals"] is False
                  and data["rights"]["enableInternalTransfer"] is False
                  and data["rights"]["enableReading"] is True)
         _require(not any(number(r["walletBalance"]) for r in data["um"]["assets"] if r["asset"] != "USDT"))

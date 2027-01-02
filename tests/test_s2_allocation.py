@@ -572,6 +572,63 @@ def test_read_once_actual_pair_without_future_signal(case, dynamic_case, native_
     assert sorted(calls) == sorted(src._ROUTES)
     assert plans == ["signal"] and book["eligible_cash"] == "30" and book["m6_gap"] == "0"
     assert book["principal"] == "200"
+    # R07.3: read the same Quant before/after the one optional exchange bit.
+    # Keep the existing risk verdict, owner, cap, trading operations and real GET path.
+    with monkeypatch.context() as reuse:
+        from backend.services.action import s2_runtime
+        from backend.services.broker_sync.binance import client as broker
+        from backend.services.action.brokers import binance_spot_execution as venue
+        from backend.services.action.s2_astar import ORDER_OPERATIONS, MANUAL_PREFUND_SOURCE
+        reuse.setattr(broker, "configuration", lambda: Configuration(OWNER[1], "reader", "other", 1234))
+        reuse.setattr(venue, "quant_configuration", lambda: config)
+        reuse.setattr(s2_runtime, "read_authority", lambda *_: auth.copy())
+        rights = bodies["rights"]
+        for field, v in dict(enableSpotAndMarginTrading=True, ipRestrict=False,
+                             permitsUniversalTransfer=True).items():
+            reuse.setitem(rights,field,v)
+        reuse.delitem(rights,"enableUniversalTransfer",raising=False)
+        # Unsealed fixture without the exact parent is insufficient.
+        assert entry(T, NOW) is None
+        from backend.services.action.spot_sizing import fingerprint as digest
+        reuse.setitem(auth,"source",MANUAL_PREFUND_SOURCE)
+        reuse.setitem(auth,"operations",list(ORDER_OPERATIONS))
+        reuse.setitem(auth,"authorization_ref",digest({k:v for k,v in auth.items() if k!="authorization_ref"}))
+        reuse.setitem(verdict, "authority_ref", auth["authorization_ref"])
+        calls.clear()
+        _, switched = entry(T,NOW)
+        assert sorted(calls) == sorted(src._ROUTES)
+        assert switched["authority"] == auth
+        for field in ("eligible_cash","principal","m6_gap","available_after_reservations","venue"):
+            assert switched[field] == book[field]
+        observed=readers["native_read"](OWNER,auth)
+        assert observed["transfer_allowed"] is True
+        from backend.services.action.s2_owner_inputs import project_entry_book
+        risk_cut = readers["allocation_read"](OWNER, auth, observed)
+        projected = project_entry_book(OWNER, now=NOW, authority=auth, native=observed, allocation=risk_cut)[0]
+        assert projected == {k:v for k,v in switched.items() if k!="owner_evidence"}
+        assert switched["owner_evidence"]["native_digest"] != book["owner_evidence"]["native_digest"]
+        for alteration in ({"transfer_allowed":False}, {"quant_scope_ref":"d"*64},
+                           {"credential_source":"BINANCE_VIEW"}, {"receipts_digest":"3"*64}):
+            altered = observed | alteration
+            with pytest.raises(ValueError):
+                project_entry_book(OWNER, now=NOW, authority=auth, native=altered,
+                                   allocation=risk_cut | dict(native_digest=digest(altered)))
+        for k,v in (("enableUniversalTransfer",False), ("enableInternalTransfer",True),
+                    ("enableWithdrawals",True),("enableMargin",True),("enableFutures",False),
+                    ("permitsUniversalTransfer",1),("ipRestrict",None),("unknownExtraScope",True)):
+            with monkeypatch.context() as bad:
+                bad.setitem(rights,k,v)
+                assert entry(T,NOW) is None
+        for mod,field,value in (
+            (s2_runtime,"read_authority",None),
+            (venue,"quant_configuration",Configuration(OWNER[1],"changed","other",1234)),
+            (broker,"configuration",config),
+        ):
+            with monkeypatch.context() as bad:
+                bad.setattr(mod,field,lambda *_:value)
+                assert entry(T,NOW) is None
+        reuse.setitem(rights,"permitsUniversalTransfer",False)
+        assert entry(T,NOW)[1]["eligible_cash"] == book["eligible_cash"]
     # The UM starting inventory is independently observed. Never subtract
     # the requested amount from a later balance to fabricate a baseline.
     from copy import deepcopy

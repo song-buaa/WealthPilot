@@ -117,6 +117,16 @@ def bind_read_once(owner, *, clock, authority_read, opening_at, history_client,
                     from .s2_native_reader import _check_body
                     product, = _check_body(receipts["earn"], _ROUTES["earn"])["rows"]
                     source["personal"] = capture(history_client, pages, cut, pool, product)
+            # Only the original same-host Quant can carry the optional wallet bit.
+            # Injected history readers, duplicate roles and mid-cut rotations cannot.
+            from .s2_native_reader import _check_body
+            rights = _check_body(receipts["rights"], _ROUTES["rights"])
+            if rights.get("permitsUniversalTransfer") is True:
+                from .brokers.binance_spot_execution import quant_configuration
+                from backend.services.broker_sync.binance.client import configuration
+                viewer = configuration()
+                _require(config == quant_configuration() and viewer.account_id == scope[1]
+                         and viewer.api_key != config.api_key and viewer.api_secret != config.api_secret)
             proof = deepcopy(finish(deepcopy(auth), deepcopy(receipts), deepcopy(source)))
             _bind(proof, "4.1", scope, clock(), auth["policy_ref"], auth["authorization_ref"])
             _require(proof["observed_at"] == cut and proof["um_exclusive"] is True
