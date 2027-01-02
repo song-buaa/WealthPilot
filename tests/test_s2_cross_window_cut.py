@@ -20,8 +20,9 @@ def dated(monkeypatch):
     monkeypatch.setattr(base, "T", T - 91 * flow.DAY)
 
 
+@pytest.mark.parametrize("shift", ["baseline", "redeem", "fund", "return", "subscribe", "foreign", "wrong_cash"])
 @pytest.mark.parametrize("case", ["pinned"], indirect=True)
-def test_cross_window_private_shared_cut(case, dynamic_case, native_batch, factory, monkeypatch):
+def test_cross_window_private_shared_cut(case, dynamic_case, native_batch, factory, monkeypatch, shift):
     batch, _, _, _, auth, sub, path = dynamic_case
     _, _, bodies, _, _ = native_batch
     start = base.T
@@ -57,13 +58,48 @@ def test_cross_window_private_shared_cut(case, dynamic_case, native_batch, facto
         wallets=dict(Funding=[], Spot=_wallet("Spot","5.01")["assetBalances"]))
     monkeypatch.setattr(s2_personal_convert,"_receipt",lambda:sealed)
     later = start+60*flow.DAY
+    if shift != "baseline":
+        from backend.services.action import s2_native_cash
+        # Inject at the journal boundary only. Keep native page collection,
+        # owner coverage, both replay readers and personal seals intact.
+        from tests.test_s2_settled_sleeves import proof
+        count = {"redeem": 1, "fund": 2, "return": 3, "subscribe": 4}.get(shift, 2)
+        legs = []
+        start_balance = (Decimal("7.01"), Decimal("30"), Decimal("170.1"))
+        for i, op in enumerate(("REDEEM", "SPOT_TO_UM", "UM_TO_SPOT", "SUBSCRIBE")[:count]):
+            item = proof(op, ref=str(415+i), at=later+10*(i+1))
+            item["intent"]["opening_at"] = item["proof"]["opening_at"]
+            item["proof"]["owner"] = OWNER
+            item["key"] = str(i) * 64
+            raw, = item["proof"]["records"]
+            if op == "REDEEM":
+                raw.update(status="PAID", destAccount="SPOT", redeemId=415)
+            elif op == "SUBSCRIBE":
+                raw.update(status="SUCCESS", sourceAccount="SPOT", purchaseId=418, amtFromSpot="4", amtFromFunding="0")
+            else:
+                raw["tranId"] = 415+i
+            delta = ((4,0,-4), (-4,4,0), (4,-4,0), (-4,0,4))[i]
+            finish = tuple(x+y for x, y in zip(start_balance, delta, strict=True))
+            for field, observed in (("before", start_balance), ("after", finish)):
+                item["proof"][field] = dict(zip(("spot","um","earn"),map(str,observed),strict=True))
+            item["intent"]["before"] = item["proof"]["before"]
+            start_balance = finish
+            legs.append(item)
+        monkeypatch.setattr(s2_native_cash, "settled_legs", lambda *_: legs)
+        usdt, um, savings = map(str,start_balance)
+        bodies["um"].update(totalWalletBalance=um)
+        bodies["um"]["assets"][0].update(walletBalance=um, availableBalance=um)
+        product.update(totalAmount=savings)
+        bodies["spot"]["balances"][0]["free"] = usdt if shift != "wrong_cash" else "7.02"
+    else:
+        usdt = "7.01"
     config = Configuration(OWNER[1], "offline", "unused", 1234)
     client = BinanceReadonlyClient(config, attempts=1)
     def get(route, params):
         if route == "/api/v3/account":
             return bodies["spot"]
         if route == WALLET_DETAILS:
-            return [_wallet("Spot","7.01"),_wallet("Funding",0)]
+            return [_wallet("Spot",usdt),_wallet("Funding",0)]
         lo, hi = params["startTime"], params["endTime"]
         if route == CONVERT_HISTORY:
             return dict(startTime=lo,endTime=hi,limit=1000,moreData=False,
@@ -73,6 +109,11 @@ def test_cross_window_private_shared_cut(case, dynamic_case, native_batch, facto
             return dict(total=len(rows),rows=rows)
         if route == "/sapi/v1/asset/transfer":
             key = params["type"]
+            if shift != "baseline":
+                for step in legs:
+                    raw, = step["proof"]["records"]
+                    if raw.get("type")==key and lo<=raw["timestamp"]<=hi:
+                        return dict(total=1, rows=[raw | {"tranId":550} if shift=="foreign" else raw])
             if lo == start:
                 return hist["pages"][key][0]
             if key=="MAIN_FUNDING" and lo<=later<=hi:
@@ -92,6 +133,10 @@ def test_cross_window_private_shared_cut(case, dynamic_case, native_batch, facto
         coverage_read=s2_coverage.bind_coverage_read(factory,OWNER,region_read=lambda *_:b"offline"),
         risk_read=s2_allocation.bind_risk_read(factory, OWNER, clock=clock, current=s2_allocation.flat_current),
         quant_read=lambda:config)
+    if shift in ("foreign", "wrong_cash"):
+        with pytest.raises(ValueError, match="S2_NATIVE_SOURCE_UNVERIFIED"):
+            capture()
+        return
     data = capture()
     readers = s2_allocation.bind_dynamic_readers(factory, OWNER, clock=clock, read_once=lambda:data)
     native = readers["native_read"](OWNER,auth)
@@ -99,8 +144,19 @@ def test_cross_window_private_shared_cut(case, dynamic_case, native_batch, facto
     b = m6_owner_inputs.read_capital_valuation(factory,*OWNER,batch=data,authority=auth,now=NOW)
     assert len(data["history"]["segments"]) == 4
     assert (b.personal_spot,b.paid_bonus,b.realtime_accrual)==(Decimal("5.99"), Decimal("1.02"),Decimal(".1"))
-    assert (b.strategy_spot,b.earn_principal,b.prefunded)==(0,170,30)
-    assert tuple(map(Decimal,[a["shared_sleeves"][k] for k in ("spot","earn","um")]))==(0,170,30)
+    expected = {"redeem": (4,166,30), "fund": (0,166,34), "return": (4,166,30)}.get(shift, (0,170,30))
+    assert (b.strategy_spot,b.earn_principal,b.prefunded)==expected
+    assert tuple(map(Decimal,[a["shared_sleeves"][k] for k in ("spot","earn","um")]))==expected
+    assert a["capital_events"][0]["kind"] == "OPENING_ALLOCATION"
+    assert len(a["capital_events"]) == 2
+    if shift != "baseline":
+        # A fresh private batch cannot hide the second receipt.
+        monkeypatch.setattr(s2_native_cash, "settled_legs", lambda *_: legs[:-1])
+        with pytest.raises(ValueError):
+            m6_owner_inputs.read_capital_valuation(factory,*OWNER,batch=data,authority=auth,now=NOW)
+        with pytest.raises(ValueError):
+            readers["allocation_read"](OWNER,auth,readers["native_read"](OWNER,auth))
+        monkeypatch.setattr(s2_native_cash,"settled_legs",lambda *_:legs)
 
     # Even a re-digested legacy payload cannot cover 91 days without all four witnesses.
     missing = data["history"]["segments"].pop(1)

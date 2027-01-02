@@ -228,7 +228,10 @@ def _start(factory, bound, region_read, scope, cut):
             _require(settled_legs(session, bound, cut) == legs_before)
         if legs_before:
             history["shared_legs"] = legs_before
-        legs = _movement(bound, opening, chain, view, claimed, proofs, reds, history, data, factory=factory)
+        # The source publishes these two flags after this receipt returns.
+        # Only stamp the private replay after native pages and UM exclusivity passed.
+        sealed_history = history | dict(complete=True, um_exclusive=True) if legs_before else history
+        legs = _movement(bound, opening, chain, view, claimed, proofs, reds, sealed_history, data, factory=factory)
         reply = dict(schema=SCHEMA, issuer="4.1", method=METHOD, owner=bound.copy(),
                     policy_ref=auth["policy_ref"], authority_ref=auth["authorization_ref"],
                     observed_at=cut, settled_at=cut, complete=True, credential_source="BINANCE_QUANT",

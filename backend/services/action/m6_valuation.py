@@ -80,6 +80,17 @@ def _qualified(factory, portfolio_id, account, *, batch, authority, now):
     _spot_contract(factory, owner, authority, opening, view, data["spot"], data["rights"])
     legs = s2_coverage._movement(owner, opening, chain, view, claimed, proofs, reds, source, data, factory=factory)
     _require(legs == coverage["legs_digest"])
+    if source.get("shared_legs"):
+        # Private diagnostics only. Re-derive movements, never grant a wallet
+        # balance, amend the M6 journal or count transfers as fresh principal.
+        projection = s2_allocation.projection_current(
+            factory, owner, source["shared_legs"], opening, chain, view, claimed,
+            proofs, reds, source, data)
+        _require(projection["digest"] == legs)
+        split = projection["personal"]
+        return CapitalValuation(end, number(projection["spot"]), number(projection["earn"]),
+                                number(projection["manual_remaining"]), split.personal_spot,
+                                split.paid_bonus, projection["accrual"], legs)
     # Replay the same already verified transfer IDs against the local checkpoint.
     moves = [row for route in sorted(PREFUND_ROUTES)
              for row in m6_capital._rows(source["pages"][route], True)]
