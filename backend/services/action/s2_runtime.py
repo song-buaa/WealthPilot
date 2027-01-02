@@ -338,3 +338,205 @@ def observe_live_prefix(detector, before, receipt, *, asset, decision, clock):
     if clock() >= decision + 180_000:
         raise ValueError("S2_LATE_OR_EARLY_PUBLICATION")
     return plan
+
+
+def inspect_shared(factory, owner, *, readers, snapshot, clock, decision, redemption_quota,
+                   redemption_minimum, transfer_limit):
+    """Passive replay of one capture. No live scheduler, market refresh or network adapter."""
+    from .s2_allocation import bind_dynamic_readers
+    from .s2_astar import HOUR
+    from .s2_owner_inputs import FUNDING_WINDOW_MS
+    scope = owner.copy()
+    approval = readers.authority_read(scope, clock())
+    if not approval or approval.get("funding_mode") != MANUAL_PREFUND:
+        raise ValueError("S2_PREVIEW_SOURCE_NOT_BOUND")
+    batch = snapshot()
+    hooks = bind_dynamic_readers(factory, scope, clock=clock, read_once=lambda: batch)
+    native = hooks["native_read"](scope, approval)
+    allocation = hooks["allocation_read"](scope, approval, native)
+    plans = list(readers.signal_read(decision, clock()))
+    at = clock()
+    if (type(decision) is not int or decision % HOUR or not decision+180000 <= at < decision+240000
+            or any(plan.decision != decision for plan in plans)):
+        raise ValueError("S2_PREVIEW_WINDOW_CHANGED")
+    result = shared_preview(factory, scope, plans, now=at, authority=approval, native=native,
+                            allocation=allocation, redemption_quota=redemption_quota,
+                            redemption_minimum=redemption_minimum, transfer_limit=transfer_limit)
+    end = clock()
+    if (readers.authority_read(scope, end) != approval or not at <= end < decision+240000
+            or end-native["observed_at"] > FUNDING_WINDOW_MS):
+        raise ValueError("S2_PREVIEW_REVOKED_OR_STALE")
+    return result
+
+
+def shared_preview(factory, owner, plans, *, now, authority, native, allocation,
+                   redemption_quota, redemption_minimum, transfer_limit, fee_slip="0.0014",
+                   return_proof=None, earn_terms=None):
+    """R07.3 read-only counterfactual from the original qualified owner cut.
+
+    The prior mandate is evidence for the wallet only. Do not return an order,
+    qualify a write or infer ownership of free cross-strategy balances.
+    """
+    from decimal import Decimal
+    from .s2_owner_inputs import project_entry_book
+    from .s2_scheduler import wallet_plan
+    from .s2_astar import SHARED_METHOD, SHARED_PREVIEW, qualified_cash
+    from .m6_monthly import CapitalMovement
+    from .quant_ops import operations
+    from .s2_execution import cash_blocked, ledger
+    from .s2_principal_only import cash_pending
+
+    book, provenance = project_entry_book(owner, now=now, authority=authority,
+                                          native=native, allocation=allocation)
+    controls = operations(owner[0])  # passive read, no Chat acknowledgement or write
+    if authority.get("funding_mode") != MANUAL_PREFUND:
+        raise ValueError("S2_PREFUND_WALLET_REQUIRED")
+    if (type(now) is not int or number(authority["cap_usdt"], positive=True) > MANUAL_PREFUND_CAP
+            or controls["astar_entry"] is not True
+            or book["paused"] is not False or book["risk_passed"] is not True
+            or book["reconciled"] is not True):
+        raise ValueError("S2_SHARED_PREVIEW_BLOCKED")
+
+    with factory() as session:
+        if (cash_pending(session, owner, manual=True) or cash_pending(session, owner, manual=False)
+                or cash_blocked(session, *owner)):
+            raise ValueError("S2_RECONCILE_FIRST")
+        rows = ledger(session, owner).values()
+        if any(item["state"] not in FINAL for item in rows):
+            # The installed flat-only ownership bridge cannot qualify an active book.
+            raise ValueError("S2_NOT_FLAT")
+        used = {r["intent"]["sample_id"] for r in rows if r["action"] == "ENTRY"}
+        moved = {(r["intent"]["sample_id"], r["action"]) for r in rows}
+    if native["occupied_s2"] or book["occupied"] or number(allocation["withheld"]):
+        raise ValueError("S2_RESERVE_LOCATION_REQUIRED")
+    wallets = allocation["shared_sleeves"]
+    gross = number(allocation["shared_settled"])
+    principal, cash = qualified_cash(
+        [CapitalMovement(**e) for e in allocation["capital_events"]],
+        now=native["observed_at"], independent_cap=gross,
+        strategy_settled=gross, spot_eligible=wallets["spot"],
+        flexible_principal=wallets["earn"], um_owned=wallets["um"],
+        m6_reserved=allocation["m6_reserved"], withheld=allocation["withheld"],
+        settled_complete=True)
+    if number(book["principal"]) != principal or number(fee_slip) >= 1:
+        raise ValueError("S2_POOL_CUT_CHANGED")
+    # M6 first reserves Spot and redeemable principal. Unlocated holds cannot
+    # be inferred from the other wallets. Return only positive owner evidence.
+    free_um = min(number(native["um_available"]), number(wallets["um"]))
+    protected = number(allocation["m6_reserved"])
+    spot = number(wallets["spot"])
+    earn = number(wallets["earn"])
+    gap = book["m6_gap"]
+    if ((gap is not None and allocation["m6_gap_status"] not in {"KNOWN", "NOT_DUE"})
+            or allocation["m6_gap_status"] == "NOT_DUE" and number(gap or 0)):
+        raise ValueError("S2_UNKNOWN_M6_REQUIREMENT")
+    frozen = m6_priority(now, gap, book["m6_pending"])
+    remaining = max(Decimal(0), protected - spot)
+    spot = max(Decimal(0), spot - protected)
+    earn = min(max(Decimal(0), earn - remaining), number(redemption_quota))
+    transferable = min(spot + earn, number(transfer_limit))
+    # Old default and any tighter voluntary PO restriction are distinct.
+    ceiling = number(controls["astar_limit_usdt"], positive=True)
+    free = min(cash, free_um + transferable)
+    if ceiling < MANUAL_PREFUND_CAP:
+        free = min(free, ceiling)
+    result = dict(method=SHARED_METHOD, funding_mode=SHARED_PREVIEW, principal=str(principal),
+                  settled=str(gross), eligible=str(cash), spendable="0" if frozen else str(free),
+                  source=fingerprint(provenance), plans=[], action="IDLE", amount="0")
+    if return_proof is not None:
+        if list(plans):
+            raise ValueError("S2_LIVE_DEMAND_BEFORE_SWEEP")
+        return result | _shared_idle(owner, now, return_proof, provenance, frozen, gap,
+                                     free_um, spot, transfer_limit, earn_terms, moved, authority)
+    if frozen:
+        result["action"] = "M6_PRIORITY"
+        return result
+    if remaining > number(wallets["earn"]):
+        raise ValueError("S2_M6_RESERVE_UNLOCATED")
+    if not principal or not free:
+        return result
+    plans = list(plans)
+    if any(p.observed < authority["approved_at"] for p in plans):
+        raise ValueError("S2_APPROVED_AFTER_SIGNAL")
+    candidates = [plan for plan in plans if plan.sample_id not in used]
+    result["plans"] = select(candidates, now=now, principal=principal, eligible_cash=cash,
+                             occupied=book["occupied"], venue=book["venue"], fee_slip=fee_slip,
+                             available_after_reservations=free, _shared_preview=True)
+    for row in result["plans"]:
+        if row["reason"] != "PLANNED":
+            continue
+        plan = dict(row, expiry=row["expires_at"], authority=authority["authorization_ref"])
+        receipt = dict(owner=owner, authority=plan["authority"], sample_id=row["sample_id"],
+                       asset="USDT", observed=native["observed_at"], settled=allocation["settled_complete"],
+                       inflight=native["inflight"], m6_gap=gap, m6_pending=book["m6_pending"],
+                       authority_expires=authority["expires_at"], owned_free_um=free_um,
+                       owned_free_spot=spot, owned_earn=earn, redeem_quota=redemption_quota,
+                       transfer_cap=transfer_limit)
+        step, amount = wallet_plan(owner, plan, receipt, now=now)
+        if (row["sample_id"], step) in moved or (
+                step == "REDEEM" and (row["sample_id"], "SPOT_TO_UM") in moved):
+            step, amount = "QUERY_ONLY", "0"
+        if step == "REDEEM" and number(amount) < number(redemption_minimum, positive=True):
+            step, amount = "CASH_UNAVAILABLE", "0"
+        if step in {"REDEEM", "SPOT_TO_UM"} and number(amount, positive=True) % number(".00000001"):
+            raise ValueError("S2_CASH_PRECISION")
+        result.update(action=step, amount=amount, sample_id=row["sample_id"])
+        break  # FCFS. A second reservation must never spend the first leg's cash.
+    return result
+
+
+def _shared_idle(owner, now, close, provenance, frozen, gap, um, spot, transfer_limit,
+                 earn_terms, moved, authority):
+    """Flat, paid and attributed only. A delayed return is never a second sweep."""
+    from .m6_earn import idle_subscription
+    from .quant_ops import operations
+    from .s2_owner_inputs import FUNDING_WINDOW_MS
+    from .s2_astar import D
+    from .m6_earn_runtime import authority as earn_authority, sweeps_all_idle
+    if (close["owner"] != owner or close["asset"] != "USDT"
+            or close["source"] != fingerprint(provenance)
+            or type(close["observed"]) is not int
+            or not 0 <= now - close["observed"] <= FUNDING_WINDOW_MS
+            or close["observed"] < provenance["as_of_ms"]
+            or close["authority"] != authority["authorization_ref"]
+            or not isinstance(close["sample_id"], str) or not close["sample_id"].strip()
+            or any(close[k] is not True for k in (
+                "flat_reconciled", "fees_settled", "funding_complete", "margin_released",
+                "siblings_final", "no_pending", "demand_complete"))):
+        raise ValueError("S2_IDLE_EVIDENCE_MISSING")
+    keep = number(close["live_demand"])
+    if frozen and (gap is None or not number(gap)):
+        return dict(action="M6_PRIORITY", amount="0")
+    # Do not call asset-wide UM free 'owned'. Keep a valid opportunity funded,
+    # unless M6 actually needs that free cash. Never issue a position command.
+    idle = min(um, number(close["owned_idle"]), number(transfer_limit))
+    if frozen:
+        idle = min(idle, number(gap))
+    else:
+        idle = max(D(0), idle - keep)
+    if idle:
+        action, value = "UM_TO_SPOT", idle
+    elif frozen:
+        return dict(action="M6_PRIORITY", amount="0")
+    elif (earn_terms is not None and earn_terms["band_open"] is True
+          and earn_terms["approved"] is True and operations(owner[0])["earn_subscribe"] is True):
+        if (earn_terms["owner"] != owner or earn_terms["asset"] != "USDT"
+                or earn_terms["observed"] != close["observed"]
+                or earn_terms["source"] != close["source"]):
+            raise ValueError("S2_EARN_SCOPE_CHANGED")
+        permit = earn_authority(*owner, now)
+        if (not permit or not sweeps_all_idle(permit) or permit["policy_ref"] != authority["policy_ref"]
+                or permit["product"] != earn_terms["product"] or permit["digest"] != earn_terms["approval"]):
+            raise ValueError("S2_EARN_AUTHORITY_MISSING")
+        value = idle_subscription(band_open=True, spot_free=spot, owned_settled=spot,
+                                  reserve=max(D(0), keep-um) + number(earn_terms["next_band_reserve"]),
+                                  venue_minimum=earn_terms["minimum"], quota=earn_terms["quota"],
+                                  cap=earn_terms["cap"])
+        action = "SUBSCRIBE"
+    else:
+        return dict(action="IDLE", amount="0")
+    if (close["sample_id"], action) in moved:
+        return dict(action="QUERY_ONLY", amount="0")
+    if not value or value % D(".00000001"):
+        return dict(action="HOLD", amount="0")
+    return dict(action=action, amount=str(value), sample_id=close["sample_id"])

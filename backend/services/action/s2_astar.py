@@ -3,7 +3,7 @@
 Private planning only. An isolated plan does not grant a broker capability.
 """
 from dataclasses import asdict, dataclass
-from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP, localcontext
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, localcontext
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -22,6 +22,8 @@ METHOD = fingerprint(["S2-Astar-B-v1", DETECTOR, PARAMETERS, sorted(POOL),
                       "0.005", "0.25", "0.90", "0.0014", 4, 1, "ISOLATED"])
 
 
+SHARED_PREVIEW = "R07_SHARED_READ_ONLY"
+SHARED_METHOD = fingerprint([METHOD, SHARED_PREVIEW, "1.00", "FLOOR_AFTER_COST"])
 MANUAL_PREFUND = "MANUAL_PREFUND"
 MANUAL_PREFUND_CAP = D("105")
 MANUAL_PREFUND_SOURCE = "MANUAL_PREFUNDED_UM_USDT"
@@ -125,7 +127,7 @@ def grid(value, step, rounding):
 
 
 def select(plans, *, now, principal, eligible_cash, occupied, venue, fee_slip="0.0014",
-           available_after_reservations=None):
+           available_after_reservations=None, _shared_preview=False):
     """Single-clock FCFS. Existing reservations are counted once against gross cash.
 
     eligible_cash covers the disjoint authorized strategy wallet *including*
@@ -135,7 +137,9 @@ def select(plans, *, now, principal, eligible_cash, occupied, venue, fee_slip="0
     rate = max(number(fee_slip), D(".0014"))
     if rate >= 1 or not set(occupied) <= POOL or len(occupied)>4:
         raise ValueError("S2_EXPOSURE_UNQUALIFIED")
-    room = number(eligible_cash)*D(".9") - sum((number(r,positive=True) for r in occupied.values()),D(0))
+    utilization = D(1) if _shared_preview else D(".9")
+    locked = sum((number(r, positive=True) for r in occupied.values()), D(0))
+    room = number(eligible_cash) * utilization - locked
     if available_after_reservations is not None:
         room = min(room, number(available_after_reservations))
     busy = set(occupied)
@@ -175,12 +179,18 @@ def select(plans, *, now, principal, eligible_cash, occupied, venue, fee_slip="0
         with localcontext() as context:
             context.prec = 60
             target=min(principal*D(".25"),principal*D(".005")*entry/(stop-entry))
+            if _shared_preview:
+                # Cap the last lot by remaining settled cash including execution cost.
+                # Cash can only reduce the original notional and stop-distance bounds.
+                spend = max(D(0), room).quantize(D(".00000001"), rounding=ROUND_FLOOR)
+                target = min(target, spend / (1 + rate))
             quantity=floor_units(target/entry,step)
             if quantity*entry>principal*D(".25") or quantity*(stop-entry)>principal*D(".005"):
                 reject("NUMERIC_BOUNDARY")
                 continue
         notional=quantity*entry
-        reserve=(target*(1+rate)).quantize(D(".00000001"),rounding=ROUND_CEILING)
+        exposure = notional if _shared_preview else target
+        reserve=(exposure*(1+rate)).quantize(D(".00000001"),rounding=ROUND_CEILING)
         if (not quantity or quantity<number(spec["minimum"],positive=True) or quantity>number(spec["maximum"],positive=True)
                 or notional<number(spec["min_notional"],positive=True)):
             reject("VENUE_MIN_OR_MAX")
@@ -194,6 +204,8 @@ def select(plans, *, now, principal, eligible_cash, occupied, venue, fee_slip="0
                     entry=str(entry), stop=str(stop), take=str(take), qty=str(quantity),
                     target=str(target), reserve=str(reserve), notional=str(notional),
                     signal_hash=fingerprint(asdict(plan)), ready=plan.decision+180000, expires_at=plan.expiry))
+        if _shared_preview:
+            result[-1].update(funding_mode=SHARED_PREVIEW, method=SHARED_METHOD)
     return result
 
 
