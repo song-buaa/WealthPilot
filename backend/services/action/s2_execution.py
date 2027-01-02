@@ -48,7 +48,7 @@ def cash_blocked(session, portfolio_id, account):
                for row in ledger(session, [portfolio_id, account]).values())
 
 
-def claim(factory, owner, intent, action, *, now, recheck, _fenced=False, reservation_clock=None):
+def claim(factory, owner, intent, action, *, now, recheck, _fenced=False, reservation_clock=None, expected_cash=None):
     """Commit before any transport. An ambiguous return is always query-only."""
     if (action not in OPS or intent["asset"] not in POOL or intent["method"] != METHOD
             or not intent["sample_id"] or intent["owner"] != owner or not intent["authority"]):
@@ -71,6 +71,9 @@ def claim(factory, owner, intent, action, *, now, recheck, _fenced=False, reserv
     with factory() as session:
         session.execute(text("BEGIN IMMEDIATE"))
         prior = ledger(session, owner)
+        if expected_cash is not None:
+            if action not in FLOW or prior != expected_cash or any(r["state"] not in FINAL for r in prior.values()):
+                raise ValueError("S2_CASH_CUT_MOVED")
         if action == "ENTRY" and any(item["state"]== "R07_LATE_EVIDENCE" for item in prior.values()):
             raise ValueError("S2_LATE_PARENT_REVIEW_REQUIRED")
         if key in prior:
@@ -117,8 +120,10 @@ def claim(factory, owner, intent, action, *, now, recheck, _fenced=False, reserv
             # from before the first check makes this call look like a replay.
             entry = (_fenced and action == "ENTRY" and mode == MANUAL_PREFUND)
             recovery = not _fenced and action in RECOVERY
+            cash = expected_cash is not None and action in FLOW
             if (type(committed_at) is not int or committed_at < now
-                    or not (entry or recovery)
+                    or not (entry or recovery or cash)
+                    or (cash and committed_at >= intent["expiry"])
                     or (entry and committed_at >= min(intent["expiry"], intent["ready"] + 60_000))):
                 raise ValueError("S2_RESERVATION_CLOCK_UNQUALIFIED")
             now = committed_at
