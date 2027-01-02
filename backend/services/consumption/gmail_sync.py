@@ -436,6 +436,20 @@ class SyncRuntime:
             return banks
         return {"banks": banks, "native_sms": native, "installment": installment}
 
+    def poll_icloud_wise(self):
+        source = self._native_source("icloud_wise_source", None)
+        if not self.cron or not isinstance(source, dict) or source.get("enabled") is not True:
+            return {"state": "DISABLED"}
+        try:
+            from backend.services.consumption.icloud_mail import poll
+
+            if set(source) != {"enabled", "credentials"} or not isinstance(source["credentials"], str):
+                return {"state": "FAILED", "reason": "CREDENTIAL_CONFIG_INVALID"}
+            return poll(self.archive / "icloud-wise-evidence", Path(source["credentials"]))
+        except (OSError, ValueError):
+            logger.warning("iCloud Wise evidence poll could not update private state")
+            return {"state": "FAILED", "reason": "PRIVATE_STATE_UNAVAILABLE"}
+
     @staticmethod
     def _eligible(session):
         from datetime import date
@@ -604,4 +618,11 @@ def register_scheduler(scheduler, runtime):
     if minutes := runtime.hsbc_interval():
         scheduler.add_job(runtime.poll_financial_notifications, trigger="interval", minutes=minutes,
                           id="hsbc_notification_poll", replace_existing=True,
+                          coalesce=True, max_instances=1, misfire_grace_time=60)
+
+    # Separate job on the existing scheduler so IMAP latency cannot delay Gmail.
+    icloud = runtime._native_source("icloud_wise_source", None)
+    if runtime.cron and isinstance(icloud, dict) and icloud.get("enabled") is True:
+        scheduler.add_job(runtime.poll_icloud_wise, trigger="interval", minutes=5,
+                          id="icloud_wise_evidence_poll", replace_existing=True,
                           coalesce=True, max_instances=1, misfire_grace_time=60)
