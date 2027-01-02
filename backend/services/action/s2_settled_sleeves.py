@@ -72,10 +72,13 @@ def _opening_um(factory, owner, proofs, history, initial, excluded, legs):
            and excluded == number(proof["before"]["um"]))
     terminal = entry.get("external_exit", entry)["review"]["recorded_at"]
     _check(legs[0]["intent"]["opening_at"] > terminal)
-    result = initial + ledger_delta(owner, entry, proof["closing_at"], history["end"],
-                                    history["r07_close"], shared_moves=legs)
+    prior, realized = ledger_delta(owner,entry,proof["closing_at"],history["end"],
+                                   history["r07_close"],shared_moves=legs,close_factory=factory)
+    result = initial + prior
     _check(result > 0 and ("external_exit" in entry or result < initial))
-    return min(result, initial), result
+    # The independent balance equation includes full P&L. Profits above
+    # already attributed principal stay in UM, outside both spending limits.
+    return number(min(result,initial) + min(0,realized)), number(result + realized)
 
 
 def split_personal(owner, history, legs, original, proofs, view, wallets, row, spot):

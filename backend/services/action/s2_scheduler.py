@@ -150,8 +150,17 @@ def run_cycle(factory, owner, venue, *, clock, enabled, input_at, restore, quali
                 factory, owner, row, venue, facts, now=clock(), entries_enabled=enabled,
                 qualify=qualify, wallet=wallet, status=status, protection_only=sample in cash_samples,
             )
-        except (OSError, ValueError, TypeError, ArithmeticError, KeyError):
+        except (OSError, ValueError, TypeError, ArithmeticError, KeyError) as exc:
             state = "QUERY_ONLY_ALERT"
+            # Only the protection reader's terminal-history request can enter
+            # this second read. Never turn a timeout into a release or a retry.
+            if (str(exc)=="S2_RESTORE_PROTECTION_TRIGGERED" and "shared_release" in row["intent"]
+                    and callable(getattr(wallet,"reconcile_flat",None))):
+                try:
+                    wallet.reconcile_flat(owner,row)
+                    state = "RECONCILE_BEFORE_NEW_RISK"
+                except (OSError, ValueError, TypeError, ArithmeticError, LookupError, RuntimeError):
+                    status("S2_PROTECTION_RECONCILIATION_BLOCKED")
         if state == "PROTECTED" and callable(getattr(status, "covered", None)):
             status.covered(row["intent"]["asset"])
         if (state in {"QUERY_ONLY_ALERT","RECONCILE_ALERT"}

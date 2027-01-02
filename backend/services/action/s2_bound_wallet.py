@@ -72,7 +72,19 @@ def _sweep(factory, owner, rows, case, native, allocation, clock):
            r["action"] in {"REDEEM","SPOT_TO_UM","ENTRY"} for r in rows.values()):
         return None
     observed = native["observed_at"]
-    idle = min(number(native["um_available"]), number(allocation["shared_sleeves"]["um"]))
+    # Use only this sample's confirmed prefunding. A win cannot sweep old
+    # margin and a loss reduces the attributable return before any rounding.
+    inbound = [r for r in rows.values() if r["action"]=="SPOT_TO_UM"
+               and r["intent"]["sample_id"]==last["intent"]["sample_id"]]
+    if not inbound:
+        return None
+    credit, = inbound
+    from .s2_protection_case import signed
+    lost = min(0, signed(last["round_trip"]["delta"]))
+    own = number(credit["intent"]["amount"],positive=True) + lost
+    if own <= 0:
+        return None
+    idle = min(own,number(native["um_available"]),number(allocation["shared_sleeves"]["um"]))
     _require(all(r["state"] in FINAL for r in rows.values()) and not native["occupied_s2"]
              and not native["non_s2_um_positions"] and not native["inflight"]
              and native["orders_complete"] and native["position_complete"]
@@ -175,6 +187,11 @@ def bind_wallet(release, wallet):
         return "RECONCILE_BEFORE_NEW_RISK" if result=="AWAIT_NATIVE_SETTLEMENT" else "QUERY_ONLY_ALERT"
 
     class BoundWallet:
+        def reconcile_flat(self, owner, row):
+            from .s2_shared_close import reconcile_close
+            _require(owner == scope and PIN in os.environ and row["intent"][FIELD]["pin"]==os.environ[PIN])
+            reconcile_close(release,owner,row)
+
         observe = staticmethod(wallet.observe)
 
         def advance(self, owner, decision, signals, book):

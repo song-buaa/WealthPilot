@@ -120,3 +120,26 @@ def test_income_window_continuity_and_replay(cut, factory, monkeypatch, days):
         with pytest.raises(ValueError):
             read(through=end+1, history={"r07_close":proof | {"end":end+1}})
     assert live() == before
+
+
+@pytest.mark.parametrize("realized,actual,cap",[("-0.20","106.68","99.68"),("0.20","107.08","99.88")])
+def test_shared_close_without_wallet_moves(cut,factory,monkeypatch,realized,actual,cap):
+    """A pre-funded shared ENTRY still has to consume its own income in the full reader."""
+    from backend.services.action import s2_shared_close
+    read,proof,_,_,_=cut
+    final=bridge.released_entry(factory,OWNER)["review"]["recorded_at"]
+    event=dict(time=final+1,incomeType="REALIZED_PNL",income=realized,tranId=400012,asset="USDT")
+    assert event["time"] < proof["end"]
+    proof["events"].append(event)
+    def matched(db,owner,postings,terminal,through):
+        assert db==factory and owner==OWNER and terminal==final and through==proof["end"]
+        if postings.count(event)!=1:
+            raise ValueError("unpaired close")
+        return [x for x in postings if x!=event],Decimal(realized)
+    monkeypatch.setattr(s2_shared_close,"replay_closes",matched)
+    assert read(balance=Decimal(actual),available=Decimal(actual))==Decimal(cap)
+    with pytest.raises(ValueError):
+        read()
+    proof["events"].pop()
+    with pytest.raises(ValueError):
+        read(balance=Decimal(actual),available=Decimal(actual))

@@ -37,7 +37,7 @@ def released_entry(factory, owner):
     return entry
 
 
-def ledger_delta(owner, entry, start, end, proof, *, shared_moves=()):
+def ledger_delta(owner, entry, start, end, proof, *, shared_moves=(), close_factory=None):
     """Reverify the case seal, not a balance difference, a local flag or a P&L estimate."""
     require(type(start) is int and type(end) is int and 0 < start < end)
     fields = {"owner","start","end","orders","trades","events"}
@@ -69,12 +69,16 @@ def ledger_delta(owner, entry, start, end, proof, *, shared_moves=()):
         # transfers. Both original case digests remain mandatory.
         from .s2_settled_sleeves import split_income
         postings = split_income(postings, shared_moves, entry.get("external_exit",entry)["review"]["recorded_at"])
+    if close_factory is not None:
+        from .s2_shared_close import replay_closes
+        postings, tracked = replay_closes(close_factory, owner, postings,
+                                          entry.get("external_exit",entry)["review"]["recorded_at"],end)
     verify_cash(prior,trades,symbol)
     loss=sum((signed(row["income"]) for row in prior),Decimal(0))
     require(loss.is_finite() and loss < 0)
     if "external_exit" not in entry:
         require(prior==postings)
-        return loss
+        return loss if close_factory is None else (loss, tracked)
     from .s2_external_exit import SETTLEMENT
     leg = entry["external_exit"]
     since = leg["claimed_at"] - 60*MINUTE
@@ -90,7 +94,8 @@ def ledger_delta(owner, entry, start, end, proof, *, shared_moves=()):
     require(all(since < t["time"] < until and t["positionSide"]=="SHORT" and t["symbol"]==other
                 for t in extra["trades"]))
     verify_cash(scoped,extra["trades"],other)
-    return loss + sum((signed(r["income"]) for r in scoped),Decimal(0))
+    total = loss + sum((signed(r["income"]) for r in scoped),Decimal(0))
+    return total if close_factory is None else (total, tracked)
 
 
 def read_settlement(owner, entry, start, end):
@@ -143,10 +148,10 @@ def project(factory, owner, proofs, through, original, excluded, balance, availa
             and original==number(proofs[0]["amount"],positive=True)
             and excluded==number(proofs[0]["before"]["um"]) and balance==available)
     start=proofs[0]["closing_at"]
-    delta=ledger_delta(owner,entry,start,through,history["r07_close"])
+    delta, tracked=ledger_delta(owner,entry,start,through,history["r07_close"],close_factory=factory)
     free=original+delta
-    require(0 < free and balance==excluded+free)
+    require(0 < free and balance==excluded+free+tracked)
     # Never assign the excluded wallet or net profit above the sole
     # prefunding leg to the strategy. Keep the original loss-only case.
     require("external_exit" in entry or free < original)
-    return min(original,free)
+    return number(min(original,free)+min(0,tracked))
